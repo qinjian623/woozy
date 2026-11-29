@@ -8,6 +8,16 @@ import "std/strconv" as strconv;
 import "std/text" as text;
 import "std/vec" as vec;
 
+// JSON's index uses std/hash explicitly even when an application defines
+// another hash method for string.
+pub trait ApplicationHash {
+    func hash(value Self) u64;
+}
+
+impl ApplicationHash for string {
+    func hash(value Self) u64 { return 0; }
+}
+
 func rejects_number(token string) bool {
     let value = json.Value.Number(token);
     var compact = false;

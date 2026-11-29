@@ -21,6 +21,7 @@
 // matching std/text.len and string indexing.
 package json;
 
+import "std/hash" as hash;
 import "std/option" as option;
 import "std/strconv" as strconv;
 import "std/text" as text;
@@ -319,22 +320,8 @@ func parse_array(source Vec[u8], cursor inout usize, depth usize) Value throws E
     throw Error.Syntax(cursor);
 }
 
-// Local FNV-1a/avalanche hash for the object-member index. It is not a
-// security boundary and is only used to reduce duplicate-key comparisons.
-func key_hash(value string) u64 {
-    var state u64 = 14695981039346656037;
-    var count u64 = 0;
-    for rune in value {
-        state = (state ^ u64(rune)) * 1099511628211;
-        count += 1;
-    }
-    state = (state ^ count) * 1099511628211;
-    state ^= state >> 33;
-    state *= 0xff51afd7ed558ccd;
-    state ^= state >> 33;
-    state *= 0xc4ceb9fe1a85ec53;
-    state ^= state >> 33;
-    return state;
+func key_hash[K hash.Hash](key K) u64 {
+    return K.hash(key);
 }
 
 // A local open-addressed slot keeps the member index and its retained key
