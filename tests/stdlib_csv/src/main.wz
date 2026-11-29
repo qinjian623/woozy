@@ -525,6 +525,27 @@ func check_chunk_alias_limits() i32 throws csv.Error {
     }
 }
 
+func check_returned_row() i32 throws csv.Error {
+    let data = text.bytes("left,right\nother\n");
+    let parser = csv.parser();
+    let alias = parser;
+    var cursor usize = 0;
+    switch csv.parser_feed_chunk(parser, data, inout cursor, vec.len(data)) {
+        case option.Option.Some(row): {
+            vec.push(row, "extra");
+            switch csv.parser_feed_chunk(alias, data, inout cursor, vec.len(data)) {
+                case option.Option.Some(next): {
+                    if !same_row(next, ["other"]) { return 223; }
+                }
+                case option.Option.None: return 223;
+            }
+            if !same_row(row, ["left", "right", "extra"]) { return 224; }
+        }
+        case option.Option.None: return 224;
+    }
+    return 0;
+}
+
 func main() i32 throws csv.Error {
     var result = check_layout();
     if result != 0 { return result; }
@@ -544,5 +565,7 @@ func main() i32 throws csv.Error {
     if result != 0 { return result; }
     result = check_chunk();
     if result != 0 { return result; }
-    return check_chunk_alias_limits();
+    result = check_chunk_alias_limits();
+    if result != 0 { return result; }
+    return check_returned_row();
 }
