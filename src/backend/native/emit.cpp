@@ -3319,8 +3319,8 @@ public:
     auto finish = module.getOrInsertFunction(
         "lang_gc_program_finish_v1",
         llvm::FunctionType::get(builder.getInt64Ty(), {}, false));
-    // No registration, or a closed program whose registered edges all
-    // decrease Vec depth, needs no collector.
+    // A closed program whose registered ownership graph is acyclic needs no
+    // collector. Programs with no registration need no collector either.
     llvm::Value *init_status = builder.getInt64(0);
     if ((gc_program_required && !gc_controller_unneeded()) || package)
       init_status = builder.CreateCall(init, {});

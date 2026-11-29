@@ -25,10 +25,82 @@
   bool gc_program_required = false;
   bool closed_gc_world = false;
   bool gc_only_acyclic_vecs = true;
+  std::set<uint64_t> gc_acyclic_types;
   std::vector<llvm::LoadInst *> gc_poll_loads;
 
   bool gc_controller_unneeded() const {
     return closed_gc_world && gc_only_acyclic_vecs;
+  }
+
+  // True only when the concrete ownership graph reachable from id has no type
+  // cycle. Vec/struct/enum members are followed; every other type that the GC
+  // can trace through is a conservative "not proven" result. Cache successful
+  // proofs so shared DAG nodes are not traversed repeatedly.
+  bool gc_type_graph_acyclic(TypeId id) {
+    std::set<uint64_t> active;
+    return gc_type_graph_acyclic(id, active, 0);
+  }
+  bool gc_type_graph_acyclic(TypeId id, std::set<uint64_t> &active,
+                             unsigned depth) {
+    if (depth > 64) return false;
+    if (active.count(id.value)) return false;
+    if (gc_acyclic_types.contains(id.value)) return true;
+    const auto *found = aggregates.types.find(id);
+    if (!found) return false;
+    const auto kind = found->kind;
+    switch (kind) {
+    case hir::TypeKind::Unit:
+    case hir::TypeKind::Bool:
+    case hir::TypeKind::SignedInt:
+    case hir::TypeKind::UnsignedInt:
+    case hir::TypeKind::Float:
+    case hir::TypeKind::String:
+    case hir::TypeKind::Isize:
+    case hir::TypeKind::Usize:
+    case hir::TypeKind::Weak:
+    case hir::TypeKind::ThreadHandle:
+    case hir::TypeKind::MutexHandle:
+    case hir::TypeKind::CondvarHandle:
+    case hir::TypeKind::AtomicI64Handle:
+    case hir::TypeKind::IpcHandle:
+      return true;
+    case hir::TypeKind::Vec: {
+      if (found->type_args.size() != 1) return false;
+      const auto element = found->type_args[0];
+      active.insert(id.value);
+      const bool acyclic =
+          gc_type_graph_acyclic(element, active, depth + 1);
+      active.erase(id.value);
+      if (acyclic) gc_acyclic_types.insert(id.value);
+      return acyclic;
+    }
+    case hir::TypeKind::NominalStruct:
+    case hir::TypeKind::NominalEnum: {
+      active.insert(id.value);
+      bool acyclic = true;
+      if (kind == hir::TypeKind::NominalStruct) {
+        for (auto field : aggregates.fields(id))
+          if (!gc_type_graph_acyclic(field.type, active, depth + 1)) {
+            acyclic = false;
+            break;
+          }
+      } else {
+        for (const auto &variant : aggregates.declaration(id).variants) {
+          if (!acyclic) break;
+          for (auto field : aggregates.fields(id, variant.symbol))
+            if (!gc_type_graph_acyclic(field.type, active, depth + 1)) {
+              acyclic = false;
+              break;
+            }
+        }
+      }
+      active.erase(id.value);
+      if (acyclic) gc_acyclic_types.insert(id.value);
+      return acyclic;
+    }
+    default:
+      return false;
+    }
   }
 
   bool has_strong_edge(TypeId id) {
@@ -318,12 +390,10 @@
     if (!has_strong_edge(element)) return;
     bool acyclic = false;
     if (plain_vec && gc_controller_unneeded()) {
-      // A direct Vec edge removes one concrete Vec wrapper. This proves no
-      // cycle only if every registration in the program passes the check.
-      auto inner = element;
-      while (type(inner).kind == hir::TypeKind::Vec)
-        inner = type(inner).type_args.at(0);
-      acyclic = !has_strong_edge(inner);
+      // The element's reachable Vec/struct/enum ownership graph must be a
+      // DAG. Unknown types and traced non-Vec edges are never proven. Every
+      // registration in the program must pass the same check.
+      acyclic = gc_type_graph_acyclic(element);
     }
     gc_register_object(object,
                        gc_ops("v" + std::to_string(element.value),

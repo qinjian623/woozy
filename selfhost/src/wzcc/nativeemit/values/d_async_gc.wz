@@ -3,7 +3,9 @@ package values;
 import "app/wzcc/hir" as hir;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/gctypes" as gctypes;
 import "app/wzcc/nativeir" as nativeir;
+import "app/wzcc/nativelayout" as nativelayout;
 import "std/option" as option;
 import "std/text" as text;
 import "std/vec" as vec;
@@ -872,6 +874,22 @@ pub func gc_controller_unneeded(state emitcore.Emitter) bool {
     return state.d.closed_gc_world && state.d.gc_only_acyclic_vecs;
 }
 
+func d_gc_type_graph_acyclic(type_id usize,
+                             state inout emitcore.Emitter) bool throws emitcore.Error {
+    var aggregates = nativelayout.AggregateTypes(module: state.input.hir,
+        context: state.storage_types);
+    try {
+        let acyclic = gctypes.acyclic(type_id, state.d.gc_acyclic_types, inout aggregates);
+        state.storage_types = aggregates.context;
+        return acyclic;
+    } catch error model.SupportError {
+        switch error {
+            case model.SupportError.Invalid(message): throw emitcore.invalid(message);
+            case model.SupportError.Limit(message): throw emitcore.invalid(message);
+        }
+    }
+}
+
 func d_gc_register_object(object emitcore.Value, ops emitcore.Value, acyclic bool,
     state inout emitcore.Emitter) throws emitcore.Error {
     state.d.gc_program_required = true;
@@ -887,15 +905,10 @@ pub func gc_register_vec(object emitcore.Value, element_type usize, plain_vec bo
     if !has_strong_edge(element_type, inout state) { return; }
     var acyclic = false;
     if plain_vec && gc_controller_unneeded(state) {
-        // A direct Vec edge removes one concrete Vec wrapper. Every
-        // registration must satisfy the same condition.
-        var inner = element_type;
-        var ty = emitcore.type_of(state, inner);
-        for d_kind_is(ty.kind, model.TypeKind.Vec) {
-            inner = ty.type_args[0];
-            ty = emitcore.type_of(state, inner);
-        }
-        acyclic = !has_strong_edge(inner, inout state);
+        // The element's reachable Vec/struct/enum ownership graph must be a
+        // DAG. Unknown types and traced non-Vec edges are never proven. Every
+        // registration in the program must pass the same check.
+        acyclic = d_gc_type_graph_acyclic(element_type, inout state);
     }
     let ops = d_gc_ops_for_vec(element_type, inout state);
     d_gc_register_object(object, ops, acyclic, inout state);

@@ -205,6 +205,7 @@ pub struct DState {
     pub gc_program_required bool;
     pub closed_gc_world bool;
     pub gc_only_acyclic_vecs bool;
+    pub gc_acyclic_types Vec[bool];
     pub gc_poll_loads Vec[GcPollLoad];
     pub closure_owns_c_resource bool;
     pub trait_box_owns_c_resource bool;
@@ -312,7 +313,7 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
         d: DState(async_symbols: [], promises: [], trace_vecs: [], trace_fields: [], ops_vecs: [],
             ops_fields: [], gc_ops_type: option.Option[string].None, gc_invalidate: option.Option[Value].None,
             gc_program_required: false, closed_gc_world: false, gc_only_acyclic_vecs: true,
-            gc_poll_loads: [],
+            gc_acyclic_types: [], gc_poll_loads: [],
             closure_owns_c_resource: false, trait_box_owns_c_resource: false),
         e: EState(c_records: [], callback_bridges: [], registration_dispatchers: [],
             used_callables: [], used_resources: [], used_callbacks: [], adapter_source: ""),

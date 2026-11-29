@@ -1,0 +1,81 @@
+package gctypes;
+
+import "app/wzcc/model" as model;
+import "app/wzcc/nativelayout" as nativelayout;
+import "app/wzcc/types" as types;
+import "std/option" as option;
+import "std/vec" as vec;
+
+// Follow concrete Vec, struct, and enum storage types. Only these types and
+// known leaves can prove the runtime ownership graph acyclic.
+pub func acyclic(id usize, proven Vec[bool],
+                 aggregates inout nativelayout.AggregateTypes) bool throws model.SupportError {
+    if id < vec.len(proven) && proven[id] { return true; }
+    return visit(id, proven, [], inout aggregates);
+}
+
+func visit(id usize, proven Vec[bool], active Vec[usize],
+           aggregates inout nativelayout.AggregateTypes) bool throws model.SupportError {
+    if vec.len(active) > 64 { return false; }
+    for ancestor in active {
+        if ancestor == id { return false; }
+    }
+    if id < vec.len(proven) && proven[id] { return true; }
+    var value = model.empty_type(model.TypeKind.Error);
+    switch types.find(aggregates.context, id) {
+        case option.Option.Some(found): value = move found;
+        case option.Option.None: return false;
+    }
+    switch value.kind {
+        case model.TypeKind.Unit: return true;
+        case model.TypeKind.Bool: return true;
+        case model.TypeKind.SignedInt: return true;
+        case model.TypeKind.UnsignedInt: return true;
+        case model.TypeKind.Float: return true;
+        case model.TypeKind.String: return true;
+        case model.TypeKind.Isize: return true;
+        case model.TypeKind.Usize: return true;
+        case model.TypeKind.Weak: return true;
+        case model.TypeKind.ThreadHandle: return true;
+        case model.TypeKind.MutexHandle: return true;
+        case model.TypeKind.CondvarHandle: return true;
+        case model.TypeKind.AtomicI64Handle: return true;
+        case model.TypeKind.IpcHandle: return true;
+        case model.TypeKind.Vec: {
+            if vec.len(value.type_args) != 1 { return false; }
+            vec.push(active, id);
+            if !visit(value.type_args[0], proven, active, inout aggregates) {
+                return false;
+            }
+        }
+        case model.TypeKind.NominalStruct: {
+            vec.push(active, id);
+            if !visit_fields(id, option.Option[usize].None, proven, active,
+                             inout aggregates) { return false; }
+        }
+        case model.TypeKind.NominalEnum: {
+            vec.push(active, id);
+            let declaration = nativelayout.declaration(aggregates, id);
+            for variant in declaration.variants {
+                if !visit_fields(id, option.Option[usize].Some(variant.symbol), proven,
+                                 active, inout aggregates) { return false; }
+            }
+        }
+        default: return false;
+    }
+    vec.pop(active);
+    // Always stop at the first failure, so only a successful visit pops its
+    // entry and saves a result. The whole active stack is local to this proof.
+    if id >= vec.len(proven) { vec.resize(proven, id + 1, false); }
+    proven[id] = true;
+    return true;
+}
+
+func visit_fields(id usize, variant option.Option[usize], proven Vec[bool], active Vec[usize],
+                  aggregates inout nativelayout.AggregateTypes) bool throws model.SupportError {
+    let fields = nativelayout.fields(inout aggregates, id, variant);
+    for field in fields {
+        if !visit(field.type_id, proven, active, inout aggregates) { return false; }
+    }
+    return true;
+}

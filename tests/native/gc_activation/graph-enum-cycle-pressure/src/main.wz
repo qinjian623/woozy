@@ -1,0 +1,48 @@
+package app;
+
+import "std/option" as option;
+import "std/weak" as weak;
+
+// The real cycle is Vec[Node] -> Node -> Link.Next(Vec[Node]). The enum
+// payload is a different type from Node, but its Vec edge returns to the same
+// root type, so this is not the acyclic struct/enum DAG accepted below.
+enum Link {
+    End;
+    Next(children Vec[Node]);
+}
+
+struct Node {
+    label i32;
+    link Link;
+    payload Vec[u8];
+}
+
+func main() i32 {
+    var link = weak.empty[Vec[Node]]();
+    {
+        var cycle Vec[Node] = [Node(label: 1, link: Link.End, payload: [1])];
+        cycle[0] = Node(label: 2, link: Link.Next(children: cycle),
+                        payload: [2]);
+        link = weak.downgrade[Vec[Node]](cycle);
+        switch weak.upgrade(link) {
+            case option.Option.Some(strong):
+                switch strong[0].link {
+                    case Link.Next(children):
+                        if children[0].label != 2 { return 1; }
+                    case Link.End:
+                        return 2;
+                }
+            case option.Option.None:
+                return 3;
+        }
+    }
+    for var i i32 = 0; i < 512; i += 1 {
+        let acyclic = [["甲😀"], ["other"]];
+        if acyclic[0][0] != "甲😀" { return 4; }
+        switch weak.upgrade(link) {
+            case option.Option.Some(ignored): {}
+            case option.Option.None: return 0;
+        }
+    }
+    return 5;
+}

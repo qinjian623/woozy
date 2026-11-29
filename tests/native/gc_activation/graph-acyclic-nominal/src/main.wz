@@ -1,0 +1,57 @@
+package app;
+
+import "std/option" as option;
+import "std/weak" as weak;
+
+// Concrete struct and enum ownership only: headers own byte Vecs, packets own
+// headers plus enum payloads, and no type name reaches itself.
+struct Header {
+    name string;
+    value Vec[u8];
+}
+
+enum Part[T] {
+    Empty;
+    Bytes(value Vec[u8]);
+    Header(item T);
+}
+
+struct Packet[T] {
+    id i32;
+    header Header;
+    parts Vec[Part[T]];
+}
+
+func main() i32 {
+    var header_link = weak.empty[Vec[Header]]();
+    var packet_link = weak.empty[Vec[Packet[Header]]]();
+    {
+        let headers Vec[Header] = [Header(name: "A", value: [1, 2, 3])];
+        let alias = headers;
+        header_link = weak.downgrade(headers);
+        alias[0].value[0] = 9;
+        if alias[0].value[0] != 9 { return 1; }
+        let packets Vec[Packet[Header]] = [Packet[Header](id: 1,
+            header: Header(name: "B", value: [4]),
+            parts: [Part[Header].Bytes(value: [5, 6]),
+                    Part[Header].Header(item: Header(name: "C", value: [7])),
+                    Part[Header].Empty])];
+        packet_link = weak.downgrade(packets);
+        switch packets[0].parts[1] {
+            case Part.Header(item):
+                if item.value[0] != 7 { return 2; }
+            case Part.Bytes(value):
+                if value[0] != 7 { return 3; }
+            case Part.Empty:
+                return 4;
+        }
+    }
+    switch weak.upgrade(header_link) {
+        case option.Option.Some(alive): return 5;
+        case option.Option.None: {}
+    }
+    switch weak.upgrade(packet_link) {
+        case option.Option.Some(alive): return 6;
+        case option.Option.None: return 0;
+    }
+}

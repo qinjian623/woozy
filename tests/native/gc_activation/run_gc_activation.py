@@ -2,8 +2,9 @@
 """Verify graph-sensitive GC activation without running the full suites.
 
 A module with no possible GC graph node needs no registration. A closed O2
-executable whose GC edges all decrease Vec nesting needs no collector.
-Relinkable output and programs that can create cycles retain the full lifecycle.
+executable whose concrete Vec/struct/enum ownership graph is acyclic needs no
+collector. Relinkable output and programs that can create cycles retain the
+full lifecycle.
 """
 from __future__ import annotations
 
@@ -169,8 +170,12 @@ def main() -> int:
         inspect(fixtures / label / "lang.toml", label, *expected)
     inspect(fixtures / "graph-acyclic-vec" / "lang.toml",
             "graph-acyclic-vec", True, 0, 0, acyclic=True)
+    inspect(fixtures / "graph-acyclic-nominal" / "lang.toml",
+            "graph-acyclic-nominal", True, 0, 0, acyclic=True)
     inspect(fixtures / "graph-mixed-pressure" / "lang.toml",
             "graph-mixed-pressure", True, 0, 1)
+    inspect(fixtures / "graph-enum-cycle-pressure" / "lang.toml",
+            "graph-enum-cycle-pressure", True, 0, 1)
     inspect(args.root / NO_GRAPH_THREAD, "no-graph-thread", False, 0, 0)
     scalar_fixture = fixtures / "no-graph-string-vec"
     inspect(scalar_fixture / "lang.toml", "no-graph-debug", False, 0, 0,
