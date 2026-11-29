@@ -113,7 +113,6 @@ const NO_INVALID_UTF8 usize = 18446744073709551615;
 // of io.Reader share its cursor.
 pub struct Parser {
     delimiter u8;
-    quote u8;
     limits Limits;
     field Vec[u8];
     // offsets is populated lazily, only when a quoted field contains a doubled
@@ -125,7 +124,7 @@ pub struct Parser {
 }
 
 func parser_byte(delimiter u8, constraints Limits) Parser {
-    return Parser(delimiter: delimiter, quote: QUOTE, limits: constraints,
+    return Parser(delimiter: delimiter, limits: constraints,
         field: vec.empty[u8](), offsets: vec.empty[usize](),
         row: vec.make[Vec[string]](1, vec.empty[string]()),
         status: vec.make[usize](S_COUNT, 0), failure: vec.empty[Error]());
@@ -420,7 +419,7 @@ func parser_feed_byte(p Parser, byte u8, field Vec[u8], data Vec[u8],
             constraints.max_row_fields);
         return option.Option[Vec[string]].None;
     }
-    if byte == p.quote {
+    if byte == QUOTE {
         if mode == MODE_FIELD {
             p.status[S_MODE] = MODE_QUOTED;
             p.status[S_RECORD_STARTED] = 1;
@@ -508,7 +507,6 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
         throw Error.FeedAfterEnd(p.status[S_OFFSET]);
     }
     let delimiter = p.delimiter;
-    let quote = p.quote;
     let constraints = p.limits;
     let field = p.field;
     for cursor < end {
@@ -526,11 +524,11 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
         if row_room < count { count = row_room; }
         if field_room < count { count = field_room; }
         if mode == MODE_QUOTED {
-            for stop < start + count && data[stop] != quote { stop += 1; }
+            for stop < start + count && data[stop] != QUOTE { stop += 1; }
         } else if mode != MODE_AFTER_QUOTE && p.status[S_SKIP_LF] == 0 {
             for stop < start + count {
                 let byte = data[stop];
-                if byte == delimiter || byte == quote || byte == 10 || byte == 13 {
+                if byte == delimiter || byte == QUOTE || byte == 10 || byte == 13 {
                     break;
                 }
                 stop += 1;
@@ -553,7 +551,7 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
             // following byte is a delimiter or terminator.
             var boundary = stop;
             if mode == MODE_QUOTED && field_bytes == 0 && end - stop >= 2 &&
-                stop - start < row_room && data[stop] == quote {
+                stop - start < row_room && data[stop] == QUOTE {
                 boundary = stop + 1;
             }
             var complete = false;

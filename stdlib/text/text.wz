@@ -24,7 +24,7 @@ pub func from_bytes(value Vec[u8]) string throws Error {
 // invalid UTF-8 throws the same Error.InvalidUtf8 as from_bytes.
 pub func from_bytes_range(value Vec[u8], start usize, end usize) string throws Error {
     switch __woozy_text_from_bytes_range(value,start,end) {
-        case result.Result.Ok(text): return text;
+        case result.Result.Ok(text): return move text;
         case result.Result.Err(error): throw Error.InvalidUtf8;
     }
 }
