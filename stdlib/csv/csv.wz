@@ -627,17 +627,9 @@ func unescape_field(data Vec[u8]) string {
     return encoded_text(data);
 }
 
-const CSV_END u16 = 256;
-
-func scan_byte(data Vec[u8], cursor inout usize) u16 {
-    let byte = data[cursor];
-    cursor += 1;
-    return u16(byte);
-}
-
 // The input is valid UTF-8 and all CSV punctuation is ASCII. Byte offsets
 // therefore identify the same field ranges without decoding each scalar.
-func parse_spans(data Vec[u8], delimiter u16, max_fields usize)
+func parse_spans(data Vec[u8], delimiter u8, max_fields usize)
     option.Option[Vec[Vec[string]]] {
     let unsupported = option.Option[Vec[Vec[string]]].None;
     let rows = vec.empty[Vec[string]]();
@@ -648,38 +640,39 @@ func parse_spans(data Vec[u8], delimiter u16, max_fields usize)
         for true {
             var first = cursor;
             var stop = cursor;
-            var marker = CSV_END;
-            if cursor < end { marker = scan_byte(data,inout cursor); }
-            let quoted = marker == u16(QUOTE);
+            let quoted = cursor < end && data[cursor] == QUOTE;
             var escaped = false;
             if quoted {
+                cursor += 1;
                 first = cursor;
-                var closed = false;
-                for cursor < end {
+                for true {
+                    for cursor < end && data[cursor] != QUOTE { cursor += 1; }
+                    if cursor == end { return unsupported; }
                     stop = cursor;
-                    if scan_byte(data,inout cursor) != u16(QUOTE) { continue; }
-                    marker = CSV_END;
-                    if cursor < end { marker = scan_byte(data,inout cursor); }
-                    if marker == u16(QUOTE) {
-                        escaped = true;
-                        continue;
-                    }
-                    if marker != delimiter && marker != 10 && marker != 13 &&
-                        marker != CSV_END { return unsupported; }
-                    closed = true;
-                    break;
+                    cursor += 1;
+                    if cursor == end || data[cursor] != QUOTE { break; }
+                    escaped = true;
+                    cursor += 1;
                 }
-                if !closed { return unsupported; }
             } else {
-                for marker != delimiter && marker != 10 && marker != 13 &&
-                    marker != CSV_END {
-                    if marker == u16(QUOTE) { return unsupported; }
-                    stop = cursor;
-                    if cursor == end { marker = CSV_END; }
-                    else { marker = scan_byte(data,inout cursor); }
+                for cursor < end {
+                    let byte = data[cursor];
+                    if byte == delimiter || byte == 10 || byte == 13 { break; }
+                    if byte == QUOTE { return unsupported; }
+                    cursor += 1;
                 }
+                stop = cursor;
             }
 
+            // End of input also finishes the current row.
+            var marker u8 = 10;
+            if cursor < end {
+                marker = data[cursor];
+                cursor += 1;
+            }
+            if quoted && marker != delimiter && marker != 10 && marker != 13 {
+                return unsupported;
+            }
             if quoted || first != stop || marker == delimiter || vec.len(row) != 0 {
                 if vec.len(row) >= max_fields { return unsupported; }
                 if escaped {
@@ -692,10 +685,7 @@ func parse_spans(data Vec[u8], delimiter u16, max_fields usize)
             }
             if marker != delimiter {
                 vec.push(rows,row);
-                if marker == 13 && cursor < end {
-                    var next = cursor;
-                    if scan_byte(data,inout next) == 10 { cursor = next; }
-                }
+                if marker == 13 && cursor < end && data[cursor] == 10 { cursor += 1; }
                 break;
             }
         }
@@ -712,7 +702,7 @@ func parse_text(value string, delimiter u8, constraints Limits)
     let data = text.bytes(value);
     let size = vec.len(data);
     if size <= constraints.max_field_bytes && size <= constraints.max_row_bytes {
-        switch parse_spans(data,u16(delimiter),constraints.max_row_fields) {
+        switch parse_spans(data,delimiter,constraints.max_row_fields) {
             case option.Option.Some(rows): return rows;
             case option.Option.None: {}
         }

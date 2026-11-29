@@ -113,6 +113,7 @@ func check_layout() i32 throws csv.Error {
     if !same_rows(csv.parse("\"\""), [[""]]) { return 19; }
     if !same_rows(csv.parse("\"\"\n"), [[""]]) { return 20; }
     if !same_rows(csv.parse("a,b\n\n"), [["a", "b"], []]) { return 21; }
+    if !same_rows(csv.parse("a,"), [["a", ""]]) { return 22; }
     return 0;
 }
 
@@ -135,6 +136,7 @@ func check_quotes() i32 throws csv.Error {
     let encoded = "\"" + prefix + text.repeat("\"\"",64) + suffix + "\",tail\r\n";
     let field = prefix + text.repeat("\"",64) + suffix;
     if !same_rows(csv.parse(encoded), [[field, "tail"]]) { return 38; }
+    if !same_rows(csv.parse("a,\"b\"\"\""), [["a", "b\""]]) { return 39; }
     return 0;
 }
 
@@ -155,6 +157,7 @@ func check_malformed() i32 throws csv.Error {
     if !expect_syntax("\"a\r\n", 4, 1, 1) { return 55; }
     if !expect_syntax("a,\"b\"c\n", 5, 1, 2) { return 56; }
     if !expect_syntax("é😀,\"日\"x", 12, 1, 2) { return 57; }
+    if !expect_syntax("a,\"b\"\"", 6, 1, 2) { return 58; }
     return 0;
 }
 
