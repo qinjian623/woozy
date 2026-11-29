@@ -126,6 +126,10 @@ func check_quotes() i32 throws csv.Error {
                    [["中😀,\"x\""]]) { return 34; }
     if !same_rows(csv.parse("\"a\0b\"\n"), [["a\0b"]]) { return 35; }
     if !same_rows(csv.parse("\"\"\"\"\n"), [["\""]]) { return 36; }
+    if !same_rows(csv.parse_with_limited("\"中\"\"😀\";\r\n\r末;\t", ";",
+                   csv.limits(64, 64, 2)), [["中\"😀", ""], [], ["末", "\t"]]) {
+        return 37;
+    }
     return 0;
 }
 

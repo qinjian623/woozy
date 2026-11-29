@@ -563,25 +563,104 @@ func parse_state(value string, parser Parser) Vec[Vec[string]] throws Error {
     return rows;
 }
 
+const CSV_END u32 = 0x110000;
+
+func parse_cursor(value string, delimiter u32, max_fields usize)
+    option.Option[Vec[Vec[string]]] {
+    let unsupported = option.Option[Vec[Vec[string]]].None;
+    let rows = vec.empty[Vec[string]]();
+    let end = text.cursor_end(value);
+    var cursor u64 = 0;
+    for cursor < end {
+        let row = vec.empty[string]();
+        for true {
+            var first = cursor;
+            var stop = cursor;
+            var marker = CSV_END;
+            if cursor < end { marker = text.cursor_next(value,inout cursor); }
+            let quoted = marker == u32(QUOTE);
+            var escaped = false;
+            if quoted {
+                first = cursor;
+                var closed = false;
+                for cursor < end {
+                    stop = cursor;
+                    if text.cursor_next(value,inout cursor) != u32(QUOTE) { continue; }
+                    marker = CSV_END;
+                    if cursor < end { marker = text.cursor_next(value,inout cursor); }
+                    if marker == u32(QUOTE) {
+                        escaped = true;
+                        continue;
+                    }
+                    if marker != delimiter && marker != 10 && marker != 13 &&
+                        marker != CSV_END { return unsupported; }
+                    closed = true;
+                    break;
+                }
+                if !closed { return unsupported; }
+            } else {
+                for marker != delimiter && marker != 10 && marker != 13 &&
+                    marker != CSV_END {
+                    if marker == u32(QUOTE) { return unsupported; }
+                    stop = cursor;
+                    if cursor == end { marker = CSV_END; }
+                    else { marker = text.cursor_next(value,inout cursor); }
+                }
+            }
+
+            if quoted || first != stop || marker == delimiter || vec.len(row) != 0 {
+                if vec.len(row) >= max_fields { return unsupported; }
+                let field = text.compact_cursor_slice(value,first,stop);
+                if escaped { vec.push(row,text.replace(field,`""`,`"`)); }
+                else { vec.push(row,field); }
+            }
+            if marker != delimiter {
+                vec.push(rows,row);
+                if marker == 13 && cursor < end {
+                    var next = cursor;
+                    if text.cursor_next(value,inout next) == 10 { cursor = next; }
+                }
+                break;
+            }
+        }
+    }
+    return option.Option[Vec[Vec[string]]].Some(rows);
+}
+
+func parse_text(value string, delimiter u8, constraints Limits)
+    Vec[Vec[string]] throws Error {
+    // The whole input bounds every raw row and decoded field. Leave any
+    // possible byte limit error or malformed field to the
+    // streaming parser so it retains the original diagnostic precedence.
+    let size = text.byte_len(value);
+    if size <= constraints.max_field_bytes && size <= constraints.max_row_bytes {
+        switch parse_cursor(value,u32(delimiter),constraints.max_row_fields) {
+            case option.Option.Some(rows): return rows;
+            case option.Option.None: {}
+        }
+    }
+    return parse_state(value,parser_byte(delimiter,constraints));
+}
+
 pub func parse(value string) Vec[Vec[string]] throws Error {
-    return parse_state(value, parser());
+    return parse_text(value,DELIMITER_BYTE,default_limits());
 }
 
 pub func parse_limited(value string, constraints Limits)
     Vec[Vec[string]] throws Error {
-    return parse_state(value, parser_limited(constraints));
+    return parse_text(value,DELIMITER_BYTE,constraints);
 }
 
 // parse_with uses a single ASCII delimiter. Tab and printable ASCII are
 // accepted, except the quote, CR, and LF. The quote remains a double quote.
 pub func parse_with(value string, delimiter string)
     Vec[Vec[string]] throws Error {
-    return parse_state(value, parser_with(delimiter));
+    return parse_text(value,delimiter_byte(delimiter),default_limits());
 }
 
 pub func parse_with_limited(value string, delimiter string,
     constraints Limits) Vec[Vec[string]] throws Error {
-    return parse_state(value, parser_with_limited(delimiter, constraints));
+    return parse_text(value,delimiter_byte(delimiter),constraints);
 }
 
 // Encoder holds a delimiter already validated by encoder or encoder_with.
