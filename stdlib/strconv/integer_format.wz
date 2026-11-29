@@ -2,31 +2,23 @@ package strconv;
 import "std/text" as text;
 import "std/vec" as vec;
 
+const DECIMAL_PAIRS string = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 func format_decimal(magnitude u64, negative bool) string {
-    // Count the exact output size first, four decimal digits per radix-10000
-    // unit, then finish the bounded tail. This avoids both a fixed maximum
-    // buffer and compacting the finished digits down to the front.
-    var digits usize = 1;
-    var counted = magnitude;
-    for counted >= 10000 {
-        counted /= 10000;
-        digits += 4;
+    if magnitude < 100 {
+        let end = (usize(magnitude) + 1) * 2;
+        var begin = end - 2;
+        if magnitude < 10 { begin += 1; }
+        let pair = DECIMAL_PAIRS[begin:end];
+        if negative { return "-" + pair; }
+        return pair;
     }
-    if counted >= 1000 {
-        digits += 3;
-    } else if counted >= 100 {
-        digits += 2;
-    } else if counted >= 10 {
-        digits += 1;
-    }
-    var length = digits;
-    if negative {
-        length += 1;
-    }
-    let buffer = vec.make[u8](length, 0);
-    // Keep the existing radix-100 formatting, but write straight into the
-    // exact-size result so no copy or resize is needed afterward.
-    var begin usize = length;
+
+    // A u64 uses at most 20 decimal digits; the optional sign needs one
+    // more byte. Fill the suffix from right to left and convert just that range.
+    let buffer = text.bytes("000000000000000000000");
+    let length = vec.len(buffer);
+    var begin = length;
     var remaining = magnitude;
     for remaining >= 100 {
         let pair = remaining % 100;
@@ -47,7 +39,7 @@ func format_decimal(magnitude u64, negative bool) string {
         begin -= 1;
         buffer[begin] = 45;
     }
-    try { return text.from_bytes(buffer); }
+    try { return text.from_bytes_range(buffer, begin, length); }
     catch error text.Error {
         // The bytes above are decimal ASCII digits and an optional minus.
         return "";
