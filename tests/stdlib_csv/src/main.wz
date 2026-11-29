@@ -492,6 +492,39 @@ func check_chunk() i32 throws csv.Error {
     return 217;
 }
 
+func check_chunk_alias_limits() i32 throws csv.Error {
+    let data = text.bytes("\"a\";b\r\nc;d;");
+    let parser = csv.parser_with_limited(";", csv.limits(3, 5, 2));
+    let alias = parser;
+    var cursor usize = 0;
+    switch csv.parser_feed_chunk(parser, data, inout cursor, 2) {
+        case option.Option.Some(_): return 218;
+        case option.Option.None: if cursor != 2 { return 218; }
+    }
+    switch csv.parser_feed_chunk(alias, data, inout cursor, vec.len(data)) {
+        case option.Option.Some(row): {
+            if cursor != 6 || !same_row(row, ["a", "b"]) { return 219; }
+        }
+        case option.Option.None: return 219;
+    }
+    try {
+        let row = csv.parser_feed_chunk(parser, data, inout cursor, vec.len(data));
+        return 220;
+    } catch error csv.Error {
+        if cursor != 11 { return 221; }
+        switch error {
+            case csv.Error.TooManyFields(offset, row, column, limit): {
+                if offset != 10 || row != 2 || column != 3 || limit != 2 { return 221; }
+            }
+            default: return 221;
+        }
+    }
+    switch csv.parser_error(alias) {
+        case option.Option.Some(csv.Error.TooManyFields(10, 2, 3, 2)): return 0;
+        default: return 222;
+    }
+}
+
 func main() i32 throws csv.Error {
     var result = check_layout();
     if result != 0 { return result; }
@@ -509,5 +542,7 @@ func main() i32 throws csv.Error {
     if result != 0 { return result; }
     result = check_incremental();
     if result != 0 { return result; }
-    return check_chunk();
+    result = check_chunk();
+    if result != 0 { return result; }
+    return check_chunk_alias_limits();
 }

@@ -313,10 +313,11 @@ func parser_blank(p Parser) bool {
 }
 
 func parser_finish_record(p Parser, offset usize, field Vec[u8],
-    data Vec[u8], range_start usize, range_end usize) Vec[string] throws Error {
+    data Vec[u8], range_start usize, range_end usize, max_fields usize)
+    Vec[string] throws Error {
     if !parser_blank(p) {
         if range_start < range_end {
-            if vec.len(p.row[0]) >= p.limits.max_row_fields {
+            if vec.len(p.row[0]) >= max_fields {
                 throw parser_field_count_limit(p, offset);
             }
             if !parser_try_push_range(p.row[0], data, range_start, range_end) {
@@ -338,9 +339,10 @@ func parser_finish_record(p Parser, offset usize, field Vec[u8],
 }
 
 func parser_next_field(p Parser, offset usize, field Vec[u8],
-    data Vec[u8], range_start usize, range_end usize) throws Error {
+    data Vec[u8], range_start usize, range_end usize, max_fields usize)
+    throws Error {
     if range_start < range_end {
-        if vec.len(p.row[0]) >= p.limits.max_row_fields {
+        if vec.len(p.row[0]) >= max_fields {
             throw parser_field_count_limit(p, offset);
         }
         if !parser_try_push_range(p.row[0], data, range_start, range_end) {
@@ -350,7 +352,7 @@ func parser_next_field(p Parser, offset usize, field Vec[u8],
         parser_push_field(p, offset, field);
     }
     // A delimiter proves that another field follows, even if it is empty.
-    if vec.len(p.row[0]) >= p.limits.max_row_fields {
+    if vec.len(p.row[0]) >= max_fields {
         throw parser_field_count_limit(p, offset);
     }
     p.status[S_MODE] = MODE_FIELD;
@@ -365,7 +367,8 @@ func parser_next_field(p Parser, offset usize, field Vec[u8],
 // without changing the finished parser. A sticky parse error takes precedence.
 pub func parser_feed(p Parser, byte u8) option.Option[Vec[string]] throws Error {
     parser_check_feed(p);
-    return parser_feed_byte(p, byte, p.field, p.field, 0, 0);
+    let field = p.field;
+    return parser_feed_byte(p, byte, field, field, 0, 0, p.delimiter, p.limits);
 }
 
 func parser_check_feed(p Parser) throws Error {
@@ -381,7 +384,7 @@ func parser_check_feed(p Parser) throws Error {
 // identify a complete nonempty range in data, which is converted only when this
 // byte finishes the field.
 func parser_feed_byte(p Parser, byte u8, field Vec[u8], data Vec[u8],
-    range_start usize, range_end usize)
+    range_start usize, range_end usize, delimiter u8, constraints Limits)
     option.Option[Vec[string]] throws Error {
     let offset = p.status[S_OFFSET];
     p.status[S_OFFSET] = offset + 1;
@@ -397,22 +400,25 @@ func parser_feed_byte(p Parser, byte u8, field Vec[u8], data Vec[u8],
     if byte == 13 && mode != MODE_QUOTED {
         p.status[S_SKIP_LF] = 1;
         return option.Option[Vec[string]].Some(
-            parser_finish_record(p, offset, field, data, range_start, range_end));
+            parser_finish_record(p, offset, field, data, range_start, range_end,
+                constraints.max_row_fields));
     }
     if byte == 10 && mode != MODE_QUOTED {
         return option.Option[Vec[string]].Some(
-            parser_finish_record(p, offset, field, data, range_start, range_end));
+            parser_finish_record(p, offset, field, data, range_start, range_end,
+                constraints.max_row_fields));
     }
-    if p.status[S_ROW_BYTES] >= p.limits.max_row_bytes {
+    if p.status[S_ROW_BYTES] >= constraints.max_row_bytes {
         throw parser_row_limit(p, offset);
     }
     p.status[S_ROW_BYTES] = p.status[S_ROW_BYTES] + 1;
-    if byte == p.delimiter {
+    if byte == delimiter {
         if mode == MODE_QUOTED {
             parser_add_byte(p, byte, offset);
             return option.Option[Vec[string]].None;
         }
-        parser_next_field(p, offset, field, data, range_start, range_end);
+        parser_next_field(p, offset, field, data, range_start, range_end,
+            constraints.max_row_fields);
         return option.Option[Vec[string]].None;
     }
     if byte == p.quote {
@@ -467,7 +473,7 @@ pub func parser_finish(p Parser) option.Option[Vec[string]] throws Error {
     if !parser_blank(p) {
         last = option.Option[Vec[string]].Some(
             parser_finish_record(p, p.status[S_OFFSET], p.field,
-                p.field, 0, 0));
+                p.field, 0, 0, p.limits.max_row_fields));
     }
     p.status[S_FINISHED] = 1;
     return last;
@@ -504,18 +510,20 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
     }
     let delimiter = p.delimiter;
     let quote = p.quote;
+    let constraints = p.limits;
+    let field = p.field;
     for cursor < end {
         let start = cursor;
         let mode = p.status[S_MODE];
         let offset = p.status[S_OFFSET];
         let row_bytes = p.status[S_ROW_BYTES];
-        let field_bytes = vec.len(p.field);
+        let field_bytes = vec.len(field);
         var stop = start;
         // Leave the byte that would exceed either limit for the usual
         // transition, which determines the exact error and its precedence.
         var count = end - start;
-        let row_room = p.limits.max_row_bytes - row_bytes;
-        let field_room = p.limits.max_field_bytes - field_bytes;
+        let row_room = constraints.max_row_bytes - row_bytes;
+        let field_room = constraints.max_field_bytes - field_bytes;
         if row_room < count { count = row_room; }
         if field_room < count { count = field_room; }
         if mode == MODE_QUOTED {
@@ -529,7 +537,6 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
                 stop += 1;
             }
         }
-        let field = p.field;
         var range_start usize = 0;
         var range_end usize = 0;
         if stop != start {
@@ -567,7 +574,7 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
             } else {
                 let mapped = vec.len(p.offsets) != 0;
                 for var index = start; index < stop; index += 1 {
-                    vec.push(p.field, data[index]);
+                    vec.push(field, data[index]);
                     if mapped { vec.push(p.offsets, offset + (index - start)); }
                 }
             }
@@ -577,7 +584,8 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
         if cursor < end {
             let byte = data[cursor];
             cursor += 1;
-            switch parser_feed_byte(p, byte, field, data, range_start, range_end) {
+            switch parser_feed_byte(p, byte, field, data, range_start, range_end,
+                delimiter, constraints) {
                 case option.Option.Some(row): return option.Option[Vec[string]].Some(row);
                 case option.Option.None: {}
             }
