@@ -120,19 +120,32 @@ def source(cases):
         "func run(group Group) i32 {",
         "    for var index usize = 0; index < vec.len(group.cases); index += 1 {",
         "        let code = check(group.cases[index]);",
-        "        if code != 0 { return i32(1000) + i32(index); }",
+        # The process status retains only eight bits on Unix. Reserve zero
+        # for success even when the first failing index exceeds 254.
+        "        if code != 0 { return 1 + i32(index % 255); }",
         "    }",
         "    return 0;",
         "}",
         "",
-        "func main() i32 {",
-        "    let cases = vec.make[Case](%d, Case(name: \"\", value: \"\", spec: \"0\"));" % len(cases),
     ]
+    assignments = []
     for index, (name, value, boundaries) in enumerate(cases):
         spec = ",".join(str(x) for x in boundaries)
-        lines.append("    cases[%d] = Case(name: %s, value: %s, spec: %s);"
-                     % (index, wp(name), wp(value), wp(spec)))
+        assignments.append("    cases[%d] = Case(name: %s, value: %s, spec: %s);"
+                           % (index, wp(name), wp(value), wp(spec)))
+    # Initializing every case in one function is costly for LLVM O2.
+    rows_per_loader = 32
+    loaders = []
+    for start in range(0, len(assignments), rows_per_loader):
+        name = "load_cases_%d" % start
+        lines.append("func %s(cases Vec[Case]) {" % name)
+        lines.extend(assignments[start:start + rows_per_loader])
+        lines.append("}")
+        loaders.append("    %s(cases);" % name)
     lines += [
+        "func main() i32 {",
+        "    let cases = vec.make[Case](%d, Case(name: \"\", value: \"\", spec: \"0\"));" % len(cases),
+        *loaders,
         "    let group = Group(cases: cases);",
         "    return run(group);",
         "}",
@@ -190,10 +203,12 @@ def main():
                                        "exit": executed.returncode,
                                        "stdout": executed.stdout, "stderr": executed.stderr})
             if executed.returncode != 0:
-                report["failed_case"] = executed.returncode - 1000
-                raise SystemExit("run failed with exit %d (case %s)\n%s\n%s" % (
-                    executed.returncode, executed.returncode - 1000,
-                    executed.stdout, executed.stderr))
+                first_possible = executed.returncode - 1
+                possible_cases = (list(range(first_possible, len(cases), 255))
+                                  if 0 <= first_possible < 255 else [])
+                report["possible_failed_cases"] = possible_cases
+                raise SystemExit("run failed with exit %d (possible zero-based cases %s)\n%s\n%s" % (
+                    executed.returncode, possible_cases, executed.stdout, executed.stderr))
         report["status"] = "passed"
     finally:
         (args.work_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
