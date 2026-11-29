@@ -470,6 +470,28 @@ func check_incremental() i32 throws csv.Error {
     return 0;
 }
 
+func check_chunk() i32 throws csv.Error {
+    let bytes = text.bytes("中😀,tail\n");
+    var cursor usize = 0;
+    switch csv.parser_feed_chunk(csv.parser(), bytes, inout cursor, vec.len(bytes)) {
+        case option.Option.Some(row): {
+            if cursor != vec.len(bytes) || !same_row(row, ["中😀", "tail"]) { return 216; }
+        }
+        case option.Option.None: return 216;
+    }
+
+    let invalid Vec[u8] = [97, 44, 255, 10];
+    let parser = csv.parser();
+    cursor = 0;
+    try {
+        let row = csv.parser_feed_chunk(parser, invalid, inout cursor, vec.len(invalid));
+    } catch error csv.Error {
+        if !error_is_syntax(parser, 2, 1, 2) { return 217; }
+        return 0;
+    }
+    return 217;
+}
+
 func main() i32 throws csv.Error {
     var result = check_layout();
     if result != 0 { return result; }
@@ -485,5 +507,7 @@ func main() i32 throws csv.Error {
     if result != 0 { return result; }
     result = check_serialize();
     if result != 0 { return result; }
-    return check_incremental();
+    result = check_incremental();
+    if result != 0 { return result; }
+    return check_chunk();
 }
