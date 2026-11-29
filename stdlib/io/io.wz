@@ -137,6 +137,7 @@ pub func read_line(input Reader) option.Option[string] throws os.Error {
 }
 
 pub struct Writer { file os.File; pending Vec[u8]; }
+const WRITE_BUFFER_SIZE usize = 4096;
 pub func writer(file os.File) Writer { return Writer(file:file,pending:vec.empty[u8]()); }
 pub func flush(output Writer) throws os.Error {
     try { os.write_all(output.file,output.pending); }
@@ -163,10 +164,23 @@ pub func flush(output Writer) throws os.Error {
 // duplicates nor drops the byte. A failed write or write_text may already have
 // buffered a prefix, so retrying the entire input can duplicate that prefix.
 pub func write_byte(output Writer, byte u8) throws os.Error {
-    if vec.len(output.pending) == 4096 { flush(output); }
+    if vec.len(output.pending) == WRITE_BUFFER_SIZE { flush(output); }
     vec.push(output.pending, byte);
 }
 pub func write(output Writer, data Vec[u8]) throws os.Error {
-    for byte in data { write_byte(output,byte); }
+    let length = vec.len(data);
+    if length == 0 { return; }
+    if length == 1 { write_byte(output,data[0]); return; }
+    for var offset usize = 0; offset < length; {
+        var space = WRITE_BUFFER_SIZE - vec.len(output.pending);
+        if space == 0 {
+            flush(output);
+            space = WRITE_BUFFER_SIZE;
+        }
+        var count = length - offset;
+        if count > space { count = space; }
+        __woozy_io_vec_append_bytes(output.pending,data,offset,count);
+        offset += count;
+    }
 }
 pub func write_text(output Writer, value string) throws os.Error { write(output,text.bytes(value)); }

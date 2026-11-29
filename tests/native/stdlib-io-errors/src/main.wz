@@ -93,6 +93,23 @@ func boundary_lines() i32 throws os.Error {
     if option.is_some(io.read_line_bytes(alias)) { return 36; }
     return 0;
 }
+func boundary_writes() i32 throws os.Error {
+    let name = "buffered-writes";
+    let file = os.open(name,os.O_CREAT|os.O_TRUNC|os.O_WRONLY,0o600);
+    let output = io.writer(file);
+    let alias = output;
+    io.write(output,vec.make[u8](4095,65));
+    io.write_byte(alias,66);
+    io.write(alias,vec.empty[u8]());
+    // Exactly filling the buffer does not flush it until the next byte.
+    os.write_all_text(file,"|");
+    io.write(alias,vec.make[u8](4097,67));
+    os.write_all_text(file,"!");
+    io.flush(output);
+    os.close(file);
+    if fs.read_text(name) != "|"+text.repeat("A",4095)+"B"+text.repeat("C",4096)+"!C" { return 37; }
+    return 0;
+}
 struct FifoInput { name string; data string; }
 func fifo_writer(input FifoInput) i64 {
     try {
@@ -141,6 +158,8 @@ func main() i32 {
         if file_status != 0 { return file_status; }
         let line_status = lines();
         if line_status != 0 { return line_status; }
-        return boundary_lines();
+        let boundary_status = boundary_lines();
+        if boundary_status != 0 { return boundary_status; }
+        return boundary_writes();
     } catch error os.Error { return 90; }
 }
