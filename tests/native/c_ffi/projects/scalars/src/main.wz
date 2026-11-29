@@ -44,6 +44,34 @@ func early_resource(value i32) i32 {
 
 struct ResourcePayload { resource fixture.OwnedResource; }
 
+struct NestedResource { inner fixture.OwnedResource; }
+struct SiblingResourcePayload {
+    resource fixture.OwnedResource;
+    nested NestedResource;
+}
+
+func read_sibling_payload(payload SiblingResourcePayload) i32 {
+    let held fixture.OwnedResource = payload.resource;
+    return fixture.cf_resource_value(held);
+}
+
+func check_parameter_field_resource() i32 {
+    let resource = fixture.cf_resource_new(321);
+    let sibling = fixture.cf_resource_new(322);
+    let payload = SiblingResourcePayload(resource: resource,
+        nested: NestedResource(inner: sibling));
+    let retains = fixture.cf_resource_retain_calls();
+    let releases = fixture.cf_resource_release_calls();
+    let value = read_sibling_payload(payload);
+    // External inline C resource trees keep the old whole-value copies:
+    // copying the parameter retains both the direct and nested sibling
+    // resources, then the final resource field retains the direct one again.
+    if fixture.cf_resource_retain_calls() - retains != 3 ||
+       fixture.cf_resource_release_calls() - releases != 3 { return 77; }
+    if value != 321 { return 78; }
+    return 0;
+}
+
 func check_resource_container_operations() i32 {
     let one = fixture.cf_resource_new(1);
     let two = fixture.cf_resource_new(2);
@@ -174,7 +202,9 @@ func main() i32 {
     if fixture.cf_resource_live() != 0 { return 50; }
     let resource_ops = check_resource_container_operations();
     if resource_ops != 0 { return resource_ops; }
-    if fixture.cf_resource_live() != 0 { return 76; }
+    let parameter_field = check_parameter_field_resource();
+    if parameter_field != 0 { return parameter_field; }
+    if fixture.cf_resource_live() != 0 { return 79; }
 
     if fixture.cf_apply(callback, 100, 23) != 123 { return 39; }
     if fixture.cf_apply_point(point_cb, 7) != 2211 { return 54; }

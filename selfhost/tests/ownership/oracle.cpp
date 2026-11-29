@@ -186,6 +186,10 @@ int main() {
       {parameter(ParamMode::ordinary, boolean),
        parameter(ParamMode::ordinary, boolean),
        parameter(ParamMode::move, text)}, unit));
+  const TypeId function_fr = add(function_type(
+      {parameter(ParamMode::ordinary, s_id)}, ints));
+  const TypeId function_fo = add(function_type(
+      {parameter(ParamMode::ordinary, s_id)}, vec_i32));
 
   NominalDecl s_nominal;
   s_nominal.symbol = SymbolId{2};
@@ -222,7 +226,8 @@ int main() {
       scope(SymbolId{13}, {}), scope(SymbolId{13}, ScopeId{4}),
       scope(SymbolId{13}, ScopeId{4}), scope(SymbolId{14}, {}),
       scope(SymbolId{15}, {}), scope(SymbolId{24}, {}),
-      scope(SymbolId{24}, ScopeId{9}), scope(SymbolId{25}, {})};
+      scope(SymbolId{24}, ScopeId{9}), scope(SymbolId{25}, {}),
+      scope(SymbolId{26}, {}), scope(SymbolId{27}, {})};
 
   std::vector<HirNode> nodes;
   nodes.push_back(node(unit, 0, {HirNodeId{1}, HirNodeId{2}, HirNodeId{3}},
@@ -298,6 +303,40 @@ int main() {
   nodes.push_back(node(boolean, 11, {}, Read{SymbolId{700}}));
   nodes.push_back(node(boolean, 11, {}, Read{SymbolId{701}}));
 
+  const uint64_t fr = nodes.size();
+  const uint64_t fr_bind = fr + 1;
+  const uint64_t fr_field = fr + 2;
+  const uint64_t fr_root = fr + 3;
+  const uint64_t fr_return = fr + 4;
+  const uint64_t fr_saved = fr + 5;
+  nodes.push_back(node(unit, 12, {HirNodeId{fr_bind}, HirNodeId{fr_return}},
+                       Block{}));
+  nodes.push_back(node(unit, 12, {HirNodeId{fr_field}},
+                       Binding{SymbolId{801}, false}));
+  nodes.push_back(node(ints, 12, {HirNodeId{fr_root}},
+                       FieldRead{SymbolId{4}}));
+  nodes.push_back(node(s_id, 12, {}, Read{SymbolId{800}}));
+  nodes.push_back(node(unit, 12, {HirNodeId{fr_saved}},
+                       Return{SymbolId{26}}));
+  nodes.push_back(node(ints, 12, {}, Read{SymbolId{801}}));
+
+  const uint64_t fo = nodes.size();
+  const uint64_t fo_bind = fo + 1;
+  const uint64_t fo_field = fo + 2;
+  const uint64_t fo_root = fo + 3;
+  const uint64_t fo_return = fo + 4;
+  const uint64_t fo_saved = fo + 5;
+  nodes.push_back(node(unit, 13, {HirNodeId{fo_bind}, HirNodeId{fo_return}},
+                       Block{}));
+  nodes.push_back(node(unit, 13, {HirNodeId{fo_field}},
+                       Binding{SymbolId{803}, false}));
+  nodes.push_back(node(vec_i32, 13, {HirNodeId{fo_root}},
+                       FieldRead{SymbolId{3}}));
+  nodes.push_back(node(s_id, 13, {}, Read{SymbolId{802}}));
+  nodes.push_back(node(unit, 13, {HirNodeId{fo_saved}},
+                       Return{SymbolId{27}}));
+  nodes.push_back(node(vec_i32, 13, {}, Read{SymbolId{803}}));
+
   std::vector<HirFunction> functions;
   functions.push_back(HirFunction{SymbolId{11}, function_f,
                                   {{SymbolId{100}, "v"}}, HirNodeId{0},
@@ -323,6 +362,14 @@ int main() {
                                    {SymbolId{701}, "b"},
                                    {SymbolId{702}, "text"}},
                                   HirNodeId{57}, ScopeId{11}, source(), {},
+                                  false});
+  functions.push_back(HirFunction{SymbolId{26}, function_fr,
+                                  {{SymbolId{800}, "o"}},
+                                  HirNodeId{fr}, ScopeId{12}, source(), {},
+                                  false});
+  functions.push_back(HirFunction{SymbolId{27}, function_fo,
+                                  {{SymbolId{802}, "o"}},
+                                  HirNodeId{fo}, ScopeId{13}, source(), {},
                                   false});
 
   HirModule module;

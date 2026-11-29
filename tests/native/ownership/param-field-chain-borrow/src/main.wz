@@ -1,0 +1,91 @@
+package app;
+
+struct Inner { items Vec[i32]; label string; n i32; }
+struct Outer { inner Inner; n i32; }
+
+func read_scalar(o Outer) i32 {
+    let value = o.inner.n;
+    return value;
+}
+
+func read_owned(o Outer) i32 {
+    let text = o.inner.label;
+    return 0;
+}
+
+func read_index(o Outer, index usize) i32 {
+    return o.inner.items[index];
+}
+
+func direct_scalar(o Outer) i32 {
+    let value = o.n;
+    return value;
+}
+
+func saved_inner(o Outer) Inner {
+    let saved = o.inner;
+    return saved;
+}
+
+func read_move(o move Outer) i32 {
+    let value = o.inner.n;
+    return value;
+}
+
+func read_inout(o inout Outer) i32 {
+    let value = o.inner.n;
+    return value;
+}
+
+func replace_outer(o inout Outer) i32 {
+    o.inner.n = 31;
+    return 0;
+}
+
+func make() Outer {
+    let value = Outer(inner:Inner(items:[9, 10], label:"x", n:7), n:70);
+    return value;
+}
+
+func read_computed() i32 {
+    let value = make().inner.n;
+    return value;
+}
+
+func main() i32 {
+    let o = Outer(inner:Inner(items:[3, 5], label:"abc", n:7), n:17);
+    if read_scalar(o) != 7 { return 1; }
+    if read_owned(o) != 0 { return 2; }
+    if read_index(o, 1) != 5 { return 3; }
+    let moved = Outer(inner:Inner(items:[6], label:"m", n:6), n:16);
+    if read_move(move moved) != 6 { return 4; }
+    var mutable = Outer(inner:Inner(items:[11], label:"z", n:8), n:18);
+    if read_inout(inout mutable) != 8 { return 5; }
+    mutable.inner.n = 9;
+    if read_inout(inout mutable) != 9 { return 6; }
+    if read_computed() != 7 { return 7; }
+    if o.inner.items[0] != 3 || o.inner.n != 7 { return 8; }
+
+    var changed = Outer(inner:Inner(items:[13], label:"old", n:10), n:20);
+    let saved = saved_inner(changed);
+    changed.inner = Inner(items:[14], label:"new", n:11);
+    if saved.items[0] != 13 || saved.label != "old" || saved.n != 10 {
+        return 9;
+    }
+    if changed.inner.items[0] != 14 || changed.inner.label != "new" ||
+       changed.inner.n != 11 { return 10; }
+    if direct_scalar(changed) != 20 { return 11; }
+
+    var order = Outer(inner:Inner(items:[21], label:"o", n:30), n:40);
+    let before = order.inner.n + replace_outer(inout order);
+    if before != 30 { return 12; }
+    if order.inner.n != 31 { return 13; }
+    let after = replace_outer(inout order) + order.inner.n;
+    if after != 31 { return 14; }
+
+    var call_order = Outer(inner:Inner(items:[22], label:"c", n:31), n:70);
+    let direct_before = direct_scalar(call_order) + replace_outer(inout call_order);
+    if direct_before != 70 { return 15; }
+    if call_order.inner.n != 31 { return 16; }
+    return 0;
+}

@@ -1832,6 +1832,158 @@ void local_index_borrow_tests() {
              "index consumes receiver");
 }
 
+std::vector<HirNodeId> function_nodes(const HirModule &m, SymbolId function,
+                                     NodeKind kind) {
+  std::vector<HirNodeId> out;
+  for (size_t i = 0; i < m.nodes.size(); ++i)
+    if (m.nodes[i].kind() == kind &&
+        m.scopes.at(m.nodes[i].scope.value).function == function)
+      out.push_back(HirNodeId{i});
+  return out;
+}
+HirNodeId field_read_named(const HirModule &m, SymbolId function,
+                           std::string_view name) {
+  HirNodeId found{};
+  bool present = false;
+  for (auto id : function_nodes(m, function, NodeKind::field_read)) {
+    const auto &field = std::get<FieldRead>(m.nodes[id.value].data).field;
+    if (m.resolved->symbols.at(field.value).name != name)
+      continue;
+    need(!present, std::string("duplicate field read: ") + std::string(name));
+    found = id;
+    present = true;
+  }
+  need(present, std::string("field read missing: ") + std::string(name));
+  return found;
+}
+std::optional<UseKind> result_use(const HirModule &m, HirNodeId read) {
+  std::optional<UseKind> out;
+  for (const auto &u : m.ownership.uses)
+    if (u.consumer == read && u.operand == 0)
+      out = u.kind;
+  return out;
+}
+HirNodeId only_struct_read(const HirModule &m, SymbolId function) {
+  std::vector<HirNodeId> found;
+  for (auto id : function_nodes(m, function, NodeKind::read))
+    if (m.types.find(m.nodes[id.value].type)->kind == TypeKind::NominalStruct)
+      found.push_back(id);
+  need(found.size() == 1, "struct field chain read probe");
+  return found.front();
+}
+bool has_temporary(const HirModule &m, HirNodeId producer) {
+  return std::any_of(m.ownership.temporaries.begin(),
+                     m.ownership.temporaries.end(),
+                     [&](const auto &t) { return t.producer == producer; });
+}
+bool function_has_temporary(const HirModule &m, SymbolId function) {
+  return std::any_of(m.ownership.temporaries.begin(),
+                     m.ownership.temporaries.end(), [&](const auto &t) {
+                       return m.scopes.at(m.nodes[t.producer.value].scope.value)
+                                  .function == function;
+                     });
+}
+
+// A direct value-struct FieldRead chain over an ordinary parameter reuses the
+// parameter and intermediate projections for the complete full expression.
+// The final owned projection keeps its independent copy; scalar leaves add no
+// temporary. Move/inout parameters and computed roots retain the old path.
+void parameter_field_borrow_tests() {
+  for (auto b : {Backend::native, Backend::python}) {
+    auto owned = accepted(
+        "struct I {items Vec[i32];label string;} struct O {inner I;} "
+        "func f(o O) i32 {let s=o.inner.label;return 0;}",
+        b);
+    facts(owned);
+    auto owned_fn = function_named(owned, "f");
+    auto owned_read = only_struct_read(owned, owned_fn);
+    need(result_use(owned, owned_read) == UseKind::borrow,
+         "ordinary parameter field root is not borrowed");
+    need(!has_temporary(owned, owned_read),
+         "ordinary parameter field root gained a copy temporary");
+    auto owned_inner = field_read_named(owned, owned_fn, "inner");
+    need(!has_temporary(owned, owned_inner),
+         "owned field chain copied an intermediate projection");
+    auto owned_final = field_read_named(owned, owned_fn, "label");
+    need(has_temporary(owned, owned_final),
+         "owned final projection lost its independent temporary");
+
+    auto scalar = accepted(
+        "struct I {items Vec[i32];n i32;} struct O {inner I;} "
+        "func f(o O) i32 {let result=o.inner.n;return result;}",
+        b);
+    facts(scalar);
+    auto scalar_fn = function_named(scalar, "f");
+    auto scalar_read = only_struct_read(scalar, scalar_fn);
+    need(result_use(scalar, scalar_read) == UseKind::borrow,
+         "scalar field root is not borrowed");
+    need(!function_has_temporary(scalar, scalar_fn),
+         "scalar field chain manufactured an owned temporary");
+
+    auto nested = accepted(
+        "struct A {items Vec[i32];n i32;} struct B {a A;} struct C {b B;} "
+        "func f(c C) i32 {let result=c.b.a.n;return result;}",
+        b);
+    facts(nested);
+    auto nested_fn = function_named(nested, "f");
+    auto nested_read = only_struct_read(nested, nested_fn);
+    need(result_use(nested, nested_read) == UseKind::borrow,
+         "nested field root is not borrowed");
+    need(!function_has_temporary(nested, nested_fn),
+         "nested scalar field chain manufactured an owned temporary");
+
+    auto direct = accepted(
+        "struct O {items Vec[i32];n i32;} "
+        "func f(o O) i32 {let result=o.n;return result;}",
+        b);
+    facts(direct);
+    auto direct_fn = function_named(direct, "f");
+    auto direct_read = only_struct_read(direct, direct_fn);
+    need(result_use(direct, direct_read) == UseKind::borrow,
+         "direct scalar field root is not borrowed");
+    need(!function_has_temporary(direct, direct_fn),
+         "direct scalar field leaf manufactured an owned temporary");
+
+    auto moved = accepted(
+        "struct I {items Vec[i32];n i32;} struct O {inner I;} "
+        "func f(o move O) i32 {let result=o.inner.n;return result;}",
+        b);
+    facts(moved);
+    auto moved_fn = function_named(moved, "f");
+    auto moved_read = only_struct_read(moved, moved_fn);
+    need(result_use(moved, moved_read) == UseKind::copy,
+         "move parameter field root changed from copy");
+    need(has_temporary(moved, moved_read),
+         "move parameter field root lost its copy temporary");
+
+    auto borrowed = accepted(
+        "struct I {items Vec[i32];n i32;} struct O {inner I;} "
+        "func f(o inout O) i32 {let result=o.inner.n;return result;}",
+        b);
+    facts(borrowed);
+    auto borrowed_fn = function_named(borrowed, "f");
+    auto borrowed_read = only_struct_read(borrowed, borrowed_fn);
+    need(result_use(borrowed, borrowed_read) == UseKind::copy,
+         "inout parameter field root changed from copy");
+    need(has_temporary(borrowed, borrowed_read),
+         "inout parameter field root lost its copy temporary");
+
+    auto computed = accepted(
+        "struct I {items Vec[i32];n i32;} struct O {inner I;} "
+        "func make() O {let value=O(inner:I(items:[1],n:2));return value;} "
+        "func f() i32 {let result=make().inner.n;return result;}",
+        b);
+    facts(computed);
+    auto computed_fn = function_named(computed, "f");
+    for (auto id : function_nodes(computed, computed_fn, NodeKind::read))
+      need(computed.types.find(computed.nodes[id.value].type)->kind !=
+               TypeKind::NominalStruct,
+           "computed field chain gained a direct parameter read");
+    need(has_temporary(computed, field_read_named(computed, computed_fn, "inner")),
+         "computed field chain lost its intermediate projection copy");
+  }
+}
+
 // Recompute every submitted fact as a malicious/incorrect producer could do.
 // The public verifier must still derive source identity and evaluation order.
 void invalid_recomputed(const HirModule &input, const std::string &name,
@@ -2558,6 +2710,7 @@ int main(int argc, char **argv) {
     query_invariance_tests();
     record_tests();
     local_index_borrow_tests();
+    parameter_field_borrow_tests();
     function_value_binding_freeze_tests();
     extra_tests();
     computed_owning_switch_tests();

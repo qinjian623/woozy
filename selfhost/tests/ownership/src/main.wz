@@ -465,6 +465,12 @@ func fixture() Setup {
         parameter(model.ParamMode.Ordinary, bool_id),
         parameter(model.ParamMode.Move, string_id)], unit_id,
         option.Option[usize].None));
+    let function_fr_id = add_type(inout context, function_type([
+        parameter(model.ParamMode.Ordinary, s_id)], i32_id,
+        option.Option[usize].None));
+    let function_fo_id = add_type(inout context, function_type([
+        parameter(model.ParamMode.Ordinary, s_id)], vec_i32_id,
+        option.Option[usize].None));
 
     let s_nominal = hir.NominalDecl(symbol: 2,
         kind: model.TypeKind.NominalStruct, params: [], fields: [
@@ -510,6 +516,8 @@ func fixture() Setup {
     vec.push(scopes, hir_scope(24, option.Option[usize].None));
     vec.push(scopes, hir_scope(24, option.Option[usize].Some(9)));
     vec.push(scopes, hir_scope(25, option.Option[usize].None));
+    vec.push(scopes, hir_scope(26, option.Option[usize].None));
+    vec.push(scopes, hir_scope(27, option.Option[usize].None));
 
     let nodes = vec.empty[hir.HirNode]();
     // f: v Vec[i32] { let copy = []; defer { copy[0]; } return v; }
@@ -653,6 +661,48 @@ func fixture() Setup {
     vec.push(nodes, node(bool_id, 11, [],
         hir.NodeData.Read(value: hir.Read(symbol: 701))));
 
+    // fr: (o S) i32 { let saved = o.n; return saved; }
+    let fr = vec.len(nodes);
+    let fr_bind = fr + 1;
+    let fr_field = fr + 2;
+    let fr_root = fr + 3;
+    let fr_return = fr + 4;
+    let fr_saved = fr + 5;
+    vec.push(nodes, node(unit_id, 12, [fr_bind, fr_return],
+        hir.NodeData.Block(value: hir.Block())));
+    vec.push(nodes, node(unit_id, 12, [fr_field],
+        hir.NodeData.Binding(value: hir.Binding(symbol: 801,
+            writable: false))));
+    vec.push(nodes, node(i32_id, 12, [fr_root],
+        hir.NodeData.FieldRead(value: hir.FieldRead(field: 4))));
+    vec.push(nodes, node(s_id, 12, [],
+        hir.NodeData.Read(value: hir.Read(symbol: 800))));
+    vec.push(nodes, node(unit_id, 12, [fr_saved],
+        hir.NodeData.Return(value: hir.Return(function: 26))));
+    vec.push(nodes, node(i32_id, 12, [],
+        hir.NodeData.Read(value: hir.Read(symbol: 801))));
+
+    // fo: (o S) Vec[i32] { let saved = o.items; return saved; }
+    let fo = vec.len(nodes);
+    let fo_bind = fo + 1;
+    let fo_field = fo + 2;
+    let fo_root = fo + 3;
+    let fo_return = fo + 4;
+    let fo_saved = fo + 5;
+    vec.push(nodes, node(unit_id, 13, [fo_bind, fo_return],
+        hir.NodeData.Block(value: hir.Block())));
+    vec.push(nodes, node(unit_id, 13, [fo_field],
+        hir.NodeData.Binding(value: hir.Binding(symbol: 803,
+            writable: false))));
+    vec.push(nodes, node(vec_i32_id, 13, [fo_root],
+        hir.NodeData.FieldRead(value: hir.FieldRead(field: 3))));
+    vec.push(nodes, node(s_id, 13, [],
+        hir.NodeData.Read(value: hir.Read(symbol: 802))));
+    vec.push(nodes, node(unit_id, 13, [fo_saved],
+        hir.NodeData.Return(value: hir.Return(function: 27))));
+    vec.push(nodes, node(vec_i32_id, 13, [],
+        hir.NodeData.Read(value: hir.Read(symbol: 803))));
+
     for var node_index usize = 0; node_index < vec.len(nodes);
         node_index += 1 {
         nodes[node_index].source = hir.HirSource(
@@ -685,6 +735,12 @@ func fixture() Setup {
             hir.Parameter(symbol: 701, label: "b"),
             hir.Parameter(symbol: 702, label: "text")], body: 57,
         scope: 11, source: source(), captures: [], is_async: false));
+    vec.push(functions, hir.HirFunction(symbol: 26, signature: function_fr_id,
+        parameters: [hir.Parameter(symbol: 800, label: "o")], body: fr,
+        scope: 12, source: source(), captures: [], is_async: false));
+    vec.push(functions, hir.HirFunction(symbol: 27, signature: function_fo_id,
+        parameters: [hir.Parameter(symbol: 802, label: "o")], body: fo,
+        scope: 13, source: source(), captures: [], is_async: false));
 
     let ids = [unit_id, bool_id, i32_id, u32_id, string_id, handle_id,
         error_id, function_f_id, vec_i32_id, parameter_id, task_id,

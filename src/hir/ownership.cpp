@@ -684,6 +684,12 @@ class Analysis {
   }
   std::set<uint32_t> safe_borrow_receivers;
   std::set<uint64_t> parameter_symbols;
+  // A field path may borrow a parameter's inline value storage only when the
+  // complete tree uses the same whole-slot copy/drop model as inout. External
+  // C resources are observable retain/release trees; Task and unresolved
+  // parameter slots have no finite value layout. Cache the public classifier
+  // per TypeId instead of rescanning every member on each projection.
+  std::map<uint64_t, bool> field_borrow_types;
   // The current full expression's move, inout and rebinding effects. A
   // binding's entry names its unique inout argument if no other effect can
   // change the binding. Both index reads and inout places share this cache.
@@ -817,6 +823,43 @@ class Analysis {
     if (base_type.kind != TypeKind::NominalStruct || !owned(base.type))
       return {};
     return value_field_read_root(x.children[0]);
+  }
+
+  // A field-read chain whose base is exactly Read(ordinary parameter) may
+  // reuse the parameter and each intermediate projection for the complete
+  // full expression. value_field_read_root already requires every traversed
+  // intermediate to be an owning concrete NominalStruct, so trivial aggregate
+  // legs stay on the copy path. The final projection is still evaluated
+  // normally, so an owning leaf keeps its independent temporary. Moves, inout
+  // borrows, rebinds and awaits anywhere in the full expression exclude the
+  // root; computed, indexed and call bases are not field-read chains.
+  bool field_borrow_type(TypeId id) {
+    auto [entry, inserted] = field_borrow_types.try_emplace(id.value, false);
+    if (!inserted)
+      return entry->second;
+    entry->second = inout_slot(m, id) == InoutSlot::allowed;
+    return entry->second;
+  }
+
+  bool ordinary_field_borrow(HirNodeId field) {
+    if (!full_expression_root)
+      return false;
+    auto root = value_field_read_root(field);
+    if (!root)
+      return false;
+    const auto *read = std::get_if<Read>(&n(*root).data);
+    if (!read || !parameter_symbols.count(read->symbol.value))
+      return false;
+    auto local = locals.find(read->symbol.value);
+    if (local == locals.end() || local->second.mode != ParamMode::ordinary ||
+        local->second.read_only_capture ||
+        m.scopes.at(local->second.scope.value).function != fun->symbol)
+      return false;
+    if (ty(m, n(*root).type).kind != TypeKind::NominalStruct ||
+        !field_borrow_type(n(*root).type))
+      return false;
+    const auto &effects = full_effects();
+    return !effects_suspend && !effects.count(read->symbol.value);
   }
 
   // A direct read or write of a trivial or concrete Vec element of a plain
@@ -1127,9 +1170,11 @@ class Analysis {
       expr_records(receiver, fe, live, can_borrow);
       expr_records(index, fe, live, false);
     } else {
+      const bool field_base =
+          x.kind() == NodeKind::field_read &&
+          (borrowed_value || ordinary_field_borrow(id));
       for (auto c : x.children)
-        expr_records(c, fe, live,
-                     borrowed_value && x.kind() == NodeKind::field_read);
+        expr_records(c, fe, live, field_base);
     }
     if (!call_args(x))
       failure_prefix[id.value] = prefix_cleanup(live);

@@ -106,6 +106,7 @@ struct Analysis {
     effects_suspend bool;
     binding_effects Vec[BindingEffect];
     values Vec[ValueEntry];
+    borrow_type_cache Vec[i64];
     local_map Vec[i64];
     declaration_map Vec[i64];
     scope_node_map Vec[i64];
@@ -1206,6 +1207,77 @@ func binary_pure(op hir.BinaryOp) bool {
     }
 }
 
+// The cache stays empty until a candidate field chain appears.
+func field_borrow_type(analysis inout Analysis, type_id usize) bool
+    throws Problem {
+    if type_id >= vec.len(analysis.borrow_type_cache) {
+        vec.resize(analysis.borrow_type_cache, type_id + 1, -1);
+    }
+    let cached = analysis.borrow_type_cache[type_id];
+    if cached >= 0 {
+        return cached == 1;
+    }
+    var allowed = false;
+    try {
+        let slot = valueops.inout_slot(analysis.module, type_id, []);
+        switch slot {
+            case hir.InoutSlot.Allowed: allowed = true;
+            case _: {}
+        }
+    } catch error model.SupportError {
+        allowed = false;
+    }
+    if allowed {
+        analysis.borrow_type_cache[type_id] = 1;
+    } else {
+        analysis.borrow_type_cache[type_id] = 0;
+    }
+    return allowed;
+}
+
+// value_field_read_root supplies the owning concrete NominalStruct walk;
+// trivial aggregate legs therefore remain on the copy path.
+func ordinary_field_borrow(analysis inout Analysis, field usize)
+    bool throws Problem {
+    if !option_is_some(analysis.full_expression_root) {
+        return false;
+    }
+    var root usize = 0;
+    switch value_field_read_root(inout analysis, field) {
+        case option.Option.Some(value): root = value;
+        case option.Option.None: return false;
+    }
+    let root_node = node_at(analysis, root);
+    var symbol usize = 0;
+    switch node_read(root_node) {
+        case option.Option.Some(value): symbol = value.symbol;
+        case option.Option.None: return false;
+    }
+    if !ids_contains(analysis.parameter_symbols, symbol) {
+        return false;
+    }
+    let found = local_lookup(analysis, symbol);
+    if found < 0 {
+        return false;
+    }
+    let local = analysis.locals[usize(found)].value;
+    if !mode_is(local.mode, model.ParamMode.Ordinary) ||
+       local.read_only_capture ||
+       scope_at(analysis, local.scope).function != analysis.function.symbol {
+        return false;
+    }
+    let root_type = type_at(analysis.module, root_node.type_id);
+    if !type_kind_is(root_type.kind, model.TypeKind.NominalStruct) ||
+       !field_borrow_type(inout analysis, root_node.type_id) {
+        return false;
+    }
+    switch full_effect(inout analysis, symbol) {
+        case option.Option.Some(_): return false;
+        case option.Option.None: {}
+    }
+    return !analysis.effects_suspend;
+}
+
 func value_field_read_root(analysis inout Analysis, id usize)
     option.Option[usize] throws Problem {
     let node = node_at(analysis, id);
@@ -1785,9 +1857,10 @@ func expr_records(analysis inout Analysis, id usize, fe usize,
         expr_records(inout analysis, receiver, fe, live, can_borrow);
         expr_records(inout analysis, index, fe, live, false);
     } else if !short_circuit {
+        let field_base = kind_is(kind, hir.NodeKind.FieldRead) &&
+            (borrowed_value || ordinary_field_borrow(inout analysis, id));
         for child in node.children {
-            expr_records(inout analysis, child, fe, live,
-                borrowed_value && kind_is(kind, hir.NodeKind.FieldRead));
+            expr_records(inout analysis, child, fe, live, field_base);
         }
     }
     if !has_arguments {
@@ -3347,6 +3420,7 @@ func new_analysis(module hir.HirModule) Analysis {
         full_expression_root: option.Option[usize].None,
         effects_for: option.Option[usize].None, effects_suspend: false,
         binding_effects: [], values: [],
+        borrow_type_cache: [],
         local_map: vec.make[i64](sym_count, -1),
         declaration_map: vec.make[i64](sym_count, -1),
         scope_node_map: vec.make[i64](scope_count, -1),
