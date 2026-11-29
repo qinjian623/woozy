@@ -217,6 +217,24 @@ func repeated_search() bool throws regex.Error {
            found[2].start == 4 && found[2].end == 4;
 }
 
+func literal_offsets() bool throws regex.Error {
+    let prefix = regex.compile("aaaaab");
+    switch regex.find_from(prefix,text.repeat("a",64)+"b",1) {
+        case option.Option.Some(found): if found.start != 59 || found.end != 65 { return false; }
+        case option.Option.None: return false;
+    }
+    let text_literal = regex.compile("😀\0e\u{301}");
+    let value = "😀\0e\u{301}中😀\0e\u{301}";
+    switch regex.find_from(text_literal,value,1) {
+        case option.Option.Some(found): if found.start != 5 || found.end != 9 { return false; }
+        case option.Option.None: return false;
+    }
+    switch regex.find_from(text_literal,value,6) {
+        case option.Option.Some(found): return false;
+        case option.Option.None: return true;
+    }
+}
+
 func main() i32 throws regex.Error {
     if !literals_and_dot() { return 1; }
     if !anchors() { return 2; }
@@ -230,5 +248,6 @@ func main() i32 throws regex.Error {
     if !pathological() { return 10; }
     if !public_api() { return 11; }
     if !repeated_search() { return 12; }
+    if !literal_offsets() { return 13; }
     return 0;
 }

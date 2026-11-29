@@ -92,12 +92,17 @@ struct Inst {
     range_end usize;
 }
 
-pub struct Pattern {
+struct Nfa {
     states Vec[Inst];
     ranges Vec[Range];
     start usize;
     groups usize;
     captures_available bool;
+}
+
+pub struct Pattern {
+    nfa Nfa;
+    literal option.Option[string];
 }
 
 struct Patch {
@@ -121,7 +126,7 @@ struct Compiler {
 }
 
 struct Runner {
-    compiled Pattern;
+    compiled Nfa;
     input Vec[u32];
     starts Vec[usize];
     touched Vec[usize];
@@ -149,7 +154,7 @@ struct CaptureFrame {
 }
 
 struct CaptureRunner {
-    compiled Pattern;
+    compiled Nfa;
     input Vec[u32];
     seen Vec[bool];
     touched Vec[usize];
@@ -441,6 +446,34 @@ func parse_alternation(c Compiler, depth usize) Frag throws Error {
     return result;
 }
 
+// Use the source as a literal only when the compiled graph proves that
+// it consumes exactly those code points and has no branches or assertions.
+func as_literal(pattern string, runes Vec[u32], states Vec[Inst], start usize)
+    option.Option[string] {
+    var state = start;
+    var point usize = 0;
+    let count = vec.len(runes);
+    for var steps usize = 0; steps < vec.len(states); steps += 1 {
+        let inst = states[state];
+        if inst.kind == KIND_MATCH && point == count {
+            // A short pattern can be a view into a much larger string.
+            let compact = text.compact_cursor_slice(pattern,0,text.cursor_end(pattern));
+            return option.Option[string].Some(compact);
+        }
+        if inst.kind == KIND_CHAR {
+            if point == count || inst.value != runes[point] {
+                return option.Option[string].None;
+            }
+            point += 1;
+        } else if inst.kind != KIND_JUMP && inst.kind != KIND_TAG_START &&
+                  inst.kind != KIND_TAG_END {
+            return option.Option[string].None;
+        }
+        state = inst.next;
+    }
+    return option.Option[string].None;
+}
+
 func compile_pattern(pattern string, capture bool) Pattern throws Error {
     if text.byte_len(pattern) > MAX_PATTERN_BYTES {
         throw Error.PatternTooLarge(0);
@@ -462,8 +495,9 @@ func compile_pattern(pattern string, capture bool) Pattern throws Error {
     }
     let match_state = emit(c, KIND_MATCH, NO_STATE, NO_STATE, 0, 0, 0, c.cursor[0]);
     patch(c, root.outs, match_state);
-    return Pattern(states:c.states, ranges:c.ranges, start:root.start,
+    let nfa = Nfa(states:c.states, ranges:c.ranges, start:root.start,
         groups:c.groups[0], captures_available:capture);
+    return Pattern(nfa:nfa,literal:as_literal(pattern,runes,c.states,root.start));
 }
 
 // compile prefers a capture-capable Pattern so find_captures works on ordinary
@@ -489,7 +523,7 @@ pub func compile_captures(pattern string) Pattern throws Error {
     return compile_pattern(pattern, true);
 }
 
-func class_matches(compiled Pattern, inst Inst, rune u32) bool {
+func class_matches(compiled Nfa, inst Inst, rune u32) bool {
     var found = false;
     for var index usize = inst.range_start; index < inst.range_end; index += 1 {
         let range = compiled.ranges[index];
@@ -540,7 +574,7 @@ func add_thread(runner Runner, stack Vec[usize], seed usize, start usize,
     }
 }
 
-func make_runner(compiled Pattern, input Vec[u32]) Runner {
+func make_runner(compiled Nfa, input Vec[u32]) Runner {
     return Runner(
         compiled:compiled,
         input:input,
@@ -565,7 +599,7 @@ func reset_runner(runner Runner) {
 }
 
 func runner_for(compiled Pattern, value string) Runner {
-    return make_runner(compiled, text.runes(value));
+    return make_runner(compiled.nfa, text.runes(value));
 }
 
 // rune_byte_len is only called for scalar values from a valid source string.
@@ -703,6 +737,16 @@ pub func find(compiled Pattern, value string) option.Option[Match] {
 // ordinary leftmost-longest rule is preserved: earliest start at or after
 // from, then the longest end for that start.
 pub func find_from(compiled Pattern, value string, from usize) option.Option[Match] {
+    switch compiled.literal {
+        case option.Option.Some(literal):
+            switch text.find_from(value,literal,from) {
+                case option.Option.Some(start):
+                    return option.Option[Match].Some(
+                        Match(start:start,end:start+text.len(literal)));
+                case option.Option.None: return option.Option[Match].None;
+            }
+        case option.Option.None: {}
+    }
     let runner = runner_for(compiled, value);
     return search_runner(runner, from);
 }
@@ -882,7 +926,7 @@ pub func replace_n(compiled Pattern, value string, replacement string,
 // position, a final zero-length repetition is not re-entered; a group that
 // would only participate in that final empty iteration keeps its last
 // non-empty capture or stays None.  Overall spans are unaffected.
-func make_capture_runner(compiled Pattern, input Vec[u32]) CaptureRunner {
+func make_capture_runner(compiled Nfa, input Vec[u32]) CaptureRunner {
     return CaptureRunner(
         compiled:compiled,
         input:input,
@@ -1077,10 +1121,11 @@ pub func find_captures(compiled Pattern,
 // CaptureError.Unavailable instead of silently returning zero groups.
 pub func find_captures_from(compiled Pattern, value string,
     from usize) option.Option[Captures] throws CaptureError {
-    if !compiled.captures_available {
+    let nfa = compiled.nfa;
+    if !nfa.captures_available {
         throw CaptureError.Unavailable;
     }
-    let runner = make_capture_runner(compiled, text.runes(value));
+    let runner = make_capture_runner(nfa, text.runes(value));
     return search_captures(runner, from, value);
 }
 
