@@ -2,17 +2,15 @@ package random;
 import "std/os" as os;
 import "std/vec" as vec;
 
-pub func fill(data Vec[u8]) throws os.Error {
-    var chunk = vec.len(data);
-    if chunk == 0 { return; }
-    if chunk > 4096 { chunk = 4096; }
-    let buffer = vec.make[u8](chunk,0);
-    var completed usize = 0;
-    for completed < vec.len(data) {
-        var count = vec.len(data)-completed;
-        if count > 4096 { count = 4096; }
-        var received usize = 0;
-        try { received = os.getrandom(buffer,count,0); }
+const ENTROPY_BATCH_SIZE usize = 4096;
+
+func receive_random(data Vec[u8], count usize, completed usize) usize throws os.Error {
+    for true {
+        try {
+            let received = os.getrandom(data,count,0);
+            if received == 0 { throw os.Error.NoProgress(completed); }
+            return received;
+        }
         catch error os.Error {
             switch error {
                 case os.Error.Interrupted(code,ignored): continue;
@@ -21,15 +19,35 @@ pub func fill(data Vec[u8]) throws os.Error {
                 case os.Error.NoProgress(ignored): throw os.Error.NoProgress(completed);
             }
         }
-        if received == 0 { throw os.Error.NoProgress(completed); }
+    }
+    return 0;
+}
+
+func random_suffix(data Vec[u8], start usize) throws os.Error {
+    let length = vec.len(data);
+    var chunk = length-start;
+    if chunk == 0 { return; }
+    if chunk > ENTROPY_BATCH_SIZE { chunk = ENTROPY_BATCH_SIZE; }
+    let buffer = vec.make[u8](chunk,0);
+    var completed = start;
+    for completed < length {
+        var count = length-completed;
+        if count > chunk { count = chunk; }
+        let received = receive_random(buffer,count,completed);
         for var index usize = 0; index < received; index += 1 { data[completed+index] = buffer[index]; }
         completed += received;
     }
 }
+pub func fill(data Vec[u8]) throws os.Error { random_suffix(data,0); }
 pub func bytes(count usize) Vec[u8] throws os.Error {
-    let out = vec.make[u8](count,0);
-    fill(out);
-    return out;
+    if count == 0 { return vec.empty[u8](); }
+    let data = vec.make[u8](count,0);
+    // The result is private until success, so read its first chunk directly.
+    var first = count;
+    if first > ENTROPY_BATCH_SIZE { first = ENTROPY_BATCH_SIZE; }
+    let completed = receive_random(data,first,0);
+    if completed < count { random_suffix(data,completed); }
+    return data;
 }
 pub func secure_u64() u64 throws os.Error {
     let data = bytes(8);
