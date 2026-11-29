@@ -696,8 +696,7 @@ pub func encoder_with(delimiter string) Encoder throws Error {
     return Encoder(delimiter: delimiter_byte(delimiter));
 }
 
-func field_needs_quote(value string, delimiter u8) bool {
-    let data = text.bytes(value);
+func field_needs_quote(data Vec[u8], delimiter u8) bool {
     for byte in data {
         if byte == delimiter || byte == QUOTE || byte == 10 || byte == 13 {
             return true;
@@ -709,7 +708,7 @@ func field_needs_quote(value string, delimiter u8) bool {
 func encode_field(out Vec[u8], value string, delimiter u8, lone bool) {
     let data = text.bytes(value);
     let quoted = (lone && vec.len(data) == 0) ||
-        field_needs_quote(value, delimiter);
+        field_needs_quote(data, delimiter);
     if quoted {
         vec.push(out, QUOTE);
         for byte in data {
@@ -720,9 +719,7 @@ func encode_field(out Vec[u8], value string, delimiter u8, lone bool) {
         }
         vec.push(out, QUOTE);
     } else {
-        for byte in data {
-            vec.push(out, byte);
-        }
+        vec.extend(out, data);
     }
 }
 

@@ -267,6 +267,9 @@ func check_serialize() i32 throws csv.Error {
     }
     if csv.serialize([["a", "b"]]) !=
         csv.serialize_with([["a", "b"]], csv.DELIMITER) { return 83; }
+    let field = text.repeat("x中\0",128);
+    if csv.serialize([[field, "tail"], ["after"]]) !=
+        field + ",tail\nafter\n" { return 84; }
     return 0;
 }
 
