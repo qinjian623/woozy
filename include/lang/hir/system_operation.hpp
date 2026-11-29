@@ -86,10 +86,11 @@ enum class SystemOperation : uint16_t {
   num_f64_bits = 243,
   math_f64_from_bits = 244,
   text_cursor_compact = 245,
-  // Private checked UTF-8 conversion of a Vec[u8] range owned by std/csv.
-  // It lets the streaming CSV scanner hand a complete field to the existing
-  // text allocator without materializing a temporary Vec slice.
-  csv_text_from_range = 246
+  // Private checked UTF-8 conversion of a Vec[u8] range owned by std/text.
+  // It lets callers hand a byte range to the existing text allocator without
+  // materializing a temporary Vec slice. The legacy runtime symbol keeps the
+  // stable name lang_csv_text_from_range_v1, but there is only one algorithm.
+  text_from_bytes_range = 246
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -213,7 +214,7 @@ inline constexpr std::array<SystemOperationSpec, 75> value_system_operations{{
   {SystemOperation::text_cursor_read_back, "__woozy_text_cursor_read_back", "u64", {"string", "u64"}, 2, "std/text"},
   {SystemOperation::text_compact, "__woozy_text_compact", "string", {"string"}, 1, "std/text"},
   {SystemOperation::text_cursor_compact, "__woozy_text_cursor_compact", "string", {"string", "u64", "u64"}, 3, "std/text"},
-  {SystemOperation::csv_text_from_range, "__woozy_csv_text_from_range", "Result[string,i32]", {"Vec[u8]", "usize", "usize"}, 3, "std/csv"},
+  {SystemOperation::text_from_bytes_range, "__woozy_text_from_bytes_range", "Result[string,i32]", {"Vec[u8]", "usize", "usize"}, 3, "std/text"},
   {SystemOperation::vec_empty, "__woozy_vec_empty", "Vec[A]", {}, 0, "std/vec", 1},
   {SystemOperation::vec_make, "__woozy_vec_make", "Vec[A]", {"usize", "A"}, 2, "std/vec", 1},
   {SystemOperation::vec_len, "__woozy_vec_len", "usize", {"Vec[A]"}, 1, "std/vec", 1},

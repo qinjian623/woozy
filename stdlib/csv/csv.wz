@@ -297,12 +297,11 @@ func parser_push_field(p Parser, offset usize, field Vec[u8]) throws Error {
 // the buffered path to report its original byte offset.
 func parser_try_push_range(row Vec[string], data Vec[u8],
     start usize, end usize) bool {
-    switch __woozy_csv_text_from_range(data,start,end) {
-        case result.Result.Ok(value): {
-            vec.push(row, value);
-            return true;
-        }
-        case result.Result.Err(error): return false;
+    try {
+        vec.push(row, text.from_bytes_range(data,start,end));
+        return true;
+    } catch error text.Error {
+        return false;
     }
 }
 

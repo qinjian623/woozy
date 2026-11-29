@@ -236,7 +236,7 @@
       end_lifetime(out);
       return loaded;
     }
-    case SystemOperation::csv_text_from_range: {
+    case SystemOperation::text_from_bytes_range: {
       const auto text = type(i.type).type_args.at(0);
       auto *out = storage(lower_type(text));
       start_lifetime(out);

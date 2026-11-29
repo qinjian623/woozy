@@ -18,6 +18,16 @@ pub func from_bytes(value Vec[u8]) string throws Error {
         case result.Result.Err(error): throw Error.InvalidUtf8;
     }
 }
+// from_bytes_range converts one checked byte range without first allocating a
+// Vec slice. The runtime copies the selected bytes, so the result never keeps
+// the input Vec alive or exposes a mutable view. An invalid range Panics;
+// invalid UTF-8 throws the same Error.InvalidUtf8 as from_bytes.
+pub func from_bytes_range(value Vec[u8], start usize, end usize) string throws Error {
+    switch __woozy_text_from_bytes_range(value,start,end) {
+        case result.Result.Ok(text): return text;
+        case result.Result.Err(error): throw Error.InvalidUtf8;
+    }
+}
 pub func from_rune(value u32) string throws Error {
     switch __woozy_text_from_rune(value) {
         case result.Result.Ok(text): return text;

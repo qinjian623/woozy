@@ -507,8 +507,8 @@ func find_head_end_from(data Vec[u8], start usize, limit usize) Found {
     return Found(found:false,index:0);
 }
 
-func decode_bytes(value Vec[u8], failure Error) string throws Error {
-    try { return text.from_bytes(value); }
+func decode_bytes(data Vec[u8], start usize, end usize, failure Error) string throws Error {
+    try { return text.from_bytes_range(data,start,end); }
     catch error text.Error { throw failure; }
 }
 
@@ -576,7 +576,7 @@ func parse_header_line(data Vec[u8], start usize, end usize) HeaderLine throws E
         value_end = index + 1;
     }
     if !value_valid { throw Error.InvalidHeaderValue; }
-    let name = decode_bytes(data[start:colon],Error.InvalidHeaderName);
+    let name = decode_bytes(data,start,colon,Error.InvalidHeaderName);
     return HeaderLine(
         header:Header(name:name,value:data[value_start:value_end]),
         kind:header_kind(data,start,colon));
@@ -644,8 +644,8 @@ func parse_request_line(data Vec[u8], end usize) RequestLine throws Error {
     }
     if !valid_token_range(data,0,first) { throw Error.InvalidMethod; }
     if !target_valid { throw Error.InvalidTarget; }
-    let method = decode_bytes(data[:first],Error.InvalidMethod);
-    let target = decode_bytes(data[first+1:second],Error.InvalidTarget);
+    let method = decode_bytes(data,0,first,Error.InvalidMethod);
+    let target = decode_bytes(data,first+1,second,Error.InvalidTarget);
     let version = parse_version(data,second+1,end);
     return RequestLine(method:method,target:target,version:version);
 }

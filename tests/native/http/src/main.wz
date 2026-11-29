@@ -496,6 +496,9 @@ func codec_response() bool throws http.Error {
 }
 
 func codec_strict() bool throws http.Error {
+    let invalid_target = text.bytes("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    invalid_target[4] = 0xff;
+    if !request_error(invalid_target,"InvalidTarget") { return false; }
     if !request_error(text.bytes("GET / HTTP/1.1\nHost: x\n\n"),"UnexpectedEof") { return false; }
     if !request_error(text.bytes(
         "GET / HTTP/1.1\r\nHost: x\nBad: y\r\n\r\n"),"InvalidHeaderValue") { return false; }

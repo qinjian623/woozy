@@ -46,9 +46,11 @@ void lang_unicode_text_take_v1(LangText *out, const LangText *text,
                                LangVec *cursor, uint64_t count) noexcept;
 // Invalid UTF-8/scalars return -EINVAL and initialize out to the empty string.
 int64_t lang_text_from_bytes_v1(LangText *out, const LangVec *bytes) noexcept;
-// Private std/csv checked range conversion. The Vec must be a fully initialized
-// byte vector and start <= end <= its length/initialized prefix. Invalid UTF-8
-// returns -EINVAL with out set to the empty string; an invalid range Panics.
+// Private std/text checked range conversion (operation 246). The Vec must be
+// a fully initialized byte vector and start <= end <= its length/initialized
+// prefix. Invalid UTF-8 returns -EINVAL with out set to the empty string; an
+// invalid range Panics. The historical symbol name is kept for runtime ABI
+// stability; it is the single range-conversion implementation.
 int64_t lang_csv_text_from_range_v1(LangText *out, const LangVec *bytes,
                                       uint64_t start, uint64_t end) noexcept;
 int64_t lang_text_from_utf8_v1(LangText *out, const uint8_t *data, uint64_t bytes) noexcept;

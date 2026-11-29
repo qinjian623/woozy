@@ -199,6 +199,7 @@ func main() throws os.Error {
 | `byte_len(value string) usize` | UTF-8 字节数 |
 | `bytes(value string) Vec[u8]` | 取得字节容器；修改它不改变字符串 |
 | `from_bytes(value Vec[u8]) string throws Error` | 严格按 UTF-8 建立字符串 |
+| `from_bytes_range(value Vec[u8], start usize, end usize) string throws Error` | 严格按 UTF-8 从字节区间建立字符串；区间不满足 `0 <= start <= end <= len(value)` 时 Panic，不保留输入 Vec 视图 |
 | `from_rune(value u32) string throws Error` | 从码点建立字符串 |
 | `runes(value string) Vec[u32]` | 拆成码点容器 |
 | `starts_with`、`ends_with`、`contains` | 前缀、后缀、包含判断 |
@@ -217,7 +218,7 @@ func main() throws os.Error {
 | `is_space(rune u32) bool` | 判断空白码点 |
 | `ascii_lower(value string) string`、`ascii_upper` | 只转换 ASCII 字母 |
 
-`Error` 有两个变体：`InvalidUtf8` 和 `InvalidScalar(value u32)`。`from_bytes` 遇到不完整或非法的 UTF-8 时抛出 `InvalidUtf8`；`from_rune` 遇到代理区或超出 Unicode 范围的码点时抛出 `InvalidScalar`。
+`Error` 有两个变体：`InvalidUtf8` 和 `InvalidScalar(value u32)`。`from_bytes` 和 `from_bytes_range` 遇到不完整或非法的 UTF-8 时抛出 `InvalidUtf8`；`from_rune` 遇到代理区或超出 Unicode 范围的码点时抛出 `InvalidScalar`。
 
 字符串本身可以用 `len`、索引和切片；这些操作都按码点计算，索引结果是 `u32`。字符串不自动做 Unicode 正规化，例如组合字符和预组合字符是不同的字节序列。需要按字节处理时先用 `bytes`，再显式转换回来。
 

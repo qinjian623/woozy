@@ -53,21 +53,24 @@ class Runtime(unittest.TestCase):
                 v.slice(start, end)
         v.release()
 
-    def test_csv_text_range_reads_only_requested_bytes(self):
+    def test_text_range_reads_only_requested_bytes(self):
         class SliceOnly(list):
             def __iter__(self):
-                raise AssertionError("CSV range must not iterate the whole Vec")
+                raise AssertionError("range conversion must not iterate the whole Vec")
 
         data = rt.Vec.create(rt.ValueType(stride=1), [0xff, 0x61, 0, 0xff])
         data.items = SliceOnly(data.items)
         tags = {'Ok': 0, 'Err': 1}
         try:
-            self.assertEqual(rt.value_call('csv_text_from_range', (data, 1, 3),
-                                          tags=tags), (0, ('a\0',)))
-            self.assertEqual(rt.value_call('csv_text_from_range', (data, 3, 4),
-                                          tags=tags), (1, (22,)))
-            with self.assertRaises(rt.Panic):
-                rt.value_call('csv_text_from_range', (data, 3, 5), tags=tags)
+            for operation in ('text_from_bytes_range', 'csv_text_from_range'):
+                self.assertEqual(rt.value_call(operation, (data, 1, 3),
+                                              tags=tags), (0, ('a\0',)))
+                self.assertEqual(rt.value_call(operation, (data, 3, 4),
+                                              tags=tags), (1, (22,)))
+                with self.assertRaises(rt.Panic):
+                    rt.value_call(operation, (data, 3, 5), tags=tags)
+                with self.assertRaises(rt.Panic):
+                    rt.value_call(operation, (data, 2, 1), tags=tags)
         finally:
             data.release()
 

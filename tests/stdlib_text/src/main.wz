@@ -69,6 +69,16 @@ func check_legacy() i32 {
     if vec.len(runes) != 2 || runes[0] != 0x4e2d || runes[1] != 0x1f600 {
         return 120;
     }
+    try {
+        if text.from_bytes_range(bytes,0,vec.len(bytes)) != "中\0😀" { return 121; }
+        let selected = text.from_bytes_range(bytes,4,8);
+        if selected != "😀" { return 122; }
+        if text.from_bytes_range(bytes,3,3) != "" { return 123; }
+        bytes[4] = 97;
+        if selected != "😀" { return 125; }
+    } catch error text.Error {
+        return 124;
+    }
     return 0;
 }
 
@@ -360,6 +370,18 @@ func rejects_utf8(value Vec[u8]) bool {
     }
 }
 
+func rejects_utf8_range(value Vec[u8], start usize, end usize) bool {
+    try {
+        let ignored = text.from_bytes_range(value,start,end);
+        return false;
+    } catch error text.Error {
+        switch error {
+            case text.Error.InvalidUtf8: return true;
+            case text.Error.InvalidScalar(value): return false;
+        }
+    }
+}
+
 func check_malformed_utf8() i32 {
     // Lone continuation bytes and invalid lead bytes.
     if !rejects_utf8([0x80]) { return 1201; }
@@ -407,6 +429,9 @@ func check_malformed_utf8() i32 {
     if !accepts_utf8([0xef,0xbf,0xbf]) { return 1237; }
     if !accepts_utf8([0xf0,0x90,0x80,0x80]) { return 1238; }
     if !accepts_utf8([0xf4,0x8f,0xbf,0xbf]) { return 1239; }
+    if !rejects_utf8_range([0x61,0xff,0x62],0,3) { return 1240; }
+    if !rejects_utf8_range([0xe4,0xb8,0xad],1,3) { return 1241; }
+    if rejects_utf8_range([0xe4,0xb8,0xad],0,3) { return 1242; }
     return 0;
 }
 
