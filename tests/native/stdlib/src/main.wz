@@ -103,6 +103,17 @@ func networking() bool throws os.Error {
     catch error os.Error { invalid_host = true; }
     if !invalid_host { return false; }
     if net.inet_ntop(net.inet_pton(net.AF_INET6,"2001:0db8::1")) != "2001:db8::1" { return false; }
+    let broadcast = net.ip("255.0.1.255",443);
+    if broadcast.family != net.AF_INET || broadcast.port != 443 ||
+       net.inet_ntop(broadcast) != "255.0.1.255" { return false; }
+    for malformed in ["1.2.03.4", "1.2.3.256", "1.2.3.4.", "１.2.3.4"] {
+        var rejected = false;
+        try { let parsed = net.ip(malformed,0); }
+        catch error os.Error {
+            switch error { case os.Error.System(code,completed): rejected = code == 22 && completed == 0; default: {} }
+        }
+        if !rejected { return false; }
+    }
     let listener = net.socket(net.AF_INET,net.SOCK_STREAM|net.SOCK_CLOEXEC,0);
     net.setsockopt_int(listener,net.SOL_SOCKET,net.SO_REUSEADDR,1);
     if net.getsockopt_int(listener,net.SOL_SOCKET,net.SO_REUSEADDR) != 1 { return false; }
