@@ -1227,7 +1227,7 @@ func value_field_read_root(analysis inout Analysis, id usize)
 }
 
 func local_index_borrow(analysis inout Analysis, receiver usize,
-                        index usize, reading bool)
+                        index usize, reading bool, storing_vec bool)
     bool throws Problem {
     let receiver_node = node_at(analysis, receiver);
     let field_path = kind_is(kind_of(receiver_node), hir.NodeKind.FieldRead);
@@ -1268,7 +1268,7 @@ func local_index_borrow(analysis inout Analysis, receiver usize,
     }
     let element_type = type_at(analysis.module, element);
     if owned(inout analysis, element) &&
-       !(reading &&
+       !((reading || storing_vec) &&
          type_kind_is(element_type.kind, model.TypeKind.Vec)) {
         return false;
     }
@@ -1277,14 +1277,14 @@ func local_index_borrow(analysis inout Analysis, receiver usize,
 
 func local_index_can_borrow(analysis inout Analysis, receiver usize,
                             index usize, root usize,
-                            reading bool) bool throws Problem {
+                            reading bool, storing_vec bool) bool throws Problem {
     var has_root = false;
     switch analysis.full_expression_root {
         case option.Option.Some(_): has_root = true;
         case option.Option.None: {}
     }
     if !has_root ||
-       !local_index_borrow(inout analysis, receiver, index, reading) {
+       !local_index_borrow(inout analysis, receiver, index, reading, storing_vec) {
         return false;
     }
     return !option.is_some(full_effect(inout analysis, root));
@@ -1322,7 +1322,7 @@ func inout_element_receiver_borrow(analysis inout Analysis, call usize,
     bool throws Problem {
     if !synchronous_direct_call(analysis, call) ||
        !option.is_some(analysis.full_expression_root) ||
-       !local_index_borrow(inout analysis, receiver, index, false) {
+       !local_index_borrow(inout analysis, receiver, index, false, false) {
         return false;
     }
     let effect = full_effect(inout analysis, root);
@@ -1376,7 +1376,7 @@ func effect_free_assignment_rhs(analysis inout Analysis, id usize,
                     !expr_consumes_symbol(analysis, index, symbol);
                 if !can_borrow {
                     can_borrow = local_index_can_borrow(inout analysis,
-                        receiver, index, symbol, true);
+                        receiver, index, symbol, true, false);
                 }
             case option.Option.None: {}
         }
@@ -1768,7 +1768,7 @@ func expr_records(analysis inout Analysis, id usize, fe usize,
                     !expr_consumes_symbol(analysis, index, symbol);
                 if !can_borrow {
                     can_borrow = local_index_can_borrow(inout analysis,
-                        receiver, index, symbol, true);
+                        receiver, index, symbol, true, false);
                 }
             case option.Option.None: {}
         }
@@ -1920,6 +1920,8 @@ func records(analysis inout Analysis, id usize) throws Problem {
             let receiver = child_at(place, 0);
             let index = child_at(place, 1);
             let root = borrow_root(analysis, receiver);
+            // The target binding owns its descriptor while the bare RHS binding is read.
+            let storing_vec = kind_is(kind_of(node_at(analysis, child_at(node, 1))), hir.NodeKind.Read);
             switch root {
                 case option.Option.Some(symbol):
                     if is_borrowed_param(analysis, symbol) &&
@@ -1928,7 +1930,7 @@ func records(analysis inout Analysis, id usize) throws Problem {
                            symbol) {
                         analysis.safe_borrow_receivers[receiver] = true;
                     } else if local_index_can_borrow(inout analysis,
-                            receiver, index, symbol, false) {
+                            receiver, index, symbol, false, storing_vec) {
                         analysis.safe_borrow_receivers[receiver] = true;
                     }
                 case option.Option.None: {}
@@ -1942,7 +1944,7 @@ func records(analysis inout Analysis, id usize) throws Problem {
                     switch borrow_root(analysis, receiver) {
                         case option.Option.Some(symbol):
                             if local_index_can_borrow(inout analysis,
-                                    receiver, index, symbol, false) &&
+                                    receiver, index, symbol, false, false) &&
                                effect_free_assignment_rhs(inout analysis,
                                     child_at(node, 1), false) {
                                 analysis.safe_borrow_receivers[receiver] = true;

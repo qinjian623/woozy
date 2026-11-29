@@ -162,6 +162,10 @@ def main():
      assert [x for x in merged if (x[0]=='vec' and x[2]==root and x[1] in (6,7)) or x[0]=='obs']==[
        ('vec',6,root),('obs',1,10,10),('obs',1,20,1020),('vec',7,root)]*3,merged
     if ident=='defer-before-destroy':assert [x[2] for x in obs if x[0]==2]==[17],obs
+    if ident=='local-index-store-owned':
+     roots=[identity for identity,length in allocations if length==3]
+     assert len(roots)==1,allocations
+     assert not any(event==2 and identity==roots[0] for event,identity,_ in events),events
     if ident in ('local-index-borrow-error','local-index-borrow-place-error'):
      assert len(allocations)==1 and len(frees)==1,(allocations,frees)
      assert [x[1] for x in obs if x[0]==1]==[1,2,3,4],obs

@@ -1735,6 +1735,12 @@ void local_index_borrow_tests() {
   facts(place_owning);
   expect_use(only_index_place(place_owning, "f"), UseKind::copy, true,
              "owning element index place");
+  auto place_owning_read = accepted(
+      "func f() i32 {let v Vec[Vec[i32]]=[[1]];let rhs Vec[i32]=[2];"
+      "var i i32=0;v[i+0]=rhs;return v[0][0];}");
+  facts(place_owning_read);
+  expect_use(only_index_place(place_owning_read, "f"), UseKind::borrow, false,
+             "owning element index place with a bare Vec RHS");
   auto call_index = accepted(
       "func pick() i32 {return 0;} func f() i32 {let v Vec[i32]=[1];return "
       "v[pick()];}");

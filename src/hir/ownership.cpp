@@ -819,8 +819,8 @@ class Analysis {
     return value_field_read_root(x.children[0]);
   }
 
-  // A direct read of a trivial or concrete Vec element, or a direct
-  // trivial-element write, of a plain local Vec may borrow the binding's
+  // A direct read or write of a trivial or concrete Vec element of a plain
+  // local Vec may borrow the binding's
   // existing handle when the complete full expression cannot move, inout
   // borrow, or rebind that binding. The binding owns the Vec through the full
   // expression, so the old receiver copy was only an extra non-final handle.
@@ -831,7 +831,7 @@ class Analysis {
   // impure indexes stay on the copy path. Reads can also borrow pattern and
   // loop bindings for direct Vec receivers, which have no declaration node.
   bool local_index_borrow(HirNodeId receiver, HirNodeId index,
-                          bool reading) const {
+                          bool reading, bool storing_vec = false) const {
     const bool field_path = n(receiver).kind() == NodeKind::field_read;
     auto root = value_field_read_root(receiver);
     if (!root)
@@ -854,17 +854,17 @@ class Analysis {
     if (contains_type_parameter(m, element))
       return false;
     if (owned(element) &&
-        !(reading && ty(m, element).kind == TypeKind::Vec))
+        !((reading || storing_vec) && ty(m, element).kind == TypeKind::Vec))
       return false;
     return pure_integer_index(index);
   }
 
-  // Shared read/write gate: a plain local trivial-element Vec receiver may
-  // borrow its binding handle for this complete full expression.
+  // The local still owns the descriptor until the full expression ends.
   bool local_index_can_borrow(HirNodeId receiver, HirNodeId index,
-                              SymbolId root, bool reading) {
+                              SymbolId root, bool reading,
+                              bool storing_vec = false) {
     return full_expression_root &&
-           local_index_borrow(receiver, index, reading) &&
+           local_index_borrow(receiver, index, reading, storing_vec) &&
            !full_effects().count(root.value);
   }
 
@@ -1197,10 +1197,14 @@ class Analysis {
         auto receiver = n(x.children[0]).children[0];
         auto index = n(x.children[0]).children[1];
         auto root = borrow_root(receiver);
+        // A bare RHS binding can copy its Vec handle while the declared
+        // receiver binding keeps the target descriptor alive.
+        const bool storing_vec = n(x.children[1]).kind() == NodeKind::read;
         if (root && is_borrowed_param(*root) && !expr_consumes_symbol(index, *root) &&
             !expr_consumes_symbol(x.children[1], *root))
           safe_borrow_receivers.insert(receiver.value);
-        else if (root && local_index_can_borrow(receiver, index, *root, false))
+        else if (root && local_index_can_borrow(receiver, index, *root, false,
+                                               storing_vec))
           safe_borrow_receivers.insert(receiver.value);
       } else if (auto indexed = indexed_field_place(x.children[0])) {
         const auto &place = n(*indexed);
