@@ -43,6 +43,7 @@
 package csv;
 
 import "std/option" as option;
+import "std/result" as result;
 import "std/text" as text;
 import "std/vec" as vec;
 
@@ -292,15 +293,39 @@ func parser_push_field(p Parser, offset usize, field Vec[u8]) throws Error {
     vec.clear(p.offsets);
 }
 
+// parser_push_field_range converts a complete field directly from the caller's
+// byte range. Invalid UTF-8 falls back to the copied field so the existing
+// first-offending-byte diagnostics and escaped-quote offset mapping stay exact.
+func parser_push_field_range(p Parser, offset usize, data Vec[u8],
+    start usize, end usize) throws Error {
+    if vec.len(p.row[0]) >= p.limits.max_row_fields {
+        throw parser_field_count_limit(p, offset);
+    }
+    switch __woozy_csv_text_from_range(data,start,end) {
+        case result.Result.Ok(value): vec.push(p.row[0], value);
+        case result.Result.Err(error): {
+            let field = data[start:end];
+            vec.push(p.row[0], parser_field(p, field));
+        }
+    }
+    vec.clear(p.field);
+    vec.clear(p.offsets);
+}
+
 func parser_blank(p Parser) bool {
     return p.status[S_MODE] == MODE_FIELD &&
         vec.len(p.row[0]) == 0 && vec.len(p.field) == 0 &&
         p.status[S_RECORD_STARTED] == 0;
 }
 
-func parser_finish_record(p Parser, offset usize, field Vec[u8]) Vec[string] throws Error {
+func parser_finish_record(p Parser, offset usize, field Vec[u8],
+    data Vec[u8], range_start usize, range_end usize) Vec[string] throws Error {
     if !parser_blank(p) {
-        parser_push_field(p, offset, field);
+        if range_start < range_end {
+            parser_push_field_range(p, offset, data, range_start, range_end);
+        } else {
+            parser_push_field(p, offset, field);
+        }
     }
     let completed = p.row[0];
     p.row[0] = vec.empty[string]();
@@ -313,8 +338,13 @@ func parser_finish_record(p Parser, offset usize, field Vec[u8]) Vec[string] thr
     return completed;
 }
 
-func parser_next_field(p Parser, offset usize, field Vec[u8]) throws Error {
-    parser_push_field(p, offset, field);
+func parser_next_field(p Parser, offset usize, field Vec[u8],
+    data Vec[u8], range_start usize, range_end usize) throws Error {
+    if range_start < range_end {
+        parser_push_field_range(p, offset, data, range_start, range_end);
+    } else {
+        parser_push_field(p, offset, field);
+    }
     // A delimiter proves that another field follows, even if it is empty.
     if vec.len(p.row[0]) >= p.limits.max_row_fields {
         throw parser_field_count_limit(p, offset);
@@ -331,7 +361,7 @@ func parser_next_field(p Parser, offset usize, field Vec[u8]) throws Error {
 // without changing the finished parser. A sticky parse error takes precedence.
 pub func parser_feed(p Parser, byte u8) option.Option[Vec[string]] throws Error {
     parser_check_feed(p);
-    return parser_feed_byte(p, byte, p.field);
+    return parser_feed_byte(p, byte, p.field, p.field, 0, 0);
 }
 
 func parser_check_feed(p Parser) throws Error {
@@ -343,9 +373,11 @@ func parser_check_feed(p Parser) throws Error {
     }
 }
 
-// field is normally the accumulated buffer. The chunk scanner may pass a
-// complete field directly when this byte finishes it.
-func parser_feed_byte(p Parser, byte u8, field Vec[u8])
+// field is normally the accumulated buffer. The chunk scanner may instead
+// identify a complete nonempty range in data, which is converted only when this
+// byte finishes the field.
+func parser_feed_byte(p Parser, byte u8, field Vec[u8], data Vec[u8],
+    range_start usize, range_end usize)
     option.Option[Vec[string]] throws Error {
     let offset = p.status[S_OFFSET];
     p.status[S_OFFSET] = offset + 1;
@@ -361,11 +393,11 @@ func parser_feed_byte(p Parser, byte u8, field Vec[u8])
     if byte == 13 && mode != MODE_QUOTED {
         p.status[S_SKIP_LF] = 1;
         return option.Option[Vec[string]].Some(
-            parser_finish_record(p, offset, field));
+            parser_finish_record(p, offset, field, data, range_start, range_end));
     }
     if byte == 10 && mode != MODE_QUOTED {
         return option.Option[Vec[string]].Some(
-            parser_finish_record(p, offset, field));
+            parser_finish_record(p, offset, field, data, range_start, range_end));
     }
     if p.status[S_ROW_BYTES] >= p.limits.max_row_bytes {
         throw parser_row_limit(p, offset);
@@ -376,7 +408,7 @@ func parser_feed_byte(p Parser, byte u8, field Vec[u8])
             parser_add_byte(p, byte, offset);
             return option.Option[Vec[string]].None;
         }
-        parser_next_field(p, offset, field);
+        parser_next_field(p, offset, field, data, range_start, range_end);
         return option.Option[Vec[string]].None;
     }
     if byte == p.quote {
@@ -430,7 +462,8 @@ pub func parser_finish(p Parser) option.Option[Vec[string]] throws Error {
     var last = option.Option[Vec[string]].None;
     if !parser_blank(p) {
         last = option.Option[Vec[string]].Some(
-            parser_finish_record(p, p.status[S_OFFSET], p.field));
+            parser_finish_record(p, p.status[S_OFFSET], p.field,
+                p.field, 0, 0));
     }
     p.status[S_FINISHED] = 1;
     return last;
@@ -492,7 +525,9 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
                 stop += 1;
             }
         }
-        var field = p.field;
+        let field = p.field;
+        var range_start usize = 0;
+        var range_end usize = 0;
         if stop != start {
             if mode == MODE_FIELD {
                 p.status[S_FIELD_OFFSET] = offset;
@@ -502,9 +537,10 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
             p.status[S_OFFSET] = offset + (stop - start);
             p.status[S_ROW_BYTES] = row_bytes + (stop - start);
 
-            // With no buffered prefix, a whole field needs only one copy.
-            // A quoted span is whole only if the closing quote fits in the
-            // row limit and the following byte is a delimiter or terminator.
+            // With no buffered prefix, a whole field is converted directly
+            // from the input range when this byte finishes it. A quoted span
+            // is whole only if the closing quote fits in the row limit and the
+            // following byte is a delimiter or terminator.
             var boundary = stop;
             if mode == MODE_QUOTED && field_bytes == 0 && end - stop >= 2 &&
                 stop - start < row_room && data[stop] == quote {
@@ -517,7 +553,8 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
                 complete = next == delimiter || next == 10 || next == 13;
             }
             if complete {
-                field = data[start:stop];
+                range_start = start;
+                range_end = stop;
                 if boundary != stop {
                     p.status[S_MODE] = MODE_AFTER_QUOTE;
                     p.status[S_ROW_BYTES] += 1;
@@ -536,7 +573,7 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
         if cursor < end {
             let byte = data[cursor];
             cursor += 1;
-            switch parser_feed_byte(p, byte, field) {
+            switch parser_feed_byte(p, byte, field, data, range_start, range_end) {
                 case option.Option.Some(row): return option.Option[Vec[string]].Some(row);
                 case option.Option.None: {}
             }

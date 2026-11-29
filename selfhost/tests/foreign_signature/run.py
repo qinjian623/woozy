@@ -30,7 +30,7 @@ MODULES = ("model", "types", "hir", "system", "foreign", "signature")
 ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 246))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 247))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -258,6 +258,8 @@ def validate_registry_entries() -> None:
               '"__woozy_math_f64_from_bits", "f64", {"u64"}, 1, "std/math"},'),
         245: ('{SystemOperation::text_cursor_compact, "__woozy_text_cursor_compact", '
               '"string", {"string", "u64", "u64"}, 3, "std/text"},'),
+        246: ('{SystemOperation::csv_text_from_range, "__woozy_csv_text_from_range", '
+              '"Result[string,i32]", {"Vec[u8]", "usize", "usize"}, 3, "std/csv"},'),
     }
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
@@ -356,6 +358,9 @@ def validate_registry_entries() -> None:
         245: ('OperationSpec(operation: 245, name: "__woozy_text_cursor_compact", '
               'result: "string", parameters: ["string", "u64", "u64"], '
               'owner: "std/text", type_arity: 0)'),
+        246: ('OperationSpec(operation: 246, name: "__woozy_csv_text_from_range", '
+              'result: "Result[string,i32]", parameters: ["Vec[u8]", "usize", '
+              '"usize"], owner: "std/csv", type_arity: 0)'),
     }
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:

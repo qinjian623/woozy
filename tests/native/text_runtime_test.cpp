@@ -213,6 +213,50 @@ void invalid() {
   need(lang_text_from_bytes_v1(&result, input) == -22, "uninitialized Vec accepted");
   input->initialized = 1; lang_vec_release_v1(input);
 }
+void range_conversion() {
+  auto *input = bytes({'a',0xe4,0xb8,0xad,'b',0,0xf0,0x9f,0x98,0x80});
+  LangText result;
+  need(lang_csv_text_from_range_v1(&result,input,1,4) == 0,
+       "valid CJK range rejected");
+  equal_bytes(result,{0xe4,0xb8,0xad});
+  drop(result);
+  need(lang_csv_text_from_range_v1(&result,input,6,10) == 0,
+       "valid supplementary-plane range rejected");
+  equal_bytes(result,{0xf0,0x9f,0x98,0x80});
+  drop(result);
+  need(lang_csv_text_from_range_v1(&result,input,4,6) == 0,
+       "valid ASCII/NUL range rejected");
+  equal_bytes(result,{'b',0});
+  drop(result);
+  need(lang_csv_text_from_range_v1(&result,input,0,0) == 0 &&
+           !result.owner && !result.data && !result.bytes && !result.length,
+       "empty range allocated storage");
+  need(lang_csv_text_from_range_v1(&result,input,2,4) == -22 &&
+           !result.owner && !result.data && !result.bytes && !result.length,
+       "range starting in a continuation byte was accepted");
+  auto *bad = bytes({'a',0xff,'b'});
+  need(lang_csv_text_from_range_v1(&result,bad,1,2) == -22 &&
+           !result.owner && !result.data && !result.bytes && !result.length,
+       "invalid UTF-8 range was accepted");
+  bad->stride = 2;
+  need(lang_csv_text_from_range_v1(&result,bad,0,1) == -22,
+       "non-byte range source was accepted");
+  bad->stride = 1; bad->initialized = 0;
+  need(lang_csv_text_from_range_v1(&result,bad,0,1) == -22,
+       "uninitialized range source was accepted");
+  lang_vec_release_v1(bad);
+  need(lang_csv_text_from_range_v1(&result,input,4,4) == 0,
+       "interior empty range rejected");
+  drop(result);
+  panic("vec-slice", [&]{LangText out;lang_csv_text_from_range_v1(&out,input,4,3);});
+  panic("vec-slice", [&]{LangText out;lang_csv_text_from_range_v1(&out,input,0,11);});
+  need(lang_csv_text_from_range_v1(&result,input,0,10) == 0,
+       "whole valid range rejected");
+  uint8_t replacement = 'z'; lang_vec_set_v1(input, 0, &replacement);
+  equal_bytes(result,{'a',0xe4,0xb8,0xad,'b',0,0xf0,0x9f,0x98,0x80});
+  drop(result);
+  lang_vec_release_v1(input);
+}
 void ownership() {
   auto *input = bytes({'A',0xe4,0xb8,0xad,'Z'});
   LangText value;
@@ -336,7 +380,7 @@ void concurrency() {
 }
 } // namespace
 int main() {
-  try { values(); invalid(); ownership(); failures(); concurrency(); }
+  try { values(); invalid(); range_conversion(); ownership(); failures(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
-  std::cout<<"passed: UTF-8/codepoints, invalid encodings, slices, copies, aliases, ARC, Panic and concurrent readers\n";
+  std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }

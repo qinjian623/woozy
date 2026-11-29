@@ -335,6 +335,18 @@ extern "C" int64_t lang_text_from_bytes_v1(LangText *out,
       bytes->copy || bytes->drop || (bytes->length && !bytes->data)) return kInvalid;
   return lang_text_from_utf8_v1(out, static_cast<const uint8_t *>(bytes->data), bytes->length);
 }
+extern "C" int64_t lang_csv_text_from_range_v1(LangText *out,
+                                                  const LangVec *bytes,
+                                                  uint64_t start,
+                                                  uint64_t end) noexcept {
+  if (!out) panic(10);
+  *out = {};
+  if (!bytes || bytes->stride != 1 || bytes->initialized != bytes->length ||
+      bytes->copy || bytes->drop || (bytes->length && !bytes->data)) return kInvalid;
+  if (start > end || end > bytes->length || end > bytes->initialized) panic(9);
+  const auto *data = static_cast<const uint8_t *>(bytes->data);
+  return lang_text_from_utf8_v1(out, data ? data + start : nullptr, end - start);
+}
 extern "C" int64_t lang_text_from_rune_v1(LangText *out,
                                             uint32_t rune) noexcept {
   if (!out) panic(10);

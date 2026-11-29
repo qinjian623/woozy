@@ -236,6 +236,17 @@
       end_lifetime(out);
       return loaded;
     }
+    case SystemOperation::csv_text_from_range: {
+      const auto text = type(i.type).type_args.at(0);
+      auto *out = storage(lower_type(text));
+      start_lifetime(out);
+      auto *status = runtime("lang_csv_text_from_range_v1", builder.getInt64Ty(),
+                             {out, args[0], args[1], args[2]});
+      auto *result = stdlib_result(i.type, status,
+          [&] { return builder.CreateLoad(lower_type(text), out); });
+      end_lifetime(out);
+      return result;
+    }
     case SystemOperation::text_from_bytes:
     case SystemOperation::text_from_rune: {
       const auto text = type(i.type).type_args.at(0);

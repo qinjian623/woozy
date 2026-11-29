@@ -1055,7 +1055,7 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let value = emitcore.runtime("lang_text_bytes_v1", "ptr", actual, inout state);
                 return option.Option[emitcore.Value].Some(value);
             }
-            if operation == 31 || operation == 32 {
+            if operation == 31 || operation == 32 || operation == 246 {
                 let declared = emitcore.type_of(state, instruction.type_id);
                 let text_type = declared.type_args[0];
                 let layout = emitcore.lower_type(text_type, inout state);
@@ -1066,6 +1066,11 @@ func e_value_system_call(instruction nativeir.Instruction,
                 vec.push(actual, args[0]);
                 var name = "lang_text_from_rune_v1";
                 if operation == 31 { name = "lang_text_from_bytes_v1"; }
+                if operation == 246 {
+                    name = "lang_csv_text_from_range_v1";
+                    vec.push(actual, args[1]);
+                    vec.push(actual, args[2]);
+                }
                 let status = emitcore.runtime(name, "i64", actual, inout state);
                 let join = emitvalues.e_stdlib_result_begin(instruction.type_id, status,
                     inout state);

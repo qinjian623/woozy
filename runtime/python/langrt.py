@@ -1793,6 +1793,14 @@ def value_call(operation, args, element=None, tags=None, weak_box=False):
             return str.count(value, chr(rune))
         if operation == 'text_len': return len(args[0])
         if operation == 'text_byte_len': return len(args[0].encode('utf-8'))
+        if operation == 'csv_text_from_range':
+            value, start, end = args
+            if not 0 <= start <= end <= len(value.items):
+                raise Panic('Vec slice out of bounds')
+            try:
+                return tags['Ok'], (bytes(value.items[start:end]).decode('utf-8'),)
+            except UnicodeDecodeError:
+                return tags['Err'], (22,)
         if operation == 'text_from_bytes':
             try:
                 return tags['Ok'], (bytes(args[0].items).decode('utf-8'),)
