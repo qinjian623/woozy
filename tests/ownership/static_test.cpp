@@ -1663,6 +1663,18 @@ void local_index_borrow_tests() {
   expect_use(only_index_read(string_element, "f"), UseKind::copy, true,
              "owning string element read");
 
+  auto local_text = accepted(
+      "func f() i32 {let s=\"a\"+\"b\";var i i32=1;let rune=s[i+0];return 0;}");
+  facts(local_text);
+  expect_use(only_index_read(local_text, "f"), UseKind::borrow, false,
+             "pure local string index read");
+  auto replaced_text = accepted(
+      "func replace(s inout string) i32 {s=\"x\";return 0;} "
+      "func f() i32 {var s=\"a\"+\"b\";let rune=s[replace(inout s)];return 0;}");
+  facts(replaced_text);
+  expect_use(only_index_read(replaced_text, "f"), UseKind::copy, true,
+             "string index rebinds the receiver");
+
   auto computed_index = accepted(
       "func f() i32 {let v Vec[i32]=[1];var i i32=0;let x=v[i+1];return x;}");
   facts(computed_index);

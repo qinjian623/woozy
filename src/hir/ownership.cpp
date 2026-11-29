@@ -828,8 +828,8 @@ class Analysis {
   // same root: every component is inline storage and no index/C-field/call or
   // mutation lies between the root and the Vec field. Parameters keep their
   // separate rule; computed receivers, other owning elements, field writes and
-  // impure indexes stay on the copy path. Reads can also borrow pattern and
-  // loop bindings for direct Vec receivers, which have no declaration node.
+  // impure indexes stay on the copy path. Pure reads can borrow direct string,
+  // pattern and loop bindings, including bindings without a declaration node.
   bool local_index_borrow(HirNodeId receiver, HirNodeId index,
                           bool reading, bool storing_vec = false) const {
     const bool field_path = n(receiver).kind() == NodeKind::field_read;
@@ -847,6 +847,8 @@ class Analysis {
         m.scopes.at(local->second.scope.value).function != fun->symbol)
       return false;
     const auto &receiver_type = ty(m, n(receiver).type);
+    if (reading && !field_path && receiver_type.kind == TypeKind::String)
+      return pure_integer_index(index);
     if (receiver_type.kind != TypeKind::Vec ||
         receiver_type.type_args.size() != 1)
       return false;
