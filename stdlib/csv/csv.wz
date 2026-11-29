@@ -333,7 +333,7 @@ func parser_finish_record(p Parser, offset usize, field Vec[u8],
     p.status[S_RECORD_STARTED] = 0;
     p.status[S_FIELD_OFFSET] = p.status[S_OFFSET];
     p.status[S_ROW_BYTES] = 0;
-    return completed;
+    return move completed;
 }
 
 func parser_next_field(p Parser, offset usize, field Vec[u8],
@@ -474,7 +474,7 @@ pub func parser_finish(p Parser) option.Option[Vec[string]] throws Error {
                 p.field, 0, 0, p.limits.max_row_fields));
     }
     p.status[S_FINISHED] = 1;
-    return last;
+    return move last;
 }
 
 func delimiter_byte(value string) u8 throws Error {
@@ -581,9 +581,10 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
         if cursor < end {
             let byte = data[cursor];
             cursor += 1;
-            switch parser_feed_byte(p, byte, field, data, range_start, range_end,
-                delimiter, constraints) {
-                case option.Option.Some(row): return option.Option[Vec[string]].Some(row);
+            let completed = parser_feed_byte(p, byte, field, data, range_start, range_end,
+                delimiter, constraints);
+            switch completed {
+                case option.Option.Some(_): return move completed;
                 case option.Option.None: {}
             }
         }
