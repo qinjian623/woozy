@@ -24,7 +24,7 @@ func emit_failure(code string, kind model.FailureKind, message string) EmitResul
 func core_settings(options Options) emitcore.Settings {
     return emitcore.Settings(triple: options.triple, cpu: options.cpu,
         features: options.features, optimization: options.optimization,
-        debug_info: options.debug_info);
+        debug_info: options.debug_info, standalone_executable: options.standalone_executable);
 }
 
 func emit_assembly(input nativeir.Module, entry usize, options Options)
@@ -45,6 +45,11 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
     declare_source_functions(inout state);
     declare_external_functions(externals, inout state);
     state.gc_entry_symbol = option.Option[usize].Some(entry);
+    let project = input.hir.resolved.project;
+    state.d.closed_gc_world = settings.standalone_executable && option.is_none(package_id) &&
+        vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
+        settings.triple == "x86_64-unknown-linux-gnu" &&
+        !project.hosted && vec.len(project.c_bindings) == 0;
     var has_async = false;
     for index in state.source_order {
         if emitcore.owns_function(state, input.functions[index].symbol) {
@@ -52,8 +57,16 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
             emit_function(index, inout state);
         }
     }
+    if has_async { state.d.closed_gc_world = false; }
     if emitcore.owns_function(state, entry) { emit_main(entry, inout state); }
     emitvalues.finalize_c_adapter(inout state);
+    // In a closed executable the main wrapper is the only way to start GC.
+    if emitvalues.gc_controller_unneeded(state) {
+        for load in state.d.gc_poll_loads {
+            state.functions[load.block.function_index].blocks[load.block.block_index].lines[load.index] =
+                load.result + " = add i64 0, 1";
+        }
+    }
     let output = emitcore.sections(state);
     return Output(llvm_sections: output, c_adapter_source: state.e.adapter_source,
         triple: settings.triple, data_layout: state.data_layout, has_async: has_async,

@@ -587,6 +587,7 @@ int run(int argc, char **argv) {
       std::cout << "build ok: " << (fs::path(args.at("--out-dir")) / "program").string() << '\n';
       return 0;
     }
+    options.standalone_executable = executable;
     auto emitted = backend::native::emit(*checked.value, entry, options);
     if (!emitted.success())
       return report(emitted);

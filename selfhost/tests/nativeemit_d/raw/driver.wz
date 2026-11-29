@@ -303,7 +303,7 @@ func rd_vec_trace() string throws emitcore.Error {
     vec.push(push_args, outer_value);
     vec.push(push_args, element_slot);
     let push = emitcore.runtime("lang_vec_push_v1", "void", push_args, inout state);
-    emitvalues.gc_register_vec(outer_value, inner, inout state);
+    emitvalues.gc_register_vec(outer_value, inner, true, inout state);
     let finish = emitcore.runtime("lang_gc_program_finish_v1", "i64", [], inout state);
     var release_args = vec.empty[emitcore.Value]();
     vec.push(release_args, outer_value);

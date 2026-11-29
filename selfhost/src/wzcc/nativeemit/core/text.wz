@@ -277,8 +277,14 @@ pub func sections(state Emitter) Vec[string] throws Error {
     let definitions = map.new[string, bool]();
     for function in state.functions { let ignored = map.insert(definitions, function.name, true); }
     for item in state.declarations {
-        if !map.contains(definitions, item.name) { vec.push(out, "declare " + item.signature.result + " " + global_reference(item.name) +
-            "(" + text.join(item.signature.parameters, ", ") + ")\n"); }
+        if map.contains(definitions, item.name) { continue; }
+        var result_type = item.signature.result;
+        if item.name == "lang_vec_new_v1" {
+            // The runtime returns a live LangVec, aligned to 16, with an 80-byte descriptor.
+            result_type = "align 16 dereferenceable(80) " + result_type;
+        }
+        vec.push(out, "declare " + result_type + " " + global_reference(item.name) +
+            "(" + text.join(item.signature.parameters, ", ") + ")\n");
     }
     for function in state.functions {
         if vec.len(function.blocks) == 0 { throw invalid("LLVM function has no blocks: " + function.name); }

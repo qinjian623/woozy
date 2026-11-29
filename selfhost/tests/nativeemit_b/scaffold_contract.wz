@@ -170,7 +170,7 @@ func gc_trace_value(type_id usize, address Value, visitor Value,
     throw invalid("nativeemit_b harness scaffold: gc_trace_value");
 }
 
-func gc_register_vec(object Value, element_type usize,
+func gc_register_vec(object Value, element_type usize, plain_vec bool,
                      state inout Emitter) throws Error {}
 
 func gc_register_fields(object Value, fields Vec[usize],

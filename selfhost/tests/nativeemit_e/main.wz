@@ -137,7 +137,7 @@ func adapter_source() string throws emitcore.Error {
         model.CheckConfig(backend: model.Backend.Native, word_bits: 64)));
     var state = emitcore.new_emitter(input, emitcore.Settings(
         triple: "x86_64-unknown-linux-gnu", cpu: "generic", features: "",
-        optimization: 0, debug_info: false));
+        optimization: 0, debug_info: false, standalone_executable: false));
     vec.push(state.e.used_callables, u32(1));
     vec.push(state.e.used_callables, u32(2));
     vec.push(state.e.used_callables, u32(3));

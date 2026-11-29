@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Verify graph-sensitive GC activation without running the full suites.
 
-A module with no possible GC graph node must not call
-lang_gc_program_init_v1 and must not call a registration or world-register
-entry point. A graph-capable module must keep the full lifecycle. Safepoints
-and modification windows remain present in both cases.
+A module with no possible GC graph node needs no registration. A closed O2
+executable whose GC edges all decrease Vec nesting needs no collector.
+Relinkable output and programs that can create cycles retain the full lifecycle.
 """
 from __future__ import annotations
 
@@ -29,6 +28,11 @@ CASES = {
     "graph-thread-cycle": (True, 0, 1),
 }
 NO_GRAPH_TIMEZONE = "tests/native/timezone/project.toml"
+NO_GRAPH_THREAD = "tests/native/concurrency/docs-thread/lang.toml"
+POLL_RELOCATIONS = re.compile(
+    r"\bR_X86_64_\w+\s+[0-9a-fA-F]+\s+"
+    r"(lang_gc_(?:safepoint_word|runtime_poll|program_init)_v1)(?=\s|$)"
+)
 
 
 def run(argv, timeout=240, env=None):
@@ -54,6 +58,7 @@ def main() -> int:
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--readelf", default="readelf")
     parser.add_argument("--libxml2-lib", type=Path)
     args = parser.parse_args()
     for name in ("cli", "helper", "root", "out"):
@@ -68,17 +73,32 @@ def main() -> int:
     # The contract's own mutation checks run before any real module is judged.
     report["contract_selftest"] = contract_selftest()
 
+    def inspect_object(path: Path, expect_polls: bool, expect_init: bool,
+                       row: dict, opt: int):
+        relocations = run([args.readelf, "-rW", path], env=env)
+        ok(relocations, f"{path} readelf")
+        symbols = set(POLL_RELOCATIONS.findall(relocations["stdout"]))
+        row["runs"].append({"kind": "poll_relocations", "opt": opt,
+                            "object": str(path), "symbols": sorted(symbols)})
+        expected = {"lang_gc_safepoint_word_v1", "lang_gc_runtime_poll_v1"} if expect_polls else set()
+        if expect_init:
+            expected.add("lang_gc_program_init_v1")
+        assert symbols == expected, (path, sorted(symbols), sorted(expected))
+
     def inspect(manifest: Path, label: str, graph: bool,
-                guard_count: int, vec_set_count: int):
+                guard_count: int, vec_set_count: int, *,
+                build_flags=(), levels=(0, 2), retain_polls=False,
+                acyclic=False):
         row = {"graph": graph, "status": "failed", "runs": []}
         report["cases"][label] = row
-        for opt in (0, 2):
+        for opt in levels:
             out = args.out / label / f"O{opt}"
             shutil.rmtree(out, ignore_errors=True)
             out.mkdir(parents=True)
             build = run([args.cli, "build", "--project", manifest,
                          "--backend", "native", "--opt", opt,
-                         "--out-dir", out / "cli", "--format", "json"],
+                         "--out-dir", out / "cli", "--format", "json",
+                         *build_flags],
                         env=env)
             row["runs"].append({"kind": "build", "opt": opt, "result": build})
             ok(build, f"{label} O{opt} build")
@@ -87,6 +107,9 @@ def main() -> int:
             row["runs"].append({"kind": "execute", "opt": opt, "result": execute})
             ok(execute, f"{label} O{opt} execute")
             assert not execute["stdout"] and not execute["stderr"], execute
+            active = graph and (opt == 0 or not acyclic)
+            inspect_object(out / "cli" / "program.o",
+                           opt == 0 or active or retain_polls, active, row, opt)
             ir = out / "ir"
             ir.mkdir()
             emit = run([args.helper, "--project", manifest, "--opt", opt,
@@ -97,6 +120,7 @@ def main() -> int:
             row["runs"].append({"kind": "emit", "opt": opt, "result": emit})
             ok(emit, f"{label} O{opt} emit")
             assert json.loads(emit["stdout"])["status"] == "passed", emit
+            inspect_object(ir / "program.o", True, graph, row, opt)
             llvm = (ir / "before.ll").read_text(encoding="utf-8")
             try:
                 poll = check_gc_poll_contract(llvm)
@@ -143,6 +167,23 @@ def main() -> int:
     fixtures = args.root / "tests/native/gc_activation"
     for label, expected in CASES.items():
         inspect(fixtures / label / "lang.toml", label, *expected)
+    inspect(fixtures / "graph-acyclic-vec" / "lang.toml",
+            "graph-acyclic-vec", True, 0, 0, acyclic=True)
+    inspect(fixtures / "graph-mixed-pressure" / "lang.toml",
+            "graph-mixed-pressure", True, 0, 1)
+    inspect(args.root / NO_GRAPH_THREAD, "no-graph-thread", False, 0, 0)
+    scalar_fixture = fixtures / "no-graph-string-vec"
+    inspect(scalar_fixture / "lang.toml", "no-graph-debug", False, 0, 0,
+            build_flags=("-g",), levels=(2,), retain_polls=True)
+
+    hosted_fixture = args.out / "hosted-project"
+    shutil.rmtree(hosted_fixture, ignore_errors=True)
+    shutil.copytree(scalar_fixture, hosted_fixture)
+    hosted_manifest = hosted_fixture / "lang.toml"
+    with hosted_manifest.open("a", encoding="utf-8") as manifest:
+        manifest.write('\n[build.native]\nruntime = "hosted"\n')
+    inspect(hosted_manifest, "no-graph-hosted", False, 0, 0,
+            levels=(2,), retain_polls=True)
 
     # The real timezone source is the performance motivation: Vec[u8] and
     # string-only containers cannot create GC graph nodes. Inspect LLVM only;
@@ -191,7 +232,7 @@ def main() -> int:
     report["status"] = "passed"
     (args.out / "summary.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps({"status": report["status"], "cases": list(CASES),
+    print(json.dumps({"status": report["status"], "cases": list(report["cases"]),
                       "timezone_no_graph": report["timezone_no_graph"]["status"]}))
     return 0
 

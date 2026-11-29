@@ -1,0 +1,25 @@
+package app;
+
+import "std/option" as option;
+import "std/weak" as weak;
+
+func main() i32 {
+    var link = weak.empty[Vec[Vec[i32]]]();
+    {
+        let values Vec[Vec[i32]] = [[1, 2], [3]];
+        let alias = values;
+        link = weak.downgrade(values);
+        for var i usize = 0; i < 2; i += 1 {
+            alias[0][i] = i32(i + 6);
+        }
+        switch weak.upgrade(link) {
+            case option.Option.Some(live):
+                if live[0][0] != 6 || live[0][1] != 7 { return 1; }
+            case option.Option.None: return 2;
+        }
+    }
+    switch weak.upgrade(link) {
+        case option.Option.Some(alive): return 3;
+        case option.Option.None: return 0;
+    }
+}

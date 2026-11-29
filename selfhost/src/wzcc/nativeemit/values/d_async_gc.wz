@@ -868,18 +868,37 @@ func d_gc_ops_for_fields(fields Vec[usize], state inout emitcore.Emitter) emitco
     return global;
 }
 
-func d_gc_register_object(object emitcore.Value, ops emitcore.Value, state inout emitcore.Emitter) throws emitcore.Error {
+pub func gc_controller_unneeded(state emitcore.Emitter) bool {
+    return state.d.closed_gc_world && state.d.gc_only_acyclic_vecs;
+}
+
+func d_gc_register_object(object emitcore.Value, ops emitcore.Value, acyclic bool,
+    state inout emitcore.Emitter) throws emitcore.Error {
     state.d.gc_program_required = true;
+    state.d.gc_only_acyclic_vecs = state.d.gc_only_acyclic_vecs && acyclic;
     var args = vec.empty[emitcore.Value]();
     vec.push(args, object);
     vec.push(args, ops);
     let registered = emitcore.runtime("lang_gc_program_register_v1", "i1", args, inout state);
 }
 
-pub func gc_register_vec(object emitcore.Value, element_type usize, state inout emitcore.Emitter) throws emitcore.Error {
+pub func gc_register_vec(object emitcore.Value, element_type usize, plain_vec bool,
+    state inout emitcore.Emitter) throws emitcore.Error {
     if !has_strong_edge(element_type, inout state) { return; }
+    var acyclic = false;
+    if plain_vec && gc_controller_unneeded(state) {
+        // A direct Vec edge removes one concrete Vec wrapper. Every
+        // registration must satisfy the same condition.
+        var inner = element_type;
+        var ty = emitcore.type_of(state, inner);
+        for d_kind_is(ty.kind, model.TypeKind.Vec) {
+            inner = ty.type_args[0];
+            ty = emitcore.type_of(state, inner);
+        }
+        acyclic = !has_strong_edge(inner, inout state);
+    }
     let ops = d_gc_ops_for_vec(element_type, inout state);
-    d_gc_register_object(object, ops, inout state);
+    d_gc_register_object(object, ops, acyclic, inout state);
 }
 
 pub func gc_register_fields(object emitcore.Value, fields Vec[usize], state inout emitcore.Emitter) throws emitcore.Error {
@@ -893,7 +912,7 @@ pub func gc_register_fields(object emitcore.Value, fields Vec[usize], state inou
     if !needed { return; }
     let snapshot = d_copy_ids(fields);
     let ops = d_gc_ops_for_fields(snapshot, inout state);
-    d_gc_register_object(object, ops, inout state);
+    d_gc_register_object(object, ops, false, inout state);
 }
 
 // ---------------------------------------------------------------------------
@@ -1542,6 +1561,10 @@ pub func gc_poll(state inout emitcore.Emitter) throws emitcore.Error {
         "external hidden global i64, align 8", inout state);
     let value = emitcore.result("i64", "load atomic volatile i64, ptr " +
         word.reference + " acquire, align 8", inout state);
+    if gc_controller_unneeded(state) {
+        let count = vec.len(state.functions[function_index].blocks[origin.block_index].lines);
+        vec.push(state.d.gc_poll_loads, emitcore.GcPollLoad(block: origin, index: count - 1, result: value.reference));
+    }
     let pending = emitcore.result("i1", "icmp sle " + emitcore.typed(value) + ", 0", inout state);
     let weights = emitcore.define_metadata("gc.poll.weights",
         "!{!\"branch_weights\", i32 1, i32 1024}", inout state);

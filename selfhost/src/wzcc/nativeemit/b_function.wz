@@ -658,7 +658,8 @@ func emit_main(entry usize, state inout emitcore.Emitter) throws emitcore.Error 
     // any source code runs and finish only after all wrapper cleanup.  A module
     // with no graph registration never activates the GC world.
     var init_status = emitcore.Value(type_name: "i64", reference: "0");
-    if state.d.gc_program_required || option.is_some(state.package_selection) {
+    if (state.d.gc_program_required && !emitvalues.gc_controller_unneeded(state)) ||
+       option.is_some(state.package_selection) {
         init_status = emitcore.runtime("lang_gc_program_init_v1", "i64", [], inout state);
     }
     let condition = emitcore.result("i1", "icmp ne " + emitcore.typed(init_status) + ", 0",

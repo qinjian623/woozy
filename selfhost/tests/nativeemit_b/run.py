@@ -255,6 +255,7 @@ try:
         'string.bytes.0': 1,
         'icmp ne i64 0, 0': 1,
         'lang_vec_new_v1': 1,
+        'declare align 16 dereferenceable(80) ptr @"lang_vec_new_v1"': 1,
         'llvm.memcpy.p0.p0.i64': 1,
         '!"lang.vec.storage"': 1,
         '!"descriptor"': 1,

@@ -712,7 +712,7 @@ pub func b_harness_emit() Vec[string] throws emitcore.Error {
 
     var state = emitcore.new_emitter(cfg, emitcore.Settings(
         triple: "x86_64-unknown-linux-gnu", cpu: "generic", features: "",
-        optimization: 0, debug_info: false));
+        optimization: 0, debug_info: false, standalone_executable: false));
     // Root sets the executable entry before emitting functions, exactly as
     // src/backend/native/emit.cpp::run does; B.emit_main repeats and validates.
     state.gc_entry_symbol = option.Option[usize].Some(10);

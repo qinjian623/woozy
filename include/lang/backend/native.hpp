@@ -16,6 +16,7 @@ struct Options {
   std::shared_ptr<const std::vector<size_t>> source_order; // read-only CFG function indices
   bool llvm_only = false; // verified assembly for the package build driver
   bool debug_info = false; // source DWARF; independent of optimization
+  bool standalone_executable = false; // Link only with the built-in runtime.
 };
 struct Output {
   std::vector<uint8_t> object;

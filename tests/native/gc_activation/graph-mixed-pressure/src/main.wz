@@ -1,0 +1,47 @@
+package app;
+
+import "std/option" as option;
+import "std/weak" as weak;
+
+// Weak is not a strong edge. The cycle becomes garbage, pressure from the
+// junk rounds reclaims it, and the canonical Weak slot must already be closed
+// before the next successful upgrade could observe it.
+struct Node {
+    value i32;
+    children Vec[Node];
+    rows Vec[Vec[string]];
+}
+
+func main() i32 {
+    var link Weak[Vec[Node]] = weak.empty[Vec[Node]]();
+    var rows_link = weak.empty[Vec[Vec[string]]]();
+    {
+        let rows = [["keep"]];
+        rows_link = weak.downgrade(rows);
+        var cycle Vec[Node] = [Node(value: 1, children: [], rows: rows)];
+        cycle[0] = Node(value: 2, children: cycle, rows: rows);
+        link = weak.downgrade[Vec[Node]](cycle);
+        switch weak.upgrade(link) {
+        case option.Option.Some(strong):
+            if strong[0].value != 2 {
+                return 1;
+            }
+        case option.Option.None:
+            return 2;
+        }
+    }
+    for var i i32 = 0; i < 512; i += 1 {
+        let acyclic = [["甲😀"], ["other"]];
+        if acyclic[0][0] != "甲😀" { return 3; }
+        switch weak.upgrade(link) {
+        case option.Option.Some(ignored): {}
+        case option.Option.None: {
+            switch weak.upgrade(rows_link) {
+            case option.Option.Some(ignored): return 5;
+            case option.Option.None: return 0;
+            }
+        }
+        }
+    }
+    return 4;
+}

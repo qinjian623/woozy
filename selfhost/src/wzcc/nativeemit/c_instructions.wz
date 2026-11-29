@@ -145,7 +145,7 @@ func c_emit_vec_init(instruction nativeir.Instruction, args Vec[emitcore.Value],
     }
     if constants {
         c_constant_vec_init(object, element, constant_values, inout state);
-        let registered = emitvalues.gc_register_vec(object, element, inout state);
+        let registered = emitvalues.gc_register_vec(object, element, true, inout state);
         return object;
     }
     // The constructor's storage is fresh and every argument has already been
@@ -173,7 +173,7 @@ func c_emit_vec_init(instruction nativeir.Instruction, args Vec[emitcore.Value],
         emitcore.append("store i64 " + emitcore.number(index + 1) + ", ptr " + header.reference +
             suffix, inout state);
     }
-    let registered = emitvalues.gc_register_vec(object, element, inout state);
+    let registered = emitvalues.gc_register_vec(object, element, true, inout state);
     return object;
 }
 
@@ -357,7 +357,7 @@ func c_emit_vec_slice(instruction nativeir.Instruction, args Vec[emitcore.Value]
     if vec.len(result_type.type_args) == 0 {
         throw emitcore.invalid("Vec slice has no element type");
     }
-    let registered = emitvalues.gc_register_vec(sliced, result_type.type_args[0], inout state);
+    let registered = emitvalues.gc_register_vec(sliced, result_type.type_args[0], true, inout state);
     return sliced;
 }
 
@@ -467,7 +467,7 @@ func c_emit_trait_object(instruction nativeir.Instruction, args Vec[emitcore.Val
         let copy_operation = emitvalues.value_op(concrete, true, inout state);
         let copied = emitvalues.c_call(copy_operation, [element], "void", inout state);
     }
-    let registered = emitvalues.gc_register_vec(object, concrete, inout state);
+    let registered = emitvalues.gc_register_vec(object, concrete, false, inout state);
     let data = emitcore.runtime("lang_vec_at_v1", "ptr", [object, emitvalues.c_int("i64", 0)],
         inout state);
     let table = emitvalues.trait_vtable(instruction.type_id, concrete, instruction.methods,

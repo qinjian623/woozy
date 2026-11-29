@@ -179,6 +179,10 @@ int main(int argc, char **argv) {
                      llvm::cast<llvm::Constant>(created->getArgOperand(2))->isNullValue() &&
                      llvm::cast<llvm::Constant>(created->getArgOperand(3))->isNullValue(),
                  "bulk Vec copy is not a fresh trivial-element allocation");
+            const auto attrs = created->getCalledFunction()->getAttributes();
+            need(attrs.getRetAlignment() == llvm::Align(16) &&
+                     attrs.getRetDereferenceableBytes() == 80,
+                 "Vec allocation is missing the runtime descriptor return attributes");
             bool published = false;
             for (const auto &following : block) {
               const auto *store = llvm::dyn_cast<llvm::StoreInst>(&following);

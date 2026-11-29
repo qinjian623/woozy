@@ -116,6 +116,7 @@ func build_native(options Options, original model.Project, resolved model.Resolv
                         if options.package_objects {
                             return build_native_packages(options, original, native, entry, settings, sources, cache);
                         }
+                        settings.standalone_executable = true;
                         let emitted = nativeemit.emit(native, entry, settings);
                         let has_output = option.is_some(emitted.value);
                         if !render.succeeded(emitted.state, has_output, emitted.diagnostics) {

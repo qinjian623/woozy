@@ -71,7 +71,7 @@ func checks() Vec[string] throws emitcore.Error {
     var failures = vec.empty[string]();
     var state = emitcore.new_emitter(input(), emitcore.Settings(
         triple: "x86_64-unknown-linux-gnu", cpu: "generic", features: "",
-        optimization: 0, debug_info: false));
+        optimization: 0, debug_info: false, standalone_executable: false));
     let ids = seed(inout state);
     let promise = emitvalues.promise_type(ids[2], inout state);
     var result_slot_ok = false;

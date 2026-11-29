@@ -2356,7 +2356,7 @@ class Emitter {
                     {vec, builder.getInt64(0)});
         builder.CreateCall(value_op(concrete, true), {element});
       }
-      gc_register_vec(vec, concrete);
+      gc_register_vec(vec, concrete, /*plain_vec=*/false);
       auto *data = runtime("lang_vec_at_v1", builder.getPtrTy(),
                            {vec, builder.getInt64(0)});
       auto *table = trait_vtable(i.type, concrete, i.methods);
@@ -3271,6 +3271,11 @@ public:
           "executable entry requires no parameters and i32 or Unit result");
     }
     gc_entry_symbol = entry;
+    const auto &project = *input.hir.module().resolved->project;
+    closed_gc_world = options.standalone_executable && !package &&
+        options.optimization == 2 && !options.debug_info && !has_async &&
+        options.triple == "x86_64-unknown-linux-gnu" &&
+        !project.hosted && project.c_bindings.empty();
     for (const auto *f : source_order)
       if (owns(f->symbol)) function(*f);
     if (owns(entry)) {
@@ -3287,13 +3292,10 @@ public:
     auto finish = module.getOrInsertFunction(
         "lang_gc_program_finish_v1",
         llvm::FunctionType::get(builder.getInt64Ty(), {}, false));
-    // A module with no graph registration cannot use cycle collection, so do
-    // not activate the GC world or allocate its thread metadata. Keep the
-    // declaration and finish call for existing IR consumers; the disabled
-    // finish path is a no-op. Graph-capable modules still use the full
-    // lifecycle below and keep all safepoints/critical regions unchanged.
+    // No registration, or a closed program whose registered edges all
+    // decrease Vec depth, needs no collector.
     llvm::Value *init_status = builder.getInt64(0);
-    if (gc_program_required || package)
+    if ((gc_program_required && !gc_controller_unneeded()) || package)
       init_status = builder.CreateCall(init, {});
     auto *init_failed =
         llvm::BasicBlock::Create(context, "main.gc.init_failed", main);
@@ -3444,7 +3446,6 @@ public:
     if (!used_c_callables.empty()) {
       // Every used managed constructor needs its typed dispatcher because the
       // one generic C trampoline only carries the runtime context.
-      const auto &project = *input.hir.module().resolved->project;
       for (uint32_t id : used_c_callables) {
         std::optional<cffi::RegistrationCallback> mapping;
         try {
@@ -3459,7 +3460,19 @@ public:
       out_c_adapter_source = cffi::adapter_source(
           project, used_c_callables, used_c_resources, used_c_callbacks);
     }
+    // In a closed executable the main wrapper is the only way to start GC.
+    if (gc_controller_unneeded())
+      for (auto *load : gc_poll_loads) {
+        load->replaceAllUsesWith(builder.getInt64(1));
+        load->eraseFromParent();
+      }
     if (debug) debug->finalize();
+    // The runtime either panics or returns a live, 16-byte aligned descriptor.
+    if (auto *create_vec = module.getFunction("lang_vec_new_v1")) {
+      const auto bytes = module.getDataLayout().getTypeAllocSize(vec_type).getFixedValue();
+      create_vec->addRetAttr(llvm::Attribute::getWithAlignment(context, llvm::Align(16)));
+      create_vec->addRetAttr(llvm::Attribute::getWithDereferenceableBytes(context, bytes));
+    }
     verify_llvm(module);
     Output out;
     out.native_ir = ir::dump(input);

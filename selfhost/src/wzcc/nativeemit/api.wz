@@ -23,6 +23,7 @@ pub struct Options {
     pub features string;
     pub optimization u32;
     pub debug_info bool;
+    pub standalone_executable bool;
 }
 pub struct Output {
     // Pre-optimization text only; the Root driver owns tools and object bytes.
@@ -42,7 +43,7 @@ pub struct EmitResult {
 
 pub func default_options() Options {
     return Options(triple: "x86_64-unknown-linux-gnu", cpu: "generic",
-        features: "", optimization: 0, debug_info: false);
+        features: "", optimization: 0, debug_info: false, standalone_executable: false);
 }
 
 pub enum Error {

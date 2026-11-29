@@ -23,6 +23,13 @@
   // flag explicitly. A future Task FrameGcOps generator that emits
   // lang_gc_program_register_v1 must set gc_program_required too.
   bool gc_program_required = false;
+  bool closed_gc_world = false;
+  bool gc_only_acyclic_vecs = true;
+  std::vector<llvm::LoadInst *> gc_poll_loads;
+
+  bool gc_controller_unneeded() const {
+    return closed_gc_world && gc_only_acyclic_vecs;
+  }
 
   bool has_strong_edge(TypeId id) {
     std::set<uint64_t> active;
@@ -296,8 +303,10 @@
     gc_ops_globals.emplace(key, global);
     return global;
   }
-  void gc_register_object(llvm::Value *object, llvm::GlobalVariable *ops) {
+  void gc_register_object(llvm::Value *object, llvm::GlobalVariable *ops,
+                          bool acyclic = false) {
     gc_program_required = true;
+    gc_only_acyclic_vecs &= acyclic;
     auto callee = module.getOrInsertFunction(
         "lang_gc_program_register_v1",
         llvm::FunctionType::get(builder.getInt1Ty(),
@@ -305,11 +314,20 @@
                                 false));
     builder.CreateCall(callee, {object, ops});
   }
-  void gc_register_vec(llvm::Value *object, TypeId element) {
+  void gc_register_vec(llvm::Value *object, TypeId element, bool plain_vec = true) {
     if (!has_strong_edge(element)) return;
+    bool acyclic = false;
+    if (plain_vec && gc_controller_unneeded()) {
+      // A direct Vec edge removes one concrete Vec wrapper. This proves no
+      // cycle only if every registration in the program passes the check.
+      auto inner = element;
+      while (type(inner).kind == hir::TypeKind::Vec)
+        inner = type(inner).type_args.at(0);
+      acyclic = !has_strong_edge(inner);
+    }
     gc_register_object(object,
                        gc_ops("v" + std::to_string(element.value),
-                              gc_trace_for_vec(element)));
+                              gc_trace_for_vec(element)), acyclic);
   }
   void gc_register_fields(llvm::Value *object,
                           const std::vector<TypeId> &fields) {
@@ -342,6 +360,7 @@
                                     /*isVolatile=*/true);
     load->setAtomic(llvm::AtomicOrdering::Acquire);
     load->setAlignment(llvm::Align(8));
+    if (gc_controller_unneeded()) gc_poll_loads.push_back(load);
     auto *slow = builder.CreateICmpSLE(load, builder.getInt64(0));
     auto *function = builder.GetInsertBlock()->getParent();
     auto *poll = llvm::BasicBlock::Create(context, "gc.poll.slow", function);

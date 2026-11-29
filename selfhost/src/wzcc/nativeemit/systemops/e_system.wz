@@ -1130,7 +1130,7 @@ func e_value_system_call(instruction nativeir.Instruction,
                         vec.push(resize_args, fill);
                         emitcore.runtime("lang_vec_resize_v1", "void", resize_args, inout state);
                     }
-                    emitvalues.gc_register_vec(value, element, inout state);
+                    emitvalues.gc_register_vec(value, element, true, inout state);
                     return option.Option[emitcore.Value].Some(value);
                 }
                 if operation == 36 {
@@ -1578,7 +1578,7 @@ func e_main_system_call(operation u32, instruction nativeir.Instruction,
         vec.push(actual, end);
         let value = emitcore.runtime("lang_vec_slice_v1", "ptr", actual, inout state);
         let declared = emitcore.type_of(state, instruction.type_id);
-        emitvalues.gc_register_vec(value, declared.type_args[0], inout state);
+        emitvalues.gc_register_vec(value, declared.type_args[0], true, inout state);
         return value;
     }
     if operation == 204 || operation == 205 {

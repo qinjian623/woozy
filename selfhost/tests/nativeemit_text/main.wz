@@ -19,7 +19,8 @@ func input() nativeir.Module {
 }
 func make_emitter(options nativeemit.Options) n.Emitter throws n.Error {
     return n.new_emitter(input(), n.Settings(triple: options.triple, cpu: options.cpu,
-        features: options.features, optimization: options.optimization, debug_info: options.debug_info));
+        features: options.features, optimization: options.optimization, debug_info: options.debug_info,
+        standalone_executable: false));
 }
 func checks(options nativeemit.Options) Vec[string] throws n.Error {
     var state = make_emitter(options);
