@@ -563,6 +563,24 @@ func parse_state(value string, parser Parser) Vec[Vec[string]] throws Error {
     return rows;
 }
 
+// The cursor scanner has already verified that all interior quotes are
+// doubled. Remove the second quote without building a split vector.
+func unescape_field(value string) string {
+    let data = text.bytes(value);
+    let size = vec.len(data);
+    var read usize = 0;
+    var write usize = 0;
+    for read < size {
+        let byte = data[read];
+        if write != read { data[write] = byte; }
+        read += 1;
+        if byte == QUOTE { read += 1; }
+        write += 1;
+    }
+    vec.resize(data,write,0);
+    return encoded_text(data);
+}
+
 const CSV_END u32 = 0x110000;
 
 func parse_cursor(value string, delimiter u32, max_fields usize)
@@ -611,7 +629,7 @@ func parse_cursor(value string, delimiter u32, max_fields usize)
             if quoted || first != stop || marker == delimiter || vec.len(row) != 0 {
                 if vec.len(row) >= max_fields { return unsupported; }
                 let field = text.compact_cursor_slice(value,first,stop);
-                if escaped { vec.push(row,text.replace(field,`""`,`"`)); }
+                if escaped { vec.push(row,unescape_field(field)); }
                 else { vec.push(row,field); }
             }
             if marker != delimiter {
@@ -729,7 +747,7 @@ func encoded_text(out Vec[u8]) string {
     try {
         return text.from_bytes(out);
     } catch error text.Error {
-        // encode_row only copies complete UTF-8 strings and ASCII punctuation.
+        // CSV encoding and unescaping preserve complete UTF-8 code points.
         // Reaching this branch means that invariant was broken. Force a Panic
         // instead of returning an invalid string or swallowing the error.
         let impossible = out[vec.len(out)];

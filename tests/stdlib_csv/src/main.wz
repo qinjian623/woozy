@@ -130,6 +130,11 @@ func check_quotes() i32 throws csv.Error {
                    csv.limits(64, 64, 2)), [["中\"😀", ""], [], ["末", "\t"]]) {
         return 37;
     }
+    let prefix = "甲\0";
+    let suffix = "😀\r\n乙";
+    let encoded = "\"" + prefix + text.repeat("\"\"",64) + suffix + "\",tail\r\n";
+    let field = prefix + text.repeat("\"",64) + suffix;
+    if !same_rows(csv.parse(encoded), [[field, "tail"]]) { return 38; }
     return 0;
 }
 
