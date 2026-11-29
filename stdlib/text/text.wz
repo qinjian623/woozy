@@ -41,7 +41,7 @@ pub func cursor_next(value string, cursor inout u64) u32 {
     return u32(read >> 32);
 }
 pub func compact_cursor_slice(value string, first u64, end u64) string {
-    return __woozy_text_compact(__woozy_text_cursor_slice(value,first,end));
+    return __woozy_text_cursor_compact(value,first,end);
 }
 
 pub func runes(value string) Vec[u32] {

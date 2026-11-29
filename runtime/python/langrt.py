@@ -1784,7 +1784,7 @@ def value_call(operation, args, element=None, tags=None, weak_box=False):
             return (ord(value[index - 1]) << 32) | 1
         if operation == 'text_compact':
             return args[0]
-        if operation == 'text_cursor_slice':
+        if operation in ('text_cursor_slice', 'text_cursor_compact'):
             return _text_cursor_slice(*args)
         if operation == 'text_count_rune':
             value, rune = args

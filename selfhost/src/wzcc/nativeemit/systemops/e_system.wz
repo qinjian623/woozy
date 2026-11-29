@@ -971,7 +971,7 @@ func e_value_system_call(instruction nativeir.Instruction,
                     actual, inout state);
                 return option.Option[emitcore.Value].Some(value);
             }
-            if operation == 228 || operation == 235 || operation == 241 {
+            if operation == 228 || operation == 235 || operation == 241 || operation == 245 {
                 let layout = emitcore.lower_type(instruction.type_id, inout state);
                 let out = emitcore.storage(layout, inout state);
                 emitcore.start_lifetime(out, inout state);
@@ -987,6 +987,7 @@ func e_value_system_call(instruction nativeir.Instruction,
                     vec.push(actual, args[1]);
                     vec.push(actual, args[2]);
                     if operation == 235 { name = "lang_text_cursor_slice_v1"; }
+                    if operation == 245 { name = "lang_text_cursor_compact_v1"; }
                 }
                 emitcore.runtime(name, "void", actual, inout state);
                 let loaded = emitvalues.e_load(layout, out, inout state);

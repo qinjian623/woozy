@@ -33,6 +33,9 @@ uint64_t lang_text_cursor_read_back_v1(const LangText *text, uint64_t end) noexc
 void lang_text_compact_v1(LangText *out, const LangText *text) noexcept;
 void lang_text_cursor_slice_v1(LangText *out, const LangText *text,
                               uint64_t start, uint64_t end) noexcept;
+// Same checked range as cursor_slice, with storage independent of a heap input.
+void lang_text_cursor_compact_v1(LangText *out, const LangText *text,
+                                uint64_t start, uint64_t end) noexcept;
 uint64_t lang_text_count_rune_v1(const LangText *text, uint32_t rune) noexcept;
 // Package-private incremental slicing for std/unicode. cursor is a one-element
 // Vec[u64] holding an opaque backend offset (Native byte offset, Python

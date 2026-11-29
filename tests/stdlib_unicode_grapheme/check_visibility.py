@@ -61,7 +61,8 @@ def main():
                              % json.dumps(private, indent=2))
         for name, expression in (
                 ("read", '__woozy_text_cursor_read("abc",0)'),
-                ("slice", '__woozy_text_cursor_slice("abc",0,1)')):
+                ("slice", '__woozy_text_cursor_slice("abc",0,1)'),
+                ("compact", '__woozy_text_cursor_compact("abc",0,1)')):
             with tempfile.TemporaryDirectory(
                     prefix="grapheme-cursor-%s-denial-" % name) as directory:
                 source = Path(directory) / "src"
@@ -79,7 +80,7 @@ def main():
                 raise SystemExit("user-module cursor %s access was not rejected:\n%s"
                                  % (name, json.dumps(denied, indent=2)))
         print("visibility ok: public fixture passes; private scanner and "
-              "user-module cursor read/slice access are rejected")
+              "user-module cursor read, slice and compact access are rejected")
     finally:
         if previous is None:
             os.environ.pop("LD_LIBRARY_PATH", None)

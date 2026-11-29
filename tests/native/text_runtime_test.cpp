@@ -117,6 +117,18 @@ void values() {
        "in-place compact reused the old storage or changed the string");
   drop(compacted);
   drop(view);
+  LangText literal_field;
+  lang_text_cursor_compact_v1(&literal_field, &literal, 1, 8);
+  need(!literal_field.owner && literal_field.data == mixed + 1 &&
+           literal_field.bytes == 7 && literal_field.length == 2,
+       "literal field was copied or changed");
+  auto owned_field = text({mixed, mixed + sizeof(mixed)});
+  auto *source_owner = owned_field.owner;
+  lang_text_cursor_compact_v1(&owned_field, &owned_field, 1, 8);
+  need(owned_field.owner && owned_field.owner != source_owner &&
+           lang_text_compare_v1(&owned_field, &literal_field) == 0,
+       "heap field retained the source allocation or changed content");
+  drop(owned_field);
   for (uint64_t start = 0; start <= 7; ++start)
     for (uint64_t end = start; end <= 7; ++end) {
       LangText slice;
@@ -269,6 +281,8 @@ void failures() {
   }
   panic("vec-slice", [&]{LangText out;lang_text_slice_v1(&out,&value,3,2);});
   panic("vec-slice", [&]{LangText out;lang_text_slice_v1(&out,&value,0,8);});
+  panic("vec-slice", [&]{LangText out;lang_text_cursor_compact_v1(&out,&value,2,8);});
+  panic("vec-slice", [&]{LangText out;lang_text_cursor_compact_v1(&out,&value,1,14);});
   panic("allocation-size-overflow", [&]{
     LangText a{mixed,~uint64_t{0},1,nullptr}, out;
     lang_text_concat_v1(&out,&a,&value);

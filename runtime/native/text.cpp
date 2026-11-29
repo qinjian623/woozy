@@ -117,6 +117,18 @@ bool cursor_boundary(const LangText &text, uint64_t offset) noexcept {
   return offset <= text.bytes &&
       (offset == text.bytes || (text.data[offset] & 0xc0) != 0x80);
 }
+uint64_t cursor_span_length(const LangText &text, uint64_t start,
+                            uint64_t end) noexcept {
+  if (start > end || !cursor_boundary(text, start) ||
+      !cursor_boundary(text, end)) panic(9);
+  uint64_t length = end - start;
+  if (text.bytes != text.length) {
+    // Count leading bytes in the already validated UTF-8 span.
+    for (auto offset = start; offset < end; ++offset)
+      length -= (text.data[offset] & 0xc0) == 0x80;
+  }
+  return length;
+}
 LangText cursor_view(const LangText &text, uint64_t start, uint64_t end,
                      uint64_t length) noexcept {
   if (start == end) return {};
@@ -221,16 +233,19 @@ extern "C" void lang_text_compact_v1(LangText *out, const LangText *text) noexce
 extern "C" void lang_text_cursor_slice_v1(LangText *out, const LangText *text,
                                            uint64_t start, uint64_t end) noexcept {
   if (!out || !text) panic(10);
-  if (start > end || !cursor_boundary(*text, start) ||
-      !cursor_boundary(*text, end)) panic(9);
-  uint64_t length = end - start;
-  if (text->bytes != text->length) {
-    // The source is already validated UTF-8. Count leading bytes to form an
-    // exact descriptor without revalidating or copying the substring.
-    for (auto offset = start; offset < end; ++offset)
-      length -= (text->data[offset] & 0xc0) == 0x80;
-  }
+  const auto length = cursor_span_length(*text, start, end);
   output(out, cursor_view(*text, start, end, length), text);
+}
+extern "C" void lang_text_cursor_compact_v1(LangText *out, const LangText *text,
+                                             uint64_t start, uint64_t end) noexcept {
+  if (!out || !text) panic(10);
+  const auto length = cursor_span_length(*text, start, end);
+  if (start == end) return output(out, {}, text);
+  // Static storage has no heap allocation that a slice could keep alive.
+  if (!text->owner) return output(out, cursor_view(*text, start, end, length), text);
+  auto result = allocate(end - start, length);
+  copy(const_cast<uint8_t *>(result.data), text->data + start, result.bytes);
+  output(out, result, text);
 }
 extern "C" uint64_t lang_text_count_rune_v1(const LangText *text,
                                               uint32_t rune) noexcept {

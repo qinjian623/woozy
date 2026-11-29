@@ -222,12 +222,16 @@
       return loaded;
     }
     case SystemOperation::text_cursor_slice:
+    case SystemOperation::text_cursor_compact:
     case SystemOperation::unicode_text_take: {
       auto *out = storage(lower_type(i.type));
       start_lifetime(out);
-      runtime(*i.system == SystemOperation::text_cursor_slice
-                  ? "lang_text_cursor_slice_v1" : "lang_unicode_text_take_v1",
-              builder.getVoidTy(), {out, pointer(0), args[1], args[2]});
+      const char *name = "lang_unicode_text_take_v1";
+      if (*i.system == SystemOperation::text_cursor_slice)
+        name = "lang_text_cursor_slice_v1";
+      if (*i.system == SystemOperation::text_cursor_compact)
+        name = "lang_text_cursor_compact_v1";
+      runtime(name, builder.getVoidTy(), {out, pointer(0), args[1], args[2]});
       auto *loaded = builder.CreateLoad(lower_type(i.type), out);
       end_lifetime(out);
       return loaded;
