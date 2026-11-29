@@ -1,6 +1,7 @@
 package app;
 
 import "std/option" as option;
+import "std/vec" as vec;
 import "std/weak" as weak;
 
 // The real cycle is Vec[Node] -> Node -> Link.Next(Vec[Node]). The enum
@@ -15,6 +16,13 @@ struct Node {
     label i32;
     link Link;
     payload Vec[u8];
+}
+
+func read_last(values Vec[Vec[i32]], offset usize) i32 {
+    switch vec.pop(values) {
+        case option.Option.Some(items): return items[offset];
+        case option.Option.None: return -1;
+    }
 }
 
 func main() i32 {
@@ -36,6 +44,17 @@ func main() i32 {
                 return 3;
         }
     }
+    // Keep this straight-line scalar projection in a program that still
+    // needs cycle collection. The switch subject must release its Vec.
+    let popped = vec.empty[Vec[i32]]();
+    var observer = weak.empty[Vec[i32]]();
+    {
+        let payload Vec[i32] = [17, 29];
+        vec.push(popped, payload);
+        observer = weak.downgrade(payload);
+    }
+    if read_last(popped, 1) != 29 { return 6; }
+    if option.is_some(weak.upgrade(observer)) { return 7; }
     for var i i32 = 0; i < 512; i += 1 {
         let acyclic = [["甲😀"], ["other"]];
         if acyclic[0][0] != "甲😀" { return 4; }

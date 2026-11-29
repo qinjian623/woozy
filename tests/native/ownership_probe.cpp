@@ -254,6 +254,47 @@ int main(int argc, char **argv) {
     llvm::LLVMContext context; llvm::SMDiagnostic diagnostic;
     auto m = llvm::parseAssemblyString(generated.value->llvm_before_optimization, diagnostic, context);
     need(bool(m), "parse generated LLVM");
+    if (std::filesystem::path(argv[1]).parent_path().filename() ==
+        "computed-vec-pattern-read") {
+      auto standalone = options;
+      standalone.standalone_executable = true;
+      auto output = backend::native::emit(*cfg.value, main, standalone);
+      need(output.success(), "standalone pattern LLVM emission");
+      llvm::LLVMContext standalone_context;
+      auto lowered = llvm::parseAssemblyString(output.value->llvm_before_optimization,
+                                               diagnostic, standalone_context);
+      need(bool(lowered), "parse standalone pattern LLVM");
+      auto count_arc = [&](const llvm::Module &module, std::string_view source_name) {
+        for (const auto &source : h.value->module().functions) {
+          if (h.value->module().resolved->symbols[source.symbol.value].name != source_name)
+            continue;
+          auto *fn = module.getFunction("lang.fn." + std::to_string(source.symbol.value));
+          need(fn != nullptr, "pattern fixture function not emitted");
+          std::pair<size_t, size_t> count{};
+          for (const auto &block : *fn)
+            for (const auto &i : block)
+              if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&i))
+                if (const auto *target = call->getCalledFunction()) {
+                  count.first += target->getName().starts_with("lang.copy.");
+                  count.second += target->getName().starts_with("lang.drop.");
+                }
+          return count;
+        }
+        throw std::runtime_error("pattern fixture function not found");
+      };
+      auto read_expected = count_arc(*m, "read_last");
+      if (options.optimization == 2) {
+        need(read_expected.first == 1 && read_expected.second == 3,
+             "pattern fixture must cover one separately owned copy and both arm exits");
+        --read_expected.first;
+        --read_expected.second;
+      }
+      need(count_arc(*lowered, "read_last") == read_expected,
+           "the selected read-only arm must borrow without losing the subject");
+      for (const auto name : {"move_last", "with_effect"})
+        need(count_arc(*lowered, name) == count_arc(*m, name),
+             "effectful or moved payload must keep its ARC operations");
+    }
     auto *i64 = llvm::Type::getInt64Ty(context);
     auto observer = m->getOrInsertFunction("lang_test_value_v1",
         llvm::FunctionType::get(llvm::Type::getVoidTy(context), {i64,i64,i64}, false));

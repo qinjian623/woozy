@@ -1,0 +1,69 @@
+package app;
+
+import "std/option" as option;
+import "std/vec" as vec;
+import "std/weak" as weak;
+
+func read_last(values Vec[Vec[i32]], offset usize) i32 {
+    switch vec.pop(values) {
+        case option.Option.Some(items): return items[offset];
+        case option.Option.None: return -1;
+    }
+}
+
+func has_value(value Weak[Vec[i32]]) bool {
+    switch weak.upgrade(value) {
+        case option.Option.Some(strong): return strong[0] == 17;
+        case option.Option.None: return false;
+    }
+}
+
+func consume(value move Vec[i32]) {
+    let last = value[0];
+}
+
+struct Seen {
+    live bool;
+    observer Weak[Vec[i32]];
+}
+
+func move_last(values Vec[Vec[i32]]) Seen {
+    switch vec.pop(values) {
+        case option.Option.Some(value): {
+            let observer = weak.downgrade(value);
+            consume(move value);
+            return Seen(live: has_value(observer), observer: observer);
+        }
+        case option.Option.None:
+            return Seen(live: false, observer: weak.empty[Vec[i32]]());
+    }
+}
+
+func record(log inout i32) {
+    log += 1;
+}
+
+func with_effect(values Vec[Vec[i32]], log inout i32) i32 {
+    switch vec.pop(values) {
+        case option.Option.Some(items): {
+            record(inout log);
+            return items[0];
+        }
+        case option.Option.None: return -1;
+    }
+}
+
+func main() i32 {
+    let values = vec.empty[Vec[i32]]();
+    vec.push(values, [17]);
+    vec.push(values, [22, 34]);
+    if read_last(values, 1) != 34 || vec.len(values) != 1 { return 1; }
+    let seen = move_last(values);
+    if !seen.live || has_value(seen.observer) || vec.len(values) != 0 { return 2; }
+    if read_last(values, 0) != -1 { return 3; }
+    let again = vec.empty[Vec[i32]]();
+    vec.push(again, [23]);
+    var log i32 = 0;
+    if with_effect(again, inout log) != 23 || log != 1 { return 4; }
+    return 0;
+}

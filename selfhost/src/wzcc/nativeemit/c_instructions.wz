@@ -2,6 +2,7 @@ package nativeemit;
 
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/patternborrow" as patternborrow;
 import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeemit/systemops" as emitops;
 import "app/wzcc/nativeemit/values" as emitvalues;
@@ -513,6 +514,13 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
     switch instruction.op {
         case nativeir.Op.Copy: {
             let value = emitvalues.c_argument(args, 0);
+            switch instruction.result {
+                case option.Option.Some(id):
+                    if patternborrow.marked(state.frame.borrowed_pattern_copies, id) {
+                        return option.Option[emitcore.Value].Some(value);
+                    }
+                case option.Option.None: {}
+            }
             return option.Option[emitcore.Value].Some(
                 emitvalues.copy_value(instruction.type_id, value, inout state));
         }
@@ -546,8 +554,17 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             return emitvalues.c_none_result();
         }
         case nativeir.Op.Destroy: {
-            let slot_type = c_native_slot_type(instruction.slot, state);
-            emitvalues.destroy_slot(instruction.slot, slot_type, inout state);
+            if patternborrow.marked(state.frame.borrowed_pattern_slots, instruction.slot) {
+                let entry = emitvalues.c_slot_storage(instruction.slot, state);
+                switch entry.active {
+                    case option.Option.Some(active):
+                        emitvalues.c_store(emitvalues.c_false(), active, inout state);
+                    case option.Option.None: throw emitcore.invalid("borrowed pattern slot has no active flag");
+                }
+            } else {
+                let slot_type = c_native_slot_type(instruction.slot, state);
+                emitvalues.destroy_slot(instruction.slot, slot_type, inout state);
+            }
             if state.options.debug_info { emitdebug.debug_unavailable(instruction.slot, inout state); }
             return emitvalues.c_none_result();
         }

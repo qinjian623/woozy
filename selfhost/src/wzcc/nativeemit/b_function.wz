@@ -3,6 +3,7 @@ package nativeemit;
 import "app/wzcc/hir" as hir;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/patternborrow" as patternborrow;
 import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
@@ -415,6 +416,11 @@ func emit_function(native_index usize, state inout emitcore.Emitter) throws emit
     let function = emitcore.b_native_function(state, native_index);
     let source = emitcore.b_source_by_native(state, native_index);
     b_reset_frame(native_index, inout state);
+    if state.d.closed_gc_world {
+        let plan = patternborrow.plan(function, state.input.hir);
+        state.frame.borrowed_pattern_copies = plan.copies;
+        state.frame.borrowed_pattern_slots = plan.slots;
+    }
     if state.options.debug_info { emitdebug.debug_function(function, source, inout state); }
     let sig = emitcore.type_of(state, function.signature);
     let hf = emitcore.find_hir_function(state, function.symbol);

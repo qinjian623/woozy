@@ -46,18 +46,23 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
     declare_external_functions(externals, inout state);
     state.gc_entry_symbol = option.Option[usize].Some(entry);
     let project = input.hir.resolved.project;
-    state.d.closed_gc_world = settings.standalone_executable && option.is_none(package_id) &&
-        vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
-        settings.triple == "x86_64-unknown-linux-gnu" &&
-        !project.hosted && vec.len(project.c_bindings) == 0;
     var has_async = false;
     for index in state.source_order {
+        if input.functions[index].is_async &&
+           emitcore.owns_function(state, input.functions[index].symbol) {
+            has_async = true;
+            break;
+        }
+    }
+    state.d.closed_gc_world = settings.standalone_executable && option.is_none(package_id) &&
+        vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
+        settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&
+        !project.hosted && vec.len(project.c_bindings) == 0;
+    for index in state.source_order {
         if emitcore.owns_function(state, input.functions[index].symbol) {
-            if input.functions[index].is_async { has_async = true; }
             emit_function(index, inout state);
         }
     }
-    if has_async { state.d.closed_gc_world = false; }
     if emitcore.owns_function(state, entry) { emit_main(entry, inout state); }
     emitvalues.finalize_c_adapter(inout state);
     // In a closed executable the main wrapper is the only way to start GC.

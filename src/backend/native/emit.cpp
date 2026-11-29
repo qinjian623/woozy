@@ -1865,6 +1865,8 @@ class Emitter {
     }
   }
 
+#include "borrowed_vec_pattern.inc"
+
   void instruction(const ir::Instruction &i) {
     std::vector<llvm::Value *> args;
     for (auto v : i.inputs)
@@ -1872,7 +1874,9 @@ class Emitter {
     llvm::Value *v = nullptr;
     switch (i.op) {
     case ir::Op::copy:
-      v = copy_value(i.type, args[0]); break;
+      v = borrowed_pattern_copies.contains(*i.result) ? args[0]
+                                                       : copy_value(i.type, args[0]);
+      break;
     case ir::Op::borrow:
       v = args[0]; break;
     case ir::Op::move:
@@ -1882,7 +1886,11 @@ class Emitter {
     case ir::Op::take:
       builder.CreateStore(builder.getFalse(), active.at(i.slot.value)); break;
     case ir::Op::destroy:
-      destroy_slot(i.slot.value, current_function->slots.at(i.slot.value).type); break;
+      if (borrowed_pattern_slots.contains(i.slot))
+        builder.CreateStore(builder.getFalse(), active.at(i.slot.value));
+      else
+        destroy_slot(i.slot.value, current_function->slots.at(i.slot.value).type);
+      break;
     case ir::Op::iteration_end:
       if (type(current_function->slots.at(i.slot.value).type).kind == hir::TypeKind::Vec)
         runtime("lang_vec_end_v1", builder.getVoidTy(),
@@ -2449,6 +2457,7 @@ class Emitter {
   void function(const ir::Function &f) {
     builder.SetCurrentDebugLocation({});
     current_function = &f;
+    find_borrowed_vec_patterns(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];
