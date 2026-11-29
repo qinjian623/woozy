@@ -293,23 +293,17 @@ func parser_push_field(p Parser, offset usize, field Vec[u8]) throws Error {
     vec.clear(p.offsets);
 }
 
-// parser_push_field_range converts a complete field directly from the caller's
-// byte range. Invalid UTF-8 falls back to the copied field so the existing
-// first-offending-byte diagnostics and escaped-quote offset mapping stay exact.
-func parser_push_field_range(p Parser, offset usize, data Vec[u8],
-    start usize, end usize) throws Error {
-    if vec.len(p.row[0]) >= p.limits.max_row_fields {
-        throw parser_field_count_limit(p, offset);
-    }
+// Both scratch buffers are empty for a complete range. Invalid UTF-8 uses
+// the buffered path to report its original byte offset.
+func parser_try_push_range(row Vec[string], data Vec[u8],
+    start usize, end usize) bool {
     switch __woozy_csv_text_from_range(data,start,end) {
-        case result.Result.Ok(value): vec.push(p.row[0], value);
-        case result.Result.Err(error): {
-            let field = data[start:end];
-            vec.push(p.row[0], parser_field(p, field));
+        case result.Result.Ok(value): {
+            vec.push(row, value);
+            return true;
         }
+        case result.Result.Err(error): return false;
     }
-    vec.clear(p.field);
-    vec.clear(p.offsets);
 }
 
 func parser_blank(p Parser) bool {
@@ -322,7 +316,12 @@ func parser_finish_record(p Parser, offset usize, field Vec[u8],
     data Vec[u8], range_start usize, range_end usize) Vec[string] throws Error {
     if !parser_blank(p) {
         if range_start < range_end {
-            parser_push_field_range(p, offset, data, range_start, range_end);
+            if vec.len(p.row[0]) >= p.limits.max_row_fields {
+                throw parser_field_count_limit(p, offset);
+            }
+            if !parser_try_push_range(p.row[0], data, range_start, range_end) {
+                parser_push_field(p, offset, data[range_start:range_end]);
+            }
         } else {
             parser_push_field(p, offset, field);
         }
@@ -341,7 +340,12 @@ func parser_finish_record(p Parser, offset usize, field Vec[u8],
 func parser_next_field(p Parser, offset usize, field Vec[u8],
     data Vec[u8], range_start usize, range_end usize) throws Error {
     if range_start < range_end {
-        parser_push_field_range(p, offset, data, range_start, range_end);
+        if vec.len(p.row[0]) >= p.limits.max_row_fields {
+            throw parser_field_count_limit(p, offset);
+        }
+        if !parser_try_push_range(p.row[0], data, range_start, range_end) {
+            parser_push_field(p, offset, data[range_start:range_end]);
+        }
     } else {
         parser_push_field(p, offset, field);
     }
