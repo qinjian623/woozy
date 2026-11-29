@@ -154,6 +154,7 @@ func check_malformed() i32 throws csv.Error {
     if !expect_syntax("\"a\" ,b\n", 3, 1, 1) { return 54; }
     if !expect_syntax("\"a\r\n", 4, 1, 1) { return 55; }
     if !expect_syntax("a,\"b\"c\n", 5, 1, 2) { return 56; }
+    if !expect_syntax("é😀,\"日\"x", 12, 1, 2) { return 57; }
     return 0;
 }
 

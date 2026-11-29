@@ -593,9 +593,8 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
     return option.Option[Vec[string]].None;
 }
 
-func parse_state(value string, parser Parser) Vec[Vec[string]] throws Error {
+func parse_state(data Vec[u8], parser Parser) Vec[Vec[string]] throws Error {
     let rows = vec.empty[Vec[string]]();
-    let data = text.bytes(value);
     let end = vec.len(data);
     var cursor usize = 0;
     for cursor < end {
@@ -611,10 +610,9 @@ func parse_state(value string, parser Parser) Vec[Vec[string]] throws Error {
     return rows;
 }
 
-// The cursor scanner has already verified that all interior quotes are
-// doubled. Remove the second quote without building a split vector.
-func unescape_field(value string) string {
-    let data = text.bytes(value);
+// The byte scanner has already verified that all interior quotes are
+// doubled. Remove the second quote in the field's private byte copy.
+func unescape_field(data Vec[u8]) string {
     let size = vec.len(data);
     var read usize = 0;
     var write usize = 0;
@@ -629,32 +627,40 @@ func unescape_field(value string) string {
     return encoded_text(data);
 }
 
-const CSV_END u32 = 0x110000;
+const CSV_END u16 = 256;
 
-func parse_cursor(value string, delimiter u32, max_fields usize)
+func scan_byte(data Vec[u8], cursor inout usize) u16 {
+    let byte = data[cursor];
+    cursor += 1;
+    return u16(byte);
+}
+
+// The input is valid UTF-8 and all CSV punctuation is ASCII. Byte offsets
+// therefore identify the same field ranges without decoding each scalar.
+func parse_spans(data Vec[u8], delimiter u16, max_fields usize)
     option.Option[Vec[Vec[string]]] {
     let unsupported = option.Option[Vec[Vec[string]]].None;
     let rows = vec.empty[Vec[string]]();
-    let end = text.cursor_end(value);
-    var cursor u64 = 0;
+    let end = vec.len(data);
+    var cursor usize = 0;
     for cursor < end {
         let row = vec.empty[string]();
         for true {
             var first = cursor;
             var stop = cursor;
             var marker = CSV_END;
-            if cursor < end { marker = text.cursor_next(value,inout cursor); }
-            let quoted = marker == u32(QUOTE);
+            if cursor < end { marker = scan_byte(data,inout cursor); }
+            let quoted = marker == u16(QUOTE);
             var escaped = false;
             if quoted {
                 first = cursor;
                 var closed = false;
                 for cursor < end {
                     stop = cursor;
-                    if text.cursor_next(value,inout cursor) != u32(QUOTE) { continue; }
+                    if scan_byte(data,inout cursor) != u16(QUOTE) { continue; }
                     marker = CSV_END;
-                    if cursor < end { marker = text.cursor_next(value,inout cursor); }
-                    if marker == u32(QUOTE) {
+                    if cursor < end { marker = scan_byte(data,inout cursor); }
+                    if marker == u16(QUOTE) {
                         escaped = true;
                         continue;
                     }
@@ -667,24 +673,28 @@ func parse_cursor(value string, delimiter u32, max_fields usize)
             } else {
                 for marker != delimiter && marker != 10 && marker != 13 &&
                     marker != CSV_END {
-                    if marker == u32(QUOTE) { return unsupported; }
+                    if marker == u16(QUOTE) { return unsupported; }
                     stop = cursor;
                     if cursor == end { marker = CSV_END; }
-                    else { marker = text.cursor_next(value,inout cursor); }
+                    else { marker = scan_byte(data,inout cursor); }
                 }
             }
 
             if quoted || first != stop || marker == delimiter || vec.len(row) != 0 {
                 if vec.len(row) >= max_fields { return unsupported; }
-                let field = text.compact_cursor_slice(value,first,stop);
-                if escaped { vec.push(row,unescape_field(field)); }
-                else { vec.push(row,field); }
+                if escaped {
+                    vec.push(row, unescape_field(data[first:stop]));
+                } else {
+                    try {
+                        vec.push(row, text.from_bytes_range(data, first, stop));
+                    } catch invalid text.Error { return unsupported; }
+                }
             }
             if marker != delimiter {
                 vec.push(rows,row);
                 if marker == 13 && cursor < end {
                     var next = cursor;
-                    if text.cursor_next(value,inout next) == 10 { cursor = next; }
+                    if scan_byte(data,inout next) == 10 { cursor = next; }
                 }
                 break;
             }
@@ -695,17 +705,19 @@ func parse_cursor(value string, delimiter u32, max_fields usize)
 
 func parse_text(value string, delimiter u8, constraints Limits)
     Vec[Vec[string]] throws Error {
+    if text.len(value) == 0 { return vec.empty[Vec[string]](); }
     // The whole input bounds every raw row and decoded field. Leave any
     // possible byte limit error or malformed field to the
     // streaming parser so it retains the original diagnostic precedence.
-    let size = text.byte_len(value);
+    let data = text.bytes(value);
+    let size = vec.len(data);
     if size <= constraints.max_field_bytes && size <= constraints.max_row_bytes {
-        switch parse_cursor(value,u32(delimiter),constraints.max_row_fields) {
+        switch parse_spans(data,u16(delimiter),constraints.max_row_fields) {
             case option.Option.Some(rows): return rows;
             case option.Option.None: {}
         }
     }
-    return parse_state(value,parser_byte(delimiter,constraints));
+    return parse_state(data,parser_byte(delimiter,constraints));
 }
 
 pub func parse(value string) Vec[Vec[string]] throws Error {
