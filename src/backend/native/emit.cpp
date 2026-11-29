@@ -2047,8 +2047,35 @@ class Emitter {
       auto *index = checked_index(args[1], value_types.at(i.inputs[1]), i.source, 4);
       auto receiver_type = value_types.at(i.inputs[0]);
       if (type(receiver_type).kind == hir::TypeKind::String) {
-        guard(builder.CreateICmpUGE(index, builder.CreateExtractValue(args[0], {2})), 4, i.source);
-        v = runtime("lang_text_at_v1", builder.getInt32Ty(), {value_address(receiver_type, args[0]), index});
+        auto *length = builder.CreateExtractValue(args[0], {2});
+        guard(builder.CreateICmpUGE(index, length), 4, i.source);
+        // Equal byte and scalar counts are the runtime's ASCII fast path.
+        // The checked index is already below length, which equals bytes here,
+        // so the byte load is in range. Keep the runtime call for multibyte
+        // UTF-8, including its own validation and Panic behavior.
+        auto *bytes = builder.CreateExtractValue(args[0], {1});
+        auto *data = builder.CreateExtractValue(args[0], {0});
+        auto *function = builder.GetInsertBlock()->getParent();
+        auto *ascii = llvm::BasicBlock::Create(context, "text.index.byte", function);
+        auto *fallback = llvm::BasicBlock::Create(context, "text.index.runtime", function);
+        auto *done = llvm::BasicBlock::Create(context, "text.index.done", function);
+        builder.CreateCondBr(builder.CreateICmpEQ(bytes, length), ascii, fallback);
+        builder.SetInsertPoint(ascii);
+        auto *byte = builder.CreateLoad(
+            builder.getInt8Ty(),
+            builder.CreateGEP(builder.getInt8Ty(), data, index));
+        auto *rune = builder.CreateZExt(byte, builder.getInt32Ty());
+        builder.CreateBr(done);
+        builder.SetInsertPoint(fallback);
+        auto *runtime_rune = runtime(
+            "lang_text_at_v1", builder.getInt32Ty(),
+            {value_address(receiver_type, args[0]), index});
+        builder.CreateBr(done);
+        builder.SetInsertPoint(done);
+        auto *phi = builder.CreatePHI(builder.getInt32Ty(), 2);
+        phi->addIncoming(rune, ascii);
+        phi->addIncoming(runtime_rune, fallback);
+        v = phi;
         break;
       }
       auto element_type = type(receiver_type).type_args[0];

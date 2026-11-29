@@ -683,6 +683,37 @@ pub func checked_index(index Value, type_id usize, source model.Span, cause u32,
     return result("i64", "trunc i65 " + wide.reference + " to i64", inout state);
 }
 
+// Length counts scalars. A validated UTF-8 string also has that many bytes
+// only when each scalar occupies one byte.
+pub func text_index(value Value, index Value, source model.Span,
+                    state inout Emitter) Value throws Error {
+    let length = result("i64", "extractvalue " + typed(value) + ", 2", inout state);
+    let bad = result("i1", "icmp uge " + typed(index) + ", " + length.reference, inout state);
+    guard(bad, 4, source, inout state);
+    let bytes = result("i64", "extractvalue " + typed(value) + ", 1", inout state);
+    let single_byte = result("i1", "icmp eq " + typed(bytes) + ", " + length.reference, inout state);
+    let function_index = current_function(state);
+    let ascii = new_block(function_index, "text.index.byte", inout state);
+    let fallback = new_block(function_index, "text.index.runtime", inout state);
+    let done = new_block(function_index, "text.index.done", inout state);
+    terminate("br " + typed(single_byte) + ", label " + ascii.reference +
+        ", label " + fallback.reference, inout state);
+    position(ascii, inout state);
+    let data = result("ptr", "extractvalue " + typed(value) + ", 0", inout state);
+    let at = result("ptr", "getelementptr i8, " + typed(data) + ", " + typed(index), inout state);
+    let byte = result("i8", "load i8, " + typed(at), inout state);
+    let rune = result("i32", "zext " + typed(byte) + " to i32", inout state);
+    terminate("br label " + done.reference, inout state);
+    position(fallback, inout state);
+    let address = storage(value.type_name, inout state);
+    append("store " + typed(value) + ", " + typed(address), inout state);
+    let slow_rune = runtime("lang_text_at_v1", "i32", [address, index], inout state);
+    terminate("br label " + done.reference, inout state);
+    position(done, inout state);
+    return result("i32", "phi i32 [ " + rune.reference + ", " + ascii.reference +
+        " ], [ " + slow_rune.reference + ", " + fallback.reference + " ]", inout state);
+}
+
 // ---- calls ------------------------------------------------------------------
 
 pub func call(sig Signature, callee Value, args Vec[Value],

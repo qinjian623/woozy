@@ -211,12 +211,7 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
     let receiver = emitcore.type_of(state, receiver_type);
     switch receiver.kind {
         case model.TypeKind.String: {
-            let length = emitvalues.c_extract("i64", args[0], 2, inout state);
-            let bad = emitvalues.c_icmp("uge", "i64", index.reference, length.reference,
-                inout state);
-            emitcore.guard(bad, 4, instruction.source, inout state);
-            let address = emitvalues.value_address(receiver_type, args[0], inout state);
-            return emitcore.runtime("lang_text_at_v1", "i32", [address, index], inout state);
+            return emitcore.text_index(args[0], index, instruction.source, inout state);
         }
         default: {}
     }

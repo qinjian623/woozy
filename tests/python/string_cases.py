@@ -183,6 +183,9 @@ def rejection_checks(cli, backend, out):
 RUN_CASES = {
     'concat': ('let a="中";let b="😀";let c=a+b;if c!="中😀" {return 1;}', 0),
     'index': ('let s="A中😀";if s[1]!=0x4e2d || s[2]!=0x1f600 {return 1;}', 0),
+    'index-ascii-nul': ('let s="A\\0Z";if s[0]!=65 || s[1]!=0 || s[2]!=90 {return 1;}', 0),
+    'index-empty': ('let s="";let rune=s[0];', 101),
+    'index-ascii-end': ('let s="abc";let rune=s[3];', 101),
     'index-rebind-receiver': ('let replace=func(s inout string) i32 {s="x";return 0;};'
                               'var s="a"+"b";let rune=s[replace(inout s)];'
                               'if rune!=97 || s!="x" {return 1;}', 0),
