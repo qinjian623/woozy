@@ -218,8 +218,9 @@ Once a leftmost match exists, it stops adding starts and discards threads with
 a later start. It can stop completely when no live thread with the same or an
 earlier start can consume another code point. That early stop preserves
 earliest-start longest-end semantics: a live longer alternative with the same
-start is kept until it dies or matches. `find`, `find_from`, `find_all`,
-`split`, `replace_all`, and `replace_n` use the same runner.
+start is kept until it dies or matches. `find` and `find_from` use
+`std/text.find_from` when the compiled pattern matches the source text
+literally. Other searches use the ordinary runner.
 
 `split`, `split_n`, `replace_all`, and `replace_n` create one reusable
 runner and convert the input to UTF-8 bytes plus code-point-to-byte offsets
