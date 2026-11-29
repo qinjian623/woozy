@@ -172,11 +172,6 @@ struct Found {
     pub index usize;
 }
 
-struct HeaderLine {
-    pub header Header;
-    pub kind u8;
-}
-
 struct HeaderBlock {
     pub headers Vec[Header];
     pub body_start usize;
@@ -553,7 +548,8 @@ func header_kind(data Vec[u8], start usize, end usize) u8 {
     return HEADER_OTHER;
 }
 
-func parse_header_line(data Vec[u8], start usize, end usize) HeaderLine throws Error {
+func parse_header_line(data Vec[u8], start usize, end usize, kind inout u8)
+    Header throws Error {
     if start == end { throw Error.InvalidHeaderLine; }
     let first = data[start];
     if is_ows(first) { throw Error.ObsoleteLineFolding; }
@@ -577,9 +573,9 @@ func parse_header_line(data Vec[u8], start usize, end usize) HeaderLine throws E
     }
     if !value_valid { throw Error.InvalidHeaderValue; }
     let name = decode_bytes(data,start,colon,Error.InvalidHeaderName);
-    return HeaderLine(
-        header:Header(name:name,value:data[value_start:value_end]),
-        kind:header_kind(data,start,colon));
+    let value = data[value_start:value_end];
+    kind = header_kind(data,start,colon);
+    return Header(name:name,value:value);
 }
 
 func parse_header_block(data Vec[u8], start usize, head_end usize, limits Limits) HeaderBlock throws Error {
@@ -594,17 +590,18 @@ func parse_header_block(data Vec[u8], start usize, head_end usize, limits Limits
     for cursor < header_end {
         let line = find_crlf(data,cursor);
         if !line.found || line.index + 2 > header_end { throw Error.InvalidHeaderLine; }
-        let parsed = parse_header_line(data,cursor,line.index);
+        var kind = HEADER_OTHER;
+        let header = parse_header_line(data,cursor,line.index,inout kind);
         if vec.len(headers) >= limits.header_count { throw Error.TooManyHeaders; }
-        if parsed.kind == HEADER_HOST {
+        if kind == HEADER_HOST {
             if host_count == 0 { host_index = vec.len(headers); }
             host_count += 1;
-        } else if parsed.kind == HEADER_TRANSFER {
+        } else if kind == HEADER_TRANSFER {
             has_transfer = true;
-        } else if parsed.kind == HEADER_LENGTH {
+        } else if kind == HEADER_LENGTH {
             has_length = true;
         }
-        vec.push(headers,parsed.header);
+        vec.push(headers,header);
         cursor = line.index + 2;
     }
     if cursor != header_end { throw Error.InvalidHeaderLine; }
@@ -1120,8 +1117,8 @@ func chunk_step(
                 phase = CHUNK_DONE;
                 return 1;
             }
-            let parsed = parse_header_line(data,cursor,line.index);
-            let item = parsed.header;
+            var kind = HEADER_OTHER;
+            let item = parse_header_line(data,cursor,line.index,inout kind);
             if forbidden_trailer(item.name) { throw Error.ForbiddenTrailer; }
             if initial_header_count >= limits.header_count { throw Error.TooManyHeaders; }
             if vec.len(trailers) >= limits.header_count - initial_header_count {
@@ -1737,8 +1734,8 @@ func read_chunk_part(reader Reader, max_bytes usize) BodyPart throws Error {
                 let trailers = finish_stream_message(reader);
                 return empty_body_part(data,true,trailers);
             }
-            let parsed = parse_header_line(reader.buffer,cursor,line.index);
-            let item = parsed.header;
+            var kind = HEADER_OTHER;
+            let item = parse_header_line(reader.buffer,cursor,line.index,inout kind);
             if forbidden_trailer(item.name) { throw Error.ForbiddenTrailer; }
             let initial_header_count = vec.len(reader.headers);
             if initial_header_count >= reader.limits.header_count {
