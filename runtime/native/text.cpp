@@ -9,6 +9,7 @@ static_assert(sizeof(LangText) == 32 && alignof(LangText) == 8 &&
 
 namespace {
 constexpr int64_t kInvalid = -22;
+constexpr uint64_t kHighBits = 0x8080808080808080ULL;
 constexpr auto kTextKind = LangHandleKind::text;
 [[noreturn]] void panic(uint32_t cause) noexcept {
   lang_native_panic_v1(cause, 0, 0, 0);
@@ -67,9 +68,27 @@ bool decode(const uint8_t *data, uint64_t bytes, uint64_t &offset,
 }
 bool count(const uint8_t *data, uint64_t bytes, uint64_t &length) noexcept {
   length = 0;
-  for (uint64_t offset = 0; offset < bytes; ++length) {
+  uint64_t offset = 0;
+  while (bytes - offset >= sizeof(uint64_t)) {
+    uint64_t word;
+    __builtin_memcpy(&word, data + offset, sizeof word);
+    const auto end = offset + sizeof word;
+    if ((word & kHighBits) == 0) {
+      offset = end;
+      length += sizeof word;
+    } else {
+      // A scalar starting in this word may extend into the next one.
+      do {
+        uint32_t rune;
+        if (!decode(data, bytes, offset, rune)) return false;
+        ++length;
+      } while (offset < end);
+    }
+  }
+  while (offset < bytes) {
     uint32_t rune;
     if (!decode(data, bytes, offset, rune)) return false;
+    ++length;
   }
   return true;
 }
@@ -304,7 +323,6 @@ extern "C" int64_t lang_text_from_utf8_v1(LangText *out,
   if (bytes && !data) return kInvalid;
   auto result = allocate(bytes, 0);
   auto *destination = const_cast<uint8_t *>(result.data);
-  constexpr uint64_t kHighBits = 0x8080808080808080ULL;
   bool ascii = true;
   uint64_t offset = 0;
   for (; bytes - offset >= sizeof(uint64_t); offset += sizeof(uint64_t)) {
