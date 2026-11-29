@@ -615,6 +615,7 @@ func test_capacity_helpers() i32 {
         if !some_i32(deque.pop_front(queue), index) { return 192; }
     }
 
+    if heap.capacity(heap.with_capacity[i32](before_i32, 0)) != 0 { return 198; }
     let priority = heap.with_capacity[i32](before_i32, 32);
     if heap.capacity(priority) < 32 { return 193; }
     heap.reserve(priority, 64);
@@ -962,9 +963,14 @@ func test_heap_from_vec() i32 {
     if !heap.is_empty(priority) { return 300; }
 
     let empty_source = vec.empty[i32]();
+    vec.reserve(empty_source, 17);
     let empty = heap.from_vec[i32](empty_source, before_i32);
-    if !heap.is_empty(empty) || heap.len(empty) != 0 { return 301; }
+    if !heap.is_empty(empty) || heap.len(empty) != 0 || heap.capacity(empty) != 0 {
+        return 301;
+    }
     if !none_i32(heap.pop(empty)) { return 302; }
+    heap.push(empty, 11);
+    if vec.len(empty_source) != 0 || !some_i32(heap.pop(empty), 11) { return 305; }
     return 0;
 }
 

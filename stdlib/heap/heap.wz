@@ -48,7 +48,7 @@ pub func new[T](before func(T, T) bool) Heap[T] {
 // new, so callers cannot accidentally pass the two in the other order.
 pub func with_capacity[T](before func(T, T) bool, minimum usize) Heap[T] {
     let items = vec.empty[T]();
-    vec.reserve(items, minimum);
+    if minimum != 0 { vec.reserve(items, minimum); }
     return Heap[T](items: items, before: before);
 }
 
@@ -59,9 +59,12 @@ pub func with_capacity[T](before func(T, T) bool, minimum usize) Heap[T] {
 // copied items are arranged with Floyd's bottom-up heapify in O(n) comparisons.
 pub func from_vec[T](source Vec[T], before func(T, T) bool) Heap[T] {
     let items = vec.empty[T]();
-    vec.reserve(items, vec.len(source));
-    vec.extend(items, source);
-    heapify(items, before);
+    let count = vec.len(source);
+    if count != 0 {
+        vec.reserve(items, count);
+        vec.extend(items, source);
+        heapify(items, before);
+    }
     return Heap[T](items: items, before: before);
 }
 
