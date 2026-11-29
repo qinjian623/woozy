@@ -39,14 +39,14 @@ func empty_buckets[K hash.Hash,V](capacity usize) Vec[Vec[Entry[K,V]]] {
 func ensure_bucket[K hash.Hash,V](buckets Vec[Vec[Entry[K,V]]], index usize) Vec[Entry[K,V]] {
     let bucket = buckets[index];
     if vec.capacity(bucket) != 0 {
-        return bucket;
+        return move bucket;
     }
     // A real bucket keeps its capacity after pop. An outer probe may still
     // hold it when a reentrant callback empties and then refills it.
     let fresh = vec.empty[Entry[K,V]]();
     vec.reserve(fresh, 1);
     buckets[index] = fresh;
-    return fresh;
+    return move fresh;
 }
 
 // new creates an empty map with an initial capacity of eight buckets.
