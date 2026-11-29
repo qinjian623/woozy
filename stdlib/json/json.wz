@@ -63,6 +63,15 @@ func decode_utf8(bytes Vec[u8], offset usize) string throws Error {
     }
 }
 
+func decode_utf8_range(bytes Vec[u8], start usize, end usize, offset usize)
+    string throws Error {
+    try {
+        return text.from_bytes_range(bytes, start, end);
+    } catch error text.Error {
+        throw Error.Syntax(offset);
+    }
+}
+
 func skip_whitespace(source Vec[u8], cursor inout usize) {
     for cursor < vec.len(source) {
         let rune = source[cursor];
@@ -130,7 +139,7 @@ func parse_string(source Vec[u8], cursor inout usize) string throws Error {
         if byte == 34 {
             let end = cursor;
             cursor += 1;
-            return decode_utf8(source[start:end], cursor);
+            return decode_utf8_range(source, start, end, cursor);
         }
         if byte < 0x20 {
             throw Error.Syntax(cursor);
@@ -498,7 +507,7 @@ func parse_value(source Vec[u8], cursor inout usize, depth usize) Value throws E
     if rune == 45 || is_digit(rune) {
         let start = cursor;
         scan_number(source, inout cursor);
-        return Value.Number(decode_utf8(source[start:cursor], start));
+        return Value.Number(decode_utf8_range(source, start, cursor, start));
     }
     let start = cursor;
     if rune == 116 && match_word(source, inout cursor, "true") {

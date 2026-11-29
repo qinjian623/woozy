@@ -212,6 +212,11 @@ func main() i32 throws json.Error {
     if parse_error("\"😀\\uD800\"") != "syntax:8" { return 65; }
     if parse_error("\"é\\uD800\"") != "syntax:8" { return 66; }
     if parse_error("[\"😀\", 1.]") != "syntax:8" { return 67; }
+    if parse_error(`"é😀\q"`) != "syntax:4" { return 102; }
+
+    // Empty and multibyte ranges and exact number spelling survive decoding.
+    let ranges = `["","é😀",-0.00E+004]`;
+    if json.serialize(json.parse(ranges)) != ranges { return 103; }
 
     // Both hex letter cases decode, and raw and escaped spellings of the same
     // key are one duplicate for the last-value-wins rule.
