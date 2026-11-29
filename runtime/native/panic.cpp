@@ -528,26 +528,31 @@ extern "C" void lang_vec_set_v1(LangVec *v, uint64_t i, const void *value) noexc
     return;
   }
   // Set is a transfer of a pre-copied value, including when the caller passes
-  // the destination slot itself after retaining its owner. Do not special-case
-  // aliases: stage the old owner and the incoming bytes so publishing and the
-  // old-owner drop stay balanced.
+  // the destination slot itself after retaining its owner. Keep the old owner
+  // for the drop after publication. The source stays live across the
+  // overlap-safe copy: set neither relocates storage nor runs callbacks first.
+  if (v->stride == sizeof(uint64_t)) {
+    alignas(16) unsigned char old[sizeof(uint64_t)];
+    copy_word<uint64_t>(old, target);
+    {
+      lang::native::gc_program::CriticalGuard guard;
+      copy_word<uint64_t>(target, value);
+    }
+    if (v->drop) v->drop(old);
+    return;
+  }
   StageBuffer staged_old;
   if (v->drop) {
     if (!staged_old.reserve(v->stride)) vec_panic(5);
     copy_bytes(staged_old.data(), target, v->stride);
   }
-  // Keep the incoming bytes valid if they alias storage the publication can
-  // overwrite. This is a byte move, not a second logical copy.
-  void *alias = aliases_payload(v, value) ? protect_alias(v, value) : nullptr;
-  const void *source = alias ? alias : value;
   {
     // Short graph-critical publish of the complete new element. No copy or
     // drop callback runs inside this region.
     lang::native::gc_program::CriticalGuard guard;
-    copy_bytes(target, source, v->stride);
+    copy_bytes(target, value, v->stride);
   }
   if (v->drop) v->drop(staged_old.data());
-  if (alias) lang_free_v1(alias);
 }
 extern "C" bool lang_vec_try_move_trivial_v1(
     LangVec *v, uint64_t destination, uint64_t source, uint64_t count) noexcept {

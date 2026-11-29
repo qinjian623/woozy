@@ -45,10 +45,9 @@ For owning elements, `lang_vec_set_v1`:
 
 1. moves the old owner bytes into a small stage (inline for normal sizes, one
    allocator block for larger elements);
-2. protects an incoming value that aliases Vec storage with an independent byte
-   move, including the exact destination slot;
-3. publishes the complete new element in one short nested `CriticalGuard`;
-4. releases that region before invoking the old owner's drop callback.
+2. publishes the new element with an overlap-safe copy in one short nested
+   `CriticalGuard`, including when the source is the destination slot;
+3. releases that region before invoking the old owner's drop callback.
 
 Set is always a transfer of a pre-copied value. If the caller passes the
 destination slot itself after retaining its owner, the supplied owned copy is

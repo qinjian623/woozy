@@ -705,23 +705,45 @@ void test_observer_release_order_preserved() {
   CHECK(live_allocations() == 0);
 }
 
-void test_overlapping_trivial_set() {
+const unsigned char *g_expected_set_drop = nullptr;
+uint64_t g_expected_set_stride = 0;
+
+void check_set_drop(void *slot) {
+  if (!g_expected_set_drop) return;
+  CHECK(std::memcmp(slot, g_expected_set_drop, g_expected_set_stride) == 0);
+  g_expected_set_drop = nullptr;
+}
+
+void test_overlapping_set() {
   for (uint64_t stride : {1, 2, 3, 4, 8, 16, 17, 31, 32, 48, 63, 64, 65, 79, 80, 95}) {
-    reset_tracking();
-    unsigned char initial[96];
-    for (uint64_t i = 0; i < stride; ++i)
-      initial[i] = static_cast<unsigned char>(i + 1);
-    LangVec *vec = lang_vec_new_v1(3, stride, nullptr, nullptr);
-    for (int i = 0; i < 3; ++i) lang_vec_init_v1(vec, initial);
-    auto *middle = static_cast<unsigned char *>(lang_vec_at_v1(vec, 1));
-    for (int offset : {-1, 1}) {
-      unsigned char expected[96];
-      std::memcpy(expected, middle + offset, stride);
-      lang_vec_set_v1(vec, 1, middle + offset);
-      CHECK(std::memcmp(middle, expected, stride) == 0);
+    for (bool owning : {false, true}) {
+      reset_tracking();
+      unsigned char initial[96];
+      for (uint64_t i = 0; i < stride; ++i)
+        initial[i] = static_cast<unsigned char>(i + 1);
+      LangVec *vec = lang_vec_new_v1(3, stride, nullptr,
+                                     owning ? check_set_drop : nullptr);
+      for (int i = 0; i < 3; ++i) lang_vec_init_v1(vec, initial);
+      auto *middle = static_cast<unsigned char *>(lang_vec_at_v1(vec, 1));
+      for (int offset : {-1, 1}) {
+        unsigned char expected[96];
+        std::memcpy(expected, middle + offset, stride);
+        unsigned char old[96];
+        if (owning) {
+          std::memcpy(old, middle, stride);
+          g_expected_set_drop = old;
+          g_expected_set_stride = stride;
+        }
+        const uint64_t allocations = g_allocation_calls;
+        lang_vec_set_v1(vec, 1, middle + offset);
+        CHECK(std::memcmp(middle, expected, stride) == 0);
+        CHECK(g_expected_set_drop == nullptr);
+        CHECK(g_allocation_calls == allocations + (owning && stride > 64 ? 1 : 0));
+        g_expected_set_drop = nullptr;
+      }
+      lang_vec_release_v1(vec);
+      CHECK(live_allocations() == 0);
     }
-    lang_vec_release_v1(vec);
-    CHECK(live_allocations() == 0);
   }
 }
 
@@ -1005,7 +1027,7 @@ int main() {
   test_self_alias_push_and_fill_at_growth();
   test_noop_reserve_during_iteration();
   test_observer_release_order_preserved();
-  test_overlapping_trivial_set();
+  test_overlapping_set();
   test_in_capacity_push_overlap();
   test_resize_grow_trivial_fill();
   test_resize_grow_trivial_alias_edges();
