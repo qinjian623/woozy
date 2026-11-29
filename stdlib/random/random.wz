@@ -46,35 +46,33 @@ pub func secure_below(bound u64) u64 throws os.Error {
     }
 }
 
+struct State { a u64; b u64; c u64; d u64; }
+const SPLITMIX_STEP u64 = 0x9e3779b97f4a7c15;
+
 // xoshiro256++ is deterministic, not a cryptographic generator; use fill for secrets.
-pub struct Random { state Vec[u64]; }
+pub struct Random { state Vec[State]; }
 func mix(value u64) u64 {
     var mixed = value;
     mixed = (mixed ^ (mixed >> 30))*0xbf58476d1ce4e5b9;
     mixed = (mixed ^ (mixed >> 27))*0x94d049bb133111eb;
     return mixed ^ (mixed >> 31);
 }
-func rotate(value u64, count u64) u64 { return (value << count) | (value >> (64-count)); }
 pub func seeded(seed u64) Random {
-    let state = vec.empty[u64]();
-    var value = seed;
-    for var index i32 = 0; index < 4; index += 1 {
-        value += 0x9e3779b97f4a7c15;
-        vec.push(state,mix(value));
-    }
-    return Random(state:state);
+    let a = seed + SPLITMIX_STEP;
+    let b = a + SPLITMIX_STEP;
+    let c = b + SPLITMIX_STEP;
+    let d = c + SPLITMIX_STEP;
+    return Random(state: [State(a: mix(a), b: mix(b), c: mix(c), d: mix(d))]);
 }
 pub func new() Random throws os.Error { return seeded(secure_u64()); }
 pub func next_u64(random Random) u64 {
-    let state = random.state;
-    let result = rotate(state[0]+state[3],23)+state[0];
-    let temporary = state[1] << 17;
-    state[2] = state[2] ^ state[0];
-    state[3] = state[3] ^ state[1];
-    state[1] = state[1] ^ state[2];
-    state[0] = state[0] ^ state[3];
-    state[2] = state[2] ^ temporary;
-    state[3] = rotate(state[3],45);
+    let state = random.state[0];
+    let sum = state.a + state.d;
+    let result = ((sum << 23) | (sum >> (64 - 23))) + state.a;
+    let c = state.c ^ state.a;
+    let d = state.d ^ state.b;
+    random.state[0] = State(a: state.a ^ d, b: state.b ^ c,
+        c: c ^ (state.b << 17), d: (d << 45) | (d >> (64 - 45)));
     return result;
 }
 pub func below(random Random, bound u64) u64 throws os.Error {
@@ -85,7 +83,10 @@ pub func below(random Random, bound u64) u64 throws os.Error {
         if value >= threshold { return value%bound; }
     }
 }
-pub func next_f64(random Random) f64 { return f64(next_u64(random) >> 11)/9007199254740992.0; }
+pub func next_f64(random Random) f64 {
+    // The upper 53 bits fit in i64 and convert to f64 exactly.
+    return f64(i64(next_u64(random) >> 11))/9007199254740992.0;
+}
 pub func shuffle[T](random Random, values Vec[T]) throws os.Error {
     var count = vec.len(values);
     for count > 1 {

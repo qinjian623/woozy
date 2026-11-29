@@ -146,6 +146,11 @@ func main() i32 throws os.Error {
     if !networking() { return 22; }
     if math.sqrt(4.0) != 2.0 || math.sin(0.0) != 0.0 || !math.isnan(math.sqrt(-1.0)) ||
        !math.isinf(math.log(0.0)) || math.frexp(8.0).exponent != 4 { return 23; }
+    let known_rng = random.seeded(42);
+    let rng_alias = known_rng;
+    if random.next_u64(known_rng) != 15021278609987233951 { return 27; }
+    if u64(random.next_f64(rng_alias)*9007199254740992.0) != (u64(5881210131331364753) >> 11) ||
+       random.next_u64(known_rng) != 18149643915985481100 { return 28; }
     let first_rng = random.seeded(42);
     let second_rng = random.seeded(42);
     for var index i32 = 0; index < 100; index += 1 {
