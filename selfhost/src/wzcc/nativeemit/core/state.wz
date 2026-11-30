@@ -234,6 +234,8 @@ pub struct EState {
     pub adapter_source string;
 }
 
+pub struct VecReadBorrowPlan { pub reads Vec[bool]; pub slots Vec[bool]; }
+
 // Source-function bookkeeping is separate from the LLVM text cursor. A helper
 // can change cursor without replacing the caller's NativeIR values or slots.
 pub struct FunctionFrame {
@@ -244,6 +246,7 @@ pub struct FunctionFrame {
     pub slots Vec[SlotStorage];
     pub borrowed_pattern_copies Vec[bool];
     pub borrowed_pattern_slots Vec[bool];
+    pub borrowed_vec_read option.Option[VecReadBorrowPlan];
     pub blocks Vec[BlockRef];
     pub try_outputs Vec[TryOutput];
     pub incoming Vec[IncomingValue];
@@ -269,6 +272,7 @@ pub struct Emitter {
     pub reuse_vec_address_check bool;
     pub cursor Cursor;
     pub frame FunctionFrame;
+    pub vec_read_borrows Vec[option.Option[VecReadBorrowPlan]];
     pub b BState;
     pub c CState;
     pub d DState;
@@ -283,7 +287,8 @@ pub struct Emitter {
 pub func empty_frame() FunctionFrame {
     return FunctionFrame(native_index: option.Option[usize].None,
         values: [], constants: [], function_values: [], slots: [],
-        borrowed_pattern_copies: [], borrowed_pattern_slots: [], blocks: [],
+        borrowed_pattern_copies: [], borrowed_pattern_slots: [],
+        borrowed_vec_read: option.Option[VecReadBorrowPlan].None, blocks: [],
         try_outputs: [], incoming: [], debug_slots: [], debug_scopes: [],
         debug_frame: option.Option[DebugFrame].None, async_state: option.Option[AsyncState].None);
 }
@@ -307,7 +312,7 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
         type_definitions: [], declarations: [], globals: [], metadata: [], debug: option.Option[DebugState].None, functions: [],
         reuse_vec_address_check: false,
         cursor: Cursor(function_index: option.Option[usize].None, block_index: option.Option[usize].None),
-        frame: empty_frame(),
+        frame: empty_frame(), vec_read_borrows: [],
         b: BState(layouts: [], source_functions: [], vec_header_tag: option.Option[string].None,
             vec_data_tag: option.Option[string].None),
         c: CState(value_ops: [], thunks: [], environment_types: [], environment_ops: [],

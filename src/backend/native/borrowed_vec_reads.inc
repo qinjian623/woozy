@@ -1,0 +1,261 @@
+  struct VecReadBorrowPlan {
+    std::set<ValueId> reads;
+    std::set<LocalSlotId> bindings;
+  };
+  struct LocalVecReadProof {
+    VecReadBorrowPlan plan;
+    std::vector<SymbolId> callees;
+  };
+
+  bool vec_read_proofs_ready = false;
+  std::map<SymbolId, VecReadBorrowPlan> read_only_plans;
+  const VecReadBorrowPlan *borrowed_vec_reads = nullptr;
+
+  bool any_owned_vec_read(const ir::Function &f) {
+    for (const auto &block : f.blocks)
+      for (const auto &i : block.instructions)
+        if (i.op == ir::Op::vec_read && type(i.type).kind == hir::TypeKind::Vec)
+          return true;
+    return false;
+  }
+
+  // Replacing a snapshot with borrowed bits requires the source's real owner
+  // to stay alive and its path to remain unmodified. Check local operations
+  // and record direct callees for a separate, nonrecursive graph check.
+  std::optional<LocalVecReadProof> inspect_vec_read_proof(const ir::Function &f) {
+    using ir::Op;
+    std::map<ValueId, const ir::Instruction *> definitions;
+    std::map<ValueId, size_t> uses;
+    std::map<LocalSlotId, const ir::Instruction *> bindings;
+    std::set<const ir::Instruction *> snapshot_stores;
+    std::set<const ir::Instruction *> snapshot_takes;
+    LocalVecReadProof result;
+    auto &plan = result.plan;
+    for (const auto &s : f.slots)
+      if (s.inout || s.owning_parameter) return std::nullopt;
+    if (f.async || !f.handlers.empty()) return std::nullopt;
+    for (const auto &block : f.blocks) {
+      for (size_t p = 0; p < block.instructions.size(); ++p) {
+        const auto &i = block.instructions[p];
+        if (i.result) definitions.emplace(*i.result, &i);
+        for (auto input : i.inputs) ++uses[input];
+        if (i.op != Op::vec_read || type(i.type).kind != hir::TypeKind::Vec)
+          continue;
+        if (p + 3 >= block.instructions.size()) return std::nullopt;
+        const auto &initial = block.instructions[p + 1];
+        const auto &take = block.instructions[p + 2];
+        const auto &binding = block.instructions[p + 3];
+        if (initial.op != Op::store || take.op != Op::take ||
+            binding.op != Op::store || initial.slot != take.slot ||
+            binding.slot == initial.slot ||
+            initial.inputs[0] != *i.result || binding.inputs[0] != *i.result)
+          return std::nullopt;
+        const auto &temp = f.slots[initial.slot.value];
+        const auto &bound = f.slots[binding.slot.value];
+        if (temp.parameter || !temp.owner ||
+            temp.owner->kind != hir::OwnerKind::temporary ||
+            bound.parameter || !bound.owner ||
+            bound.owner->kind != hir::OwnerKind::binding ||
+            !bindings.emplace(binding.slot, &i).second)
+          return std::nullopt;
+        snapshot_stores.insert(&initial);
+        snapshot_stores.insert(&binding);
+        snapshot_takes.insert(&take);
+        plan.reads.insert(*i.result);
+        plan.bindings.insert(binding.slot);
+      }
+      for (auto input : block.terminator.inputs) ++uses[input];
+    }
+
+    auto define = [&](ValueId value) {
+      auto found = definitions.find(value);
+      return found == definitions.end() ? nullptr : found->second;
+    };
+    auto local = [&](LocalSlotId slot) {
+      const auto &s = f.slots[slot.value];
+      return !s.parameter && !owning(s.type);
+    };
+    auto local_address = [&](ValueId value) {
+      const auto *address = define(value);
+      return address && address->op == Op::address && local(address->slot);
+    };
+    auto vec_receiver = [&](const ir::Instruction &i) {
+      const auto *receiver = define(i.inputs[0]);
+      return receiver && type(receiver->type).kind == hir::TypeKind::Vec;
+    };
+
+    // Each supported projection has one parent. A provisional false rejects
+    // cycles; memoize the final answer so shared prefixes are checked once.
+    std::map<ValueId, bool> anchored_values;
+    auto anchored = [&](ValueId value) {
+      std::vector<ValueId> followed;
+      bool ordinary_root = false;
+      for (;;) {
+        auto [known, first] = anchored_values.try_emplace(value, false);
+        if (!first) {
+          ordinary_root = known->second;
+          break;
+        }
+        followed.push_back(value);
+        const auto *definition = define(value);
+        if (!definition) break;
+        if (definition->op == Op::borrow || definition->op == Op::field_read) {
+          value = definition->inputs[0];
+          continue;
+        }
+        if (definition->op != Op::load) break;
+        const auto &slot = f.slots[definition->slot.value];
+        if (slot.parameter) {
+          ordinary_root = true;
+          break;
+        }
+        auto snapshot = bindings.find(definition->slot);
+        if (snapshot == bindings.end()) break;
+        value = snapshot->second->inputs[0];
+      }
+      if (ordinary_root)
+        for (auto proven : followed) anchored_values.at(proven) = true;
+      return ordinary_root;
+    };
+    for (const auto &[_, snapshot] : bindings) {
+      if (uses[*snapshot->result] != 2 ||
+          !anchored(snapshot->inputs[0]))
+        return std::nullopt;
+    }
+
+    for (const auto &block : f.blocks) {
+      for (const auto &i : block.instructions) {
+        switch (i.op) {
+        case Op::function:
+          if (!i.inputs.empty()) return std::nullopt;
+          break;
+        case Op::constant: case Op::unary: case Op::binary: case Op::convert:
+        case Op::copy: case Op::struct_init: case Op::enum_init:
+        case Op::enum_test: case Op::enum_payload:
+          if (owning(i.type)) return std::nullopt;
+          break;
+        case Op::load:
+          if (owning(i.type) && !f.slots[i.slot.value].parameter &&
+              !bindings.contains(i.slot))
+            return std::nullopt;
+          break;
+        case Op::borrow:
+          break;
+        case Op::field_read:
+          if (owning(i.type)) {
+            if (type(i.type).kind != hir::TypeKind::Vec ||
+                !anchored(i.inputs[0])) return std::nullopt;
+          }
+          break;
+        case Op::vec_read:
+          if (!vec_receiver(i) || (owning(i.type) && !plan.reads.contains(*i.result)))
+            return std::nullopt;
+          break;
+        case Op::vec_length:
+          if (!vec_receiver(i)) return std::nullopt;
+          break;
+        case Op::store:
+          if (!local(i.slot) && !snapshot_stores.contains(&i)) return std::nullopt;
+          break;
+        case Op::take:
+          if (!snapshot_takes.contains(&i)) return std::nullopt;
+          break;
+        case Op::destroy:
+          if (!bindings.contains(i.slot)) return std::nullopt;
+          break;
+        case Op::address:
+          if (!local(i.slot)) return std::nullopt;
+          break;
+        case Op::load_indirect: case Op::store_indirect:
+          if (!local_address(i.inputs[0])) return std::nullopt;
+          break;
+        case Op::system_call:
+          if (i.system != hir::SystemOperation::vec_len || !vec_receiver(i)) return std::nullopt;
+          break;
+        case Op::call: {
+          const auto *callee = define(i.inputs[0]);
+          if (!callee || callee->op != Op::function || !callee->inputs.empty() ||
+              owning(i.type))
+            return std::nullopt;
+          result.callees.push_back(callee->function);
+          break;
+        }
+        case Op::exit_begin: case Op::ownership_begin: case Op::ownership_end:
+        case Op::begin_borrow: case Op::end_borrow:
+          break;
+        default:
+          return std::nullopt;
+        }
+      }
+      switch (block.terminator.kind) {
+      case ir::Exit::branch: case ir::Exit::conditional: case ir::Exit::unreachable:
+        break;
+      case ir::Exit::return_:
+        for (auto value : block.terminator.inputs) {
+          const auto *definition = define(value);
+          if (!definition || owning(definition->type)) return std::nullopt;
+        }
+        break;
+      default:
+        return std::nullopt;
+      }
+    }
+    return result;
+  }
+
+  void prepare_vec_read_proofs() {
+    vec_read_proofs_ready = true;
+    if (!closed_gc_world) return;
+    struct Node {
+      bool discovered = false;
+      std::optional<LocalVecReadProof> checked;
+      size_t remaining = 0;
+      std::vector<size_t> callers;
+    };
+    std::map<SymbolId, size_t> by_symbol;
+    std::vector<Node> graph(input.functions.size());
+    std::vector<size_t> search;
+    auto discover = [&](size_t i) {
+      if (graph[i].discovered) return;
+      graph[i].discovered = true;
+      search.push_back(i);
+    };
+    for (size_t i = 0; i < input.functions.size(); ++i) {
+      by_symbol.emplace(input.functions[i].symbol, i);
+      if (any_owned_vec_read(input.functions[i])) discover(i);
+    }
+
+    // Only inspect functions reachable from an eligible projection shape.
+    std::vector<size_t> ready;
+    for (size_t cursor = 0; cursor < search.size(); ++cursor) {
+      const auto i = search[cursor];
+      auto &node = graph[i];
+      node.checked = inspect_vec_read_proof(input.functions[i]);
+      if (!node.checked) continue;
+      node.remaining = node.checked->callees.size();
+      for (auto symbol : node.checked->callees) {
+        auto found = by_symbol.find(symbol);
+        if (found == by_symbol.end()) continue;
+        const auto callee = found->second;
+        graph[callee].callers.push_back(i);
+        discover(callee);
+      }
+      if (node.remaining == 0) ready.push_back(i);
+    }
+
+    // An unknown, rejected or recursive callee never reaches this queue.
+    // Every recorded edge is decremented once, including repeated calls.
+    for (size_t cursor = 0; cursor < ready.size(); ++cursor) {
+      const auto i = ready[cursor];
+      auto &node = graph[i];
+      read_only_plans.emplace(input.functions[i].symbol, std::move(node.checked->plan));
+      for (auto caller : node.callers)
+        if (--graph[caller].remaining == 0) ready.push_back(caller);
+    }
+  }
+
+  void identify_borrowed_vec_reads(const ir::Function &f) {
+    if (!vec_read_proofs_ready) prepare_vec_read_proofs();
+    auto plan = read_only_plans.find(f.symbol);
+    borrowed_vec_reads = plan == read_only_plans.end() ? nullptr : &plan->second;
+  }

@@ -416,6 +416,9 @@ func emit_function(native_index usize, state inout emitcore.Emitter) throws emit
     let function = emitcore.b_native_function(state, native_index);
     let source = emitcore.b_source_by_native(state, native_index);
     b_reset_frame(native_index, inout state);
+    if native_index < vec.len(state.vec_read_borrows) {
+        state.frame.borrowed_vec_read = state.vec_read_borrows[native_index];
+    }
     if state.d.closed_gc_world {
         let plan = patternborrow.plan(function, state.input.hir);
         state.frame.borrowed_pattern_copies = plan.copies;

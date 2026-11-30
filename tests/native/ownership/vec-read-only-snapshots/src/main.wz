@@ -1,0 +1,32 @@
+package app;
+
+import "std/vec" as vec;
+
+func scalar(items Vec[i32], index usize) i32 {
+    if index >= vec.len(items) { return -1; }
+    return items[index];
+}
+
+func readonly(values Vec[Vec[Vec[i32]]], index usize) i32 {
+    let table = values[0];
+    let bucket = table[0];
+    return scalar(bucket, index);
+}
+
+func replace(values Vec[Vec[i32]]) {
+    values[0] = [99];
+}
+
+func observes_snapshot(values Vec[Vec[i32]]) i32 {
+    let snapshot = values[0];
+    replace(values);
+    return snapshot[0];
+}
+
+func main() i32 {
+    let values Vec[Vec[Vec[i32]]] = [[[23, 37]]];
+    if readonly(values, 1) != 37 || readonly(values, 3) != -1 { return 1; }
+    let changed Vec[Vec[i32]] = [[51]];
+    if observes_snapshot(changed) != 51 || changed[0][0] != 99 { return 2; }
+    return 0;
+}

@@ -1866,6 +1866,7 @@ class Emitter {
   }
 
 #include "borrowed_vec_pattern.inc"
+#include "borrowed_vec_reads.inc"
 
   void instruction(const ir::Instruction &i) {
     std::vector<llvm::Value *> args;
@@ -1886,7 +1887,8 @@ class Emitter {
     case ir::Op::take:
       builder.CreateStore(builder.getFalse(), active.at(i.slot.value)); break;
     case ir::Op::destroy:
-      if (borrowed_pattern_slots.contains(i.slot))
+      if (borrowed_pattern_slots.contains(i.slot) ||
+          (borrowed_vec_reads && borrowed_vec_reads->bindings.contains(i.slot)))
         builder.CreateStore(builder.getFalse(), active.at(i.slot.value));
       else
         destroy_slot(i.slot.value, current_function->slots.at(i.slot.value).type);
@@ -2093,6 +2095,9 @@ class Emitter {
                                 {slice_address, index});
         auto *loaded = builder.CreateLoad(lower_type(element_type), address);
         v = owning(element_type) ? copy_value(i.type, loaded) : loaded;
+      } else if (borrowed_vec_reads && borrowed_vec_reads->reads.contains(*i.result)) {
+        auto *address = runtime("lang_vec_at_v1", builder.getPtrTy(), {args[0], index});
+        v = builder.CreateLoad(lower_type(element_type), address);
       } else {
         v = vec_read_value(args[0], element_type, index, i.source,
                            !owning(element_type));
@@ -2458,6 +2463,7 @@ class Emitter {
     builder.SetCurrentDebugLocation({});
     current_function = &f;
     find_borrowed_vec_patterns(f);
+    identify_borrowed_vec_reads(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];

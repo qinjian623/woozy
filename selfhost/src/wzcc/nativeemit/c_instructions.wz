@@ -234,6 +234,22 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
         }
         default: {}
     }
+    switch state.frame.borrowed_vec_read {
+        case option.Option.Some(plan): {
+            switch instruction.result {
+                case option.Option.Some(id): {
+                    if read_plan_marks(plan.reads, id) {
+                        let address = emitcore.runtime("lang_vec_at_v1", "ptr",
+                            [args[0], index], inout state);
+                        let layout = emitcore.lower_type(element_type, inout state);
+                        return emitvalues.c_load(layout, address, inout state);
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
     let direct = !emitvalues.owning(element_type, inout state);
     return c_vec_read_value(args[0], element_type, index, instruction.source,
         direct, inout state);
@@ -554,12 +570,17 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             return emitvalues.c_none_result();
         }
         case nativeir.Op.Destroy: {
-            if patternborrow.marked(state.frame.borrowed_pattern_slots, instruction.slot) {
+            var borrowed = patternborrow.marked(state.frame.borrowed_pattern_slots, instruction.slot);
+            switch state.frame.borrowed_vec_read {
+                case option.Option.Some(plan): { borrowed = borrowed || read_plan_marks(plan.slots, instruction.slot); }
+                case option.Option.None: {}
+            }
+            if borrowed {
                 let entry = emitvalues.c_slot_storage(instruction.slot, state);
                 switch entry.active {
                     case option.Option.Some(active):
                         emitvalues.c_store(emitvalues.c_false(), active, inout state);
-                    case option.Option.None: throw emitcore.invalid("borrowed pattern slot has no active flag");
+                    case option.Option.None: throw emitcore.invalid("borrowed Vec slot has no active flag");
                 }
             } else {
                 let slot_type = c_native_slot_type(instruction.slot, state);

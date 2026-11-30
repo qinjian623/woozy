@@ -1,0 +1,388 @@
+package nativeemit;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/values" as emitvalues;
+import "app/wzcc/nativeir" as ir;
+import "app/wzcc/system" as system;
+import "std/map" as map;
+import "std/option" as option;
+import "std/vec" as vec;
+
+struct ReadPosition { block usize; instruction usize; }
+struct ReadBinding { result usize; receiver usize; }
+struct ReadDraft { plan emitcore.VecReadBorrowPlan; callees Vec[usize]; }
+struct ReadIndex {
+    defs map.Map[usize, ReadPosition];
+    uses map.Map[usize, usize];
+    bindings map.Map[usize, ReadBinding];
+    anchored map.Map[usize, bool];
+    marks Vec[bool];
+}
+struct ReadGraphNode {
+    discovered bool;
+    draft option.Option[ReadDraft];
+    remaining usize;
+    callers Vec[usize];
+}
+
+func read_op(op ir.Op, expected ir.Op) bool {
+    return ir.op_id(op) == ir.op_id(expected);
+}
+
+func read_is_vec(type_id usize, state emitcore.Emitter) bool throws emitcore.Error {
+    let ty = emitcore.type_of(state, type_id);
+    return model.type_kind_id(ty.kind) == model.type_kind_id(model.TypeKind.Vec);
+}
+
+func read_id(value option.Option[usize]) usize {
+    switch value {
+        case option.Option.Some(id): return id;
+        case option.Option.None: return 0;
+    }
+}
+
+func read_plan_marks(marks Vec[bool], id usize) bool {
+    return id < vec.len(marks) && marks[id];
+}
+
+func read_mark(marks Vec[bool], id usize) {
+    if id >= vec.len(marks) { vec.resize(marks, id + 1, false); }
+    marks[id] = true;
+}
+
+func read_owner(slot ir.Slot, kind hir.OwnerKind) bool {
+    switch slot.owner {
+        case option.Option.Some(owner):
+            switch kind {
+                case hir.OwnerKind.Temporary: {
+                    switch owner.kind {
+                        case hir.OwnerKind.Temporary: return true;
+                        default: return false;
+                    }
+                }
+                case hir.OwnerKind.Binding: {
+                    switch owner.kind {
+                        case hir.OwnerKind.Binding: return true;
+                        default: return false;
+                    }
+                }
+                default: return false;
+            }
+        case option.Option.None: return false;
+    }
+}
+
+func read_definition(body ir.Function, index ReadIndex, value usize)
+    option.Option[ir.Instruction] {
+    switch map.get(index.defs, value) {
+        case option.Option.Some(point):
+            return option.Option[ir.Instruction].Some(body.blocks[point.block].instructions[point.instruction]);
+        case option.Option.None: return option.Option[ir.Instruction].None;
+    }
+}
+
+func read_use(index ReadIndex, id usize) {
+    let current = read_id(map.get(index.uses, id));
+    map.insert(index.uses, id, current + 1);
+}
+
+// Each supported projection has one parent. A provisional false rejects a
+// repeated unresolved value, and completed checks are reused.
+func read_anchored(body ir.Function, index ReadIndex, start usize) bool {
+    let path = vec.empty[usize]();
+    var value = start;
+    var found = false;
+    for {
+        switch map.get(index.anchored, value) {
+            case option.Option.Some(known): { found = known; break; }
+            case option.Option.None: {}
+        }
+        map.insert(index.anchored, value, false);
+        vec.push(path, value);
+        let definition = read_definition(body, index, value);
+        switch definition {
+            case option.Option.Some(i): {
+                if read_op(i.op, ir.Op.Borrow) || read_op(i.op, ir.Op.FieldRead) {
+                    value = i.inputs[0];
+                    continue;
+                }
+                if read_op(i.op, ir.Op.Load) {
+                    if option.is_some(body.slots[i.slot].parameter) {
+                        found = true;
+                        break;
+                    }
+                    switch map.get(index.bindings, i.slot) {
+                        case option.Option.Some(binding): { value = binding.receiver; continue; }
+                        case option.Option.None: {}
+                    }
+                }
+            }
+            case option.Option.None: {}
+        }
+        break;
+    }
+    if found {
+        for known in path { map.insert(index.anchored, known, true); }
+    }
+    return found;
+}
+
+func read_local(body ir.Function, slot usize, state inout emitcore.Emitter)
+    bool throws emitcore.Error {
+    let info = body.slots[slot];
+    return !option.is_some(info.parameter) && !emitvalues.owning(info.type_id, inout state);
+}
+
+func read_local_address(body ir.Function, index ReadIndex, value usize,
+                        state inout emitcore.Emitter) bool throws emitcore.Error {
+    switch read_definition(body, index, value) {
+        case option.Option.Some(i):
+            return read_op(i.op, ir.Op.Address) && read_local(body, i.slot, inout state);
+        case option.Option.None: return false;
+    }
+}
+
+func read_vec_receiver(body ir.Function, index ReadIndex, i ir.Instruction,
+                       state emitcore.Emitter) bool throws emitcore.Error {
+    switch read_definition(body, index, i.inputs[0]) {
+        case option.Option.Some(source): return read_is_vec(source.type_id, state);
+        case option.Option.None: return false;
+    }
+}
+
+func read_safe_constant(i ir.Instruction, state inout emitcore.Emitter)
+    bool throws emitcore.Error {
+    return !emitvalues.owning(i.type_id, inout state);
+}
+
+func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
+                           i ir.Instruction, ordinal usize, vec_len u32,
+                           state inout emitcore.Emitter) bool throws emitcore.Error {
+    switch i.op {
+        case ir.Op.Function: return vec.len(i.inputs) == 0;
+        case ir.Op.Constant: return read_safe_constant(i, inout state);
+        case ir.Op.Unary: return read_safe_constant(i, inout state);
+        case ir.Op.Binary: return read_safe_constant(i, inout state);
+        case ir.Op.Convert: return read_safe_constant(i, inout state);
+        case ir.Op.Copy: return read_safe_constant(i, inout state);
+        case ir.Op.StructInit: return read_safe_constant(i, inout state);
+        case ir.Op.EnumInit: return read_safe_constant(i, inout state);
+        case ir.Op.EnumTest: return read_safe_constant(i, inout state);
+        case ir.Op.EnumPayload: return read_safe_constant(i, inout state);
+        case ir.Op.Load:
+            return !emitvalues.owning(i.type_id, inout state) ||
+                option.is_some(body.slots[i.slot].parameter) ||
+                read_plan_marks(draft.plan.slots, i.slot);
+        case ir.Op.Borrow: return true;
+        case ir.Op.FieldRead:
+            return !emitvalues.owning(i.type_id, inout state) ||
+                (read_is_vec(i.type_id, state) && read_anchored(body, index, i.inputs[0]));
+        case ir.Op.VecRead:
+            return read_vec_receiver(body, index, i, state) &&
+                (!emitvalues.owning(i.type_id, inout state) ||
+                 read_plan_marks(draft.plan.reads, read_id(i.result)));
+        case ir.Op.VecLength: return read_vec_receiver(body, index, i, state);
+        case ir.Op.Store:
+            return read_plan_marks(index.marks, ordinal) || read_local(body, i.slot, inout state);
+        case ir.Op.Take: return read_plan_marks(index.marks, ordinal);
+        case ir.Op.Destroy: return read_plan_marks(draft.plan.slots, i.slot);
+        case ir.Op.Address: return read_local(body, i.slot, inout state);
+        case ir.Op.LoadIndirect: return read_local_address(body, index, i.inputs[0], inout state);
+        case ir.Op.StoreIndirect: return read_local_address(body, index, i.inputs[0], inout state);
+        case ir.Op.SystemCall: {
+            switch i.system {
+                case option.Option.Some(id): return id == vec_len && read_vec_receiver(body, index, i, state);
+                case option.Option.None: return false;
+            }
+        }
+        case ir.Op.Call: {
+            switch read_definition(body, index, i.inputs[0]) {
+                case option.Option.Some(callee): {
+                    if !read_op(callee.op, ir.Op.Function) || vec.len(callee.inputs) != 0 ||
+                       emitvalues.owning(i.type_id, inout state) { return false; }
+                    vec.push(draft.callees, callee.function);
+                    return true;
+                }
+                case option.Option.None: return false;
+            }
+        }
+        case ir.Op.ExitBegin: return true;
+        case ir.Op.OwnershipBegin: return true;
+        case ir.Op.OwnershipEnd: return true;
+        case ir.Op.BeginBorrow: return true;
+        case ir.Op.EndBorrow: return true;
+        default: return false;
+    }
+}
+
+func read_safe_exit(body ir.Function, index ReadIndex, term ir.Terminator,
+                    state inout emitcore.Emitter) bool throws emitcore.Error {
+    switch term.kind {
+        case ir.Exit.Branch: return true;
+        case ir.Exit.Conditional: return true;
+        case ir.Exit.Unreachable: return true;
+        case ir.Exit.Return: {
+            for value in term.inputs {
+                switch read_definition(body, index, value) {
+                    case option.Option.Some(i): {
+                        if emitvalues.owning(i.type_id, inout state) { return false; }
+                    }
+                    case option.Option.None: return false;
+                }
+            }
+            return true;
+        }
+        default: return false;
+    }
+}
+
+func inspect_read_scope(body ir.Function, vec_len u32, state inout emitcore.Emitter)
+    option.Option[ReadDraft] throws emitcore.Error {
+    if body.is_async || vec.len(body.handlers) != 0 { return option.Option[ReadDraft].None; }
+    for slot in body.slots {
+        if slot.is_inout || slot.owning_parameter { return option.Option[ReadDraft].None; }
+    }
+    let index = ReadIndex(defs: map.new[usize, ReadPosition](), uses: map.new[usize, usize](),
+        bindings: map.new[usize, ReadBinding](), anchored: map.new[usize, bool](), marks: []);
+    let draft = ReadDraft(plan: emitcore.VecReadBorrowPlan(reads: [], slots: []), callees: []);
+    let roots = vec.empty[ReadBinding]();
+    var ordinal usize = 0;
+    for var block usize = 0; block < vec.len(body.blocks); block += 1 {
+        let row = body.blocks[block].instructions;
+        for var position usize = 0; position < vec.len(row); position += 1 {
+            let i = row[position];
+            let current = ordinal;
+            ordinal += 1;
+            switch i.result {
+                case option.Option.Some(id):
+                    map.insert(index.defs, id, ReadPosition(block: block, instruction: position));
+                case option.Option.None: {}
+            }
+            for input in i.inputs { read_use(index, input); }
+            if !read_op(i.op, ir.Op.VecRead) || !read_is_vec(i.type_id, state) { continue; }
+            if position + 3 >= vec.len(row) { return option.Option[ReadDraft].None; }
+            let temp = row[position + 1];
+            let take = row[position + 2];
+            let binding = row[position + 3];
+            let id = read_id(i.result);
+            if !read_op(temp.op, ir.Op.Store) || !read_op(take.op, ir.Op.Take) ||
+               !read_op(binding.op, ir.Op.Store) || temp.slot != take.slot ||
+               temp.slot == binding.slot || temp.inputs[0] != id || binding.inputs[0] != id {
+                return option.Option[ReadDraft].None;
+            }
+            let temporary = body.slots[temp.slot];
+            let bound = body.slots[binding.slot];
+            if option.is_some(temporary.parameter) || !read_owner(temporary, hir.OwnerKind.Temporary) ||
+               option.is_some(bound.parameter) || !read_owner(bound, hir.OwnerKind.Binding) ||
+               read_plan_marks(draft.plan.slots, binding.slot) {
+                return option.Option[ReadDraft].None;
+            }
+            let root = ReadBinding(result: id, receiver: i.inputs[0]);
+            map.insert(index.bindings, binding.slot, root);
+            vec.push(roots, root);
+            read_mark(draft.plan.reads, id);
+            read_mark(draft.plan.slots, binding.slot);
+            read_mark(index.marks, current + 1);
+            read_mark(index.marks, current + 2);
+            read_mark(index.marks, current + 3);
+        }
+        for input in body.blocks[block].terminator.inputs { read_use(index, input); }
+    }
+    for root in roots {
+        if read_id(map.get(index.uses, root.result)) != 2 ||
+           !read_anchored(body, index, root.receiver) { return option.Option[ReadDraft].None; }
+    }
+    ordinal = 0;
+    for block in body.blocks {
+        for instruction in block.instructions {
+            if !read_safe_instruction(body, index, draft, instruction, ordinal, vec_len, inout state) {
+                return option.Option[ReadDraft].None;
+            }
+            ordinal += 1;
+        }
+        if !read_safe_exit(body, index, block.terminator, inout state) {
+            return option.Option[ReadDraft].None;
+        }
+    }
+    return option.Option[ReadDraft].Some(draft);
+}
+
+func has_owned_vec_read(body ir.Function, state emitcore.Emitter)
+    bool throws emitcore.Error {
+    for block in body.blocks {
+        for instruction in block.instructions {
+            if read_op(instruction.op, ir.Op.VecRead) && read_is_vec(instruction.type_id, state) { return true; }
+        }
+    }
+    return false;
+}
+
+func vec_read_borrow_plans(state inout emitcore.Emitter)
+    Vec[option.Option[emitcore.VecReadBorrowPlan]] throws emitcore.Error {
+    var len_op option.Option[u32] = option.Option[u32].None;
+    for spec in system.operations() {
+        if spec.name == "__woozy_vec_len" {
+            len_op = option.Option[u32].Some(spec.operation);
+            break;
+        }
+    }
+    var vec_len u32 = 0;
+    switch len_op {
+        case option.Option.Some(id): { vec_len = id; }
+        case option.Option.None: return [];
+    }
+    let functions = state.input.functions;
+    let by_symbol = map.new[usize, usize]();
+    let graph = vec.empty[ReadGraphNode]();
+    let search = vec.empty[usize]();
+    let ready = vec.empty[usize]();
+    for var f usize = 0; f < vec.len(functions); f += 1 {
+        let body = functions[f];
+        map.insert(by_symbol, body.symbol, f);
+        let root = has_owned_vec_read(body, state);
+        vec.push(graph, ReadGraphNode(discovered: root, draft: option.Option[ReadDraft].None,
+            remaining: 0, callers: []));
+        if root { vec.push(search, f); }
+    }
+    for var cursor usize = 0; cursor < vec.len(search); cursor += 1 {
+        let f = search[cursor];
+        switch inspect_read_scope(functions[f], vec_len, inout state) {
+            case option.Option.Some(draft): {
+                graph[f].draft = option.Option[ReadDraft].Some(draft);
+                graph[f].remaining = vec.len(draft.callees);
+                for symbol in draft.callees {
+                    switch map.get(by_symbol, symbol) {
+                        case option.Option.Some(callee): {
+                            vec.push(graph[callee].callers, f);
+                            if !graph[callee].discovered {
+                                graph[callee].discovered = true;
+                                vec.push(search, callee);
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
+                }
+                if graph[f].remaining == 0 { vec.push(ready, f); }
+            }
+            case option.Option.None: {}
+        }
+    }
+    let plans = vec.make[option.Option[emitcore.VecReadBorrowPlan]](vec.len(functions),
+        option.Option[emitcore.VecReadBorrowPlan].None);
+    // Unresolved, rejected and recursively dependent functions never enter
+    // this queue. Count duplicate call edges consistently on both sides.
+    for var cursor usize = 0; cursor < vec.len(ready); cursor += 1 {
+        let f = ready[cursor];
+        switch graph[f].draft {
+            case option.Option.Some(draft): { plans[f] = option.Option[emitcore.VecReadBorrowPlan].Some(draft.plan); }
+            case option.Option.None: {}
+        }
+        for caller in graph[f].callers {
+            graph[caller].remaining -= 1;
+            if graph[caller].remaining == 0 { vec.push(ready, caller); }
+        }
+    }
+    return plans;
+}

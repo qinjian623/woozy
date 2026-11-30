@@ -58,6 +58,10 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
         vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
         settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&
         !project.hosted && vec.len(project.c_bindings) == 0;
+    if state.d.closed_gc_world {
+        try { state.vec_read_borrows = vec_read_borrow_plans(inout state); }
+        catch error emitcore.Error { state.vec_read_borrows = []; }
+    }
     for index in state.source_order {
         if emitcore.owns_function(state, input.functions[index].symbol) {
             emit_function(index, inout state);
