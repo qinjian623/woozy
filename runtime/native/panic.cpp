@@ -484,7 +484,7 @@ extern "C" void lang_vec_release_v1(LangVec *v) noexcept {
   // The strong count is already zero, so no upgrade can acquire the target.
   // Detach the canonical slot before payload cleanup and descriptor free; the
   // slot is never read again after this point.
-  lang_weak_detach_v1(v->weak_control);
+  if (auto *weak = v->weak_control) lang_weak_detach_v1(weak);
   // Final cleanup publishes an empty descriptor and moves the old payload out
   // before any arbitrary element drop can re-enter Woozy. The old storage is
   // kept alive until the loop finishes, so a drop callback still sees a valid
