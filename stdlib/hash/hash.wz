@@ -110,12 +110,13 @@ impl Hash for string {
             return hash_string_sequential(value, bytes, length);
         }
         var state = OFFSET_BASIS;
-        var count u64 = 0;
-        for rune in value {
+        let end = text.cursor_end(value);
+        var cursor u64 = 0;
+        for cursor < end {
+            let rune = text.cursor_next(value, inout cursor);
             state = (state ^ u64(rune)) * FNV_PRIME;
-            count += 1;
         }
-        state = (state ^ count) * FNV_PRIME;
+        state = (state ^ u64(length)) * FNV_PRIME;
         return avalanche(state);
     }
     func equals(left Self, right Self) bool { return left == right; }
