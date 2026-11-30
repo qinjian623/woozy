@@ -610,28 +610,31 @@ func parse_state(data Vec[u8], parser Parser) Vec[Vec[string]] throws Error {
     return rows;
 }
 
-// The byte scanner has already verified that all interior quotes are
-// doubled. Remove the second quote in the field's private byte copy.
-func unescape_field(data Vec[u8]) string {
-    let size = vec.len(data);
-    var read usize = 0;
-    var write usize = 0;
-    for read < size {
-        let byte = data[read];
-        if write != read { data[write] = byte; }
-        read += 1;
-        if byte == QUOTE { read += 1; }
+// The first escaped quote is already present at cursor - 2. Scan the
+// remaining quoted bytes once, writing only to the consumed scratch prefix.
+func scan_escaped(data Vec[u8], cursor inout usize, end usize)
+    option.Option[usize] {
+    var write = cursor - 1;
+    for cursor < end {
+        let byte = data[cursor];
+        cursor += 1;
+        if byte == QUOTE {
+            if cursor == end || data[cursor] != QUOTE {
+                return option.Option[usize].Some(write);
+            }
+            cursor += 1;
+        }
+        data[write] = byte;
         write += 1;
     }
-    vec.resize(data,write,0);
-    return encoded_text(data);
+    return option.Option[usize].None;
 }
 
 // The input is valid UTF-8 and all CSV punctuation is ASCII. Byte offsets
 // therefore identify the same field ranges without decoding each scalar.
 func parse_spans(data Vec[u8], delimiter u8, max_fields usize)
-    option.Option[Vec[Vec[string]]] {
-    let unsupported = option.Option[Vec[Vec[string]]].None;
+    result.Result[Vec[Vec[string]], bool] {
+    var changed = false;
     let rows = vec.empty[Vec[string]]();
     let end = vec.len(data);
     var cursor usize = 0;
@@ -641,24 +644,26 @@ func parse_spans(data Vec[u8], delimiter u8, max_fields usize)
             var first = cursor;
             var stop = cursor;
             let quoted = cursor < end && data[cursor] == QUOTE;
-            var escaped = false;
             if quoted {
                 cursor += 1;
                 first = cursor;
-                for true {
-                    for cursor < end && data[cursor] != QUOTE { cursor += 1; }
-                    if cursor == end { return unsupported; }
-                    stop = cursor;
+                for cursor < end && data[cursor] != QUOTE { cursor += 1; }
+                if cursor == end { return result.Result[Vec[Vec[string]],bool].Err(changed); }
+                stop = cursor;
+                cursor += 1;
+                if cursor < end && data[cursor] == QUOTE {
                     cursor += 1;
-                    if cursor == end || data[cursor] != QUOTE { break; }
-                    escaped = true;
-                    cursor += 1;
+                    changed = true;
+                    switch scan_escaped(data,inout cursor,end) {
+                        case option.Option.Some(last): stop = last;
+                        case option.Option.None: return result.Result[Vec[Vec[string]],bool].Err(true);
+                    }
                 }
             } else {
                 for cursor < end {
                     let byte = data[cursor];
                     if byte == delimiter || byte == 10 || byte == 13 { break; }
-                    if byte == QUOTE { return unsupported; }
+                    if byte == QUOTE { return result.Result[Vec[Vec[string]],bool].Err(changed); }
                     cursor += 1;
                 }
                 stop = cursor;
@@ -671,17 +676,13 @@ func parse_spans(data Vec[u8], delimiter u8, max_fields usize)
                 cursor += 1;
             }
             if quoted && marker != delimiter && marker != 10 && marker != 13 {
-                return unsupported;
+                return result.Result[Vec[Vec[string]],bool].Err(changed);
             }
             if quoted || first != stop || marker == delimiter || vec.len(row) != 0 {
-                if vec.len(row) >= max_fields { return unsupported; }
-                if escaped {
-                    vec.push(row, unescape_field(data[first:stop]));
-                } else {
-                    try {
-                        vec.push(row, text.from_bytes_range(data, first, stop));
-                    } catch invalid text.Error { return unsupported; }
-                }
+                if vec.len(row) >= max_fields { return result.Result[Vec[Vec[string]],bool].Err(changed); }
+                try {
+                    vec.push(row, text.from_bytes_range(data, first, stop));
+                } catch invalid text.Error { return result.Result[Vec[Vec[string]],bool].Err(changed); }
             }
             if marker != delimiter {
                 vec.push(rows,row);
@@ -690,7 +691,7 @@ func parse_spans(data Vec[u8], delimiter u8, max_fields usize)
             }
         }
     }
-    return option.Option[Vec[Vec[string]]].Some(rows);
+    return result.Result[Vec[Vec[string]],bool].Ok(rows);
 }
 
 func parse_text(value string, delimiter u8, constraints Limits)
@@ -699,15 +700,21 @@ func parse_text(value string, delimiter u8, constraints Limits)
     // The whole input bounds every raw row and decoded field. Leave any
     // possible byte limit error or malformed field to the
     // streaming parser so it retains the original diagnostic precedence.
-    let data = text.bytes(value);
-    let size = vec.len(data);
-    if size <= constraints.max_field_bytes && size <= constraints.max_row_bytes {
+    {
+        let data = text.bytes(value);
+        let size = vec.len(data);
+        if size > constraints.max_field_bytes || size > constraints.max_row_bytes {
+            return parse_state(data,parser_byte(delimiter,constraints));
+        }
         switch parse_spans(data,delimiter,constraints.max_row_fields) {
-            case option.Option.Some(rows): return rows;
-            case option.Option.None: {}
+            case result.Result.Ok(rows): return rows;
+            case result.Result.Err(changed): {
+                if !changed { return parse_state(data,parser_byte(delimiter,constraints)); }
+            }
         }
     }
-    return parse_state(data,parser_byte(delimiter,constraints));
+    // The streaming parser needs the original bytes for syntax and offsets.
+    return parse_state(text.bytes(value),parser_byte(delimiter,constraints));
 }
 
 pub func parse(value string) Vec[Vec[string]] throws Error {
