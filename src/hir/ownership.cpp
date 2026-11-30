@@ -881,19 +881,18 @@ class Analysis {
     return !effects_suspend && !effects.count(read->symbol.value);
   }
 
-  // A direct read or write of a trivial or concrete Vec element of a plain
-  // local Vec may borrow the binding's
-  // existing handle when the complete full expression cannot move, inout
+  // A direct index of a plain local Vec may borrow the binding's existing
+  // handle when the complete full expression cannot move, inout
   // borrow, or rebind that binding. The binding owns the Vec through the full
   // expression, so the old receiver copy was only an extra non-final handle.
   // A read-only indexed field path of an owning value-struct local borrows the
   // same root: every component is inline storage and no index/C-field/call or
-  // mutation lies between the root and the Vec field. Parameters keep their
-  // separate rule; computed receivers, other owning elements, field writes and
-  // impure indexes stay on the copy path. Pure reads can borrow direct string,
+  // mutation lies between the root and the Vec field. Native reads may also
+  // borrow the receiver when the element has supported value operations and
+  // does not expose foreign callbacks. Pure reads can borrow direct string,
   // pattern and loop bindings, including bindings without a declaration node.
   bool local_index_borrow(HirNodeId receiver, HirNodeId index,
-                          bool reading, bool storing_vec = false) const {
+                          bool reading, bool storing_vec = false) {
     const bool field_path = n(receiver).kind() == NodeKind::field_read;
     auto root = value_field_read_root(receiver);
     if (!root)
@@ -918,7 +917,8 @@ class Analysis {
     if (contains_type_parameter(m, element))
       return false;
     if (owned(element) &&
-        !((reading || storing_vec) && ty(m, element).kind == TypeKind::Vec))
+        !((reading || storing_vec) && ty(m, element).kind == TypeKind::Vec) &&
+        !(reading && m.config.backend == Backend::native && field_borrow_type(element)))
       return false;
     return pure_integer_index(index);
   }

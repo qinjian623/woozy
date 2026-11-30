@@ -1626,6 +1626,18 @@ void local_index_borrow_tests() {
   }
   need(owning_checked, "owning element index read missing");
 
+  auto string_field = accepted(
+      "struct Row {key string; value i32;} func f() i32 {"
+      "let rows=[Row(key:\"row\",value:1)];let index usize=0;return rows[index].value;}");
+  facts(string_field);
+  auto string_field_read = only_index_read(string_field, "f");
+  expect_use(string_field_read, UseKind::borrow, false, "owning struct index receiver");
+  need(std::any_of(string_field.ownership.temporaries.begin(),
+                   string_field.ownership.temporaries.end(),
+                   [&](const auto &t) { return t.producer == string_field_read.node; }),
+       "owning struct index result is not an owned temporary");
+
+
   auto pattern_receiver = accepted(
       "enum E {A(v Vec[i32]);B;} func f() i32 {switch E.A([1]) "
       "{case E.A(v):return v[0];case E.B:return 0;}}");
@@ -1660,8 +1672,12 @@ void local_index_borrow_tests() {
   auto string_element =
       accepted("func f() i32 {let v Vec[string]=[\"x\"];let s=v[0];return 0;}");
   facts(string_element);
-  expect_use(only_index_read(string_element, "f"), UseKind::copy, true,
-             "owning string element read");
+  auto string_element_read = only_index_read(string_element, "f");
+  expect_use(string_element_read, UseKind::borrow, false, "owning string element receiver");
+  need(std::any_of(string_element.ownership.temporaries.begin(),
+                   string_element.ownership.temporaries.end(),
+                   [&](const auto &t) { return t.producer == string_element_read.node; }),
+       "owning string element result is not an owned temporary");
 
   auto local_text = accepted(
       "func f() i32 {let s=\"a\"+\"b\";var i i32=1;let rune=s[i+0];return 0;}");

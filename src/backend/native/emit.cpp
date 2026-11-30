@@ -1228,8 +1228,8 @@ class Emitter {
   // non-owning element with a nonzero LLVM allocation size that equals the
   // published runtime stride. The direct path must repeat both the length and
   // initialized-prefix guards.
-  bool direct_vec_element(TypeId element) {
-    if (owning(element)) return false;
+  bool direct_vec_element(TypeId element, bool allow_owned = false) {
+    if (!allow_owned && owning(element)) return false;
     auto *layout = lower_type(element);
     if (!layout->isSized()) return false;
     const auto size = module.getDataLayout().getTypeAllocSize(layout);
@@ -1242,10 +1242,11 @@ class Emitter {
     if (closed_gc_world) {
       // Match lang_vec_at_v1's initialized-prefix check and Panic record.
       emit_vec_check(vec, index, SourceSpan{SourceSnapshotId{0}, 0, 0});
-      auto *stride = vec_field(vec, 3, builder.getInt64Ty());
+      // Every Vec of this type was created with the same layout-derived stride.
+      auto *element_stride = builder.getInt64(stride(element));
       auto *data = vec_field(vec, 5, builder.getPtrTy());
       address = builder.CreateGEP(builder.getInt8Ty(), data,
-                                  builder.CreateMul(index, stride));
+                                  builder.CreateMul(index, element_stride));
     } else {
       address = runtime("lang_vec_at_v1", builder.getPtrTy(), {vec, index});
     }
@@ -1267,8 +1268,8 @@ class Emitter {
   // A vec_check emitted immediately before an element address proves the same
   // receiver/index bounds at the same source location. No instruction can
   // intervene, so a direct-read element can address the data field instead of
-  // repeating the runtime bounds check. Slice, owning and unknown-size
-  // elements keep the general accessor.
+  // repeating the runtime bounds check. For owning elements this requires
+  // a closed executable, where all Vec producers use the private layout.
   bool reusable_vec_check(const ir::Instruction &i) {
     const auto *check = previous_instruction;
     if (!check || check->op != ir::Op::vec_check) return false;
@@ -1277,7 +1278,7 @@ class Emitter {
     const auto &receiver = type(value_types.at(i.inputs[0]));
     if (receiver.kind != hir::TypeKind::Vec || receiver.type_args.empty())
       return false;
-    return direct_vec_element(receiver.type_args[0]);
+    return direct_vec_element(receiver.type_args[0], closed_gc_world);
   }
   llvm::Value *system_call(const ir::Instruction &i,
                            llvm::ArrayRef<llvm::Value *> args) {
@@ -2125,7 +2126,7 @@ class Emitter {
     case ir::Op::vec_element_address: {
       // The preceding verified vec_check fixed the panic location. When it is
       // the immediately preceding instruction with the same receiver, index
-      // and origin, a trivial stride-equal element can use the data field;
+      // and origin, a stride-equal element can use the data field;
       // every other case keeps the bounds-checking accessor.
       auto *index = checked_index(args[1], value_types.at(i.inputs[1]), i.source, 4);
       auto receiver = value_types.at(i.inputs[0]);

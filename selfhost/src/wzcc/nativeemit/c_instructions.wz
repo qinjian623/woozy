@@ -182,10 +182,10 @@ func c_checked_vec_load(values emitcore.Value, element_type usize, index emitcor
                         state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let layout = emitcore.lower_type(element_type, inout state);
     if state.d.closed_gc_world {
-        // Match the runtime's checks, dynamic stride and Panic record.
+        // Keep the runtime's checks and use the stride from the Vec constructor.
         let span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
         c_emit_vec_check(values, index, span, inout state);
-        let stride = emitcore.vec_field(values, 3, "i64", inout state);
+        let stride = emitcore.stride(element_type, inout state);
         let data = emitcore.vec_field(values, 5, "ptr", inout state);
         let offset = emitvalues.c_binop("mul", "i64", index.reference, stride.reference,
             inout state);
@@ -689,7 +689,7 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
                     // The preceding check fixed the bounds and Panic point.
                     // An empty element uses a stride of one, not a typed GEP.
                     if state.reuse_vec_address_check &&
-                        !emitvalues.owning(instruction.type_id, inout state) &&
+                        (state.d.closed_gc_world || !emitvalues.owning(instruction.type_id, inout state)) &&
                         !emitcore.b_empty_size_id(instruction.type_id, inout state) {
                         let data = emitcore.vec_field(emitvalues.c_argument(args, 0), 5, "ptr", inout state);
                         let layout = emitcore.lower_type(instruction.type_id, inout state);
