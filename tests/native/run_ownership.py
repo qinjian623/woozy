@@ -87,17 +87,19 @@ def main():
       elif event==5:
        assert identity in live,('duplicate free',line)
        length=live.pop(identity)
+       # This fixture pops from its sole two-element Vec before final release.
+       remaining=1 if ident=='vec-read-only-snapshots' and length==2 else length
        # An ordinary final release drops the remaining prefix in reverse order.
        # SourceGC clear() has already dropped the cycle's elements directly, so
        # the collected self-cycle's final event5 has no original event4 prefix.
        # Keep the strict reverse-drop check for every ordinary Vec and only
        # admit that one empty-prefix cycle below.
-       if drops[identity]==list(range(length-1,-1,-1)):
+       if drops[identity]==list(range(remaining-1,-1,-1)):
         pass
        elif ident=='recursive-cycle-retained' and length and not drops[identity]:
         cleared_without_event4.append(identity)
        else:
-        raise AssertionError(('element order',drops[identity],length))
+        raise AssertionError(('element order',drops[identity],remaining))
        assert iterations[identity]==0,('freed during iteration',line)
        frees.append([identity,length])
       elif event==2:assert identity in live;last_refs[identity]=detail;refs_peak[identity]=max(refs_peak.get(identity,0),detail)
@@ -136,6 +138,8 @@ def main():
       assert drops[identity]==[],drops
     if expected.get('events') is not None:
      assert [x[1] for x in obs if x[0]==1]==expected['events'],obs
+    if ident=='vec-read-only-snapshots':
+     assert sum(length==2 for _,length in allocations)==1,allocations
     if ident=='field-replace-order':assert [x[1] for x in frees]==[1,5,4,2,3],frees
     if ident=='argument-order-failure':assert [x[1] for x in obs if x[0]==1]==[1,2,3],obs
     if ident=='recursive-mutual-struct-enum':
