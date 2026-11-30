@@ -99,29 +99,6 @@ pub func reserve[T](values Heap[T], minimum usize) {
     vec.reserve(values.items, minimum);
 }
 
-// The caller keeps items structurally stable until the final write. Shift
-// children up along the chosen path and return the slot for value.
-func sift_down[T](items Vec[T], start usize, length usize, value T, before func(T, T) bool) usize {
-    var index = start;
-    for index < length / 2 {
-        let left = index * 2 + 1;
-        var best = left;
-        var candidate = items[left];
-        let right = left + 1;
-        if right < length {
-            let other = items[right];
-            if before(other, candidate) {
-                best = right;
-                candidate = other;
-            }
-        }
-        if !before(candidate, value) { break; }
-        items[index] = candidate;
-        index = best;
-    }
-    return index;
-}
-
 // heapify rearranges an already complete items Vec into heap order. Visiting
 // parents bottom-up is Floyd's linear-time construction; each element moves at
 // most once per level of the tree.
@@ -135,8 +112,26 @@ func heapify[T](items Vec[T], before func(T, T) bool, pin bool) {
     for index > 0 {
         index -= 1;
         let value = items[index];
-        let end = sift_down(items, index, length, value, before);
-        if end != index { items[end] = value; }
+        // Sift down in place. Keeping this walk in heapify's loop avoids a
+        // call and argument copy per parent; pop runs the same walk.
+        var position = index;
+        for position < length / 2 {
+            let left = position * 2 + 1;
+            var best = left;
+            var candidate = items[left];
+            let right = left + 1;
+            if right < length {
+                let other = items[right];
+                if before(other, candidate) {
+                    best = right;
+                    candidate = other;
+                }
+            }
+            if !before(candidate, value) { break; }
+            items[position] = candidate;
+            position = best;
+        }
+        if position != index { items[position] = value; }
     }
 }
 
@@ -182,15 +177,33 @@ pub func pop[T](values Heap[T]) option.Option[T] {
                 values.items[0] = value;
                 // Only a root with a child can sift. Keep the root replacement
                 // above so copy/drop behaviour is unchanged, but skip the pin
-                // and sift_down call when length / 2 == 0 would run no loop.
+                // and sift walk when length / 2 == 0 would run no loop.
                 if length / 2 > 0 {
                     // Same live-owner pin as push. This registration belongs
                     // to the branch that can compare, so paths with no sift
                     // never register or end a pin.
                     __woozy_vec_pin_begin[T](values.items);
                     defer { __woozy_vec_pin_end[T](values.items); }
-                    let end = sift_down(values.items, 0, length, value, values.before);
-                    if end != 0 { values.items[end] = value; }
+                    // Sift the root down in place. Every pop with a child runs
+                    // this walk, so keeping it here avoids one call per pop.
+                    var position usize = 0;
+                    for position < length / 2 {
+                        let left = position * 2 + 1;
+                        var best = left;
+                        var candidate = values.items[left];
+                        let right = left + 1;
+                        if right < length {
+                            let other = values.items[right];
+                            if values.before(other, candidate) {
+                                best = right;
+                                candidate = other;
+                            }
+                        }
+                        if !values.before(candidate, value) { break; }
+                        values.items[position] = candidate;
+                        position = best;
+                    }
+                    if position != 0 { values.items[position] = value; }
                 }
             }
         }
