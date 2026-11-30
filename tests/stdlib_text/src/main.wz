@@ -1031,7 +1031,26 @@ func check_find_replace_paths() i32 {
     return 0;
 }
 
+func replace_and_return(value inout string, next string, result string) string {
+    value = next;
+    return result;
+}
+
+func check_owned_comparisons() i32 {
+    var left = text.join(["前", "中\0", "a", "后"], "")[1:4];
+    let same = text.join(["中", "\0a"], "");
+    let greater = text.join(["中", "\0b"], "");
+    if !(left == same && left <= same && left >= same) { return 935; }
+    if !(left != greater && left < greater && greater > left) { return 936; }
+    // The left operand must survive an effect while evaluating the right.
+    if left != replace_and_return(inout left, greater, same) { return 937; }
+    if left != greater { return 938; }
+    return 0;
+}
+
 func main() i32 {
+    let comparisons = check_owned_comparisons();
+    if comparisons != 0 { return comparisons; }
     var code = check_find_from();
     if code != 0 { return code; }
     code = check_split_parity();

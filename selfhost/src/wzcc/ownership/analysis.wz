@@ -1207,6 +1207,31 @@ func binary_pure(op hir.BinaryOp) bool {
     }
 }
 
+func text_comparison_reads(analysis Analysis, node hir.HirNode) bool throws Problem {
+    switch node_binary(node) {
+        case option.Option.Some(binary): {
+            switch binary.op {
+                case hir.BinaryOp.Equal: {}
+                case hir.BinaryOp.NotEqual: {}
+                case hir.BinaryOp.Less: {}
+                case hir.BinaryOp.LessEqual: {}
+                case hir.BinaryOp.Greater: {}
+                case hir.BinaryOp.GreaterEqual: {}
+                case _: return false;
+            }
+            let left = node_at(analysis, child_at(node, 0));
+            if !kind_is(kind_of(left), hir.NodeKind.Read) ||
+               !type_kind_is(type_at(analysis.module, left.type_id).kind,
+                             model.TypeKind.String) {
+                return false;
+            }
+            let right = node_at(analysis, child_at(node, 1));
+            return kind_is(kind_of(right), hir.NodeKind.Read);
+        }
+        case option.Option.None: return false;
+    }
+}
+
 // The cache stays empty until a candidate field chain appears.
 func field_borrow_type(analysis inout Analysis, type_id usize) bool
     throws Problem {
@@ -1891,8 +1916,11 @@ func expr_records(analysis inout Analysis, id usize, fe usize,
     } else if !short_circuit {
         let field_base = kind_is(kind, hir.NodeKind.FieldRead) &&
             (borrowed_value || field_receiver_borrow(inout analysis, id));
+        // Two binding reads cannot invalidate either string before comparison.
+        let text_comparison = kind_is(kind, hir.NodeKind.Binary) &&
+            text_comparison_reads(analysis, node);
         for child in node.children {
-            expr_records(inout analysis, child, fe, live, field_base);
+            expr_records(inout analysis, child, fe, live, field_base || text_comparison);
         }
     }
     if !has_arguments {

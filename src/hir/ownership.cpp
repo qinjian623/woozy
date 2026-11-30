@@ -1189,11 +1189,22 @@ class Analysis {
       expr_records(receiver, fe, live, can_borrow);
       expr_records(index, fe, live, false);
     } else {
+      // Two binding reads cannot invalidate either string before comparison.
+      bool text_comparison = false;
+      if (const auto *binary = std::get_if<Binary>(&x.data);
+          binary && binary->op >= BinaryOp::equal &&
+          binary->op <= BinaryOp::greater_equal) {
+        const auto &left = n(x.children[0]);
+        const auto &right = n(x.children[1]);
+        text_comparison = left.kind() == NodeKind::read &&
+                          right.kind() == NodeKind::read &&
+                          ty(m, left.type).kind == TypeKind::String;
+      }
       const bool field_base =
           x.kind() == NodeKind::field_read &&
           (borrowed_value || field_receiver_borrow(id));
       for (auto c : x.children)
-        expr_records(c, fe, live, field_base);
+        expr_records(c, fe, live, field_base || text_comparison);
     }
     if (!call_args(x))
       failure_prefix[id.value] = prefix_cleanup(live);
