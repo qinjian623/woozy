@@ -10,6 +10,7 @@ import "std/map" as map;
 import "std/option" as option;
 import "std/vec" as vec;
 
+struct ReadVecOps { length u32; pop u32; type_query u32; }
 struct ReadPosition { block usize; instruction usize; }
 struct ReadBinding { result usize; receiver usize; }
 struct ReadDraft { plan emitcore.VecReadBorrowPlan; callees Vec[usize]; }
@@ -152,13 +153,25 @@ func read_vec_receiver(body ir.Function, index ReadIndex, i ir.Instruction,
     }
 }
 
+func read_trivial_vec_receiver(body ir.Function, index ReadIndex, i ir.Instruction,
+                               state inout emitcore.Emitter) bool throws emitcore.Error {
+    switch read_definition(body, index, i.inputs[0]) {
+        case option.Option.Some(source): {
+            let ty = emitcore.type_of(state, source.type_id);
+            if !read_is_vec(source.type_id, state) { return false; }
+            return !emitvalues.owning(ty.type_args[0], inout state);
+        }
+        case option.Option.None: return false;
+    }
+}
+
 func read_safe_constant(i ir.Instruction, state inout emitcore.Emitter)
     bool throws emitcore.Error {
     return !emitvalues.owning(i.type_id, inout state);
 }
 
 func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
-                           i ir.Instruction, ordinal usize, vec_len u32, type_query u32,
+                           i ir.Instruction, ordinal usize, ops ReadVecOps,
                            state inout emitcore.Emitter) bool throws emitcore.Error {
     switch i.op {
         case ir.Op.Function: return vec.len(i.inputs) == 0;
@@ -184,6 +197,9 @@ func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
                 (!emitvalues.owning(i.type_id, inout state) ||
                  read_plan_marks(draft.plan.reads, read_id(i.result)));
         case ir.Op.VecLength: return read_vec_receiver(body, index, i, state);
+        case ir.Op.VecCheck: return read_vec_receiver(body, index, i, state);
+        // A non-owning element cannot be an edge in a snapshot's path.
+        case ir.Op.VecSet: return read_trivial_vec_receiver(body, index, i, inout state);
         case ir.Op.Store:
             return read_plan_marks(index.marks, ordinal) || read_local(body, i.slot, inout state);
         case ir.Op.Take: return read_plan_marks(index.marks, ordinal);
@@ -195,8 +211,10 @@ func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
             switch i.system {
                 case option.Option.Some(id):
                     // This query only inspects the statically resolved type.
-                    return id == type_query ||
-                        (id == vec_len && read_vec_receiver(body, index, i, state));
+                    if id == ops.type_query { return true; }
+                    if id == ops.length { return read_vec_receiver(body, index, i, state); }
+                    return id == ops.pop &&
+                        read_trivial_vec_receiver(body, index, i, inout state);
                 case option.Option.None: return false;
             }
         }
@@ -241,7 +259,7 @@ func read_safe_exit(body ir.Function, index ReadIndex, term ir.Terminator,
     }
 }
 
-func inspect_read_scope(body ir.Function, vec_len u32, type_query u32,
+func inspect_read_scope(body ir.Function, ops ReadVecOps,
                         state inout emitcore.Emitter)
     option.Option[ReadDraft] throws emitcore.Error {
     if body.is_async || vec.len(body.handlers) != 0 { return option.Option[ReadDraft].None; }
@@ -301,7 +319,7 @@ func inspect_read_scope(body ir.Function, vec_len u32, type_query u32,
     ordinal = 0;
     for block in body.blocks {
         for instruction in block.instructions {
-            if !read_safe_instruction(body, index, draft, instruction, ordinal, vec_len, type_query, inout state) {
+            if !read_safe_instruction(body, index, draft, instruction, ordinal, ops, inout state) {
                 return option.Option[ReadDraft].None;
             }
             ordinal += 1;
@@ -325,26 +343,13 @@ func has_owned_vec_read(body ir.Function, state emitcore.Emitter)
 
 func vec_read_borrow_plans(state inout emitcore.Emitter)
     Vec[option.Option[emitcore.VecReadBorrowPlan]] throws emitcore.Error {
-    var len_op option.Option[u32] = option.Option[u32].None;
-    var query_op option.Option[u32] = option.Option[u32].None;
+    var ops = ReadVecOps(length: 0, pop: 0, type_query: 0);
     for spec in system.operations() {
-        if spec.name == "__woozy_vec_len" {
-            len_op = option.Option[u32].Some(spec.operation);
-        }
-        if spec.name == "__woozy_map_probe_requires_copy" {
-            query_op = option.Option[u32].Some(spec.operation);
-        }
+        if spec.name == "__woozy_vec_len" { ops.length = spec.operation; }
+        if spec.name == "__woozy_vec_pop" { ops.pop = spec.operation; }
+        if spec.name == "__woozy_map_probe_requires_copy" { ops.type_query = spec.operation; }
     }
-    var vec_len u32 = 0;
-    switch len_op {
-        case option.Option.Some(id): { vec_len = id; }
-        case option.Option.None: return [];
-    }
-    var type_query u32 = 0;
-    switch query_op {
-        case option.Option.Some(id): { type_query = id; }
-        case option.Option.None: return [];
-    }
+    if ops.length == 0 || ops.pop == 0 || ops.type_query == 0 { return []; }
     let functions = state.input.functions;
     let by_symbol = map.new[usize, usize]();
     let graph = vec.empty[ReadGraphNode]();
@@ -360,7 +365,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter)
     }
     for var cursor usize = 0; cursor < vec.len(search); cursor += 1 {
         let f = search[cursor];
-        switch inspect_read_scope(functions[f], vec_len, type_query, inout state) {
+        switch inspect_read_scope(functions[f], ops, inout state) {
             case option.Option.Some(draft): {
                 graph[f].draft = option.Option[ReadDraft].Some(draft);
                 graph[f].remaining = vec.len(draft.callees);

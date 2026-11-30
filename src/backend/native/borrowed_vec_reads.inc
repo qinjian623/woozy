@@ -84,6 +84,13 @@
       return receiver && type(receiver->type).kind == hir::TypeKind::Vec;
     };
 
+    auto trivial_vec_receiver = [&](const ir::Instruction &i) {
+      const auto *receiver = define(i.inputs[0]);
+      if (!receiver) return false;
+      const auto &vec = type(receiver->type);
+      return vec.kind == hir::TypeKind::Vec && !owning(vec.type_args[0]);
+    };
+
     // Each supported projection has one parent. A provisional false rejects
     // cycles; memoize the final answer so shared prefixes are checked once.
     std::map<ValueId, bool> anchored_values;
@@ -151,8 +158,12 @@
           if (!vec_receiver(i) || (owning(i.type) && !plan.reads.contains(*i.result)))
             return std::nullopt;
           break;
-        case Op::vec_length:
+        case Op::vec_length: case Op::vec_check:
           if (!vec_receiver(i)) return std::nullopt;
+          break;
+        case Op::vec_set:
+          // A non-owning element cannot be an edge in a snapshot's path.
+          if (!trivial_vec_receiver(i)) return std::nullopt;
           break;
         case Op::store:
           if (!local(i.slot) && !snapshot_stores.contains(&i)) return std::nullopt;
@@ -170,6 +181,10 @@
           if (!local_address(i.inputs[0])) return std::nullopt;
           break;
         case Op::system_call:
+          if (i.system == hir::SystemOperation::vec_pop) {
+            if (!trivial_vec_receiver(i)) return std::nullopt;
+            break;
+          }
           if (i.system != hir::SystemOperation::map_probe_requires_copy &&
               (i.system != hir::SystemOperation::vec_len || !vec_receiver(i)))
             return std::nullopt;
