@@ -211,6 +211,9 @@
                               [&] { return pointer(0); });
     case SystemOperation::text_count_rune:
       return runtime("lang_text_count_rune_v1", builder.getInt64Ty(), {pointer(0), args[1]});
+    case SystemOperation::text_find_rune:
+      return runtime("lang_text_find_rune_v1", builder.getInt64Ty(),
+                     {pointer(0), args[1], args[2]});
     case SystemOperation::text_bytes:
       return runtime("lang_text_bytes_v1", builder.getPtrTy(), {pointer(0)});
     case SystemOperation::text_compact: {

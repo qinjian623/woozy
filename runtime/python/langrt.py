@@ -1791,6 +1791,14 @@ def value_call(operation, args, element=None, tags=None, weak_box=False):
             if not 0 <= rune <= 0x10ffff or 0xd800 <= rune <= 0xdfff:
                 raise Panic('Invalid Unicode scalar')
             return str.count(value, chr(rune))
+        if operation == 'text_find_rune':
+            value, start, rune = args
+            if not 0 <= rune <= 0x10ffff or 0xd800 <= rune <= 0xdfff:
+                raise Panic('Invalid Unicode scalar')
+            if not 0 <= start <= len(value):
+                raise Panic('String slice out of bounds')
+            found = str.find(value, chr(rune), start)
+            return len(value) if found < 0 else found
         if operation == 'text_len': return len(args[0])
         if operation == 'text_byte_len': return len(args[0].encode('utf-8'))
         if operation in ('csv_text_from_range', 'text_from_bytes_range'):

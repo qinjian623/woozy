@@ -37,6 +37,9 @@ void lang_text_cursor_slice_v1(LangText *out, const LangText *text,
 void lang_text_cursor_compact_v1(LangText *out, const LangText *text,
                                 uint64_t start, uint64_t end) noexcept;
 uint64_t lang_text_count_rune_v1(const LangText *text, uint32_t rune) noexcept;
+// Return the first matching code-point index at or after start, or text length.
+uint64_t lang_text_find_rune_v1(const LangText *text, uint64_t start,
+                                uint32_t rune) noexcept;
 // Package-private incremental slicing for std/unicode. cursor is a one-element
 // Vec[u64] holding an opaque backend offset (Native byte offset, Python
 // code-point offset). It advances by count code points and returns a retained

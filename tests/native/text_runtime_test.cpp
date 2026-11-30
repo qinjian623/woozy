@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -71,9 +72,40 @@ void panic(const char *cause, const auto &operation) {
 constexpr uint8_t mixed[] = {'A', 0xe4, 0xb8, 0xad, 0xf0, 0x9f, 0x98, 0x80,
                              'e', 0xcc, 0x81, 0, 'Z'};
 constexpr uint32_t runes[] = {'A', 0x4e2d, 0x1f600, 'e', 0x301, 0, 'Z'};
+void search_guard_page() {
+  const long page = sysconf(_SC_PAGESIZE);
+  need(page >= 64, "invalid page size");
+  auto *pages = static_cast<uint8_t *>(mmap(nullptr, page * 2,
+      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  need(pages != MAP_FAILED, "could not map search guard");
+  need(mprotect(pages + page, page, PROT_NONE) == 0, "could not guard search");
+  for (uint64_t size = 1; size <= 64; ++size) {
+    auto *data = pages + page - size;
+    for (uint64_t i = 0; i < size; ++i) data[i] = 'a';
+    data[size - 1] = 'z';
+    LangText ascii{data, size, size, nullptr};
+    need(lang_text_find_rune_v1(&ascii, 0, 'z') == size - 1 &&
+             lang_text_find_rune_v1(&ascii, 0, 'q') == size &&
+             lang_text_find_rune_v1(&ascii, size, 'z') == size,
+         "guard-page ASCII search differs");
+    if (size >= 4) {
+      data[size - 4] = 0xf0;
+      data[size - 3] = 0x9f;
+      data[size - 2] = 0x98;
+      data[size - 1] = 0x80;
+      LangText utf8{data, size, size - 3, nullptr};
+      need(lang_text_find_rune_v1(&utf8, 0, 0x1f600) == size - 4 &&
+               lang_text_find_rune_v1(&utf8, 0, 0x1f601) == size - 3,
+           "guard-page UTF-8 search differs");
+    }
+  }
+  need(munmap(pages, page * 2) == 0, "could not release search guard");
+}
 void values() {
   LangText empty{};
   need(empty.bytes == 0 && empty.length == 0 && !empty.owner, "invalid empty");
+  need(lang_text_find_rune_v1(&empty, 0, 'a') == 0, "search empty differs");
+  search_guard_page();
   auto zero = text({}); need(!zero.data && !zero.owner && !zero.length, "empty allocated");
   LangText literal{mixed, sizeof(mixed), 7, nullptr};
   for (uint64_t i = 0; i < 7; ++i)
@@ -82,6 +114,16 @@ void values() {
   need(value.length == 7 && value.bytes == 13 && value.owner,
        "code points were confused with bytes");
   need(value.owner->kind == LangHandleKind::text, "text owner kind differs");
+  for (uint64_t index = 0; index < value.length; ++index) {
+    const auto rune = runes[index];
+    need(lang_text_find_rune_v1(&value, 0, rune) == index &&
+             lang_text_find_rune_v1(&value, index, rune) == index &&
+             lang_text_find_rune_v1(&value, index + 1, rune) == value.length,
+         "rune search code-point index differs");
+  }
+  panic("vec-slice", [&]{lang_text_find_rune_v1(&value, value.length + 1, 'a');});
+  panic("runtime-handle-misuse", [&]{lang_text_find_rune_v1(&value, 0, 0xd800);});
+  panic("runtime-handle-misuse", [&]{lang_text_find_rune_v1(&value, 0, 0x110000);});
   need(lang_text_compare_v1(&value, &literal) == 0, "literal/dynamic comparison differs");
   equal_bytes(value, {mixed, mixed + sizeof(mixed)});
   for (uint64_t i = 0; i < 7; ++i)
@@ -105,6 +147,9 @@ void values() {
   need(cursor == value.bytes, "forward cursor did not reach the byte end");
   LangText view;
   lang_text_slice_v1(&view, &value, 1, 6);
+  need(lang_text_find_rune_v1(&view, 1, 0x0301) == 3 &&
+           lang_text_find_rune_v1(&view, 1, 0) == 4,
+       "rune search of Unicode slice differs");
   LangText compacted;
   lang_text_compact_v1(&compacted, &view);
   need(compacted.owner && compacted.owner != view.owner &&

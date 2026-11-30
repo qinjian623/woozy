@@ -148,6 +148,30 @@ uint64_t cursor_span_length(const LangText &text, uint64_t start,
   }
   return length;
 }
+// Search complete SIMD lanes first. The byte order of the machine does not
+// matter: the vector comparison only decides whether the lane contains a
+// match, and the scalar loop selects the earliest matching address.
+uint64_t find_byte(const uint8_t *data, uint64_t offset, uint64_t end,
+                   uint8_t needle) noexcept {
+  using Bytes = uint8_t __attribute__((vector_size(16)));
+  using Words = uint64_t __attribute__((vector_size(16)));
+  const Bytes repeated = Bytes{} + needle;
+  while (end - offset >= sizeof(Bytes)) {
+    Bytes lane;
+    __builtin_memcpy(&lane, data + offset, sizeof(lane));
+    const auto matches = lane == repeated;
+    Words mask;
+    __builtin_memcpy(&mask, &matches, sizeof(mask));
+    if (mask[0] | mask[1]) {
+      for (uint64_t i = 0; i < sizeof(Bytes); ++i)
+        if (data[offset + i] == needle) return offset + i;
+    }
+    offset += sizeof(Bytes);
+  }
+  while (offset < end && data[offset] != needle) ++offset;
+  return offset;
+}
+
 LangText cursor_view(const LangText &text, uint64_t start, uint64_t end,
                      uint64_t length) noexcept {
   if (start == end) return {};
@@ -291,6 +315,34 @@ extern "C" uint64_t lang_text_count_rune_v1(const LangText *text,
     }
   }
   return matches;
+}
+extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
+                                             uint64_t start, uint32_t rune) noexcept {
+  if (!text || !scalar(rune)) panic(10);
+  if (start > text->length) panic(9);
+  if (start == text->length) return start;
+  const auto begin = offset_for(*text, start);
+  auto offset = begin;
+  uint32_t first;
+  if (!decode(text->data, text->bytes, offset, first)) panic(10);
+  if (first == rune) return start;
+
+  const auto width = scalar_width(rune);
+  if (width > text->bytes - offset) return text->length;
+  uint8_t encoded[4];
+  write_scalar(encoded, rune, width);
+  const auto end = text->bytes - width + 1;
+  while (offset < end) {
+    // A scalar's lead byte cannot match a UTF-8 continuation byte.
+    const auto candidate = find_byte(text->data, offset, end, encoded[0]);
+    if (candidate == end) break;
+    uint32_t i = 1;
+    while (i < width && text->data[candidate + i] == encoded[i]) ++i;
+    if (i == width)
+      return start + cursor_span_length(*text, begin, candidate);
+    offset = candidate + 1;
+  }
+  return text->length;
 }
 extern "C" void lang_unicode_text_take_v1(LangText *out, const LangText *text,
                                            LangVec *cursor, uint64_t count) noexcept {

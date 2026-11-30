@@ -161,10 +161,20 @@ pub func find_from(value string, needle string, start usize) option.Option[usize
         return option.Option[usize].None;
     }
     if needle_length == 0 { return option.Option[usize].Some(start); }
+    if needle_length == 1 {
+        let found = __woozy_text_find_rune(value,start,needle[0]);
+        if found == value_length { return option.Option[usize].None; }
+        return option.Option[usize].Some(found);
+    }
     var offset = __woozy_text_cursor_at(value,start);
     var index = start;
-    var needle_cursor u64 = 0;
     let anchor = __woozy_text_cursor_read(needle,0);
+    if (__woozy_text_cursor_read(value,offset) >> 32) != (anchor >> 32) {
+        index = __woozy_text_find_rune(value,start+1,u32(anchor >> 32));
+        if index > value_length - needle_length { return option.Option[usize].None; }
+        offset = __woozy_text_cursor_at(value,index);
+    }
+    var needle_cursor u64 = 0;
     var wanted = anchor;
     var matched usize = 0;
     var retry_offset = offset;
