@@ -572,10 +572,11 @@ func parse_header_line(data Vec[u8], start usize, end usize, kind inout u8)
         value_end = index + 1;
     }
     if !value_valid { throw Error.InvalidHeaderValue; }
-    let name = decode_bytes(data,start,colon,Error.InvalidHeaderName);
-    let value = data[value_start:value_end];
+    let header = Header(
+        name:decode_bytes(data,start,colon,Error.InvalidHeaderName),
+        value:data[value_start:value_end]);
     kind = header_kind(data,start,colon);
-    return Header(name:name,value:value);
+    return move header;
 }
 
 func parse_header_block(data Vec[u8], start usize, head_end usize, limits Limits) HeaderBlock throws Error {
