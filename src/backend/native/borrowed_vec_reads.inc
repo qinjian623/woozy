@@ -191,10 +191,33 @@
     std::map<LocalSlotId, const ir::Instruction *> bindings;
     std::set<const ir::Instruction *> snapshot_stores;
     std::set<const ir::Instruction *> snapshot_takes;
+    std::set<LocalSlotId> snapshot_slots;
     LocalVecReadProof result;
     auto &plan = result.plan;
+    auto scalar = [&](TypeId id) {
+      using K = hir::TypeKind;
+      switch (type(id).kind) {
+      case K::Bool: case K::SignedInt: case K::UnsignedInt:
+      case K::Isize: case K::Usize: case K::Float:
+        return true;
+      default:
+        return false;
+      }
+    };
+    // Copies and cleanup of these values cannot replace an owning Vec edge
+    // or call foreign code. A Vec descriptor stays live through its source owner.
+    auto local_value = [&](TypeId id) {
+      const auto &t = type(id);
+      if (!owning(id) || t.kind == hir::TypeKind::String) return true;
+      if (t.kind == hir::TypeKind::Vec) return !owning(t.type_args[0]);
+      if (t.kind != hir::TypeKind::NominalStruct) return false;
+      const auto members = aggregates.fields(id);
+      return std::all_of(members.begin(), members.end(), [&](const auto &field) {
+        return !owning(field.type) || type(field.type).kind == hir::TypeKind::String;
+      });
+    };
     for (const auto &s : f.slots)
-      if (s.inout || s.owning_parameter) return std::nullopt;
+      if ((s.inout && !scalar(s.type)) || s.owning_parameter) return std::nullopt;
     if (f.async || !f.handlers.empty()) return std::nullopt;
     for (const auto &block : f.blocks) {
       for (size_t p = 0; p < block.instructions.size(); ++p) {
@@ -223,6 +246,8 @@
         snapshot_stores.insert(&initial);
         snapshot_stores.insert(&binding);
         snapshot_takes.insert(&take);
+        snapshot_slots.insert(initial.slot);
+        snapshot_slots.insert(binding.slot);
         plan.reads.insert(*i.result);
         plan.bindings.insert(binding.slot);
       }
@@ -234,8 +259,10 @@
       return found == definitions.end() ? nullptr : found->second;
     };
     auto local = [&](LocalSlotId slot) {
+      // These slots hold borrowed bits, not an owner that can be replaced or moved.
+      if (snapshot_slots.contains(slot)) return false;
       const auto &s = f.slots[slot.value];
-      return !s.parameter && !owning(s.type);
+      return (s.inout && scalar(s.type)) || (!s.parameter && local_value(s.type));
     };
     auto local_address = [&](ValueId value) {
       const auto *address = define(value);
@@ -244,6 +271,11 @@
     auto vec_receiver = [&](const ir::Instruction &i) {
       const auto *receiver = define(i.inputs[0]);
       return receiver && type(receiver->type).kind == hir::TypeKind::Vec;
+    };
+
+    auto string_receiver = [&](const ir::Instruction &i) {
+      const auto *receiver = define(i.inputs[0]);
+      return receiver && type(receiver->type).kind == hir::TypeKind::String;
     };
 
     auto trivial_vec_receiver = [&](const ir::Instruction &i) {
@@ -301,23 +333,24 @@
         case Op::constant: case Op::unary: case Op::binary: case Op::convert:
         case Op::copy: case Op::struct_init: case Op::enum_init:
         case Op::enum_test: case Op::enum_payload:
-          if (owning(i.type)) return std::nullopt;
+          if (!local_value(i.type)) return std::nullopt;
           break;
         case Op::load:
-          if (owning(i.type) && !f.slots[i.slot.value].parameter &&
+          if (!local_value(i.type) && !f.slots[i.slot.value].parameter &&
               !bindings.contains(i.slot))
             return std::nullopt;
           break;
         case Op::borrow:
           break;
         case Op::field_read:
-          if (owning(i.type)) {
+          if (!local_value(i.type)) {
             if (type(i.type).kind != hir::TypeKind::Vec ||
                 !anchored(i.inputs[0])) return std::nullopt;
           }
           break;
         case Op::vec_read:
-          if (!vec_receiver(i) || (owning(i.type) && !plan.reads.contains(*i.result)))
+          if ((!vec_receiver(i) && !string_receiver(i)) ||
+              (!local_value(i.type) && !plan.reads.contains(*i.result)))
             return std::nullopt;
           break;
         case Op::vec_length: case Op::vec_check:
@@ -331,10 +364,10 @@
           if (!local(i.slot) && !snapshot_stores.contains(&i)) return std::nullopt;
           break;
         case Op::take:
-          if (!snapshot_takes.contains(&i)) return std::nullopt;
+          if (!local(i.slot) && !snapshot_takes.contains(&i)) return std::nullopt;
           break;
         case Op::destroy:
-          if (!bindings.contains(i.slot)) return std::nullopt;
+          if (!local(i.slot) && !bindings.contains(i.slot)) return std::nullopt;
           break;
         case Op::address:
           if (!local(i.slot)) return std::nullopt;
@@ -343,6 +376,12 @@
           if (!local_address(i.inputs[0])) return std::nullopt;
           break;
         case Op::system_call:
+          if (i.system == hir::SystemOperation::text_len ||
+              i.system == hir::SystemOperation::text_byte_len ||
+              i.system == hir::SystemOperation::text_cursor_at ||
+              i.system == hir::SystemOperation::text_cursor_read ||
+              i.system == hir::SystemOperation::text_bytes)
+            break;
           if (i.system == hir::SystemOperation::vec_pop) {
             if (!trivial_vec_receiver(i)) return std::nullopt;
             break;
@@ -352,13 +391,14 @@
             return std::nullopt;
           break;
         case Op::call: {
-          const auto *callee = define(i.inputs[0]);
-          if (!callee || callee->op != Op::function || !callee->inputs.empty() ||
-              owning(i.type))
+          if (!i.origin || !local_value(i.type)) return std::nullopt;
+          const auto &callee = call_origin(i.origin, i.source);
+          if (callee.kind != hir::CalleeKind::direct || !callee.direct_symbol)
             return std::nullopt;
-          result.callees.push_back(callee->function);
+          result.callees.push_back(*callee.direct_symbol);
           break;
         }
+        case Op::save_output:
         case Op::exit_begin: case Op::ownership_begin: case Op::ownership_end:
         case Op::begin_borrow: case Op::end_borrow:
           break;
@@ -372,7 +412,12 @@
       case ir::Exit::return_:
         for (auto value : block.terminator.inputs) {
           const auto *definition = define(value);
-          if (!definition || owning(definition->type)) return std::nullopt;
+          if (!definition || !local_value(definition->type)) return std::nullopt;
+          if (owning(definition->type) && definition->op != Op::copy &&
+              definition->op != Op::call &&
+              !(definition->op == Op::system_call &&
+                definition->system == hir::SystemOperation::text_bytes))
+            return std::nullopt;
         }
         break;
       default:

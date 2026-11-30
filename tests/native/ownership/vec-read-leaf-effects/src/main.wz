@@ -1,0 +1,58 @@
+package app;
+
+import "std/text" as text;
+
+struct Row {
+    key string;
+    value i32;
+}
+
+func equals(left string, right string) bool {
+    return left == right;
+}
+
+func select_row(table Vec[Vec[Row]], key string) i32 {
+    let bucket = table[0];
+    let bytes = text.bytes(key);
+    var cursor u64 = 0;
+    let rune = text.cursor_next(key, inout cursor);
+    if bytes[0] != 0xe6 || rune != 0x6c49 || cursor >= text.cursor_end(key) {
+        return -1;
+    }
+    if equals(bucket[0].key, key) { return bucket[0].value; }
+    return -2;
+}
+
+func replace(table Vec[Vec[Row]], key string) {
+    table[0] = [Row(key: key, value: 99)];
+}
+
+func select_snapshot(table Vec[Vec[Row]], key string) i32 {
+    let old = table[0];
+    replace(table, key);
+    return old[0].value;
+}
+
+func select_rebound(table Vec[Vec[i32]], next Vec[i32]) i32 {
+    var bucket = table[0];
+    bucket = next;
+    return bucket[0];
+}
+
+func retain_row(table Vec[Vec[i32]]) Vec[i32] {
+    let bucket = table[0];
+    return bucket;
+}
+
+func main() i32 {
+    let key = "汉" + "😀";
+    let table Vec[Vec[Row]] = [[Row(key: key, value: 37)]];
+    if select_row(table, key) != 37 { return 1; }
+    if select_snapshot(table, key) != 37 || table[0][0].value != 99 { return 2; }
+    let numbers Vec[Vec[i32]] = [[11]];
+    if select_rebound(numbers, [29]) != 29 || numbers[0][0] != 11 { return 3; }
+    let retained = retain_row(numbers);
+    numbers[0] = [22];
+    if retained[0] != 11 || numbers[0][0] != 22 { return 4; }
+    return 0;
+}
