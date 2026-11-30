@@ -204,17 +204,28 @@
         return false;
       }
     };
-    // Copies and cleanup of these values cannot replace an owning Vec edge
-    // or call foreign code. A Vec descriptor stays live through its source owner.
-    auto local_value = [&](TypeId id) {
+    // Copying or dropping these values cannot change an owning Vec edge.
+    auto leaf_value = [&](auto &&visit, TypeId id, unsigned depth) -> bool {
       const auto &t = type(id);
       if (!owning(id) || t.kind == hir::TypeKind::String) return true;
-      if (t.kind == hir::TypeKind::Vec) return !owning(t.type_args[0]);
-      if (t.kind != hir::TypeKind::NominalStruct) return false;
-      const auto members = aggregates.fields(id);
-      return std::all_of(members.begin(), members.end(), [&](const auto &field) {
-        return !owning(field.type) || type(field.type).kind == hir::TypeKind::String;
-      });
+      if (depth >= 64) return false;
+      auto all_fields = [&](const auto &fields) {
+        return std::all_of(fields.begin(), fields.end(), [&](const auto &field) {
+          return visit(visit, field.type, depth + 1);
+        });
+      };
+      if (t.kind == hir::TypeKind::NominalStruct)
+        return all_fields(aggregates.fields(id));
+      if (t.kind != hir::TypeKind::NominalEnum) return false;
+      for (const auto &variant : aggregates.declaration(id).variants)
+        if (!all_fields(aggregates.fields(id, variant.symbol))) return false;
+      return true;
+    };
+    auto local_value = [&](TypeId id) {
+      const auto &t = type(id);
+      if (t.kind == hir::TypeKind::Vec)
+        return leaf_value(leaf_value, t.type_args[0], 0);
+      return leaf_value(leaf_value, id, 0);
     };
     for (const auto &s : f.slots)
       if ((s.inout && !scalar(s.type)) || s.owning_parameter) return std::nullopt;
@@ -278,11 +289,12 @@
       return receiver && type(receiver->type).kind == hir::TypeKind::String;
     };
 
-    auto trivial_vec_receiver = [&](const ir::Instruction &i) {
+    auto leaf_vec_receiver = [&](const ir::Instruction &i) {
       const auto *receiver = define(i.inputs[0]);
       if (!receiver) return false;
       const auto &vec = type(receiver->type);
-      return vec.kind == hir::TypeKind::Vec && !owning(vec.type_args[0]);
+      return vec.kind == hir::TypeKind::Vec &&
+          leaf_value(leaf_value, vec.type_args[0], 0);
     };
 
     // Each supported projection has one parent. A provisional false rejects
@@ -357,8 +369,7 @@
           if (!vec_receiver(i)) return std::nullopt;
           break;
         case Op::vec_set:
-          // A non-owning element cannot be an edge in a snapshot's path.
-          if (!trivial_vec_receiver(i)) return std::nullopt;
+          if (!leaf_vec_receiver(i)) return std::nullopt;
           break;
         case Op::store:
           if (!local(i.slot) && !snapshot_stores.contains(&i)) return std::nullopt;
@@ -383,7 +394,7 @@
               i.system == hir::SystemOperation::text_bytes)
             break;
           if (i.system == hir::SystemOperation::vec_pop) {
-            if (!trivial_vec_receiver(i)) return std::nullopt;
+            if (!leaf_vec_receiver(i)) return std::nullopt;
             break;
           }
           if (i.system != hir::SystemOperation::map_probe_requires_copy &&
@@ -416,7 +427,8 @@
           if (owning(definition->type) && definition->op != Op::copy &&
               definition->op != Op::call &&
               !(definition->op == Op::system_call &&
-                definition->system == hir::SystemOperation::text_bytes))
+                (definition->system == hir::SystemOperation::text_bytes ||
+                 definition->system == hir::SystemOperation::vec_pop)))
             return std::nullopt;
         }
         break;

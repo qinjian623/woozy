@@ -161,30 +161,43 @@ func read_scalar(type_id usize, state emitcore.Emitter)
     }
 }
 
-// Copies and cleanup of these values cannot replace an owning Vec edge
-// or call foreign code. A Vec descriptor remains live through its source owner.
-func read_local_value(type_id usize, state inout emitcore.Emitter)
+// Copying or dropping these values cannot change an owning Vec edge.
+func read_leaf_value(type_id usize, depth u32, state inout emitcore.Emitter)
     bool throws emitcore.Error {
     let ty = emitcore.type_of(state, type_id);
     if !emitvalues.owning(type_id, inout state) ||
        model.type_kind_id(ty.kind) == model.type_kind_id(model.TypeKind.String) {
         return true;
     }
-    if model.type_kind_id(ty.kind) == model.type_kind_id(model.TypeKind.Vec) {
-        return !emitvalues.owning(ty.type_args[0], inout state);
+    if depth >= 64 { return false; }
+    if model.type_kind_id(ty.kind) == model.type_kind_id(model.TypeKind.NominalStruct) {
+        let members = emitcore.aggregate_fields(type_id, option.Option[usize].None, inout state);
+        for field in members {
+            if !read_leaf_value(field.type_id, depth + 1, inout state) { return false; }
+        }
+        return true;
     }
-    if model.type_kind_id(ty.kind) != model.type_kind_id(model.TypeKind.NominalStruct) {
+    if model.type_kind_id(ty.kind) != model.type_kind_id(model.TypeKind.NominalEnum) {
         return false;
     }
-    let members = emitcore.aggregate_fields(type_id, option.Option[usize].None, inout state);
-    for field in members {
-        if emitvalues.owning(field.type_id, inout state) &&
-           model.type_kind_id(emitcore.type_of(state, field.type_id).kind) !=
-               model.type_kind_id(model.TypeKind.String) {
-            return false;
+    let declaration = emitcore.aggregate_declaration(state, type_id);
+    for variant in declaration.variants {
+        let members = emitcore.aggregate_fields(type_id,
+            option.Option[usize].Some(variant.symbol), inout state);
+        for field in members {
+            if !read_leaf_value(field.type_id, depth + 1, inout state) { return false; }
         }
     }
     return true;
+}
+
+func read_local_value(type_id usize, state inout emitcore.Emitter)
+    bool throws emitcore.Error {
+    let ty = emitcore.type_of(state, type_id);
+    if model.type_kind_id(ty.kind) == model.type_kind_id(model.TypeKind.Vec) {
+        return read_leaf_value(ty.type_args[0], 0, inout state);
+    }
+    return read_leaf_value(type_id, 0, inout state);
 }
 
 func read_local(body ir.Function, index ReadIndex, slot usize, state inout emitcore.Emitter)
@@ -224,13 +237,13 @@ func read_string_receiver(body ir.Function, index ReadIndex, i ir.Instruction,
     }
 }
 
-func read_trivial_vec_receiver(body ir.Function, index ReadIndex, i ir.Instruction,
-                               state inout emitcore.Emitter) bool throws emitcore.Error {
+func read_leaf_vec_receiver(body ir.Function, index ReadIndex, i ir.Instruction,
+                           state inout emitcore.Emitter) bool throws emitcore.Error {
     switch read_definition(body, index, i.inputs[0]) {
         case option.Option.Some(source): {
             let ty = emitcore.type_of(state, source.type_id);
             if !read_is_vec(source.type_id, state) { return false; }
-            return !emitvalues.owning(ty.type_args[0], inout state);
+            return read_leaf_value(ty.type_args[0], 0, inout state);
         }
         case option.Option.None: return false;
     }
@@ -270,8 +283,7 @@ func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
                  read_plan_marks(draft.plan.reads, read_id(i.result)));
         case ir.Op.VecLength: return read_vec_receiver(body, index, i, state);
         case ir.Op.VecCheck: return read_vec_receiver(body, index, i, state);
-        // A non-owning element cannot be an edge in a snapshot's path.
-        case ir.Op.VecSet: return read_trivial_vec_receiver(body, index, i, inout state);
+        case ir.Op.VecSet: return read_leaf_vec_receiver(body, index, i, inout state);
         case ir.Op.Store:
             return read_plan_marks(index.marks, ordinal) || read_local(body, index, i.slot, inout state);
         case ir.Op.Take:
@@ -294,7 +306,7 @@ func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
                     if id == ops.type_query { return true; }
                     if id == ops.length { return read_vec_receiver(body, index, i, state); }
                     return id == ops.pop &&
-                        read_trivial_vec_receiver(body, index, i, inout state);
+                        read_leaf_vec_receiver(body, index, i, inout state);
                 case option.Option.None: return false;
             }
         }
@@ -348,7 +360,8 @@ func read_safe_exit(body ir.Function, index ReadIndex, term ir.Terminator,
                         if emitvalues.owning(i.type_id, inout state) &&
                            !read_op(i.op, ir.Op.Copy) && !read_op(i.op, ir.Op.Call) &&
                            !(read_op(i.op, ir.Op.SystemCall) &&
-                             read_system_is(i.system, ops.text_bytes)) {
+                             (read_system_is(i.system, ops.text_bytes) ||
+                              read_system_is(i.system, ops.pop))) {
                             return false;
                         }
                     }

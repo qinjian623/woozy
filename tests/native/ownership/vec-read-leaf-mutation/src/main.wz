@@ -1,0 +1,49 @@
+package app;
+
+import "std/option" as option;
+import "std/vec" as vec;
+
+struct Item { label string; }
+enum Cell { Full(item Item); Empty; }
+
+func matches(cell Cell, expected string) bool {
+    switch cell {
+        case Cell.Full(item): return item.label == expected;
+        case Cell.Empty: return false;
+    }
+}
+
+func replace_and_pop(table Vec[Vec[Cell]], next Cell) i32 {
+    let bucket = table[0];
+    let previous = bucket[0];
+    bucket[0] = next;
+    switch vec.pop(bucket) {
+        case option.Option.None: return 1;
+        case option.Option.Some(updated): {
+            if !matches(updated, "after") { return 2; }
+        }
+    }
+    if !matches(previous, "before") { return 3; }
+    return 0;
+}
+
+func detach(table Vec[Vec[i32]]) i32 {
+    let bucket = table[0];
+    {
+        let discarded = vec.pop(table);
+    }
+    return bucket[0];
+}
+
+func main() i32 {
+    let bucket = vec.empty[Cell]();
+    vec.push(bucket, Cell.Full(Item(label: "be" + "fore")));
+    let data = [bucket];
+    let code = replace_and_pop(data, Cell.Full(Item(label: "af" + "ter")));
+    if code != 0 { return code; }
+    if vec.len(data[0]) != 0 { return 4; }
+    let numbers = vec.empty[Vec[i32]]();
+    vec.push(numbers, [37]);
+    if detach(numbers) != 37 || vec.len(numbers) != 0 { return 5; }
+    return 0;
+}
