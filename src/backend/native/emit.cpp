@@ -1888,8 +1888,10 @@ class Emitter {
     llvm::Value *v = nullptr;
     switch (i.op) {
     case ir::Op::copy:
-      v = borrowed_pattern_copies.contains(*i.result) ? args[0]
-                                                       : copy_value(i.type, args[0]);
+      v = borrowed_pattern_copies.contains(*i.result) ||
+                  projected_vec_copies.contains(*i.result)
+              ? args[0]
+              : copy_value(i.type, args[0]);
       break;
     case ir::Op::borrow:
       v = args[0]; break;

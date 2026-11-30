@@ -7,6 +7,7 @@ import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
 import "app/wzcc/nativeverify" as nativeverify;
+import "std/map" as map;
 import "std/option" as option;
 import "std/vec" as vec;
 
@@ -58,13 +59,15 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
         vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
         settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&
         !project.hosted && vec.len(project.c_bindings) == 0;
+    var comparisons = option.Option[map.Map[usize, bool]].None;
     if state.d.closed_gc_world {
+        comparisons = option.Option[map.Map[usize, bool]].Some(projected_string_comparisons(state));
         try { state.vec_read_borrows = vec_read_borrow_plans(inout state); }
         catch error emitcore.Error { state.vec_read_borrows = []; }
     }
     for index in state.source_order {
         if emitcore.owns_function(state, input.functions[index].symbol) {
-            emit_function(index, inout state);
+            emit_function(index, comparisons, inout state);
         }
     }
     if emitcore.owns_function(state, entry) { emit_main(entry, inout state); }

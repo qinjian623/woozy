@@ -7,6 +7,7 @@ import "app/wzcc/nativeemit/patternborrow" as patternborrow;
 import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
+import "std/map" as map;
 import "std/option" as option;
 import "std/text" as text;
 import "std/vec" as vec;
@@ -412,7 +413,8 @@ func b_rpo(function nativeir.Function) Vec[usize] {
 // executable SymbolId in state.gc_entry_symbol before emitting source
 // functions.  Entry loop-exit collection is emitted here, so selecting it only
 // from emit_main would be too late.  emit_main still validates and records it.
-func emit_function(native_index usize, state inout emitcore.Emitter) throws emitcore.Error {
+func emit_function(native_index usize, comparisons option.Option[map.Map[usize, bool]],
+    state inout emitcore.Emitter) throws emitcore.Error {
     let function = emitcore.b_native_function(state, native_index);
     let source = emitcore.b_source_by_native(state, native_index);
     b_reset_frame(native_index, inout state);
@@ -423,7 +425,10 @@ func emit_function(native_index usize, state inout emitcore.Emitter) throws emit
         let plan = patternborrow.plan(function, state.input.hir);
         state.frame.borrowed_pattern_copies = plan.copies;
         state.frame.borrowed_pattern_slots = plan.slots;
-        projected_vec_read_plan(function, inout state);
+        switch comparisons {
+            case option.Option.Some(proven): projected_vec_read_plan(function, proven, inout state);
+            case option.Option.None: {}
+        }
     }
     if state.options.debug_info { emitdebug.debug_function(function, source, inout state); }
     let sig = emitcore.type_of(state, function.signature);

@@ -553,7 +553,8 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             let value = emitvalues.c_argument(args, 0);
             switch instruction.result {
                 case option.Option.Some(id):
-                    if patternborrow.marked(state.frame.borrowed_pattern_copies, id) {
+                    if patternborrow.marked(state.frame.borrowed_pattern_copies, id) ||
+                       patternborrow.marked(state.frame.projected_vec_copies, id) {
                         return option.Option[emitcore.Value].Some(value);
                     }
                 case option.Option.None: {}

@@ -9,9 +9,15 @@ struct TextRow {
     number i32;
 }
 
-func replace_text(rows Vec[TextRow]) bool {
+func replace_text(rows Vec[TextRow]) string {
     rows[0] = TextRow(key: "new", extra: "", number: 0);
-    return true;
+    // Allocate another seven-byte string after releasing the old element.
+    rows[0].extra = joined("reuse", " 1");
+    return "旧😀";
+}
+
+func equal_text(left string, right string) bool {
+    return left == right;
 }
 
 func check_text(key string, changed bool) bool {
@@ -24,9 +30,12 @@ func joined(left string, right string) string {
 
 func text_projection() bool {
     let rows = [TextRow(key: joined("旧", "😀"),
-        extra: joined("discarded", " value"), number: 7)];
+        extra: joined("discarded", " value in a different allocation class"), number: 7)];
     if rows[0].number != 7 { return false; }
-    return check_text(rows[0].key, replace_text(rows)) && rows[0].key == "new";
+    let expected = joined("旧", "😀");
+    if !equal_text(rows[0].key, expected) { return false; }
+    // Evaluating the second argument invalidates an unowned view of the first.
+    return equal_text(rows[0].key, replace_text(rows)) && rows[0].key == "new";
 }
 
 struct GraphRow {

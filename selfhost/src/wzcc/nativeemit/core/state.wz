@@ -249,6 +249,7 @@ pub struct FunctionFrame {
     pub borrowed_vec_read option.Option[VecReadBorrowPlan];
     pub projected_vec_reads Vec[bool];
     pub projected_vec_temporaries Vec[bool];
+    pub projected_vec_copies Vec[bool];
     pub blocks Vec[BlockRef];
     pub try_outputs Vec[TryOutput];
     pub incoming Vec[IncomingValue];
@@ -291,7 +292,8 @@ pub func empty_frame() FunctionFrame {
         values: [], constants: [], function_values: [], slots: [],
         borrowed_pattern_copies: [], borrowed_pattern_slots: [],
         borrowed_vec_read: option.Option[VecReadBorrowPlan].None,
-        projected_vec_reads: [], projected_vec_temporaries: [], blocks: [],
+        projected_vec_reads: [], projected_vec_temporaries: [],
+        projected_vec_copies: [], blocks: [],
         try_outputs: [], incoming: [], debug_slots: [], debug_scopes: [],
         debug_frame: option.Option[DebugFrame].None, async_state: option.Option[AsyncState].None);
 }

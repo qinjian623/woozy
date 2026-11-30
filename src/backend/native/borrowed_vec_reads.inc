@@ -13,10 +13,43 @@
 
   std::set<ValueId> projected_vec_reads;
   std::set<LocalSlotId> projected_vec_temporaries;
+  std::set<ValueId> projected_vec_copies;
+  std::optional<std::set<SymbolId>> string_comparisons;
+
+  bool string_comparison(SymbolId symbol) {
+    if (!string_comparisons.has_value()) {
+      string_comparisons.emplace();
+      for (const auto &f : input.functions) {
+        using ir::Op;
+        const auto &sig = type(f.signature);
+        if (f.async || f.blocks.size() != 1 || f.slots.size() != 2 ||
+            sig.throws_type || sig.parameters.size() != 2 ||
+            type(sig.result).kind != hir::TypeKind::Bool ||
+            std::any_of(sig.parameters.begin(), sig.parameters.end(),
+                        [&](const auto &p) {
+                          return p.mode != hir::ParamMode::ordinary ||
+                                 type(p.type).kind != hir::TypeKind::String;
+                        }))
+          continue;
+        const auto &block = f.blocks.front();
+        if (block.terminator.kind == ir::Exit::return_ &&
+            std::all_of(block.instructions.begin(), block.instructions.end(),
+                        [](const auto &i) {
+                          return i.op == Op::load || i.op == Op::borrow ||
+                                 (i.op == Op::binary &&
+                                  i.binary >= hir::BinaryOp::equal &&
+                                  i.binary <= hir::BinaryOp::greater_equal);
+                        }))
+          string_comparisons->insert(f.symbol);
+      }
+    }
+    return string_comparisons->contains(symbol);
+  }
 
   void identify_projected_vec_reads(const ir::Function &f) {
     projected_vec_reads.clear();
     projected_vec_temporaries.clear();
+    projected_vec_copies.clear();
     if (!closed_gc_world || f.async || !f.handlers.empty()) return;
 
     using ir::Op;
@@ -25,6 +58,7 @@
       ValueId value;
       LocalSlotId slot;
       std::optional<ValueId> field;
+      std::optional<std::pair<ValueId, LocalSlotId>> comparison;
     };
     std::vector<Candidate> candidates;
     for (const auto &block : f.blocks) {
@@ -60,8 +94,40 @@
             (p + 3 >= row.size() || row[p + 3].op != Op::copy ||
              row[p + 3].inputs[0] != *field.result))
           continue;
-        candidates.push_back({*read.result, store.slot,
-                              owns_field ? field.result : std::nullopt});
+        Candidate candidate{*read.result, store.slot,
+                            owns_field ? field.result : std::nullopt, {}};
+        if (owns_field && p + 5 < row.size()) {
+          auto copy = *row[p + 3].result;
+          const auto &holding = row[p + 4];
+          const auto &begin = row[p + 5];
+          if (holding.op == Op::store && holding.inputs[0] == copy &&
+              begin.op == Op::begin_borrow && begin.slot == holding.slot &&
+              begin.inputs.size() == 1 &&
+              begin.inputs[0] == copy) {
+            const auto &temporary = f.slots[holding.slot.value];
+            if (temporary.owner &&
+                temporary.owner->kind == hir::OwnerKind::temporary) {
+              // No operation may release or change the source Vec between its
+              // read and a direct, read-only comparison of ordinary Strings.
+              for (size_t next = p + 6; next < row.size(); ++next) {
+                const auto &i = row[next];
+                if (i.op == Op::begin_borrow ||
+                    ((i.op == Op::load || i.op == Op::borrow) &&
+                     type(i.type).kind == hir::TypeKind::String))
+                  continue;
+                if (i.op == Op::call && i.origin && i.inputs.size() == 3 &&
+                    std::count(i.inputs.begin() + 1, i.inputs.end(), copy) == 1) {
+                  const auto &callee = call_origin(i.origin, i.source);
+                  if (callee.kind == hir::CalleeKind::direct && callee.direct_symbol &&
+                      string_comparison(*callee.direct_symbol))
+                    candidate.comparison = {copy, holding.slot};
+                }
+                break;
+              }
+            }
+          }
+        }
+        candidates.push_back(candidate);
       }
     }
     if (candidates.empty()) return;
@@ -70,6 +136,7 @@
     for (const auto &candidate : candidates) {
       uses.emplace(candidate.value, 0);
       if (candidate.field) uses.emplace(*candidate.field, 0);
+      if (candidate.comparison) uses.emplace(candidate.comparison->first, 0);
     }
     std::vector<size_t> slot_accesses(f.slots.size());
     for (const auto &block : f.blocks) {
@@ -96,6 +163,13 @@
         continue;
       projected_vec_reads.insert(candidate.value);
       projected_vec_temporaries.insert(candidate.slot);
+      if (candidate.comparison) {
+        auto [copy, slot] = *candidate.comparison;
+        if (uses.at(copy) == 3 && slot_accesses[slot.value] == 2) {
+          projected_vec_copies.insert(copy);
+          projected_vec_temporaries.insert(slot);
+        }
+      }
     }
   }
 

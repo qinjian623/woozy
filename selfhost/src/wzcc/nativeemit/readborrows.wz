@@ -27,7 +27,13 @@ struct ReadGraphNode {
     remaining usize;
     callers Vec[usize];
 }
-struct ProjectedCandidate { value usize; slot usize; field option.Option[usize]; }
+struct ProjectedComparison { value usize; slot usize; }
+struct ProjectedCandidate {
+    value usize;
+    slot usize;
+    field option.Option[usize];
+    comparison option.Option[ProjectedComparison];
+}
 
 func read_op(op ir.Op, expected ir.Op) bool {
     return ir.op_id(op) == ir.op_id(expected);
@@ -366,11 +372,64 @@ func projected_slot_access(op ir.Op) bool {
     }
 }
 
-// Keep the checked Vec access and the selected field's own copy. The temporary
-// aggregate can be omitted only when its other fields have no observable
-// ownership and neither the raw aggregate nor an owning field can escape.
-func projected_vec_read_plan(body ir.Function, state inout emitcore.Emitter)
-    throws emitcore.Error {
+func projected_comparison(op hir.BinaryOp) bool {
+    switch op {
+        case hir.BinaryOp.Equal: return true;
+        case hir.BinaryOp.NotEqual: return true;
+        case hir.BinaryOp.Less: return true;
+        case hir.BinaryOp.LessEqual: return true;
+        case hir.BinaryOp.Greater: return true;
+        case hir.BinaryOp.GreaterEqual: return true;
+        default: return false;
+    }
+}
+
+func projected_ordinary(mode model.ParamMode) bool {
+    switch mode {
+        case model.ParamMode.Ordinary: return true;
+        default: return false;
+    }
+}
+
+func projected_string_comparisons(state emitcore.Emitter)
+    map.Map[usize, bool] throws emitcore.Error {
+    let comparisons = map.new[usize, bool]();
+    for f in state.input.functions {
+        let sig = emitcore.type_of(state, f.signature);
+        if f.is_async || vec.len(f.blocks) != 1 || vec.len(f.slots) != 2 ||
+           option.is_some(sig.throws_type) || vec.len(sig.parameters) != 2 ||
+           model.type_kind_id(emitcore.type_of(state, sig.result).kind) !=
+               model.type_kind_id(model.TypeKind.Bool) { continue; }
+        var ordinary_strings = true;
+        for parameter in sig.parameters {
+            if !projected_ordinary(parameter.mode) ||
+               model.type_kind_id(emitcore.type_of(state, parameter.type_id).kind) !=
+                   model.type_kind_id(model.TypeKind.String) {
+                ordinary_strings = false;
+                break;
+            }
+        }
+        if !ordinary_strings { continue; }
+        let block = f.blocks[0];
+        if ir.exit_id(block.terminator.kind) != ir.exit_id(ir.Exit.Return) { continue; }
+        var readonly = true;
+        for instruction in block.instructions {
+            if read_op(instruction.op, ir.Op.Load) ||
+               read_op(instruction.op, ir.Op.Borrow) ||
+               (read_op(instruction.op, ir.Op.Binary) &&
+                projected_comparison(instruction.binary)) { continue; }
+            readonly = false;
+            break;
+        }
+        if readonly { map.insert(comparisons, f.symbol, true); }
+    }
+    return comparisons;
+}
+
+// Omit the aggregate snapshot only when its other fields have no observable
+// ownership. Omit the selected String copy only for a read-only comparison.
+func projected_vec_read_plan(body ir.Function, comparisons map.Map[usize, bool],
+    state inout emitcore.Emitter) throws emitcore.Error {
     if body.is_async || vec.len(body.handlers) != 0 { return; }
     let nodes = state.input.hir.nodes;
     let candidates = vec.empty[ProjectedCandidate]();
@@ -449,8 +508,56 @@ func projected_vec_read_plan(body ir.Function, state inout emitcore.Emitter)
             }
             var projected_field = option.Option[usize].None;
             if owns_field { projected_field = option.Option[usize].Some(field_value); }
+            var comparison = option.Option[ProjectedComparison].None;
+            if owns_field && position + 5 < vec.len(row) {
+                var copy usize = 0;
+                var has_copy = false;
+                switch row[position + 3].result {
+                    case option.Option.Some(id): { copy = id; has_copy = true; }
+                    case option.Option.None: {}
+                }
+                let holding = row[position + 4];
+                let begin = row[position + 5];
+                if has_copy && vec.len(holding.inputs) != 0 &&
+                   read_op(holding.op, ir.Op.Store) && holding.inputs[0] == copy &&
+                   read_op(begin.op, ir.Op.BeginBorrow) && begin.slot == holding.slot &&
+                   vec.len(begin.inputs) == 1 && begin.inputs[0] == copy &&
+                   read_owner(body.slots[holding.slot], hir.OwnerKind.Temporary) {
+                    // No operation may release or change the source Vec between its
+                    // read and a direct, read-only comparison of ordinary Strings.
+                    for var next usize = position + 6; next < vec.len(row); next += 1 {
+                        let i = row[next];
+                        if read_op(i.op, ir.Op.BeginBorrow) ||
+                           ((read_op(i.op, ir.Op.Load) || read_op(i.op, ir.Op.Borrow)) &&
+                            model.type_kind_id(emitcore.type_of(state, i.type_id).kind) ==
+                                model.type_kind_id(model.TypeKind.String)) {
+                            continue;
+                        }
+                        if read_op(i.op, ir.Op.Call) && option.is_some(i.origin) &&
+                           vec.len(i.inputs) == 3 &&
+                           (i.inputs[1] == copy) != (i.inputs[2] == copy) {
+                            let origin = b_call_origin(state, i.origin, i.source);
+                            switch origin.kind {
+                                case hir.CalleeKind.Direct: {
+                                    switch origin.direct_symbol {
+                                        case option.Option.Some(symbol): {
+                                            if option.is_some(map.get(comparisons, symbol)) {
+                                                comparison = option.Option[ProjectedComparison].Some(
+                                                    ProjectedComparison(value: copy, slot: holding.slot));
+                                            }
+                                        }
+                                        case option.Option.None: {}
+                                    }
+                                }
+                                default: {}
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
             vec.push(candidates, ProjectedCandidate(value: value, slot: store.slot,
-                field: projected_field));
+                field: projected_field, comparison: comparison));
         }
     }
     if vec.len(candidates) == 0 { return; }
@@ -459,6 +566,10 @@ func projected_vec_read_plan(body ir.Function, state inout emitcore.Emitter)
         map.insert(uses, candidate.value, 0);
         switch candidate.field {
             case option.Option.Some(id): map.insert(uses, id, 0);
+            case option.Option.None: {}
+        }
+        switch candidate.comparison {
+            case option.Option.Some(item): map.insert(uses, item.value, 0);
             case option.Option.None: {}
         }
     }
@@ -481,6 +592,16 @@ func projected_vec_read_plan(body ir.Function, state inout emitcore.Emitter)
            (option.is_some(candidate.field) && field_uses != 1) { continue; }
         read_mark(state.frame.projected_vec_reads, candidate.value);
         read_mark(state.frame.projected_vec_temporaries, candidate.slot);
+        switch candidate.comparison {
+            case option.Option.Some(item): {
+                if read_id(map.get(uses, item.value)) == 3 &&
+                   slot_accesses[item.slot] == 2 {
+                    read_mark(state.frame.projected_vec_copies, item.value);
+                    read_mark(state.frame.projected_vec_temporaries, item.slot);
+                }
+            }
+            case option.Option.None: {}
+        }
     }
 }
 
