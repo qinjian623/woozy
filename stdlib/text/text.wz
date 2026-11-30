@@ -323,14 +323,98 @@ func replace_scalar(value string, old string, replacement string) string {
     return text_from_buffer(out);
 }
 
+// Replace non-overlapping matches in one scan. Slices of the immutable input
+// and the replacement are appended directly to the output buffer, so no split
+// vector or intermediate substring is created for each match.
+func replace_multi(value string, old string, replacement string) string {
+    let value_length = len(value);
+    let needle_length = len(old);
+    if needle_length > value_length ||
+        __woozy_text_find_rune(value,0,old[0]) == value_length { return value; }
+    let end = byte_len(value);
+    let width = byte_len(old);
+    let inserted_size = byte_len(replacement);
+    let table = match_table(old,false);
+    let first = table[0].rune;
+    // An ASCII pattern can be matched against the byte view without decoding
+    // every scalar. The output still copies checked ranges from the string.
+    if width == needle_length {
+        let data = bytes(value);
+        let data_bytes = vec.len(data);
+        let out = vec.empty[u8]();
+        var start usize = 0;
+        var matched usize = 0;
+        for var index usize = 0; index < data_bytes; index += 1 {
+            let rune = u32(data[index]);
+            let step = table[matched];
+            if step.rune == rune {
+                matched += 1;
+            } else if step.fallback == 0 {
+                matched = 0;
+                if rune == first { matched = 1; }
+            } else {
+                matched = match_rune(table,step.fallback,rune);
+            }
+            if matched == needle_length {
+                if start == 0 && inserted_size >= width {
+                    vec.reserve(out,end);
+                }
+                let stop = index+1-needle_length;
+                if start < stop {
+                    __woozy_text_append_utf8_range(out,value,start,stop);
+                }
+                append_text(out,replacement);
+                start = index+1;
+                matched = 0;
+            }
+        }
+        if start == 0 { return value; }
+        if start < end { __woozy_text_append_utf8_range(out,value,start,end); }
+        return text_from_buffer(out);
+    }
+    let out = vec.empty[u8]();
+    var index usize = 0;
+    var offset u64 = 0;
+    var start u64 = 0;
+    var matched usize = 0;
+    for index < value_length {
+        let read = __woozy_text_cursor_read(value,offset);
+        offset += read & CURSOR_STEP_MASK;
+        index += 1;
+        let rune = u32(read >> 32);
+        let step = table[matched];
+        if step.rune == rune {
+            matched += 1;
+        } else if step.fallback == 0 {
+            // Row zero expects the first rune and has no further fallback.
+            matched = 0;
+            if rune == first { matched = 1; }
+        } else {
+            matched = match_rune(table,step.fallback,rune);
+        }
+        if matched == needle_length {
+            if start == 0 && inserted_size >= width {
+                vec.reserve(out,end);
+            }
+            let stop = offset-u64(width);
+            if start < stop {
+                __woozy_text_append_utf8_range(out,value,usize(start),usize(stop));
+            }
+            append_text(out,replacement);
+            start = offset;
+            matched = 0;
+        }
+    }
+    if start == 0 { return value; }
+    if start < u64(end) { __woozy_text_append_utf8_range(out,value,usize(start),end); }
+    return text_from_buffer(out);
+}
+
 pub func replace(value string, old string, replacement string) string {
     let length = len(old);
     if length == 0 { return replace_empty(value,replacement); }
     if length == 1 { return replace_scalar(value,old,replacement); }
-    let value_length = len(value);
-    if length > value_length ||
-        __woozy_text_find_rune(value,0,old[0]) == value_length { return value; }
-    return join(split(value,old),replacement);
+    return replace_multi(value,old,replacement);
 }
 pub func repeat(value string, count usize) string {
     var out = "";

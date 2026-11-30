@@ -1003,6 +1003,17 @@ func check_find_replace_paths() i32 {
     if text.replace(view,"Ω","!") != view || text.replace(view,"ΩΩ","!") != view {
         return 1502;
     }
+    // Multi-scalar ASCII patterns use the byte view while mixed UTF-8 around
+    // each match must remain intact, including adjacent and absent matches.
+    let ascii_pattern = text.repeat("xab😀", 40);
+    if text.replace(ascii_pattern,"ab","!") != text.repeat("x!😀", 40) {
+        return 1503;
+    }
+    if text.replace("abxabx","ab","") != "xx" { return 1504; }
+    if text.replace("ababab","abab","X") != "Xab" { return 1505; }
+    if text.replace("ab😀ab中ab","ab","🌱") != "🌱😀🌱中🌱" { return 1506; }
+    let only_first_rune = text.repeat("a中",30);
+    if text.replace(only_first_rune,"aab","X") != only_first_rune { return 1507; }
     if text.replace(ascii+"aaa", "aaa", "X") != text.repeat("X", 31) { return 931; }
 
     let pattern = text.repeat("中", 24)+"尾";
