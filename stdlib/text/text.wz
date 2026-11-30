@@ -296,9 +296,11 @@ func next_scalar(value string, needle u32, start u64, end u64) u64 {
 
 func replace_scalar(value string, old string, replacement string) string {
     let needle = old[0];
-    let end = __woozy_text_cursor_at(value,len(value));
-    var matched = next_scalar(value,needle,0,end);
-    if matched == 0 { return value; }
+    let length = len(value);
+    let first = __woozy_text_find_rune(value,0,needle);
+    if first == length { return value; }
+    let end = __woozy_text_cursor_at(value,length);
+    var matched = __woozy_text_cursor_at(value,first+1);
 
     let width = __woozy_text_cursor_at(old,1);
     let out = vec.empty[u8]();
@@ -325,6 +327,9 @@ pub func replace(value string, old string, replacement string) string {
     let length = len(old);
     if length == 0 { return replace_empty(value,replacement); }
     if length == 1 { return replace_scalar(value,old,replacement); }
+    let value_length = len(value);
+    if length > value_length ||
+        __woozy_text_find_rune(value,0,old[0]) == value_length { return value; }
     return join(split(value,old),replacement);
 }
 pub func repeat(value string, count usize) string {

@@ -997,6 +997,12 @@ func check_find_replace_paths() i32 {
     if text.replace(twice, "针", "") != prefix+"😀尾" { return 928; }
     if text.replace(twice+"针", "针", "X") != prefix+"X😀X尾X" { return 929; }
     if text.replace(twice, "ab", "X") != twice { return 930; }
+    let mixed = text.repeat("é\0中😀", 18);
+    let view = ("x"+mixed+"针y")[1:text.len(mixed)+2];
+    if text.replace(view,"针","!") != mixed+"!" { return 1501; }
+    if text.replace(view,"Ω","!") != view || text.replace(view,"ΩΩ","!") != view {
+        return 1502;
+    }
     if text.replace(ascii+"aaa", "aaa", "X") != text.repeat("X", 31) { return 931; }
 
     let pattern = text.repeat("中", 24)+"尾";
