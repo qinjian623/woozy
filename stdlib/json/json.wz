@@ -320,6 +320,11 @@ func parse_array(source Vec[u8], cursor inout usize, depth usize) Value throws E
     throw Error.Syntax(cursor);
 }
 
+// Compare the name in place without copying the member's Value.
+func member_name_matches(actual inout string, key string) bool {
+    return actual == key;
+}
+
 func key_hash[K hash.Hash](key K) u64 {
     return K.hash(key);
 }
@@ -393,7 +398,7 @@ func index_find_or_insert(table inout Vec[IndexSlot], members Vec[Member], count
             count += 1;
             return INDEX_EMPTY;
         }
-        if entry.hash == hash && members[entry.member].name == key { return entry.member; }
+        if entry.hash == hash && member_name_matches(inout members[entry.member].name, key) { return entry.member; }
         slot = (slot + 1) & mask;
     }
     return INDEX_EMPTY;
@@ -446,7 +451,7 @@ func parse_object(source Vec[u8], cursor inout usize, depth usize) Value throws 
             }
         } else {
             for var index usize = 0; index < vec.len(members); index += 1 {
-                if members[index].name == name {
+                if member_name_matches(inout members[index].name, name) {
                     members[index].value = member_value;
                     replaced = true;
                     break;
