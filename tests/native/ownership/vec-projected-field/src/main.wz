@@ -1,0 +1,66 @@
+package app;
+
+import "std/option" as option;
+import "std/weak" as weak;
+
+struct TextRow {
+    key string;
+    extra string;
+    number i32;
+}
+
+func replace_text(rows Vec[TextRow]) bool {
+    rows[0] = TextRow(key: "new", extra: "", number: 0);
+    return true;
+}
+
+func check_text(key string, changed bool) bool {
+    return changed && key == "旧😀";
+}
+
+func joined(left string, right string) string {
+    return left + right;
+}
+
+func text_projection() bool {
+    let rows = [TextRow(key: joined("旧", "😀"),
+        extra: joined("discarded", " value"), number: 7)];
+    if rows[0].number != 7 { return false; }
+    return check_text(rows[0].key, replace_text(rows)) && rows[0].key == "new";
+}
+
+struct GraphRow {
+    key string;
+    sibling Vec[i32];
+}
+
+func replace_graph(rows Vec[GraphRow], marker Weak[Vec[i32]]) bool {
+    rows[0] = GraphRow(key: "new", sibling: [99]);
+    switch weak.upgrade(marker) {
+        case option.Option.Some(rescued): return rescued[0] == 42;
+        case option.Option.None: return false;
+    }
+}
+
+func graph_projection() bool {
+    var marker = weak.empty[Vec[i32]]();
+    let rows = [GraphRow(key: "", sibling: [0])];
+    {
+        let sibling Vec[i32] = [42];
+        marker = weak.downgrade(sibling);
+        rows[0] = GraphRow(key: joined("旧", "😀"), sibling: sibling);
+    }
+    // The snapshot is the last strong owner of the unselected Vec during
+    // replacement. Its lifetime is visible through the weak reference.
+    if !check_text(rows[0].key, replace_graph(rows, marker)) { return false; }
+    switch weak.upgrade(marker) {
+        case option.Option.Some(_): return false;
+        case option.Option.None: return true;
+    }
+}
+
+func main() i32 {
+    if !text_projection() { return 1; }
+    if !graph_projection() { return 2; }
+    return 0;
+}

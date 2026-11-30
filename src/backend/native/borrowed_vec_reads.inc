@@ -11,6 +11,94 @@
   std::map<SymbolId, VecReadBorrowPlan> read_only_plans;
   const VecReadBorrowPlan *borrowed_vec_reads = nullptr;
 
+  std::set<ValueId> projected_vec_reads;
+  std::set<LocalSlotId> projected_vec_temporaries;
+
+  void identify_projected_vec_reads(const ir::Function &f) {
+    projected_vec_reads.clear();
+    projected_vec_temporaries.clear();
+    if (!closed_gc_world || f.async || !f.handlers.empty()) return;
+
+    using ir::Op;
+    const auto &nodes = input.hir.module().nodes;
+    struct Candidate {
+      ValueId value;
+      LocalSlotId slot;
+      std::optional<ValueId> field;
+    };
+    std::vector<Candidate> candidates;
+    for (const auto &block : f.blocks) {
+      const auto &row = block.instructions;
+      for (size_t p = 0; p + 2 < row.size(); ++p) {
+        const auto &read = row[p];
+        const auto &store = row[p + 1];
+        const auto &field = row[p + 2];
+        if (read.op != Op::vec_read || !read.origin ||
+            store.op != Op::store || field.op != Op::field_read ||
+            store.inputs[0] != *read.result || field.inputs[0] != *read.result ||
+            type(read.type).kind != hir::TypeKind::NominalStruct ||
+            !owning(read.type))
+          continue;
+        const auto &slot = f.slots[store.slot.value];
+        if (!slot.owner || slot.owner->kind != hir::OwnerKind::temporary ||
+            slot.owner->identity != read.origin->value)
+          continue;
+        const auto &node = nodes.at(read.origin->value);
+        if (node.kind() != hir::NodeKind::index_read ||
+            type(nodes.at(node.children[0].value).type).kind != hir::TypeKind::Vec)
+          continue;
+        const auto fields = aggregates.fields(read.type);
+        // Only immutable strings may own storage here. Other owners can run
+        // callbacks, affect the collector, or keep a weak target alive.
+        if (std::any_of(fields.begin(), fields.end(), [&](const auto &member) {
+              return type(member.type).kind != hir::TypeKind::String &&
+                     owning(member.type);
+            }))
+          continue;
+        const bool owns_field = owning(field.type);
+        if (owns_field &&
+            (p + 3 >= row.size() || row[p + 3].op != Op::copy ||
+             row[p + 3].inputs[0] != *field.result))
+          continue;
+        candidates.push_back({*read.result, store.slot,
+                              owns_field ? field.result : std::nullopt});
+      }
+    }
+    if (candidates.empty()) return;
+
+    std::map<ValueId, size_t> uses;
+    for (const auto &candidate : candidates) {
+      uses.emplace(candidate.value, 0);
+      if (candidate.field) uses.emplace(*candidate.field, 0);
+    }
+    std::vector<size_t> slot_accesses(f.slots.size());
+    for (const auto &block : f.blocks) {
+      auto count_use = [&](ValueId id) {
+        if (auto it = uses.find(id); it != uses.end()) ++it->second;
+      };
+      for (const auto &i : block.instructions) {
+        for (auto id : i.inputs) count_use(id);
+        switch (i.op) {
+        case Op::load: case Op::address: case Op::store: case Op::move: case Op::begin_borrow:
+        case Op::take: case Op::iteration_begin: case Op::iteration_end:
+        case Op::iteration_test: case Op::iteration_read: case Op::iteration_next:
+          ++slot_accesses[i.slot.value];
+          break;
+        default:
+          break;
+        }
+      }
+      for (auto id : block.terminator.inputs) count_use(id);
+    }
+    for (const auto &candidate : candidates) {
+      if (uses.at(candidate.value) != 2 || slot_accesses[candidate.slot.value] != 1 ||
+          (candidate.field && uses.at(*candidate.field) != 1))
+        continue;
+      projected_vec_reads.insert(candidate.value);
+      projected_vec_temporaries.insert(candidate.slot);
+    }
+  }
+
   bool any_owned_vec_read(const ir::Function &f) {
     for (const auto &block : f.blocks)
       for (const auto &i : block.instructions)

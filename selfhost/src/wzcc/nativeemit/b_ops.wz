@@ -553,6 +553,7 @@ func b_replace_indirect(i nativeir.Instruction, args Vec[emitcore.Value],
 
 func b_store_slot(i nativeir.Instruction, args Vec[emitcore.Value],
                   state inout emitcore.Emitter) throws emitcore.Error {
+    if read_plan_marks(state.frame.projected_vec_temporaries, i.slot) { return; }
     let slot = b_slot(state, i.slot);
     let current = b_current(state);
     let slot_type = current.slots[i.slot].type_id;

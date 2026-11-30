@@ -234,6 +234,17 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
         }
         default: {}
     }
+    switch instruction.result {
+        case option.Option.Some(id): {
+            if read_plan_marks(state.frame.projected_vec_reads, id) {
+                let address = emitcore.runtime("lang_vec_at_v1", "ptr", [args[0], index],
+                    inout state);
+                let layout = emitcore.lower_type(element_type, inout state);
+                return emitvalues.c_load(layout, address, inout state);
+            }
+        }
+        case option.Option.None: {}
+    }
     switch state.frame.borrowed_vec_read {
         case option.Option.Some(plan): {
             switch instruction.result {
@@ -569,7 +580,8 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             return emitvalues.c_none_result();
         }
         case nativeir.Op.Destroy: {
-            var borrowed = patternborrow.marked(state.frame.borrowed_pattern_slots, instruction.slot);
+            var borrowed = patternborrow.marked(state.frame.borrowed_pattern_slots, instruction.slot) ||
+                read_plan_marks(state.frame.projected_vec_temporaries, instruction.slot);
             switch state.frame.borrowed_vec_read {
                 case option.Option.Some(plan): { borrowed = borrowed || read_plan_marks(plan.slots, instruction.slot); }
                 case option.Option.None: {}

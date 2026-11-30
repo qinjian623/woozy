@@ -27,6 +27,7 @@ struct ReadGraphNode {
     remaining usize;
     callers Vec[usize];
 }
+struct ProjectedCandidate { value usize; slot usize; field option.Option[usize]; }
 
 func read_op(op ir.Op, expected ir.Op) bool {
     return ir.op_id(op) == ir.op_id(expected);
@@ -339,6 +340,148 @@ func has_owned_vec_read(body ir.Function, state emitcore.Emitter)
         }
     }
     return false;
+}
+
+func projected_count_use(uses map.Map[usize, usize], id usize) {
+    switch map.get(uses, id) {
+        case option.Option.Some(count): map.insert(uses, id, count + 1);
+        case option.Option.None: {}
+    }
+}
+
+func projected_slot_access(op ir.Op) bool {
+    switch op {
+        case ir.Op.Load: return true;
+        case ir.Op.Address: return true;
+        case ir.Op.Store: return true;
+        case ir.Op.Move: return true;
+        case ir.Op.BeginBorrow: return true;
+        case ir.Op.Take: return true;
+        case ir.Op.IterationBegin: return true;
+        case ir.Op.IterationEnd: return true;
+        case ir.Op.IterationTest: return true;
+        case ir.Op.IterationRead: return true;
+        case ir.Op.IterationNext: return true;
+        default: return false;
+    }
+}
+
+// Keep the checked Vec access and the selected field's own copy. The temporary
+// aggregate can be omitted only when its other fields have no observable
+// ownership and neither the raw aggregate nor an owning field can escape.
+func projected_vec_read_plan(body ir.Function, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    if body.is_async || vec.len(body.handlers) != 0 { return; }
+    let nodes = state.input.hir.nodes;
+    let candidates = vec.empty[ProjectedCandidate]();
+    for block in body.blocks {
+        let row = block.instructions;
+        for var position usize = 0; position + 2 < vec.len(row); position += 1 {
+            let read = row[position];
+            if !read_op(read.op, ir.Op.VecRead) { continue; }
+            let store = row[position + 1];
+            let field = row[position + 2];
+            if !read_op(store.op, ir.Op.Store) || !read_op(field.op, ir.Op.FieldRead) {
+                continue;
+            }
+            var value usize = 0;
+            var has_value = false;
+            switch read.result {
+                case option.Option.Some(id): { value = id; has_value = true; }
+                case option.Option.None: {}
+            }
+            var origin usize = 0;
+            var has_origin = false;
+            switch read.origin {
+                case option.Option.Some(id): { origin = id; has_origin = true; }
+                case option.Option.None: {}
+            }
+            if !has_origin || !has_value ||
+               store.inputs[0] != value || field.inputs[0] != value { continue; }
+            let read_type = emitcore.type_of(state, read.type_id);
+            if model.type_kind_id(read_type.kind) != model.type_kind_id(model.TypeKind.NominalStruct) ||
+               !emitvalues.owning(read.type_id, inout state) { continue; }
+            let slot = body.slots[store.slot];
+            var temporary_owner = false;
+            switch slot.owner {
+                case option.Option.Some(owner):
+                    switch owner.kind {
+                        case hir.OwnerKind.Temporary: {
+                            temporary_owner = usize(owner.identity) == origin;
+                        }
+                        default: {}
+                    }
+                case option.Option.None: {}
+            }
+            if !temporary_owner { continue; }
+            let node = nodes[origin];
+            let node_kind = hir.node_kind(node.data);
+            if hir.node_kind_id(node_kind) != hir.node_kind_id(hir.NodeKind.IndexRead) {
+                continue;
+            }
+            let receiver_kind = emitcore.type_of(state, nodes[node.children[0]].type_id).kind;
+            if model.type_kind_id(receiver_kind) != model.type_kind_id(model.TypeKind.Vec) {
+                continue;
+            }
+            let fields = emitcore.aggregate_fields(read.type_id,
+                option.Option[usize].None, inout state);
+            var unsupported_owner = false;
+            for member in fields {
+                let member_kind = emitcore.type_of(state, member.type_id).kind;
+                if model.type_kind_id(member_kind) != model.type_kind_id(model.TypeKind.String) &&
+                   emitvalues.owning(member.type_id, inout state) {
+                    unsupported_owner = true;
+                    break;
+                }
+            }
+            if unsupported_owner { continue; }
+            let owns_field = emitvalues.owning(field.type_id, inout state);
+            var field_value usize = 0;
+            if owns_field {
+                var has_field = false;
+                switch field.result {
+                    case option.Option.Some(id): { field_value = id; has_field = true; }
+                    case option.Option.None: {}
+                }
+                if !has_field || position + 3 >= vec.len(row) ||
+                   !read_op(row[position + 3].op, ir.Op.Copy) ||
+                   row[position + 3].inputs[0] != field_value { continue; }
+            }
+            var projected_field = option.Option[usize].None;
+            if owns_field { projected_field = option.Option[usize].Some(field_value); }
+            vec.push(candidates, ProjectedCandidate(value: value, slot: store.slot,
+                field: projected_field));
+        }
+    }
+    if vec.len(candidates) == 0 { return; }
+    let uses = map.new[usize, usize]();
+    for candidate in candidates {
+        map.insert(uses, candidate.value, 0);
+        switch candidate.field {
+            case option.Option.Some(id): map.insert(uses, id, 0);
+            case option.Option.None: {}
+        }
+    }
+    let slot_accesses = vec.make[usize](vec.len(body.slots), 0);
+    for block in body.blocks {
+        for instruction in block.instructions {
+            for input in instruction.inputs { projected_count_use(uses, input); }
+            if projected_slot_access(instruction.op) { slot_accesses[instruction.slot] += 1; }
+        }
+        for input in block.terminator.inputs { projected_count_use(uses, input); }
+    }
+    for candidate in candidates {
+        let aggregate_uses = read_id(map.get(uses, candidate.value));
+        var field_uses usize = 0;
+        switch candidate.field {
+            case option.Option.Some(id): field_uses = read_id(map.get(uses, id));
+            case option.Option.None: {}
+        }
+        if aggregate_uses != 2 || slot_accesses[candidate.slot] != 1 ||
+           (option.is_some(candidate.field) && field_uses != 1) { continue; }
+        read_mark(state.frame.projected_vec_reads, candidate.value);
+        read_mark(state.frame.projected_vec_temporaries, candidate.slot);
+    }
 }
 
 func vec_read_borrow_plans(state inout emitcore.Emitter)
