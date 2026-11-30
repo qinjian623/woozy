@@ -178,10 +178,26 @@ func c_emit_vec_init(instruction nativeir.Instruction, args Vec[emitcore.Value],
     return object;
 }
 
-// Reuse the ordinary Vec read emission only for a concrete non-owning element
-// whose LLVM allocation size equals the published runtime stride. The direct
-// path repeats both the length and initialized-prefix guards; owned, empty and
-// other layouts keep the runtime accessor and copy.
+func c_checked_vec_load(values emitcore.Value, element_type usize, index emitcore.Value,
+                        state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let layout = emitcore.lower_type(element_type, inout state);
+    if state.d.closed_gc_world {
+        // Match the runtime's checks, dynamic stride and Panic record.
+        let span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+        c_emit_vec_check(values, index, span, inout state);
+        let stride = emitcore.vec_field(values, 3, "i64", inout state);
+        let data = emitcore.vec_field(values, 5, "ptr", inout state);
+        let offset = emitvalues.c_binop("mul", "i64", index.reference, stride.reference,
+            inout state);
+        let address = emitcore.result("ptr", "getelementptr i8, ptr " +
+            data.reference + ", i64 " + offset.reference, inout state);
+        return emitvalues.c_load(layout, address, inout state);
+    }
+    let address = emitcore.runtime("lang_vec_at_v1", "ptr", [values, index], inout state);
+    return emitvalues.c_load(layout, address, inout state);
+}
+
+// Direct reads have no ownership copy and a statically known stride.
 func c_vec_read_value(vec emitcore.Value, element_type usize, index emitcore.Value, source model.Span,
                       direct bool, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     if direct {
@@ -192,9 +208,7 @@ func c_vec_read_value(vec emitcore.Value, element_type usize, index emitcore.Val
             ", ptr " + data.reference + ", i64 " + index.reference, inout state);
         return emitvalues.c_load_tagged(element_type_name, address, inout state);
     }
-    let address = emitcore.runtime("lang_vec_at_v1", "ptr", [vec, index], inout state);
-    let loaded_type = emitcore.lower_type(element_type, inout state);
-    let loaded = emitvalues.c_load(loaded_type, address, inout state);
+    let loaded = c_checked_vec_load(vec, element_type, index, inout state);
     return emitvalues.copy_value(element_type, loaded, inout state);
 }
 
@@ -237,10 +251,7 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
     switch instruction.result {
         case option.Option.Some(id): {
             if read_plan_marks(state.frame.projected_vec_reads, id) {
-                let address = emitcore.runtime("lang_vec_at_v1", "ptr", [args[0], index],
-                    inout state);
-                let layout = emitcore.lower_type(element_type, inout state);
-                return emitvalues.c_load(layout, address, inout state);
+                return c_checked_vec_load(args[0], element_type, index, inout state);
             }
         }
         case option.Option.None: {}

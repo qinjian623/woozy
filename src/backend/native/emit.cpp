@@ -1227,7 +1227,7 @@ class Emitter {
   // A direct payload read is equivalent to lang_vec_at_v1 only for a concrete
   // non-owning element with a nonzero LLVM allocation size that equals the
   // published runtime stride. The direct path must repeat both the length and
-  // initialized-prefix guards; every other element keeps the runtime accessor.
+  // initialized-prefix guards.
   bool direct_vec_element(TypeId element) {
     if (owning(element)) return false;
     auto *layout = lower_type(element);
@@ -1235,6 +1235,21 @@ class Emitter {
     const auto size = module.getDataLayout().getTypeAllocSize(layout);
     return !size.isScalable() && size.getFixedValue() != 0 &&
            stride(element) == size.getFixedValue();
+  }
+  llvm::Value *checked_vec_load(llvm::Value *vec, TypeId element,
+                               llvm::Value *index) {
+    llvm::Value *address;
+    if (closed_gc_world) {
+      // Match lang_vec_at_v1's initialized-prefix check and Panic record.
+      emit_vec_check(vec, index, SourceSpan{SourceSnapshotId{0}, 0, 0});
+      auto *stride = vec_field(vec, 3, builder.getInt64Ty());
+      auto *data = vec_field(vec, 5, builder.getPtrTy());
+      address = builder.CreateGEP(builder.getInt8Ty(), data,
+                                  builder.CreateMul(index, stride));
+    } else {
+      address = runtime("lang_vec_at_v1", builder.getPtrTy(), {vec, index});
+    }
+    return builder.CreateLoad(lower_type(element), address);
   }
   llvm::Value *vec_read_value(llvm::Value *vec, TypeId element,
                               llvm::Value *index, SourceSpan source,
@@ -1247,9 +1262,7 @@ class Emitter {
       vec_memory(loaded, false);
       return loaded;
     }
-    auto *address = runtime("lang_vec_at_v1", builder.getPtrTy(), {vec, index});
-    return copy_value(element,
-                      builder.CreateLoad(lower_type(element), address));
+    return copy_value(element, checked_vec_load(vec, element, index));
   }
   // A vec_check emitted immediately before an element address proves the same
   // receiver/index bounds at the same source location. No instruction can
@@ -2097,8 +2110,7 @@ class Emitter {
         auto *loaded = builder.CreateLoad(lower_type(element_type), address);
         v = owning(element_type) ? copy_value(i.type, loaded) : loaded;
       } else if (projected_vec_reads.contains(*i.result)) {
-        auto *address = runtime("lang_vec_at_v1", builder.getPtrTy(), {args[0], index});
-        v = builder.CreateLoad(lower_type(element_type), address);
+        v = checked_vec_load(args[0], element_type, index);
       } else if (borrowed_vec_reads && borrowed_vec_reads->reads.contains(*i.result)) {
         // The borrow proof applies only to Vec handles, with pointer stride.
         v = vec_read_value(args[0], element_type, index, i.source, true);
