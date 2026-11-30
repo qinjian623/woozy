@@ -1944,6 +1944,54 @@ void parameter_field_borrow_tests() {
     need(!function_has_temporary(direct, direct_fn),
          "direct scalar field leaf manufactured an owned temporary");
 
+    auto local = accepted(
+        "struct I {items Vec[i32];label string;} struct O {inner I;} "
+        "func f() i32 {let o=O(inner:I(items:[1],label:\"a\"));"
+        "let label=o.inner.label;return 0;}",
+        b);
+    facts(local);
+    auto local_fn = function_named(local, "f");
+    auto local_read = only_struct_read(local, local_fn);
+    need(result_use(local, local_read) == UseKind::borrow &&
+             !has_temporary(local, local_read),
+         "declared let struct projection copied its receiver");
+    need(!has_temporary(local, field_read_named(local, local_fn, "inner")) &&
+             has_temporary(local, field_read_named(local, local_fn, "label")),
+         "declared let struct projection changed final leaf ownership");
+
+    auto mutable_local = accepted(
+        "struct O {items Vec[i32];n i32;} "
+        "func f() i32 {var o=O(items:[1],n:2);let value=o.n;return value;}",
+        b);
+    facts(mutable_local);
+    auto mutable_read = only_struct_read(mutable_local,
+                                        function_named(mutable_local, "f"));
+    need(result_use(mutable_local, mutable_read) == UseKind::copy &&
+             has_temporary(mutable_local, mutable_read),
+         "writable struct declaration lost its copy");
+
+    auto moves_local = accepted(
+        "struct O {items Vec[i32];n i32;} func consume(o move O) i32 {return 3;} "
+        "func f() i32 {let o=O(items:[1],n:2);return o.n+consume(move o);}",
+        b);
+    facts(moves_local);
+    auto before_move = only_struct_read(moves_local, function_named(moves_local, "f"));
+    need(result_use(moves_local, before_move) == UseKind::copy &&
+             has_temporary(moves_local, before_move),
+         "declared let projection borrowed a receiver moved in the same expression");
+
+    auto callback_index = accepted(
+        "struct I {items Vec[i32];} struct O {inner I;} "
+        "func f() i32 {let o=O(inner:I(items:[1]));"
+        "let pick=func() i32 {return 0;};return o.inner.items[pick()];}",
+        b);
+    facts(callback_index);
+    auto indexed_read = only_struct_read(callback_index,
+                                         function_named(callback_index, "f"));
+    need(result_use(callback_index, indexed_read) == UseKind::copy &&
+             has_temporary(callback_index, indexed_read),
+         "nested declared let bypassed the callback-index receiver guard");
+
     auto moved = accepted(
         "struct I {items Vec[i32];n i32;} struct O {inner I;} "
         "func f(o move O) i32 {let result=o.inner.n;return result;}",

@@ -684,7 +684,7 @@ class Analysis {
   }
   std::set<uint32_t> safe_borrow_receivers;
   std::set<uint64_t> parameter_symbols;
-  // A field path may borrow a parameter's inline value storage only when the
+  // A field path may borrow inline value storage only when the
   // complete tree uses the same whole-slot copy/drop model as inout. External
   // C resources are observable retain/release trees; Task and unresolved
   // parameter slots have no finite value layout. Cache the public classifier
@@ -825,9 +825,9 @@ class Analysis {
     return value_field_read_root(x.children[0]);
   }
 
-  // A field-read chain whose base is exactly Read(ordinary parameter) may
-  // reuse the parameter and each intermediate projection for the complete
-  // full expression. value_field_read_root already requires every traversed
+  // Reuse the receiver and its intermediate projections through the full
+  // expression for ordinary parameters and immutable local declarations.
+  // value_field_read_root already requires every traversed
   // intermediate to be an owning concrete NominalStruct, so trivial aggregate
   // legs stay on the copy path. The final projection is still evaluated
   // normally, so an owning leaf keeps its independent temporary. Moves, inout
@@ -841,17 +841,36 @@ class Analysis {
     return entry->second;
   }
 
-  bool ordinary_field_borrow(HirNodeId field) {
+  bool field_receiver_borrow(HirNodeId field) {
     if (!full_expression_root)
       return false;
     auto root = value_field_read_root(field);
     if (!root)
       return false;
     const auto *read = std::get_if<Read>(&n(*root).data);
-    if (!read || !parameter_symbols.count(read->symbol.value))
+    if (!read)
       return false;
+    const bool parameter = parameter_symbols.count(read->symbol.value);
+    if (!parameter) {
+      auto declaration = declarations.find(read->symbol.value);
+      if (declaration == declarations.end() ||
+          std::get<Binding>(n(declaration->second).data).writable)
+        return false;
+      // An indexed receiver still follows the index-specific borrowing rule.
+      auto projection = field;
+      auto parent = parents.at(projection.value);
+      while (parent && n(*parent).kind() == NodeKind::field_read) {
+        projection = *parent;
+        parent = parents.at(projection.value);
+      }
+      if (parent && (n(*parent).kind() == NodeKind::index_read ||
+                     n(*parent).kind() == NodeKind::index_place) &&
+          n(*parent).children[0] == projection)
+        return false;
+    }
     auto local = locals.find(read->symbol.value);
-    if (local == locals.end() || local->second.mode != ParamMode::ordinary ||
+    const auto mode = parameter ? ParamMode::ordinary : ParamMode::move;
+    if (local == locals.end() || local->second.mode != mode ||
         local->second.read_only_capture ||
         m.scopes.at(local->second.scope.value).function != fun->symbol)
       return false;
@@ -1172,7 +1191,7 @@ class Analysis {
     } else {
       const bool field_base =
           x.kind() == NodeKind::field_read &&
-          (borrowed_value || ordinary_field_borrow(id));
+          (borrowed_value || field_receiver_borrow(id));
       for (auto c : x.children)
         expr_records(c, fe, live, field_base);
     }

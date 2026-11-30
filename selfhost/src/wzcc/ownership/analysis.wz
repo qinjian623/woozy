@@ -1235,9 +1235,9 @@ func field_borrow_type(analysis inout Analysis, type_id usize) bool
     return allowed;
 }
 
-// value_field_read_root supplies the owning concrete NominalStruct walk;
-// trivial aggregate legs therefore remain on the copy path.
-func ordinary_field_borrow(analysis inout Analysis, field usize)
+// Ordinary parameters and immutable local declarations can lend their
+// inline struct receivers through a full expression.
+func field_receiver_borrow(analysis inout Analysis, field usize)
     bool throws Problem {
     if !option_is_some(analysis.full_expression_root) {
         return false;
@@ -1253,15 +1253,47 @@ func ordinary_field_borrow(analysis inout Analysis, field usize)
         case option.Option.Some(value): symbol = value.symbol;
         case option.Option.None: return false;
     }
-    if !ids_contains(analysis.parameter_symbols, symbol) {
-        return false;
+    let parameter = ids_contains(analysis.parameter_symbols, symbol);
+    var mode = model.ParamMode.Ordinary;
+    if !parameter {
+        let declaration = declaration_lookup(analysis, symbol);
+        if declaration < 0 { return false; }
+        let binding_node = analysis.declarations[usize(declaration)].node;
+        switch node_binding(node_at(analysis, binding_node)) {
+            case option.Option.Some(binding):
+                if binding.writable { return false; }
+            case option.Option.None: return false;
+        }
+        // A field chain used as an indexed receiver keeps the index rule.
+        var projection = field;
+        var parent = analysis.parents[projection];
+        for option_is_some_usize(parent) {
+            var parent_id usize = 0;
+            switch parent {
+                case option.Option.Some(value): parent_id = value;
+                case option.Option.None: break;
+            }
+            let node = node_at(analysis, parent_id);
+            let kind = kind_of(node);
+            if !kind_is(kind, hir.NodeKind.FieldRead) {
+                if (kind_is(kind, hir.NodeKind.IndexRead) ||
+                    kind_is(kind, hir.NodeKind.IndexPlace)) &&
+                   child_at(node, 0) == projection {
+                    return false;
+                }
+                break;
+            }
+            projection = parent_id;
+            parent = analysis.parents[projection];
+        }
+        mode = model.ParamMode.Move;
     }
     let found = local_lookup(analysis, symbol);
     if found < 0 {
         return false;
     }
     let local = analysis.locals[usize(found)].value;
-    if !mode_is(local.mode, model.ParamMode.Ordinary) ||
+    if !mode_is(local.mode, mode) ||
        local.read_only_capture ||
        scope_at(analysis, local.scope).function != analysis.function.symbol {
         return false;
@@ -1858,7 +1890,7 @@ func expr_records(analysis inout Analysis, id usize, fe usize,
         expr_records(inout analysis, index, fe, live, false);
     } else if !short_circuit {
         let field_base = kind_is(kind, hir.NodeKind.FieldRead) &&
-            (borrowed_value || ordinary_field_borrow(inout analysis, id));
+            (borrowed_value || field_receiver_borrow(inout analysis, id));
         for child in node.children {
             expr_records(inout analysis, child, fe, live, field_base);
         }

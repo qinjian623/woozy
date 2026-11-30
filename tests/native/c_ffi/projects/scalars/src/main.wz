@@ -69,6 +69,14 @@ func check_parameter_field_resource() i32 {
     if fixture.cf_resource_retain_calls() - retains != 3 ||
        fixture.cf_resource_release_calls() - releases != 3 { return 77; }
     if value != 321 { return 78; }
+    let local_retains = fixture.cf_resource_retain_calls();
+    let local_releases = fixture.cf_resource_release_calls();
+    {
+        let held = payload.resource;
+        if fixture.cf_resource_value(held) != 321 { return 81; }
+    }
+    if fixture.cf_resource_retain_calls() - local_retains != 3 ||
+       fixture.cf_resource_release_calls() - local_releases != 3 { return 80; }
     return 0;
 }
 

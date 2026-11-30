@@ -682,14 +682,16 @@ func fixture() Setup {
     vec.push(nodes, node(i32_id, 12, [],
         hir.NodeData.Read(value: hir.Read(symbol: 801))));
 
-    // fo: (o S) Vec[i32] { let saved = o.items; return saved; }
+    // fo: (o S) Vec[i32] { let local = o; let saved = local.items; return saved; }
     let fo = vec.len(nodes);
     let fo_bind = fo + 1;
     let fo_field = fo + 2;
     let fo_root = fo + 3;
     let fo_return = fo + 4;
     let fo_saved = fo + 5;
-    vec.push(nodes, node(unit_id, 13, [fo_bind, fo_return],
+    let fo_local = fo + 6;
+    let fo_argument = fo + 7;
+    vec.push(nodes, node(unit_id, 13, [fo_local, fo_bind, fo_return],
         hir.NodeData.Block(value: hir.Block())));
     vec.push(nodes, node(unit_id, 13, [fo_field],
         hir.NodeData.Binding(value: hir.Binding(symbol: 803,
@@ -697,11 +699,16 @@ func fixture() Setup {
     vec.push(nodes, node(vec_i32_id, 13, [fo_root],
         hir.NodeData.FieldRead(value: hir.FieldRead(field: 3))));
     vec.push(nodes, node(s_id, 13, [],
-        hir.NodeData.Read(value: hir.Read(symbol: 802))));
+        hir.NodeData.Read(value: hir.Read(symbol: 804))));
     vec.push(nodes, node(unit_id, 13, [fo_saved],
         hir.NodeData.Return(value: hir.Return(function: 27))));
     vec.push(nodes, node(vec_i32_id, 13, [],
         hir.NodeData.Read(value: hir.Read(symbol: 803))));
+    vec.push(nodes, node(unit_id, 13, [fo_argument],
+        hir.NodeData.Binding(value: hir.Binding(symbol: 804,
+            writable: false))));
+    vec.push(nodes, node(s_id, 13, [],
+        hir.NodeData.Read(value: hir.Read(symbol: 802))));
 
     for var node_index usize = 0; node_index < vec.len(nodes);
         node_index += 1 {

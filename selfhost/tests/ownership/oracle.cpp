@@ -326,16 +326,22 @@ int main() {
   const uint64_t fo_root = fo + 3;
   const uint64_t fo_return = fo + 4;
   const uint64_t fo_saved = fo + 5;
-  nodes.push_back(node(unit, 13, {HirNodeId{fo_bind}, HirNodeId{fo_return}},
+  const uint64_t fo_local = fo + 6;
+  const uint64_t fo_argument = fo + 7;
+  nodes.push_back(node(unit, 13, {HirNodeId{fo_local}, HirNodeId{fo_bind},
+                                  HirNodeId{fo_return}},
                        Block{}));
   nodes.push_back(node(unit, 13, {HirNodeId{fo_field}},
                        Binding{SymbolId{803}, false}));
   nodes.push_back(node(vec_i32, 13, {HirNodeId{fo_root}},
                        FieldRead{SymbolId{3}}));
-  nodes.push_back(node(s_id, 13, {}, Read{SymbolId{802}}));
+  nodes.push_back(node(s_id, 13, {}, Read{SymbolId{804}}));
   nodes.push_back(node(unit, 13, {HirNodeId{fo_saved}},
                        Return{SymbolId{27}}));
   nodes.push_back(node(vec_i32, 13, {}, Read{SymbolId{803}}));
+  nodes.push_back(node(unit, 13, {HirNodeId{fo_argument}},
+                       Binding{SymbolId{804}, false}));
+  nodes.push_back(node(s_id, 13, {}, Read{SymbolId{802}}));
 
   std::vector<HirFunction> functions;
   functions.push_back(HirFunction{SymbolId{11}, function_f,
