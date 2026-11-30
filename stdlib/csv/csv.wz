@@ -632,11 +632,12 @@ func scan_escaped(data Vec[u8], cursor inout usize, end usize)
 
 // The input is valid UTF-8 and all CSV punctuation is ASCII. Byte offsets
 // therefore identify the same field ranges without decoding each scalar.
-func parse_spans(data Vec[u8], delimiter u8, max_fields usize)
+func parse_spans(value string, data Vec[u8], delimiter u8, max_fields usize)
     result.Result[Vec[Vec[string]], bool] {
     var changed = false;
     let rows = vec.empty[Vec[string]]();
     let end = vec.len(data);
+    let ascii = text.len(value) == end;
     var cursor usize = 0;
     for cursor < end {
         let row = vec.empty[string]();
@@ -680,9 +681,14 @@ func parse_spans(data Vec[u8], delimiter u8, max_fields usize)
             }
             if quoted || first != stop || marker == delimiter || vec.len(row) != 0 {
                 if vec.len(row) >= max_fields { return result.Result[Vec[Vec[string]],bool].Err(changed); }
-                try {
-                    vec.push(row, text.from_bytes_range(data, first, stop));
-                } catch invalid text.Error { return result.Result[Vec[Vec[string]],bool].Err(changed); }
+                if ascii && !changed {
+                    // ASCII byte offsets also identify the original scalar positions.
+                    vec.push(row, text.compact_cursor_slice(value, u64(first), u64(stop)));
+                } else {
+                    try {
+                        vec.push(row, text.from_bytes_range(data, first, stop));
+                    } catch invalid text.Error { return result.Result[Vec[Vec[string]],bool].Err(changed); }
+                }
             }
             if marker != delimiter {
                 vec.push(rows,row);
@@ -706,7 +712,7 @@ func parse_text(value string, delimiter u8, constraints Limits)
         if size > constraints.max_field_bytes || size > constraints.max_row_bytes {
             return parse_state(data,parser_byte(delimiter,constraints));
         }
-        switch parse_spans(data,delimiter,constraints.max_row_fields) {
+        switch parse_spans(value,data,delimiter,constraints.max_row_fields) {
             case result.Result.Ok(rows): return rows;
             case result.Result.Err(changed): {
                 if !changed { return parse_state(data,parser_byte(delimiter,constraints)); }

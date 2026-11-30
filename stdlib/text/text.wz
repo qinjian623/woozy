@@ -40,8 +40,8 @@ pub func bytes(value string) Vec[u8] { return __woozy_text_bytes(value); }
 // chooses the units; only the step returned by read advances a cursor.
 const CURSOR_STEP_MASK u64 = 0xffffffff;
 
-// A cursor starts at zero and stays with one string. Its units are private
-// to the backend; compare or save positions, and advance only with cursor_next.
+// A cursor starts at zero and stays with one string. In ASCII text, cursor
+// positions are byte offsets. For other text, advance with cursor_next.
 pub func cursor_end(value string) u64 {
     return __woozy_text_cursor_at(value,len(value));
 }

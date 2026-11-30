@@ -137,6 +137,11 @@ func check_quotes() i32 throws csv.Error {
     let field = prefix + text.repeat("\"",64) + suffix;
     if !same_rows(csv.parse(encoded), [[field, "tail"]]) { return 38; }
     if !same_rows(csv.parse("a,\"b\"\"\""), [["a", "b\""]]) { return 39; }
+    let wrapped = text.join(["prefix", "first,\"a\"\"b\",\0\r\nlast,\r\n", "suffix"], "");
+    let slice = wrapped[6:text.len(wrapped)-6];
+    if !same_rows(csv.parse(slice), [["first", "a\"b", "\0"], ["last", ""]]) {
+        return 225;
+    }
     return 0;
 }
 
