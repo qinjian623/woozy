@@ -974,6 +974,19 @@ func test_heap_from_vec() i32 {
     return 0;
 }
 
+func test_heap_cloned_source_callback() i32 {
+    let source Vec[i32] = [3, 1, 2];
+    let before = func(left i32, right i32) bool {
+        if vec.len(source) == 3 { vec.push(source, 0); }
+        return left < right;
+    };
+    let values = heap.from_vec[i32](source, before);
+    if vec.len(source) != 4 || heap.len(values) != 3 { return 456; }
+    if !some_i32(heap.pop(values), 1) || !some_i32(heap.pop(values), 2) ||
+       !some_i32(heap.pop(values), 3) { return 457; }
+    return 0;
+}
+
 // A heap with fewer than two elements has no parent to sift. from_vec must not
 // call the comparator for such inputs, and pop must not compare when removing
 // the last slot leaves a single root item. The root replacement still runs, so
@@ -1464,6 +1477,8 @@ func main() i32 {
     failure = test_vec_api();
     if failure != 0 { return failure; }
     failure = test_heap_from_vec();
+    if failure != 0 { return failure; }
+    failure = test_heap_cloned_source_callback();
     if failure != 0 { return failure; }
     failure = test_heap_skip_leaf_sift();
     if failure != 0 { return failure; }

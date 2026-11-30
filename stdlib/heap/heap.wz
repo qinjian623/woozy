@@ -61,7 +61,9 @@ pub func from_vec[T](source Vec[T], before func(T, T) bool) Heap[T] {
     if vec.len(source) != 0 {
         switch __woozy_heap_try_clone_reserved_trivial[T](source) {
             case option.Option.Some(cloned):
-                heapify(cloned, before);
+                // The clone is private until return, including to the
+                // comparator. The fast path declines with a Vec observer.
+                heapify(cloned, before, false);
                 return Heap[T](items: cloned, before: before);
             case option.Option.None: {}
         }
@@ -71,7 +73,7 @@ pub func from_vec[T](source Vec[T], before func(T, T) bool) Heap[T] {
     if count == 0 { return Heap[T](items: items, before: before); }
     vec.reserve(items, count);
     vec.extend(items, source);
-    heapify(items, before);
+    heapify(items, before, true);
     return Heap[T](items: items, before: before);
 }
 
@@ -97,8 +99,8 @@ pub func reserve[T](values Heap[T], minimum usize) {
     vec.reserve(values.items, minimum);
 }
 
-// The caller pins items until the final write. Shift children up along the
-// chosen path and return the slot where value belongs.
+// The caller keeps items structurally stable until the final write. Shift
+// children up along the chosen path and return the slot for value.
 func sift_down[T](items Vec[T], start usize, length usize, value T, before func(T, T) bool) usize {
     var index = start;
     for index < length / 2 {
@@ -123,13 +125,13 @@ func sift_down[T](items Vec[T], start usize, length usize, value T, before func(
 // heapify rearranges an already complete items Vec into heap order. Visiting
 // parents bottom-up is Floyd's linear-time construction; each element moves at
 // most once per level of the tree.
-func heapify[T](items Vec[T], before func(T, T) bool) {
+func heapify[T](items Vec[T], before func(T, T) bool, pin bool) {
     let length = vec.len(items);
     var index = length / 2;
     // A Vec with no parents runs no sift, so it needs no pin.
     if index == 0 { return; }
-    __woozy_vec_pin_begin[T](items);
-    defer { __woozy_vec_pin_end[T](items); }
+    if pin { __woozy_vec_pin_begin[T](items); }
+    defer { if pin { __woozy_vec_pin_end[T](items); } }
     for index > 0 {
         index -= 1;
         let value = items[index];
