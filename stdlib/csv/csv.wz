@@ -292,7 +292,7 @@ func parser_push_field(p Parser, offset usize, row Vec[string], field Vec[u8],
     data Vec[u8], range_start usize, range_end usize, max_fields usize)
     throws Error {
     let fields = vec.len(row);
-    if fields >= max_fields {
+    if vec.len(row) >= max_fields {
         throw parser_field_count_limit(p, offset, fields);
     }
     if range_start < range_end {
@@ -345,7 +345,7 @@ func parser_next_field(p Parser, offset usize, row Vec[string], field Vec[u8],
     parser_push_field(p, offset, row, field, data, range_start, range_end, max_fields);
     // A delimiter proves that another field follows, even if it is empty.
     let fields = vec.len(row);
-    if fields >= max_fields {
+    if vec.len(row) >= max_fields {
         throw parser_field_count_limit(p, offset, fields);
     }
     p.status[S_MODE] = MODE_FIELD;
@@ -634,6 +634,7 @@ func scan_escaped(data Vec[u8], cursor inout usize, end usize)
 // therefore identify the same field ranges without decoding each scalar.
 func parse_spans(value string, data Vec[u8], delimiter u8, max_fields usize)
     result.Result[Vec[Vec[string]], bool] {
+    // Fallback needs the original bytes if any earlier field changed data.
     var changed = false;
     let rows = vec.empty[Vec[string]]();
     let end = vec.len(data);
@@ -644,6 +645,7 @@ func parse_spans(value string, data Vec[u8], delimiter u8, max_fields usize)
         for true {
             var first = cursor;
             var stop = cursor;
+            var unescaped_in_data = false;
             let quoted = cursor < end && data[cursor] == QUOTE;
             if quoted {
                 cursor += 1;
@@ -655,6 +657,7 @@ func parse_spans(value string, data Vec[u8], delimiter u8, max_fields usize)
                 if cursor < end && data[cursor] == QUOTE {
                     cursor += 1;
                     changed = true;
+                    unescaped_in_data = true;
                     switch scan_escaped(data,inout cursor,end) {
                         case option.Option.Some(last): stop = last;
                         case option.Option.None: return result.Result[Vec[Vec[string]],bool].Err(true);
@@ -681,7 +684,7 @@ func parse_spans(value string, data Vec[u8], delimiter u8, max_fields usize)
             }
             if quoted || first != stop || marker == delimiter || vec.len(row) != 0 {
                 if vec.len(row) >= max_fields { return result.Result[Vec[Vec[string]],bool].Err(changed); }
-                if ascii && !changed {
+                if ascii && !unescaped_in_data {
                     // ASCII byte offsets also identify the original scalar positions.
                     vec.push(row, text.compact_cursor_slice(value, u64(first), u64(stop)));
                 } else {
