@@ -158,7 +158,7 @@ func read_safe_constant(i ir.Instruction, state inout emitcore.Emitter)
 }
 
 func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
-                           i ir.Instruction, ordinal usize, vec_len u32,
+                           i ir.Instruction, ordinal usize, vec_len u32, type_query u32,
                            state inout emitcore.Emitter) bool throws emitcore.Error {
     switch i.op {
         case ir.Op.Function: return vec.len(i.inputs) == 0;
@@ -193,7 +193,10 @@ func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
         case ir.Op.StoreIndirect: return read_local_address(body, index, i.inputs[0], inout state);
         case ir.Op.SystemCall: {
             switch i.system {
-                case option.Option.Some(id): return id == vec_len && read_vec_receiver(body, index, i, state);
+                case option.Option.Some(id):
+                    // This query only inspects the statically resolved type.
+                    return id == type_query ||
+                        (id == vec_len && read_vec_receiver(body, index, i, state));
                 case option.Option.None: return false;
             }
         }
@@ -238,7 +241,8 @@ func read_safe_exit(body ir.Function, index ReadIndex, term ir.Terminator,
     }
 }
 
-func inspect_read_scope(body ir.Function, vec_len u32, state inout emitcore.Emitter)
+func inspect_read_scope(body ir.Function, vec_len u32, type_query u32,
+                        state inout emitcore.Emitter)
     option.Option[ReadDraft] throws emitcore.Error {
     if body.is_async || vec.len(body.handlers) != 0 { return option.Option[ReadDraft].None; }
     for slot in body.slots {
@@ -297,7 +301,7 @@ func inspect_read_scope(body ir.Function, vec_len u32, state inout emitcore.Emit
     ordinal = 0;
     for block in body.blocks {
         for instruction in block.instructions {
-            if !read_safe_instruction(body, index, draft, instruction, ordinal, vec_len, inout state) {
+            if !read_safe_instruction(body, index, draft, instruction, ordinal, vec_len, type_query, inout state) {
                 return option.Option[ReadDraft].None;
             }
             ordinal += 1;
@@ -322,15 +326,23 @@ func has_owned_vec_read(body ir.Function, state emitcore.Emitter)
 func vec_read_borrow_plans(state inout emitcore.Emitter)
     Vec[option.Option[emitcore.VecReadBorrowPlan]] throws emitcore.Error {
     var len_op option.Option[u32] = option.Option[u32].None;
+    var query_op option.Option[u32] = option.Option[u32].None;
     for spec in system.operations() {
         if spec.name == "__woozy_vec_len" {
             len_op = option.Option[u32].Some(spec.operation);
-            break;
+        }
+        if spec.name == "__woozy_map_probe_requires_copy" {
+            query_op = option.Option[u32].Some(spec.operation);
         }
     }
     var vec_len u32 = 0;
     switch len_op {
         case option.Option.Some(id): { vec_len = id; }
+        case option.Option.None: return [];
+    }
+    var type_query u32 = 0;
+    switch query_op {
+        case option.Option.Some(id): { type_query = id; }
         case option.Option.None: return [];
     }
     let functions = state.input.functions;
@@ -348,7 +360,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter)
     }
     for var cursor usize = 0; cursor < vec.len(search); cursor += 1 {
         let f = search[cursor];
-        switch inspect_read_scope(functions[f], vec_len, inout state) {
+        switch inspect_read_scope(functions[f], vec_len, type_query, inout state) {
             case option.Option.Some(draft): {
                 graph[f].draft = option.Option[ReadDraft].Some(draft);
                 graph[f].remaining = vec.len(draft.callees);

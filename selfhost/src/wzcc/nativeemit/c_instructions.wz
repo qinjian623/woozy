@@ -239,10 +239,9 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
             switch instruction.result {
                 case option.Option.Some(id): {
                     if read_plan_marks(plan.reads, id) {
-                        let address = emitcore.runtime("lang_vec_at_v1", "ptr",
-                            [args[0], index], inout state);
-                        let layout = emitcore.lower_type(element_type, inout state);
-                        return emitvalues.c_load(layout, address, inout state);
+                        // The proof applies only to Vec handles, with pointer stride.
+                        return c_vec_read_value(args[0], element_type, index,
+                            instruction.source, true, inout state);
                     }
                 }
                 case option.Option.None: {}

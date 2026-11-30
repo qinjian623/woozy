@@ -170,7 +170,9 @@
           if (!local_address(i.inputs[0])) return std::nullopt;
           break;
         case Op::system_call:
-          if (i.system != hir::SystemOperation::vec_len || !vec_receiver(i)) return std::nullopt;
+          if (i.system != hir::SystemOperation::map_probe_requires_copy &&
+              (i.system != hir::SystemOperation::vec_len || !vec_receiver(i)))
+            return std::nullopt;
           break;
         case Op::call: {
           const auto *callee = define(i.inputs[0]);

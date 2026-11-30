@@ -2096,8 +2096,8 @@ class Emitter {
         auto *loaded = builder.CreateLoad(lower_type(element_type), address);
         v = owning(element_type) ? copy_value(i.type, loaded) : loaded;
       } else if (borrowed_vec_reads && borrowed_vec_reads->reads.contains(*i.result)) {
-        auto *address = runtime("lang_vec_at_v1", builder.getPtrTy(), {args[0], index});
-        v = builder.CreateLoad(lower_type(element_type), address);
+        // The borrow proof applies only to Vec handles, with pointer stride.
+        v = vec_read_value(args[0], element_type, index, i.source, true);
       } else {
         v = vec_read_value(args[0], element_type, index, i.source,
                            !owning(element_type));
