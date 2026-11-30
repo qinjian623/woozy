@@ -193,8 +193,10 @@ struct StatusLine {
 struct HeaderFlags {
     pub host_index usize;
     pub host_count usize;
-    pub has_transfer bool;
-    pub has_length bool;
+    pub transfer_index usize;
+    pub transfer_count usize;
+    pub length_index usize;
+    pub length_count usize;
 }
 
 struct RequestHead {
@@ -584,8 +586,10 @@ func parse_header_block(data Vec[u8], start usize, head_end usize, limits Limits
     vec.reserve(headers,min_usize(limits.header_count,8));
     var host_index usize = 0;
     var host_count usize = 0;
-    var has_transfer = false;
-    var has_length = false;
+    var transfer_index usize = 0;
+    var transfer_count usize = 0;
+    var length_index usize = 0;
+    var length_count usize = 0;
     var cursor = start;
     let header_end = head_end - 2;
     for cursor < header_end {
@@ -598,9 +602,11 @@ func parse_header_block(data Vec[u8], start usize, head_end usize, limits Limits
             if host_count == 0 { host_index = vec.len(headers); }
             host_count += 1;
         } else if kind == HEADER_TRANSFER {
-            has_transfer = true;
+            if transfer_count == 0 { transfer_index = vec.len(headers); }
+            transfer_count += 1;
         } else if kind == HEADER_LENGTH {
-            has_length = true;
+            if length_count == 0 { length_index = vec.len(headers); }
+            length_count += 1;
         }
         vec.push(headers,header);
         cursor = line.index + 2;
@@ -612,8 +618,10 @@ func parse_header_block(data Vec[u8], start usize, head_end usize, limits Limits
         flags:HeaderFlags(
             host_index:host_index,
             host_count:host_count,
-            has_transfer:has_transfer,
-            has_length:has_length));
+            transfer_index:transfer_index,
+            transfer_count:transfer_count,
+            length_index:length_index,
+            length_count:length_count));
 }
 
 func parse_version(data Vec[u8], start usize, end usize) string throws Error {
@@ -751,21 +759,31 @@ func scan_headers(headers Vec[Header]) HeaderFlags {
     let count = vec.len(headers);
     var host = count;
     var hosts usize = 0;
-    var transfer = false;
-    var length = false;
+    var transfer = count;
+    var transfers usize = 0;
+    var length = count;
+    var lengths usize = 0;
     for var index usize = 0; index < count; index += 1 {
         if name_equal(headers[index].name,"Host") {
             if hosts == 0 { host = index; }
             hosts += 1;
         }
-        if name_equal(headers[index].name,"Transfer-Encoding") { transfer = true; }
-        if name_equal(headers[index].name,"Content-Length") { length = true; }
+        if name_equal(headers[index].name,"Transfer-Encoding") {
+            if transfers == 0 { transfer = index; }
+            transfers += 1;
+        }
+        if name_equal(headers[index].name,"Content-Length") {
+            if lengths == 0 { length = index; }
+            lengths += 1;
+        }
     }
     return HeaderFlags(
         host_index:host,
         host_count:hosts,
-        has_transfer:transfer,
-        has_length:length);
+        transfer_index:transfer,
+        transfer_count:transfers,
+        length_index:length,
+        length_count:lengths);
 }
 
 func validate_host_flags(flags HeaderFlags, headers Vec[Header], version string) throws Error {
@@ -856,54 +874,63 @@ func body_permitted(status i32, request_method string) bool {
     return true;
 }
 
+func parse_content_length_value(
+    value Vec[u8],
+    selected inout u64,
+    have inout bool) throws Error {
+    var start usize = 0;
+    for var index usize = 0; index <= vec.len(value); index += 1 {
+        if index == vec.len(value) || value[index] == 44 {
+            var begin = start;
+            var end = index;
+            for begin < end && is_ows(value[begin]) { begin += 1; }
+            for end > begin && is_ows(value[end-1]) { end -= 1; }
+            if begin == end { throw Error.InvalidContentLength; }
+            let number = parse_decimal_range(value,begin,end);
+            if have && number != selected { throw Error.ConflictingContentLength; }
+            selected = number;
+            have = true;
+            start = index + 1;
+        }
+    }
+}
+
 func parse_content_length_headers(headers Vec[Header], maximum u64) u64 throws Error {
     var selected u64 = 0;
     var have = false;
     for item in headers {
         if !name_equal(item.name,"Content-Length") { continue; }
-        let value = item.value;
-        var start usize = 0;
-        for var index usize = 0; index <= vec.len(value); index += 1 {
-            if index == vec.len(value) || value[index] == 44 {
-                var begin = start;
-                var end = index;
-                for begin < end && is_ows(value[begin]) { begin += 1; }
-                for end > begin && is_ows(value[end-1]) { end -= 1; }
-                if begin == end { throw Error.InvalidContentLength; }
-                let number = parse_decimal_range(value,begin,end);
-                if have && number != selected { throw Error.ConflictingContentLength; }
-                selected = number;
-                have = true;
-                start = index + 1;
-            }
-        }
+        parse_content_length_value(item.value,inout selected,inout have);
     }
     if !have { throw Error.InvalidContentLength; }
     if selected > maximum { throw Error.BodyTooLarge; }
     return selected;
 }
 
+func validate_transfer_encoding_value(value Vec[u8], count inout usize) throws Error {
+    var start usize = 0;
+    for var index usize = 0; index <= vec.len(value); index += 1 {
+        if index == vec.len(value) || value[index] == 44 {
+            var begin = start;
+            var end = index;
+            for begin < end && is_ows(value[begin]) { begin += 1; }
+            for end > begin && is_ows(value[end-1]) { end -= 1; }
+            if begin == end { throw Error.UnsupportedTransferEncoding; }
+            if !ascii_range_equal_chunked(value,begin,end) {
+                throw Error.UnsupportedTransferEncoding;
+            }
+            count += 1;
+            if count > 1 { throw Error.UnsupportedTransferEncoding; }
+            start = index + 1;
+        }
+    }
+}
+
 func validate_transfer_encoding_headers(headers Vec[Header]) throws Error {
     var count usize = 0;
     for item in headers {
         if !name_equal(item.name,"Transfer-Encoding") { continue; }
-        let value = item.value;
-        var start usize = 0;
-        for var index usize = 0; index <= vec.len(value); index += 1 {
-            if index == vec.len(value) || value[index] == 44 {
-                var begin = start;
-                var end = index;
-                for begin < end && is_ows(value[begin]) { begin += 1; }
-                for end > begin && is_ows(value[end-1]) { end -= 1; }
-                if begin == end { throw Error.UnsupportedTransferEncoding; }
-                if !ascii_range_equal_chunked(value,begin,end) {
-                    throw Error.UnsupportedTransferEncoding;
-                }
-                count += 1;
-                if count > 1 { throw Error.UnsupportedTransferEncoding; }
-                start = index + 1;
-            }
-        }
+        validate_transfer_encoding_value(item.value,inout count);
     }
     if count != 1 { throw Error.UnsupportedTransferEncoding; }
 }
@@ -915,12 +942,30 @@ func parse_framing_flags(
     is_response bool,
     status i32,
     request_method string) Framing throws Error {
-    let has_transfer = flags.has_transfer;
-    let has_length = flags.has_length;
+    let has_transfer = flags.transfer_count != 0;
+    let has_length = flags.length_count != 0;
     if has_transfer && has_length { throw Error.TransferEncodingWithContentLength; }
-    if has_transfer { validate_transfer_encoding_headers(headers); }
+    if has_transfer {
+        if flags.transfer_count == 1 {
+            var count usize = 0;
+            validate_transfer_encoding_value(headers[flags.transfer_index].value,inout count);
+            if count != 1 { throw Error.UnsupportedTransferEncoding; }
+        } else {
+            validate_transfer_encoding_headers(headers);
+        }
+    }
     var length_value u64 = 0;
-    if has_length { length_value = parse_content_length_headers(headers,U64_MAX); }
+    if has_length {
+        if flags.length_count == 1 {
+            var selected u64 = 0;
+            var have = false;
+            parse_content_length_value(headers[flags.length_index].value,inout selected,inout have);
+            if !have { throw Error.InvalidContentLength; }
+            length_value = selected;
+        } else {
+            length_value = parse_content_length_headers(headers,U64_MAX);
+        }
+    }
     if is_response {
         if status >= 100 && status < 200 || status == 204 {
             if has_transfer || has_length { throw Error.UnexpectedFraming; }
