@@ -405,19 +405,38 @@ void drop_staged(LangVec *v, const StageBuffer &stage, uint64_t count) noexcept 
     v->drop(stage.data() + (index - 1) * v->stride);
 }
 
+// The caller has checked the payload size and header offset.
+LangVec *try_inline_vec(uint64_t length, uint64_t capacity, uint64_t stride,
+                       uint64_t payload_bytes, LangValueOp copy,
+                       LangValueOp drop) noexcept {
+  auto *v = static_cast<LangVec *>(
+      lang_alloc_v1(kVecHeaderBytes + payload_bytes, 16));
+  if (!v) return nullptr;
+  auto *data = capacity ? reinterpret_cast<unsigned char *>(v) + kVecHeaderBytes
+                        : nullptr;
+  *v = {1, length, 0, stride, 0, data, copy, drop, capacity, nullptr};
+  return v;
+}
+
+void copy_trivial_range(LangVec *result, const LangVec *source, uint64_t start,
+                        uint64_t count, uint64_t bytes) noexcept {
+  if (count) {
+    auto *first = static_cast<const unsigned char *>(source->data) +
+                  start * source->stride;
+    copy_bytes(result->data, first, bytes);
+  }
+  result->initialized = count;
+}
+
 }
 
 extern "C" LangVec *lang_vec_new_v1(uint64_t length, uint64_t stride,
                                     LangValueOp copy, LangValueOp drop) noexcept {
-  if (!stride || length > 0xFFFFFFFFFFFFFFFFULL / stride) vec_panic(6);
+  if (!stride || length > kMaxU64 / stride) vec_panic(6);
   const uint64_t payload_bytes = length * stride;
-  if (payload_bytes > 0xFFFFFFFFFFFFFFFFULL - kVecHeaderBytes) vec_panic(6);
-  auto *v = static_cast<LangVec *>(
-      lang_alloc_v1(kVecHeaderBytes + payload_bytes, 16));
+  if (payload_bytes > kMaxU64 - kVecHeaderBytes) vec_panic(6);
+  auto *v = try_inline_vec(length, length, stride, payload_bytes, copy, drop);
   if (!v) vec_panic(5);
-  auto *data = length ? reinterpret_cast<unsigned char *>(v) + kVecHeaderBytes
-                      : nullptr;
-  *v = {1, length, 0, stride, 0, data, copy, drop, length, nullptr};
   observe(1, v, length);
   return v;
 }
@@ -695,10 +714,11 @@ extern "C" LangVec *lang_vec_slice_v1(LangVec *v, uint64_t start,
   if (!has_owner_ops(result)) {
     if (count) {
       if (end > v->initialized) vec_panic(4);
-      const uint64_t bytes = checked_payload_bytes(count, v->stride);
-      copy_bytes(result->data, element(v, start), bytes);
+      copy_trivial_range(result, v, start, count,
+                         checked_payload_bytes(count, v->stride));
+    } else {
+      result->initialized = 0;
     }
-    result->initialized = count;
     return result;
   }
   // A copy callback may call arbitrary C retain code. Snapshot and retain each
@@ -733,6 +753,24 @@ extern "C" LangVec *lang_vec_slice_v1(LangVec *v, uint64_t start,
     result->initialized = end - start;
   }
   if (pinned) lang_vec_end_v1(v);
+  return result;
+}
+extern "C" LangVec *
+lang_vec_try_clone_reserved_trivial_v1(const LangVec *source) noexcept {
+  // The observer sees a different construction sequence with inline reserve.
+  // Leave observability and owning callbacks to the original path.
+  if (lang_vec_observe_v1 || !source || has_owner_ops(source) ||
+      !source->length || !source->data || !source->stride ||
+      source->initialized != source->length || source->length > source->capacity)
+    return nullptr;
+  const uint64_t capacity = grown_capacity(0, source->length);
+  if (capacity > (kMaxU64 - kVecHeaderBytes) / source->stride) return nullptr;
+  const uint64_t payload_bytes = capacity * source->stride;
+  auto *result = try_inline_vec(source->length, capacity, source->stride,
+                                payload_bytes, nullptr, nullptr);
+  if (result)
+    copy_trivial_range(result, source, 0, source->length,
+                       source->length * source->stride);
   return result;
 }
 extern "C" uint64_t lang_vec_begin_v1(LangVec *v) noexcept {

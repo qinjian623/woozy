@@ -92,7 +92,8 @@ enum class SystemOperation : uint16_t {
   // stable name lang_csv_text_from_range_v1, but there is only one algorithm.
   text_from_bytes_range = 246,
   text_find_rune = 247,
-  text_append_utf8_range = 248
+  text_append_utf8_range = 248,
+  heap_try_clone_reserved_trivial = 249
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -199,7 +200,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 77> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 78> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -232,6 +233,7 @@ inline constexpr std::array<SystemOperationSpec, 77> value_system_operations{{
   {SystemOperation::vec_pin_begin, "__woozy_vec_pin_begin", "Unit", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_pin_end, "__woozy_vec_pin_end", "Unit", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_extend_trivial, "__woozy_vec_extend_trivial", "bool", {"Vec[A]", "Vec[A]"}, 2, "std/vec", 1},
+  {SystemOperation::heap_try_clone_reserved_trivial, "__woozy_heap_try_clone_reserved_trivial", "Option[Vec[A]]", {"Vec[A]"}, 1, "std/heap", 1},
   {SystemOperation::vec_rotate_right_one, "__woozy_vec_rotate_right_one", "bool", {"Vec[A]", "usize", "usize"}, 3, "std/vec", 1},
   {SystemOperation::map_probe_requires_copy, "__woozy_map_probe_requires_copy", "bool", {"Vec[A]"}, 1, "std/map", 1},
   {SystemOperation::num_parse_i64, "__woozy_num_parse_i64", "Result[i64,i32]", {"string"}, 1, "std/strconv"},

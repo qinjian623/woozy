@@ -989,7 +989,11 @@ func test_heap_skip_leaf_sift() i32 {
     if calls[0] != 0 || !heap.is_empty(empty) { return 440; }
 
     let one_source Vec[i32] = [42];
+    vec.reserve(one_source, 17);
     let one = heap.from_vec[i32](one_source, count);
+    let reserved = vec.empty[i32]();
+    vec.reserve(reserved, 1);
+    if heap.capacity(one) != vec.capacity(reserved) { return 455; }
     if calls[0] != 0 { return 441; }
     if heap.len(one) != 1 || !some_i32(heap.peek(one), 42) { return 442; }
     if !some_i32(heap.pop(one), 42) || !heap.is_empty(one) { return 443; }

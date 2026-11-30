@@ -61,6 +61,12 @@ static int test_nullable_callbacks() {
   auto *v = lang_vec_new_v1(3, sizeof(int), nullptr, nullptr);
   if (!v) return 20;
   for (int i : {1, 2, 3}) lang_vec_init_v1(v, &i);
+  // An active observer must see the normal reservation and copy sequence.
+  const auto creates_before = observed_create;
+  const auto allocations_before = allocation;
+  if (lang_vec_try_clone_reserved_trivial_v1(v) ||
+      allocation != allocations_before || observed_create != creates_before)
+    std::abort();
   if (*static_cast<int *>(lang_vec_at_v1(v, 2)) != 3) return 21;
   int nine = 9;
   lang_vec_set_v1(v, 1, &nine);

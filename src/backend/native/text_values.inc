@@ -548,6 +548,17 @@
     case SystemOperation::vec_extend_trivial:
       return runtime("lang_vec_extend_trivial_v1", builder.getInt1Ty(),
                      {args[0], args[1]});
+    case SystemOperation::heap_try_clone_reserved_trivial: {
+      // The fused allocation is only for Vecs that need neither element
+      // callbacks nor GC registration.
+      const auto t = element();
+      if (owning(t) || has_strong_edge(t))
+        return stdlib_variant(i.type, 0, nullptr);
+      auto *clone = runtime("lang_vec_try_clone_reserved_trivial_v1",
+                            builder.getPtrTy(), {args[0]});
+      return stdlib_option(i.type, builder.CreateICmpNE(clone, null_pointer()),
+                           [&] { return clone; });
+    }
     case SystemOperation::vec_rotate_right_one:
       // Preserve observable foreign retain and release calls in the source loop.
       if (type_owns_c_resource(element())) return builder.getFalse();

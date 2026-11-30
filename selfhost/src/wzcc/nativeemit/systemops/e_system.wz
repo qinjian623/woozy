@@ -1101,6 +1101,22 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let extended = emitcore.runtime("lang_vec_extend_trivial_v1", "i1", args, inout state);
                 return option.Option[emitcore.Value].Some(extended);
             }
+            if operation == 249 {
+                let source = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
+                let element = source.type_args[0];
+                if emitvalues.owning(element, inout state) ||
+                   emitvalues.has_strong_edge(element, inout state) {
+                    let none = emitvalues.stdlib_variant(instruction.type_id, 0,
+                        option.Option[emitcore.Value].None, inout state);
+                    return option.Option[emitcore.Value].Some(none);
+                }
+                let copied = emitcore.runtime("lang_vec_try_clone_reserved_trivial_v1",
+                    "ptr", args, inout state);
+                let present = emitvalues.c_icmp("ne", "ptr", copied.reference, "null", inout state);
+                let join = emitvalues.e_stdlib_option_begin(instruction.type_id, present, inout state);
+                return option.Option[emitcore.Value].Some(
+                    emitvalues.e_stdlib_finish(join, copied, inout state));
+            }
             if operation == 238 {
                 let receiver = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
                 if emitvalues.type_owns_c_resource(receiver.type_args[0], inout state) {
