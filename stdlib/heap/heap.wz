@@ -68,13 +68,17 @@ pub func from_vec[T](source Vec[T], before func(T, T) bool) Heap[T] {
             case option.Option.None: {}
         }
     }
-    let items = vec.empty[T]();
+    // Build the private result before rereading source. This keeps the
+    // allocation-observer re-entry point: if allocation fills source, the
+    // reread length completes that same result instead of returning empty.
+    let result = new[T](before);
     let count = vec.len(source);
-    if count == 0 { return Heap[T](items: items, before: before); }
-    vec.reserve(items, count);
-    vec.extend(items, source);
-    heapify(items, before, true);
-    return Heap[T](items: items, before: before);
+    if count != 0 {
+        vec.reserve(result.items, count);
+        vec.extend(result.items, source);
+        heapify(result.items, before, true);
+    }
+    return move result;
 }
 
 // len returns the number of stored elements.
