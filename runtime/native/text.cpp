@@ -1,4 +1,5 @@
 #include "text.hpp"
+#include <bit>
 #include <cstddef>
 
 extern "C" [[noreturn]] void lang_native_panic_v1(uint32_t, uint64_t,
@@ -201,9 +202,27 @@ extern "C" void lang_text_concat_v1(LangText *out, const LangText *a,
 extern "C" int32_t lang_text_compare_v1(const LangText *a,
                                          const LangText *b) noexcept {
   if (!a || !b) panic(10);
-  const uint64_t bytes = a->bytes < b->bytes ? a->bytes : b->bytes;
-  for (uint64_t i = 0; i < bytes; ++i)
-    if (a->data[i] != b->data[i]) return a->data[i] < b->data[i] ? -1 : 1;
+  // Text is immutable. Views starting at the same address share their prefix.
+  if (a->data != b->data) {
+    const uint64_t bytes = a->bytes < b->bytes ? a->bytes : b->bytes;
+    if (bytes && a->data[0] != b->data[0])
+      return a->data[0] < b->data[0] ? -1 : 1;
+    uint64_t i = bytes ? 1 : 0;
+    for (; bytes - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+      uint64_t left, right;
+      __builtin_memcpy(&left, a->data + i, sizeof left);
+      __builtin_memcpy(&right, b->data + i, sizeof right);
+      if (left == right) continue;
+      // The first byte in memory must be the most significant byte.
+      if constexpr (std::endian::native == std::endian::little)
+        return __builtin_bswap64(left) < __builtin_bswap64(right) ? -1 : 1;
+      if constexpr (std::endian::native == std::endian::big)
+        return left < right ? -1 : 1;
+      break;
+    }
+    for (; i < bytes; ++i)
+      if (a->data[i] != b->data[i]) return a->data[i] < b->data[i] ? -1 : 1;
+  }
   return a->bytes == b->bytes ? 0 : a->bytes < b->bytes ? -1 : 1;
 }
 extern "C" uint32_t lang_text_at_v1(const LangText *text,

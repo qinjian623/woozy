@@ -88,6 +88,21 @@ void search_guard_page() {
              lang_text_find_rune_v1(&ascii, 0, 'q') == size &&
              lang_text_find_rune_v1(&ascii, size, 'z') == size,
          "guard-page ASCII search differs");
+    uint8_t copy[64];
+    for (uint64_t i = 0; i < size; ++i) copy[i] = data[i];
+    LangText other{copy, size, size, nullptr};
+    LangText prefix{data, size - 1, size - 1, nullptr};
+    need(lang_text_compare_v1(&ascii, &other) == 0 &&
+             lang_text_compare_v1(&prefix, &ascii) == -1 &&
+             lang_text_compare_v1(&ascii, &prefix) == 1,
+         "guard-page equal or shared-prefix comparison differs");
+    for (uint64_t i = 0; i < size; ++i) {
+      copy[i] = data[i] - 1;
+      need(lang_text_compare_v1(&ascii, &other) == 1 &&
+               lang_text_compare_v1(&other, &ascii) == -1,
+           "guard-page differing byte comparison differs");
+      copy[i] = data[i];
+    }
     if (size >= 4) {
       data[size - 4] = 0xf0;
       data[size - 3] = 0x9f;
