@@ -214,6 +214,8 @@
     case SystemOperation::text_find_rune:
       return runtime("lang_text_find_rune_v1", builder.getInt64Ty(),
                      {pointer(0), args[1], args[2]});
+    case SystemOperation::text_find_byte:
+      return runtime("lang_text_find_byte_v1", builder.getInt64Ty(), {args[0], args[1], args[2]});
     case SystemOperation::text_bytes:
       return runtime("lang_text_bytes_v1", builder.getPtrTy(), {pointer(0)});
     case SystemOperation::text_append_utf8_range:

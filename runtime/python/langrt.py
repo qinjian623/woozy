@@ -1791,6 +1791,15 @@ def value_call(operation, args, element=None, tags=None, weak_box=False):
             if not 0 <= rune <= 0x10ffff or 0xd800 <= rune <= 0xdfff:
                 raise Panic('Invalid Unicode scalar')
             return str.count(value, chr(rune))
+        if operation == 'text_find_byte':
+            value, start, needle = args
+            data = value.items
+            if not 0 <= start <= len(data):
+                raise Panic('Vec slice out of bounds')
+            try:
+                return data.index(needle, start)
+            except ValueError:
+                return len(data)
         if operation == 'text_find_rune':
             value, start, rune = args
             if not 0 <= rune <= 0x10ffff or 0xd800 <= rune <= 0xdfff:

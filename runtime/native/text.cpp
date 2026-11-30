@@ -335,6 +335,14 @@ extern "C" uint64_t lang_text_count_rune_v1(const LangText *text,
   }
   return matches;
 }
+extern "C" uint64_t lang_text_find_byte_v1(const LangVec *bytes,
+                                            uint64_t start, uint8_t needle) noexcept {
+  if (!bytes || bytes->stride != 1 || bytes->length != bytes->initialized ||
+      (bytes->length != 0 && !bytes->data)) panic(10);
+  if (start > bytes->length) panic(9);
+  return find_byte(static_cast<const uint8_t *>(bytes->data), start,
+                   bytes->length, needle);
+}
 extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
                                              uint64_t start, uint32_t rune) noexcept {
   if (!text || !scalar(rune)) panic(10);

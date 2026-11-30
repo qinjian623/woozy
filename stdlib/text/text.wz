@@ -294,12 +294,9 @@ func next_scalar(value string, needle u32, start u64, end u64) u64 {
     return 0;
 }
 
-func replace_scalar(value string, old string, replacement string) string {
-    let needle = old[0];
-    let length = len(value);
-    let first = __woozy_text_find_rune(value,0,needle);
-    if first == length { return value; }
-    let end = __woozy_text_cursor_at(value,length);
+func replace_scalar(value string, old string, replacement string, needle u32,
+                    first usize) string {
+    let end = __woozy_text_cursor_at(value,len(value));
     var matched = __woozy_text_cursor_at(value,first+1);
 
     let width = __woozy_text_cursor_at(old,1);
@@ -323,97 +320,75 @@ func replace_scalar(value string, old string, replacement string) string {
     return text_from_buffer(out);
 }
 
-// Replace non-overlapping matches in one scan. Slices of the immutable input
-// and the replacement are appended directly to the output buffer, so no split
-// vector or intermediate substring is created for each match.
-func replace_multi(value string, old string, replacement string) string {
-    let value_length = len(value);
-    let needle_length = len(old);
-    if needle_length > value_length ||
-        __woozy_text_find_rune(value,0,old[0]) == value_length { return value; }
-    let end = byte_len(value);
-    let width = byte_len(old);
-    let inserted_size = byte_len(replacement);
-    let table = match_table(old,false);
-    let first = table[0].rune;
-    // An ASCII pattern can be matched against the byte view without decoding
-    // every scalar. The output still copies checked ranges from the string.
-    if width == needle_length {
-        let data = bytes(value);
-        let data_bytes = vec.len(data);
-        let out = vec.empty[u8]();
-        var start usize = 0;
-        var matched usize = 0;
-        for var index usize = 0; index < data_bytes; index += 1 {
-            let rune = u32(data[index]);
-            let step = table[matched];
-            if step.rune == rune {
-                matched += 1;
-            } else if step.fallback == 0 {
-                matched = 0;
-                if rune == first { matched = 1; }
-            } else {
-                matched = match_rune(table,step.fallback,rune);
-            }
-            if matched == needle_length {
-                if start == 0 && inserted_size >= width {
-                    vec.reserve(out,end);
-                }
-                let stop = index+1-needle_length;
-                if start < stop {
-                    __woozy_text_append_utf8_range(out,value,start,stop);
-                }
-                append_text(out,replacement);
-                start = index+1;
-                matched = 0;
-            }
-        }
-        if start == 0 { return value; }
-        if start < end { __woozy_text_append_utf8_range(out,value,start,end); }
-        return text_from_buffer(out);
+func byte_match_table(needle string) Vec[SearchStep] {
+    if byte_len(needle) == len(needle) { return match_table(needle,false); }
+    let pattern = bytes(needle);
+    let width = vec.len(pattern);
+    let table = vec.empty[SearchStep]();
+    vec.reserve(table,width);
+    var prefix usize = 0;
+    for var i usize = 0; i < width; i += 1 {
+        let byte = u32(pattern[i]);
+        let fallback = prefix;
+        if i != 0 { prefix = match_rune(table,prefix,byte); }
+        vec.push(table,SearchStep(rune:byte,fallback:fallback));
     }
+    return table;
+}
+
+// Valid UTF-8 is canonical. A nonempty pattern starts with a leading byte,
+// so a complete byte match starts and ends at scalar boundaries.
+func replace_multi(value string, old string, replacement string) string {
+    let table = byte_match_table(old);
+    let width = vec.len(table);
+    let first = u8(table[0].rune);
+    let data = bytes(value);
+    let end = vec.len(data);
+    let inserted_size = byte_len(replacement);
     let out = vec.empty[u8]();
+    var start usize = 0;
     var index usize = 0;
-    var offset u64 = 0;
-    var start u64 = 0;
     var matched usize = 0;
-    for index < value_length {
-        let read = __woozy_text_cursor_read(value,offset);
-        offset += read & CURSOR_STEP_MASK;
+    for index < end {
+        let byte = data[index];
         index += 1;
-        let rune = u32(read >> 32);
         let step = table[matched];
-        if step.rune == rune {
+        if step.rune == u32(byte) {
             matched += 1;
+        } else if matched == 0 {
+            // A short tail is cheaper to scan here than to call the bulk
+            // search, which compares 16 bytes at a time.
+            if end-index >= 16 { index = __woozy_text_find_byte(data,index,first); }
+            continue;
         } else if step.fallback == 0 {
-            // Row zero expects the first rune and has no further fallback.
             matched = 0;
-            if rune == first { matched = 1; }
+            if byte == first { matched = 1; }
         } else {
-            matched = match_rune(table,step.fallback,rune);
+            matched = match_rune(table,step.fallback,u32(byte));
         }
-        if matched == needle_length {
-            if start == 0 && inserted_size >= width {
-                vec.reserve(out,end);
-            }
-            let stop = offset-u64(width);
-            if start < stop {
-                __woozy_text_append_utf8_range(out,value,usize(start),usize(stop));
-            }
+        if matched == width {
+            if start == 0 && inserted_size >= width { vec.reserve(out,end); }
+            let stop = index-width;
+            if start < stop { __woozy_text_append_utf8_range(out,value,start,stop); }
             append_text(out,replacement);
-            start = offset;
+            start = index;
             matched = 0;
         }
     }
     if start == 0 { return value; }
-    if start < u64(end) { __woozy_text_append_utf8_range(out,value,usize(start),end); }
+    if start < end { __woozy_text_append_utf8_range(out,value,start,end); }
     return text_from_buffer(out);
 }
 
 pub func replace(value string, old string, replacement string) string {
     let length = len(old);
     if length == 0 { return replace_empty(value,replacement); }
-    if length == 1 { return replace_scalar(value,old,replacement); }
+    let value_length = len(value);
+    if length > value_length { return value; }
+    let needle = old[0];
+    let first = __woozy_text_find_rune(value,0,needle);
+    if first == value_length { return value; }
+    if length == 1 { return replace_scalar(value,old,replacement,needle,first); }
     return replace_multi(value,old,replacement);
 }
 pub func repeat(value string, count usize) string {

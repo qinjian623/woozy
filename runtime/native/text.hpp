@@ -36,6 +36,9 @@ void lang_text_cursor_slice_v1(LangText *out, const LangText *text,
 // Same checked range as cursor_slice, with storage independent of a heap input.
 void lang_text_cursor_compact_v1(LangText *out, const LangText *text,
                                 uint64_t start, uint64_t end) noexcept;
+// Return the first matching byte at or after start, or the Vec length.
+uint64_t lang_text_find_byte_v1(const LangVec *bytes, uint64_t start,
+                               uint8_t needle) noexcept;
 uint64_t lang_text_count_rune_v1(const LangText *text, uint32_t rune) noexcept;
 // Return the first matching code-point index at or after start, or text length.
 uint64_t lang_text_find_rune_v1(const LangText *text, uint64_t start,

@@ -407,6 +407,23 @@ void failures() {
     LangText out;lang_text_from_bytes_v1(&out,&input);
   });
 }
+void find_byte_range() {
+  std::vector<uint8_t> data(45, 0x80);
+  data[16] = 0;
+  data[32] = 0;
+  auto *source = bytes(data);
+  need(lang_text_find_byte_v1(source, 1, 0) == 16 &&
+       lang_text_find_byte_v1(source, 17, 0) == 32 &&
+       lang_text_find_byte_v1(source, 33, 0) == data.size(),
+       "wrong byte search result across a lane or tail");
+  need(lang_text_find_byte_v1(source, data.size(), 0xff) == data.size(),
+       "search at the end must return the end");
+  panic("vec-slice", [&]{lang_text_find_byte_v1(source, data.size() + 1, 0);});
+  auto *partial = lang_vec_new_v1(1, 1, nullptr, nullptr);
+  panic("runtime-handle-misuse", [&]{lang_text_find_byte_v1(partial, 0, 0);});
+  lang_vec_release_v1(partial);
+  lang_vec_release_v1(source);
+}
 void append_range() {
   auto source = text({mixed, mixed + sizeof(mixed)});
   auto *output = bytes({'X'});
@@ -462,7 +479,7 @@ void concurrency() {
 }
 } // namespace
 int main() {
-  try { values(); invalid(); range_conversion(); append_range(); ownership(); failures(); concurrency(); }
+  try { values(); invalid(); range_conversion(); find_byte_range(); append_range(); ownership(); failures(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }

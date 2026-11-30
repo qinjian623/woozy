@@ -1046,6 +1046,10 @@ func e_value_system_call(instruction nativeir.Instruction,
                     emitcore.runtime("lang_text_find_rune_v1", "i64",
                         [address, args[1], args[2]], inout state));
             }
+            if operation == 250 {
+                return option.Option[emitcore.Value].Some(
+                    emitcore.runtime("lang_text_find_byte_v1", "i64", args, inout state));
+            }
             if operation == 236 || operation == 240 {
                 let receiver_type = emitcore.value_type(state, instruction.inputs[0]);
                 let address = emitvalues.value_address(receiver_type, args[0], inout state);
