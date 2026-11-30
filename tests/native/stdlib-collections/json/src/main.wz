@@ -29,6 +29,13 @@ func main() i32 throws json.Error {
     let value = json.parse(" { \"a\" : [ null, true, false, \"x\", 1.50, -0, 1e+10 ] } ");
     if json.serialize(value) != "{\"a\":[null,true,false,\"x\",1.50,-0,1e+10]}" { return 1; }
 
+    // A partial or misspelled keyword reports its starting code point.
+    for token in ["t", "tr", "tru", "f", "fa", "fal", "fals", "n", "nu", "nul"] {
+        if parse_error(token) != "syntax:0" { return 104; }
+    }
+    if parse_error(`["é",falsx]`) != "syntax:5" { return 105; }
+    if parse_error("truex") != "syntax:4" { return 106; }
+
     // field/index helpers return Option[Value].
     switch json.field(value, "a") {
         case option.Option.Some(items): {

@@ -276,13 +276,13 @@ func scan_number(source Vec[u8], cursor inout usize) throws Error {
     }
 }
 
-func match_word(source Vec[u8], cursor inout usize, word string) bool {
-    var length usize = 0;
-    for rune in word {
-        if cursor + length >= vec.len(source) || u32(source[cursor + length]) != rune {
-            return false;
-        }
-        length += 1;
+// parse_value has checked the first byte of each ASCII keyword.
+func match_keyword_tail(source Vec[u8], cursor inout usize, length usize,
+                        second u8, third u8, fourth u8, fifth u8) bool {
+    if length > vec.len(source) - cursor { return false; }
+    if source[cursor + 1] != second || source[cursor + 2] != third ||
+        source[cursor + 3] != fourth || (length == 5 && source[cursor + 4] != fifth) {
+        return false;
     }
     cursor += length;
     return true;
@@ -502,13 +502,13 @@ func parse_value(source Vec[u8], cursor inout usize, depth usize) Value throws E
         return Value.Number(decode_utf8_range(source, start, cursor, start));
     }
     let start = cursor;
-    if rune == 116 && match_word(source, inout cursor, "true") {
+    if rune == 116 && match_keyword_tail(source, inout cursor, 4, 114, 117, 101, 0) {
         return Value.Bool(true);
     }
-    if rune == 102 && match_word(source, inout cursor, "false") {
+    if rune == 102 && match_keyword_tail(source, inout cursor, 5, 97, 108, 115, 101) {
         return Value.Bool(false);
     }
-    if rune == 110 && match_word(source, inout cursor, "null") {
+    if rune == 110 && match_keyword_tail(source, inout cursor, 4, 117, 108, 108, 0) {
         return Value.Null;
     }
     throw Error.Syntax(start);
