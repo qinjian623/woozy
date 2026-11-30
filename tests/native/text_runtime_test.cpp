@@ -392,6 +392,28 @@ void failures() {
     LangText out;lang_text_from_bytes_v1(&out,&input);
   });
 }
+void append_range() {
+  auto source = text({mixed, mixed + sizeof(mixed)});
+  auto *output = bytes({'X'});
+  const auto length = source.bytes;
+  lang_vec_begin_v1(output);
+  lang_text_append_utf8_range_v1(output, &source, length, length);
+  need(output->length == 1, "empty append changed the destination");
+  panic("vec-slice", [&]{lang_text_append_utf8_range_v1(output, &source, length, 0);});
+  panic("vec-slice", [&]{lang_text_append_utf8_range_v1(output, &source, length + 1, length + 1);});
+  panic("active-iteration", [&]{lang_text_append_utf8_range_v1(output, &source, 0, 1);});
+  lang_vec_end_v1(output);
+  lang_text_append_utf8_range_v1(output, &source, 2, length);
+  drop(source);
+  need(output->length == length - 1 && output->initialized == output->length,
+       "append did not publish the full copied range");
+  need(*static_cast<const uint8_t *>(lang_vec_at_v1(output, 0)) == 'X',
+       "append changed the original prefix");
+  for (uint64_t offset = 2; offset < length; ++offset)
+    need(*static_cast<const uint8_t *>(lang_vec_at_v1(output, offset - 1)) == mixed[offset],
+         "copied range changed after the text owner was released");
+  lang_vec_release_v1(output);
+}
 void copy_context(void *pointer) {
   lang_handle_retain_v1(static_cast<LangText *>(pointer)->owner);
 }
@@ -425,7 +447,7 @@ void concurrency() {
 }
 } // namespace
 int main() {
-  try { values(); invalid(); range_conversion(); ownership(); failures(); concurrency(); }
+  try { values(); invalid(); range_conversion(); append_range(); ownership(); failures(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }

@@ -79,6 +79,15 @@ func check_legacy() i32 {
     } catch error text.Error {
         return 124;
     }
+    try {
+        let owned = text.from_bytes(text.bytes("a中\0😀z"));
+        let parts = [owned[1:4], "", "é", ""];
+        let joined = text.join(parts, "|");
+        parts[0] = "";
+        if joined != "中\0😀||é|" { return 126; }
+        if text.join(["", "", ""], "") != "" { return 127; }
+        if text.replace("中🌱\0🌱中", "🌱", ".") != "中.\0.中" { return 128; }
+    } catch error text.Error { return 129; }
     return 0;
 }
 

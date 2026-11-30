@@ -216,6 +216,10 @@
                      {pointer(0), args[1], args[2]});
     case SystemOperation::text_bytes:
       return runtime("lang_text_bytes_v1", builder.getPtrTy(), {pointer(0)});
+    case SystemOperation::text_append_utf8_range:
+      runtime("lang_text_append_utf8_range_v1", builder.getVoidTy(),
+              {args[0], pointer(1), args[2], args[3]});
+      return llvm::ConstantInt::get(builder.getInt8Ty(), 0);
     case SystemOperation::text_compact: {
       auto *out = storage(lower_type(i.type));
       start_lifetime(out);

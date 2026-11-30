@@ -59,4 +59,8 @@ int64_t lang_csv_text_from_range_v1(LangText *out, const LangVec *bytes,
 int64_t lang_text_from_utf8_v1(LangText *out, const uint8_t *data, uint64_t bytes) noexcept;
 int64_t lang_text_from_rune_v1(LangText *out, uint32_t rune) noexcept;
 LangVec *lang_text_bytes_v1(const LangText *text) noexcept;
+// Append encoded bytes in [start, end). The immutable text is borrowed for
+// the copy only. The range need not align with Unicode scalar boundaries.
+void lang_text_append_utf8_range_v1(LangVec *destination, const LangText *text,
+                                    uint64_t start, uint64_t end) noexcept;
 }

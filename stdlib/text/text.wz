@@ -637,7 +637,8 @@ func append_span(out Vec[u8], data Vec[u8], start usize, end usize) {
     }
 }
 func append_text(out Vec[u8], value string) {
-    vec.extend(out,bytes(value));
+    let size = byte_len(value);
+    if size != 0 { __woozy_text_append_utf8_range(out,value,0,size); }
 }
 func text_from_buffer(data Vec[u8]) string {
     // Callers only concatenate valid UTF-8 spans from existing strings.

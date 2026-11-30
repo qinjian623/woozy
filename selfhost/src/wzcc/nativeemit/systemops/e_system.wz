@@ -1062,6 +1062,13 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let value = emitcore.runtime("lang_text_bytes_v1", "ptr", actual, inout state);
                 return option.Option[emitcore.Value].Some(value);
             }
+            if operation == 248 {
+                let text_type = emitcore.value_type(state, instruction.inputs[1]);
+                let text_address = emitvalues.value_address(text_type, args[1], inout state);
+                emitcore.runtime("lang_text_append_utf8_range_v1", "void",
+                    [args[0], text_address, args[2], args[3]], inout state);
+                return option.Option[emitcore.Value].Some(e_async_zero(instruction, inout state));
+            }
             if operation == 31 || operation == 32 || operation == 246 {
                 let declared = emitcore.type_of(state, instruction.type_id);
                 let text_type = declared.type_args[0];

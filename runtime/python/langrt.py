@@ -1821,6 +1821,21 @@ def value_call(operation, args, element=None, tags=None, weak_box=False):
             return tags['Ok'], (chr(rune),)
         if operation == 'text_bytes':
             return Vec.create(element, args[0].encode('utf-8'))
+        if operation == 'text_append_utf8_range':
+            destination, text, start, end = args
+            encoded = str.encode(text, 'utf-8')
+            if not 0 <= start <= end <= len(encoded):
+                raise Panic('Vec slice out of bounds')
+            if start == end:
+                return None
+            if destination.iterations:
+                raise Panic('Vec length changes during iteration')
+            length = len(destination.items) + end - start
+            _allocation_size(length, destination.element.stride)
+            appended = list(memoryview(encoded)[start:end])
+            destination.reserve(length)
+            destination.items.extend(appended)
+            return None
         if operation == 'vec_empty': return Vec.create(element, [])
         if operation == 'vec_make':
             result = Vec.create(element, [])

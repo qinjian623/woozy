@@ -2,6 +2,7 @@
 #include <cstdint>
 #include "alloc.hpp"
 #include "gc_program.hpp"
+#include "text.hpp"
 #include "vec.hpp"
 #include "weak.hpp"
 
@@ -956,6 +957,26 @@ extern "C" void lang_io_vec_append_bytes_v1(LangVec *v,
   v->initialized = new_length;
   v->length = new_length;
   if (distinct_source) lang_vec_end_v1(const_cast<LangVec *>(source));
+}
+extern "C" void lang_text_append_utf8_range_v1(
+    LangVec *destination, const LangText *text, uint64_t start,
+    uint64_t end) noexcept {
+  if (!destination || destination->stride != 1 || destination->copy ||
+      destination->drop || !text)
+    vec_panic(4);
+  if (start > end || end > text->bytes) vec_panic(9);
+  const uint64_t count = end - start;
+  if (!count) return;
+  if (__atomic_load_n(&destination->iterations, __ATOMIC_ACQUIRE)) vec_panic(8);
+  const uint64_t previous = destination->length;
+  if (destination->initialized != previous || !text->data) vec_panic(4);
+  if (count > kMaxU64 - previous) vec_panic(6);
+  const uint64_t length = previous + count;
+  // Text storage is immutable and never aliases a mutable vector payload.
+  if (length > destination->capacity) grow_storage(destination, length);
+  copy_bytes(element(destination, previous), text->data + start, count);
+  destination->initialized = length;
+  destination->length = length;
 }
 extern "C" void lang_vec_check_resize_v1(LangVec *v) noexcept {
   // Structural changes still require caller synchronization against new iterations.

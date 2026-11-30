@@ -91,7 +91,8 @@ enum class SystemOperation : uint16_t {
   // materializing a temporary Vec slice. The legacy runtime symbol keeps the
   // stable name lang_csv_text_from_range_v1, but there is only one algorithm.
   text_from_bytes_range = 246,
-  text_find_rune = 247
+  text_find_rune = 247,
+  text_append_utf8_range = 248
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -198,7 +199,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 76> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 77> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -217,6 +218,7 @@ inline constexpr std::array<SystemOperationSpec, 76> value_system_operations{{
   {SystemOperation::text_cursor_compact, "__woozy_text_cursor_compact", "string", {"string", "u64", "u64"}, 3, "std/text"},
   {SystemOperation::text_from_bytes_range, "__woozy_text_from_bytes_range", "Result[string,i32]", {"Vec[u8]", "usize", "usize"}, 3, "std/text"},
   {SystemOperation::text_find_rune, "__woozy_text_find_rune", "usize", {"string", "usize", "u32"}, 3, "std/text"},
+  {SystemOperation::text_append_utf8_range, "__woozy_text_append_utf8_range", "Unit", {"Vec[u8]", "string", "usize", "usize"}, 4, "std/text"},
   {SystemOperation::vec_empty, "__woozy_vec_empty", "Vec[A]", {}, 0, "std/vec", 1},
   {SystemOperation::vec_make, "__woozy_vec_make", "Vec[A]", {"usize", "A"}, 2, "std/vec", 1},
   {SystemOperation::vec_len, "__woozy_vec_len", "usize", {"Vec[A]"}, 1, "std/vec", 1},
