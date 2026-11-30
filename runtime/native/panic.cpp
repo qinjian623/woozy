@@ -434,10 +434,12 @@ extern "C" void lang_vec_retain_v1(LangVec *v) noexcept {
 extern "C" void lang_vec_release_v1(LangVec *v) noexcept {
   // Release each owner; acquire prior releases before the final cleanup.
   uint64_t refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);
-  if (!refs) vec_panic(7);
-  observe(3, v, refs - 1);
-  // Observers may retain the live object, so reload after the callback.
-  refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);
+  if (lang_vec_observe_v1) {
+    if (!refs) vec_panic(7);
+    lang_vec_observe_v1(3, v, refs - 1);
+    // The observer may have retained the live object.
+    refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);
+  }
   for (;;) {
     if (!refs) vec_panic(7);
     const uint64_t next = refs - 1;
@@ -469,22 +471,22 @@ extern "C" void lang_vec_release_v1(LangVec *v) noexcept {
   // object header and a stable element address. Weak is already closed.
   const bool old_separate = separate_payload(v);
   unsigned char *old_data = static_cast<unsigned char *>(v->data);
-  const uint64_t old_initialized = v->initialized;
-  const uint64_t old_stride = v->stride;
   const LangValueOp drop = v->drop;
-  v->length = 0;
-  v->initialized = 0;
-  v->data = nullptr;
-  v->capacity = 0;
   if (drop || lang_vec_observe_v1) {
+    const uint64_t old_initialized = v->initialized;
+    const uint64_t old_stride = v->stride;
+    v->length = 0;
+    v->initialized = 0;
+    v->data = nullptr;
+    v->capacity = 0;
     for (uint64_t index = old_initialized; index > 0; --index) {
       const uint64_t element_index = index - 1;
       observe(4, v, element_index);
       if (drop)
         drop(old_data + element_index * old_stride);
     }
+    observe(5, v);
   }
-  observe(5, v);
   // A separate payload, when present, is freed before the descriptor that
   // owns the inline allocation. The inline payload itself is interior storage.
   if (old_separate) lang_free_v1(old_data);

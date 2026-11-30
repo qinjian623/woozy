@@ -111,8 +111,9 @@ Ordinary final strong release keeps the existing order:
 1. final `refs` decrement and iteration check;
 2. registered-object unregistration hook;
 3. canonical Weak detach (closed before any element drop);
-4. publish an empty descriptor and move the old payload out;
-5. reverse element observer/drop callbacks against the moved payload;
+4. if a drop callback or observer is present, publish an empty descriptor
+   while keeping the old payload alive;
+5. run element observer/drop callbacks in reverse order;
 6. free the old separate payload, then the descriptor.
 
 A destructor observes `length == 0`, `initialized == 0`, `data == nullptr`,
