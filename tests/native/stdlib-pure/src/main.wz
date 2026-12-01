@@ -122,6 +122,13 @@ func main() i32 throws strconv.Error {
        math.remainder(5.5, infinity) != 5.5 ||
        !math.signbit(math.remainder(-8.0, 2.0)) ||
        !math.isnan(math.remainder(1.0, 0.0)) { return 40; }
+    let remainder_zero = math.remainder(-2.0 * subnormal, subnormal);
+    let twice_minimum = 2.0 * minimum_normal;
+    if math.remainder(3.0 * subnormal, 2.0 * subnormal) != -subnormal ||
+       math.remainder(5.0 * subnormal, 2.0 * subnormal) != subnormal ||
+       math.remainder(boundary_value, minimum_normal) != -subnormal ||
+       math.remainder(twice_minimum - subnormal, twice_minimum) != -subnormal ||
+       remainder_zero != 0.0 || !math.signbit(remainder_zero) { return 46; }
     let two52 = math.ldexp(1.0, 52);
     if math.trunc(two52 - 0.5) != two52 - 1.0 ||
        math.trunc(-(two52 - 0.5)) != -(two52 - 1.0) ||

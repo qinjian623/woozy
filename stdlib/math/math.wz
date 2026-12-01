@@ -146,6 +146,78 @@ pub func fmod(value0 f64, value1 f64) f64 {
     return __woozy_math_f64_from_bits(sign | remainder_magnitude(residue, right_exponent));
 }
 
+// The boundary comparisons and subtraction follow musl's remquo.c.
+// See runtime/native/math/COPYRIGHT.
+func remainder_exponent(magnitude u64) i32 {
+    let exponent = i32(magnitude >> 52);
+    if exponent != 0 { return exponent; }
+    // Convert the nonzero subnormal's integer significand exactly, removing
+    // its scale of 2^-1074 to obtain the exponent as if it were normal.
+    let significand = magnitude & 0x000fffffffffffff;
+    return i32(__woozy_num_f64_bits(f64(i64(significand))) >> 52) - 1074;
+}
+
+func remainder_finish_boundary(magnitude u64, divisor u64, odd bool, negative bool) f64 {
+    let ex = remainder_exponent(magnitude);
+    let ey = remainder_exponent(divisor);
+    var residue = __woozy_math_f64_from_bits(magnitude);
+    let y = __woozy_math_f64_from_bits(divisor);
+    if ex == ey {
+        residue -= y;
+    } else if ex + 1 == ey {
+        let doubled = 2.0 * residue;
+        if doubled > y || (doubled == y && odd) { residue -= y; }
+    }
+    if negative { return -residue; }
+    return residue;
+}
+
+// The subnormal and first normal bins share a scale of 2^-1074, so each
+// absolute bit pattern there is also the integer significand at that scale.
+func remainder_boundary(value0 f64, value1 f64, magnitude u64, divisor u64,
+                        negative bool) f64 {
+    const hidden_bit u64 = u64(1) << 52;
+    const infinity u64 = 0x7ff0000000000000;
+    let exponent = i32(magnitude >> 52);
+    if divisor == 0 || divisor > infinity || exponent == 0x7ff {
+        let product = value0 * value1;
+        return product / product;
+    }
+    if magnitude == 0 { return value0; }
+    var remaining = magnitude;
+    var odd = false;
+    if divisor < (hidden_bit << 1) {
+        var gap i32 = 0;
+        var significand = magnitude;
+        if exponent != 0 {
+            gap = exponent - 1;
+            significand = (magnitude & (hidden_bit - 1)) | hidden_bit;
+        }
+        let twice_divisor = divisor << 1;
+        remaining = significand % twice_divisor;
+        if gap != 0 {
+            // The divisor has at most 53 bits. Leave one more bit for twice
+            // the divisor and use the remaining width for each left shift.
+            let low_bits = divisor & ((hidden_bit << 1) - 1);
+            let width = i32(__woozy_num_f64_bits(f64(i64(low_bits))) >> 52) - 1022;
+            let chunk = 63 - width;
+            for gap > 0 {
+                var shift = gap;
+                if shift > chunk { shift = chunk; }
+                remaining = (remaining << u64(shift)) % twice_divisor;
+                gap -= shift;
+            }
+        }
+        odd = remaining >= divisor;
+        if odd { remaining -= divisor; }
+        if remaining == 0 {
+            if negative { return -0.0; }
+            return 0.0;
+        }
+    }
+    return remainder_finish_boundary(remaining, divisor, odd, negative);
+}
+
 pub func remainder(value0 f64, value1 f64) f64 {
     const hidden_bit u64 = u64(1) << 52;
     const fraction_mask u64 = hidden_bit - 1;
@@ -155,10 +227,8 @@ pub func remainder(value0 f64, value1 f64) f64 {
     let magnitude = left & ~sign_mask;
     let exponent = i32(magnitude >> 52);
     var scale = i32(right >> 52);
-    // The old routine may multiply or subtract subnormals at the lowest
-    // divisor scales. Keep those FP operations and exceptional inputs.
     if scale < 2 || scale == 0x7ff || exponent == 0x7ff {
-        return __woozy_math_remainder(value0, value1);
+        return remainder_boundary(value0, value1, magnitude, right, (left & sign_mask) != 0);
     }
     if exponent + 1 < scale { return value0; }
 
@@ -189,8 +259,11 @@ pub func remainder(value0 f64, value1 f64) f64 {
     }
     let result = remainder_magnitude(residue, scale);
     if adjust && result < hidden_bit {
-        // The legacy subtraction can observe a subnormal result under FTZ.
-        return __woozy_math_remainder(value0, value1);
+        // Use the original subtraction when its result is subnormal.
+        let before = remainder_magnitude(divisor - residue, scale);
+        let difference = __woozy_math_f64_from_bits(before) - __woozy_math_f64_from_bits(right);
+        if (left & sign_mask) != 0 { return -difference; }
+        return difference;
     }
     return __woozy_math_f64_from_bits(sign | result);
 }
