@@ -220,11 +220,12 @@ earlier start can consume another code point. That early stop preserves
 earliest-start longest-end semantics: a live longer alternative with the same
 start is kept until it dies or matches. `find` and `find_from` use
 `std/text.find_from` when the compiled pattern matches the source text
-literally. Other searches use the ordinary runner.
+literally. Nonempty literal separators also use `std/text` for splitting,
+and literal `replace_all` uses `std/text.replace`.
 
-`split`, `split_n`, `replace_all`, and `replace_n` create one reusable
-runner and convert the input to UTF-8 bytes plus code-point-to-byte offsets
-once. Pieces and replacement output are copied from byte ranges, avoiding the
+With the ordinary runner, split and replace convert the input to UTF-8
+bytes plus code-point-to-byte offsets once and reuse the runner across
+matches. Pieces and replacement output are copied from byte ranges, avoiding the
 code-point slice runtime's repeated scan from the beginning of the string. A
 short separator therefore costs O(segment length * NFA size) per search and
 O(n * NFA size) overall for a linear scan of pieces.

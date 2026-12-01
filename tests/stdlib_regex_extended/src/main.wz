@@ -345,6 +345,24 @@ func check_replace() bool throws regex.Error {
     return true;
 }
 
+func check_literal_operations() bool throws regex.Error {
+    let literal = regex.compile("中😀");
+    let grouped = regex.compile("(中😀)");
+    let content = "_中😀中😀a中😀_";
+    let value = content[1:text.len(content) - 1];
+    if !same_strings(regex.split(literal, value), ["", "", "a", ""]) { return false; }
+    if !same_strings(regex.split(literal, value), regex.split(grouped, value)) {
+        return false;
+    }
+    if !same_strings(regex.split_n(literal, value, 3), ["", "", "a中😀"]) {
+        return false;
+    }
+    let replacement = "é";
+    return regex.replace_all(literal, value, replacement) == "ééaé" &&
+        regex.replace_all(literal, value, replacement) ==
+            regex.replace_all(grouped, value, replacement);
+}
+
 func check_capture_span_agreement() bool throws regex.Error {
     let patterns = ["", "a", "a*", "a+", "a?", "a|ab", "ab|a", "(a*)*b",
         "(a|aa)*b", "^a*$", "中+", ".", ".*", "[a-z]+", "(a)(b)?", "$",
@@ -888,7 +906,7 @@ func check_runner_scratch_reuse() bool throws regex.Error {
 func main() i32 throws regex.Error {
     if !check_find_from() { return 1; }
     if !check_split() { return 2; }
-    if !check_replace() { return 3; }
+    if !check_replace() || !check_literal_operations() { return 3; }
     if !check_capture_span_agreement() { return 4; }
     if !check_captures() { return 5; }
     if !check_empty_loop_capture_model() { return 6; }

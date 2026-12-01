@@ -591,8 +591,9 @@ func make_scratch() Scratch {
 }
 
 func reset_runner(runner Runner) {
-    for state in runner.touched {
-        runner.starts[state] = NO_STATE;
+    let touched = vec.len(runner.touched);
+    for var index usize = 0; index < touched; index += 1 {
+        runner.starts[runner.touched[index]] = NO_STATE;
     }
     vec.clear(runner.touched);
     vec.clear(runner.active);
@@ -627,7 +628,7 @@ func byte_offsets(input Vec[u32]) Vec[usize] {
 // unreachable for strings received from the language runtime.
 func text_from_byte_range(data Vec[u8], start usize, end usize) string {
     try {
-        return text.from_bytes(data[start:end]);
+        return text.from_bytes_range(data, start, end);
     } catch error text.Error {
         return "";
     }
@@ -689,7 +690,9 @@ func search_runner_with_scratch(runner Runner, from usize,
             break;
         }
         let rune = runner.input[position];
-        for state in runner.active {
+        let active = vec.len(runner.active);
+        for var index usize = 0; index < active; index += 1 {
+            let state = runner.active[index];
             let start = runner.starts[state];
             if best_start != NO_STATE && start > best_start {
                 continue;
@@ -798,14 +801,29 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
 // Vec, limit 1 returns [value], and otherwise at most limit pieces are
 // returned with the last piece holding the remaining text.
 func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[string] {
-    let out = vec.empty[string]();
     if bounded && limit == 0 {
-        return out;
+        return vec.empty[string]();
     }
     if bounded && limit == 1 {
-        vec.push(out, value);
-        return out;
+        return [value];
     }
+    switch compiled.literal {
+        case option.Option.Some(literal): {
+            if text.len(literal) != 0 {
+                var maximum = ~usize(0);
+                if bounded { maximum = limit; }
+                let pieces = text.split_n(value, literal, maximum);
+                // Keep a piece from holding the rest of the input's storage.
+                for var index usize = 0; index < vec.len(pieces); index += 1 {
+                    let piece = pieces[index];
+                    pieces[index] = text.compact_cursor_slice(piece, 0, text.cursor_end(piece));
+                }
+                return pieces;
+            }
+        }
+        case option.Option.None: {}
+    }
+    let out = vec.empty[string]();
     let runner = runner_for(compiled, value);
     let scratch = make_scratch();
     let count = vec.len(runner.input);
@@ -861,6 +879,12 @@ func replace_core(compiled Pattern, value string, replacement string,
     if bounded && limit == 0 {
         return value;
     }
+    if !bounded {
+        switch compiled.literal {
+            case option.Option.Some(literal): return text.replace(value, literal, replacement);
+            case option.Option.None: {}
+        }
+    }
     let runner = runner_for(compiled, value);
     let scratch = make_scratch();
     let count = vec.len(runner.input);
@@ -881,8 +905,7 @@ func replace_core(compiled Pattern, value string, replacement string,
                 case option.Option.Some(found): {
                     append_byte_range(out, data, offsets[piece_start],
                         offsets[found.start]);
-                    append_byte_range(out, replacement_data, 0,
-                        vec.len(replacement_data));
+                    vec.extend(out, replacement_data);
                     replaced += 1;
                     if found.start == found.end {
                         piece_start = found.start;
