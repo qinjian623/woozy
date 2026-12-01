@@ -29,20 +29,54 @@ pub func copysign(value0 f64, value1 f64) f64 {
         (__woozy_num_f64_bits(value0) & 0x7fffffffffffffff) |
         (__woozy_num_f64_bits(value1) & 0x8000000000000000));
 }
+// The finite calculation follows musl runtime/native/math/vendor/hypot.c.
+// Its license is in runtime/native/math/COPYRIGHT.
+struct Squared { high f64; low f64; }
+
+func square_parts(value f64) Squared {
+    // Splitting a binary64 mantissa preserves the low part of the square.
+    let split = value * 134217729.0;
+    let high = (value - split) + split;
+    let low = value - high;
+    let squared = value * value;
+    return Squared(high: squared, low: (high * high - squared) +
+                   (2.0 * high) * low + low * low);
+}
+
 pub func hypot(value0 f64, value1 f64) f64 {
     const magnitude_mask u64 = 0x7fffffffffffffff;
     const infinity u64 = 0x7ff0000000000000;
     let left = __woozy_num_f64_bits(value0) & magnitude_mask;
     let right = __woozy_num_f64_bits(value1) & magnitude_mask;
-    if left != 0 && right != 0 && left < infinity && right < infinity {
-        return __woozy_math_hypot(value0, value1);
-    }
-    // The smaller nonfinite magnitude gives infinity precedence over NaN.
     var smaller = left;
     var larger = right;
     if right < left { smaller = right; larger = left; }
+    // The smaller nonfinite magnitude gives infinity precedence over NaN.
     if smaller >= infinity { return __woozy_math_f64_from_bits(smaller); }
-    return __woozy_math_f64_from_bits(larger);
+    var x = __woozy_math_f64_from_bits(larger);
+    if larger >= infinity || smaller == 0 { return x; }
+    var y = __woozy_math_f64_from_bits(smaller);
+    let ex = i32(larger >> 52);
+    let ey = i32(smaller >> 52);
+    // Keep musl's addition when the squared smaller operand is negligible.
+    if ex - ey > 64 { return x + y; }
+
+    let up = __woozy_math_f64_from_bits(u64(1023 + 700) << 52);
+    let down = __woozy_math_f64_from_bits(u64(1023 - 700) << 52);
+    var scale = 1.0;
+    if ex > 1023 + 510 {
+        scale = up;
+        x *= down;
+        y *= down;
+    } else if ey < 1023 - 450 {
+        scale = down;
+        x *= up;
+        y *= up;
+    }
+    let xs = square_parts(x);
+    let ys = square_parts(y);
+    // Keep the original sum order and the existing correctly rounded sqrt.
+    return scale * sqrt(ys.low + xs.low + ys.high + xs.high);
 }
 pub func atan2(value0 f64, value1 f64) f64 { return __woozy_math_atan2(value0, value1); }
 pub func pow(value0 f64, value1 f64) f64 { return __woozy_math_pow(value0, value1); }
@@ -80,7 +114,10 @@ pub func fmod(value0 f64, value1 f64) f64 {
     let magnitude = left & ~sign_mask;
     let divisor_bits = right & ~sign_mask;
     if divisor_bits == 0 || divisor_bits > infinity || magnitude >= infinity {
-        return __woozy_math_fmod(value0, value1);
+        // Use musl fmod.c's arithmetic for invalid inputs
+        // (see runtime/native/math/COPYRIGHT).
+        let product = value0 * value1;
+        return product / product;
     }
     if magnitude < divisor_bits { return value0; }
 
@@ -101,9 +138,8 @@ pub func fmod(value0 f64, value1 f64) f64 {
         residue = scaled_significand_mod(residue, divisor, gap, 64 - 53);
     }
     if residue == 0 {
-        // A floating zero multiplication in the old routine can observe a
-        // subnormal operand. Keep it for that case.
-        if left_subnormal { return __woozy_math_fmod(value0, value1); }
+        // Keep the old routine's floating zero product for a subnormal operand.
+        if left_subnormal { return 0.0 * value0; }
         return __woozy_math_f64_from_bits(sign);
     }
 

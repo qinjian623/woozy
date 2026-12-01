@@ -57,6 +57,10 @@ func main() i32 throws strconv.Error {
        math.hypot(negative_nan, infinity) != -infinity ||
        math.hypot(infinity, negative_nan) != -infinity ||
        !math.isnan(math.hypot(-0.0, negative_nan)) { return 41; }
+    let large_side = math.ldexp(1.0, 900);
+    if math.hypot(3.0 * large_side, -4.0 * large_side) != 5.0 * large_side ||
+       math.hypot(-3.0 * subnormal, 4.0 * subnormal) != 5.0 * subnormal ||
+       math.hypot(large_side, 1.0) != large_side { return 44; }
     if math.isinf(positive_nan) || math.isfinite(negative_nan) ||
        math.isnan(infinity) || !math.isinf(infinity) || math.isfinite(infinity) ||
        math.isnan(subnormal) || math.isinf(subnormal) || !math.isfinite(subnormal) ||
@@ -105,6 +109,11 @@ func main() i32 throws strconv.Error {
        !math.signbit(math.fmod(-8.0, 2.0)) ||
        math.fmod(-5.5, infinity) != -5.5 ||
        !math.isnan(math.fmod(1.0, 0.0)) { return 39; }
+    let subnormal_zero = math.fmod(-(subnormal + subnormal), subnormal);
+    if subnormal_zero != 0.0 || !math.signbit(subnormal_zero) ||
+       !math.isnan(math.fmod(infinity, 1.0)) {
+        return 45;
+    }
     if math.remainder(7.0, 2.0) != -1.0 ||
        math.remainder(9.0, -2.0) != 1.0 ||
        math.remainder(-9.0, 2.0) != -1.0 ||
