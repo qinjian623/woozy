@@ -115,6 +115,8 @@ func check_numbers() i32 {
     try {
         let value = json.parse(source);
         if json.serialize(value) != source { return 301; }
+        let digits = "[0,1,2,3,4,5,6,7,8,9,10,-0,-9,0.0,9e+2]";
+        if json.serialize(json.parse(digits)) != digits { return 309; }
         let expected = "{\n  \"n\": 12345678901234567890123456789012345678901234567890,\n  \"f\": 1.2300e+400,\n  \"z\": -0.0e-000\n}";
         if json.serialize_pretty(value) != expected { return 302; }
         switch json.field(value, "n") {

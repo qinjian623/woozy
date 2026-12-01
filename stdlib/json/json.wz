@@ -34,6 +34,7 @@ const PRETTY_INDENT usize = 2;
 // linear scan.
 const OBJECT_INDEX_MEMBER_THRESHOLD usize = 16;
 const INDEX_EMPTY usize = ~usize(0);
+const DIGITS string = "0123456789";
 
 pub enum Error {
     Syntax(offset usize);
@@ -505,6 +506,11 @@ func parse_value(source Vec[u8], cursor inout usize, depth usize) Value throws E
     if rune == 45 || is_digit(rune) {
         let start = cursor;
         scan_number(source, inout cursor);
+        if cursor - start == 1 {
+            // A validated one-byte number always consists of one ASCII digit.
+            let digit = usize(rune - 48);
+            return Value.Number(DIGITS[digit:digit+1]);
+        }
         return Value.Number(decode_utf8_range(source, start, cursor, start));
     }
     let start = cursor;
