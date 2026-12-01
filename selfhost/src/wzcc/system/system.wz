@@ -62,6 +62,7 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 245, name: "__woozy_text_cursor_compact", result: "string", parameters: ["string", "u64", "u64"], owner: "std/text", type_arity: 0),
         OperationSpec(operation: 246, name: "__woozy_text_from_bytes_range", result: "Result[string,i32]", parameters: ["Vec[u8]", "usize", "usize"], owner: "std/text", type_arity: 0),
         OperationSpec(operation: 247, name: "__woozy_text_find_rune", result: "usize", parameters: ["string", "usize", "u32"], owner: "std/text", type_arity: 0),
+        OperationSpec(operation: 254, name: "__woozy_text_classify_ascii", result: "Option[u64]", parameters: ["string", "u32"], owner: "std/text", type_arity: 0),
         OperationSpec(operation: 250, name: "__woozy_text_find_byte", result: "usize", parameters: ["Vec[u8]", "usize", "u8"], owner: "std/text", type_arity: 0),
         OperationSpec(operation: 248, name: "__woozy_text_append_utf8_range", result: "Unit", parameters: ["Vec[u8]", "string", "usize", "usize"], owner: "std/text", type_arity: 0),
         OperationSpec(operation: 251, name: "__woozy_text_append_cursor_range", result: "Unit", parameters: ["Vec[u8]", "string", "u64", "u64"], owner: "std/text", type_arity: 0),

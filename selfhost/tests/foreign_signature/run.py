@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 254))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 255))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -279,6 +279,9 @@ def validate_registry_entries() -> None:
     expected_header[253] = (
         '{SystemOperation::map_swap_take, "__woozy_map_swap_take", '
         '"A", {"Vec[A]", "usize"}, 2, "std/map", 1},')
+    expected_header[254] = (
+        '{SystemOperation::text_classify_ascii, "__woozy_text_classify_ascii", '
+        '"Option[u64]", {"string", "u32"}, 2, "std/text"},')
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
               'result: "Result[std/os.FileInfo,i32]", parameters: ["Vec[u8]"], '
@@ -399,6 +402,10 @@ def validate_registry_entries() -> None:
     expected_system[253] = (
         'OperationSpec(operation: 253, name: "__woozy_map_swap_take", '
         'result: "A", parameters: ["Vec[A]", "usize"], owner: "std/map", type_arity: 1)')
+    expected_system[254] = (
+        'OperationSpec(operation: 254, name: "__woozy_text_classify_ascii", '
+        'result: "Option[u64]", parameters: ["string", "u32"], '
+        'owner: "std/text", type_arity: 0)')
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:
             fail(f"oracle: C++ registry entry for op.{operation} changed")

@@ -1,6 +1,6 @@
 // Pure behaviour checks for std/csv. main returns 0 on success and a unique
 // non-zero code identifying the first failing check. This project contains no
-// std/io or std/os import, so the same source runs on Native and Python.
+// std/io or std/os imports.
 package app;
 
 import "std/csv" as csv;
@@ -284,6 +284,10 @@ func check_serialize() i32 throws csv.Error {
     let field = text.repeat("x中\0",128);
     if csv.serialize([[field, "tail"], ["after"]]) !=
         field + ",tail\nafter\n" { return 84; }
+    let prefix = text.repeat("中", 9);
+    let encoded = "\"" + prefix + ",\0\"\"x\"\n";
+    let quoted = prefix + ",\0\"x";
+    if csv.serialize([[quoted]]) != encoded { return 85; }
     return 0;
 }
 

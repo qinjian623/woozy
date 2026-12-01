@@ -98,7 +98,8 @@ enum class SystemOperation : uint16_t {
   // text_append_utf8_range, both bounds use opaque cursor positions.
   text_append_cursor_range = 251,
   text_join_ranges = 252,
-  map_swap_take = 253
+  map_swap_take = 253,
+  text_classify_ascii = 254
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -205,7 +206,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 82> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 83> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -224,6 +225,7 @@ inline constexpr std::array<SystemOperationSpec, 82> value_system_operations{{
   {SystemOperation::text_cursor_compact, "__woozy_text_cursor_compact", "string", {"string", "u64", "u64"}, 3, "std/text"},
   {SystemOperation::text_from_bytes_range, "__woozy_text_from_bytes_range", "Result[string,i32]", {"Vec[u8]", "usize", "usize"}, 3, "std/text"},
   {SystemOperation::text_find_rune, "__woozy_text_find_rune", "usize", {"string", "usize", "u32"}, 3, "std/text"},
+  {SystemOperation::text_classify_ascii, "__woozy_text_classify_ascii", "Option[u64]", {"string", "u32"}, 2, "std/text"},
   {SystemOperation::text_find_byte, "__woozy_text_find_byte", "usize", {"Vec[u8]", "usize", "u8"}, 3, "std/text"},
   {SystemOperation::text_append_utf8_range, "__woozy_text_append_utf8_range", "Unit", {"Vec[u8]", "string", "usize", "usize"}, 4, "std/text"},
   {SystemOperation::text_append_cursor_range, "__woozy_text_append_cursor_range", "Unit", {"Vec[u8]", "string", "u64", "u64"}, 4, "std/text"},
@@ -494,6 +496,9 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
        spec.operation == SystemOperation::text_cursor_slice)) return true;
   if (spec.operation == SystemOperation::vec_try_move_trivial &&
       logical_path == "std/deque") return true;
+  if (logical_path == "std/csv" &&
+      (spec.operation == SystemOperation::text_classify_ascii ||
+       spec.operation == SystemOperation::text_append_utf8_range)) return true;
   // Internal balanced Vec pins shared by the callback algorithms.
   return (spec.operation == SystemOperation::vec_pin_begin ||
           spec.operation == SystemOperation::vec_pin_end) &&

@@ -240,6 +240,17 @@
     case SystemOperation::text_find_rune:
       return runtime("lang_text_find_rune_v1", builder.getInt64Ty(),
                      {pointer(0), args[1], args[2]});
+    case SystemOperation::text_classify_ascii: {
+      auto *offset = storage(builder.getInt64Ty());
+      start_lifetime(offset);
+      auto *present = runtime("lang_text_classify_ascii_v1", builder.getInt1Ty(),
+                              {pointer(0), args[1], offset});
+      auto *classification = stdlib_option(i.type, present, [&] {
+        return builder.CreateLoad(builder.getInt64Ty(), offset);
+      });
+      end_lifetime(offset);
+      return classification;
+    }
     case SystemOperation::text_find_byte:
       return runtime("lang_text_find_byte_v1", builder.getInt64Ty(), {args[0], args[1], args[2]});
     case SystemOperation::text_bytes:

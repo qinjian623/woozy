@@ -397,6 +397,54 @@ extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
   }
   return text->length;
 }
+extern "C" bool lang_text_classify_ascii_v1(const LangText *text,
+                                              uint32_t markers,
+                                              uint64_t *out) noexcept {
+  if (!text || !out || (markers & 0x80808080u)) panic(10);
+  const auto primary = static_cast<uint8_t>(markers);
+  const auto first = static_cast<uint8_t>(markers >> 8);
+  const auto second = static_cast<uint8_t>(markers >> 16);
+  const auto third = static_cast<uint8_t>(markers >> 24);
+  const auto size = text->bytes;
+  uint64_t offset = 0;
+  bool secondary_found = false;
+  using Bytes = uint8_t __attribute__((vector_size(16)));
+  auto any = [](Bytes matches) {
+    uint64_t lanes[2];
+    __builtin_memcpy(lanes, &matches, sizeof(lanes));
+    return (lanes[0] | lanes[1]) != 0;
+  };
+  const Bytes wanted = Bytes{} + primary;
+  const Bytes a = Bytes{} + first;
+  const Bytes b = Bytes{} + second;
+  const Bytes c = Bytes{} + third;
+  for (; size - offset >= sizeof(Bytes); offset += sizeof(Bytes)) {
+    Bytes lane;
+    __builtin_memcpy(&lane, text->data + offset, sizeof(lane));
+    if (any(lane == wanted)) {
+      for (uint64_t i = 0; i < sizeof(lane); ++i) {
+        if (text->data[offset + i] == primary) {
+          *out = offset + i;
+          return true;
+        }
+      }
+    }
+    if (!secondary_found) {
+      secondary_found = any((lane == a) | (lane == b) | (lane == c));
+    }
+  }
+  for (; offset < size; ++offset) {
+    const auto byte = text->data[offset];
+    if (byte == primary) {
+      *out = offset;
+      return true;
+    }
+    secondary_found |= byte == first || byte == second || byte == third;
+  }
+  if (secondary_found) *out = size;
+  return secondary_found;
+}
+
 extern "C" void lang_text_join_ranges_v1(
     LangText *out, const LangText *source, const LangVec *ranges,
     const LangText *separator) noexcept {

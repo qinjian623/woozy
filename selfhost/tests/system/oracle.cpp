@@ -138,6 +138,21 @@ void emit_wz(const std::vector<const SystemOperationSpec *> &specs) {
   std::printf("    ];\n}\n");
 }
 
+void validate_csv_text_access() {
+  for (const auto operation : {lang::hir::SystemOperation::text_classify_ascii,
+                               lang::hir::SystemOperation::text_append_utf8_range}) {
+    const auto *spec = lang::hir::system_operation_spec(operation);
+    if (!spec || spec->owner != "std/text")
+      die("wrong owner for a shared std/csv text operation");
+    for (const std::string_view allowed : {"std/text", "std/csv"})
+      if (!lang::hir::system_operation_allows_module(*spec, allowed))
+        die("missing std/text or std/csv access");
+    for (const std::string_view excluded : {"app", "std/csv/child", "std/unicode", "std/io"})
+      if (lang::hir::system_operation_allows_module(*spec, excluded))
+        die("unexpected access to a shared std/csv text operation");
+  }
+}
+
 void emit_dump(const std::vector<const SystemOperationSpec *> &specs) {
   std::printf("operations %zu\n", specs.size());
   for (const auto *spec : specs) {
@@ -157,6 +172,7 @@ void emit_dump(const std::vector<const SystemOperationSpec *> &specs) {
 
 int main(int argc, char **argv) {
   auto specs = ordered();
+  validate_csv_text_access();
   if (argc != 2) die("usage: oracle --emit-wz|--dump");
   std::string_view mode = argv[1];
   if (mode == "--emit-wz")

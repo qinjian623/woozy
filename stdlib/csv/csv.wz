@@ -1,7 +1,7 @@
 // Strict, bounded CSV parsing and writing for UTF-8 strings.
 //
-// This module is pure: it imports no std/io or std/os and is usable on both
-// Native and Python. Native stream and file adapters live in std/csv_io.
+// This module does not import std/io or std/os.
+// Native stream and file adapters live in std/csv_io.
 //
 // The default dialect is comma separated with double-quote quoting. Fields are
 // returned exactly as text; this module never parses numbers or booleans.
@@ -762,30 +762,31 @@ pub func encoder_with(delimiter string) Encoder throws Error {
     return Encoder(delimiter: delimiter_byte(delimiter));
 }
 
-func field_needs_quote(data Vec[u8], delimiter u8) bool {
-    for byte in data {
-        if byte == delimiter || byte == QUOTE || byte == 10 || byte == 13 {
-            return true;
+func encode_field(out Vec[u8], value string, markers u32, lone bool) {
+    let size = text.byte_len(value);
+    if size == 0 {
+        if lone {
+            vec.push(out, QUOTE);
+            vec.push(out, QUOTE);
         }
+        return;
     }
-    return false;
-}
-
-func encode_field(out Vec[u8], value string, delimiter u8, lone bool) {
-    let data = text.bytes(value);
-    let quoted = (lone && vec.len(data) == 0) ||
-        field_needs_quote(data, delimiter);
-    if quoted {
-        vec.push(out, QUOTE);
-        for byte in data {
-            if byte == QUOTE {
-                vec.push(out, QUOTE);
+    switch __woozy_text_classify_ascii(value, markers) {
+        case option.Option[u64].None:
+            __woozy_text_append_utf8_range(out, value, 0, size);
+        case option.Option[u64].Some(first):
+            vec.push(out, QUOTE);
+            if first == u64(size) {
+                __woozy_text_append_utf8_range(out, value, 0, size);
+            } else {
+                for byte in text.bytes(value) {
+                    if byte == QUOTE {
+                        vec.push(out, QUOTE);
+                    }
+                    vec.push(out, byte);
+                }
             }
-            vec.push(out, byte);
-        }
-        vec.push(out, QUOTE);
-    } else {
-        vec.extend(out, data);
+            vec.push(out, QUOTE);
     }
 }
 
@@ -797,11 +798,12 @@ pub func encode_row(state Encoder, out Vec[u8], row Vec[string]) {
         vec.push(out, 10);
         return;
     }
+    let markers = u32(QUOTE) | (u32(state.delimiter) << 8) | (u32(10) << 16) | (u32(13) << 24);
     for var index usize = 0; index < count; index += 1 {
         if index != 0 {
             vec.push(out, state.delimiter);
         }
-        encode_field(out, row[index], state.delimiter, count == 1);
+        encode_field(out, row[index], markers, count == 1);
     }
     vec.push(out, 10);
 }

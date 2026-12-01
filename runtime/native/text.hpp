@@ -53,6 +53,12 @@ uint64_t lang_text_count_rune_v1(const LangText *text, uint32_t rune) noexcept;
 // Return the first matching code-point index at or after start, or text length.
 uint64_t lang_text_find_rune_v1(const LangText *text, uint64_t start,
                                 uint32_t rune) noexcept;
+// Classify ASCII markers packed in order from the low byte. On a primary
+// match, write its first byte offset and return true. If only secondary
+// markers match, write the text's byte length and return true. If nothing
+// matches, return false and leave the output uninitialized.
+bool lang_text_classify_ascii_v1(const LangText *text, uint32_t markers,
+                                  uint64_t *out) noexcept;
 // Package-private incremental slicing for std/unicode. cursor is a one-element
 // Vec[u64] holding an opaque backend offset (Native byte offset, Python
 // code-point offset). It advances by count code points and returns a retained
