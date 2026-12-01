@@ -225,6 +225,21 @@ extern "C" int32_t lang_text_compare_v1(const LangText *a,
   }
   return a->bytes == b->bytes ? 0 : a->bytes < b->bytes ? -1 : 1;
 }
+extern "C" bool lang_text_bytes_equal_v1(const uint8_t *a, const uint8_t *b,
+                                         uint64_t bytes) noexcept {
+  while (bytes >= sizeof(uint64_t)) {
+    uint64_t left, right;
+    __builtin_memcpy(&left, a, sizeof left);
+    __builtin_memcpy(&right, b, sizeof right);
+    if (left != right) return false;
+    a += sizeof(uint64_t);
+    b += sizeof(uint64_t);
+    bytes -= sizeof(uint64_t);
+  }
+  for (uint64_t index = 0; index < bytes; ++index)
+    if (a[index] != b[index]) return false;
+  return true;
+}
 extern "C" uint32_t lang_text_at_v1(const LangText *text,
                                      uint64_t index) noexcept {
   if (!text) panic(10);

@@ -3,11 +3,39 @@
     builder.CreateStore(value, address);
     return address;
   }
+  llvm::Value *text_equal(llvm::Value *a, llvm::Value *b) {
+    auto *left = builder.CreateExtractValue(a, {0});
+    auto *right = builder.CreateExtractValue(b, {0});
+    auto *bytes = builder.CreateExtractValue(a, {1});
+    auto *same_length = builder.CreateICmpEQ(bytes, builder.CreateExtractValue(b, {1}));
+    // Immutable views with the same start and byte length are equal.
+    auto *known_equal = builder.CreateOr(builder.CreateICmpEQ(left, right),
+                                        builder.CreateICmpEQ(bytes, builder.getInt64(0)));
+    auto *needs_compare = builder.CreateAnd(same_length, builder.CreateNot(known_equal));
+    auto *entry = builder.GetInsertBlock();
+    auto *function = entry->getParent();
+    auto *compare = llvm::BasicBlock::Create(context, "text.equal.compare", function);
+    auto *done = llvm::BasicBlock::Create(context, "text.equal.done", function);
+    builder.CreateCondBr(needs_compare, compare, done);
+    builder.SetInsertPoint(compare);
+    auto *equal = runtime("lang_text_bytes_equal_v1", builder.getInt1Ty(),
+                          {left, right, bytes});
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    auto *result = builder.CreatePHI(builder.getInt1Ty(), 2);
+    result->addIncoming(same_length, entry);
+    result->addIncoming(equal, compare);
+    return result;
+  }
   llvm::Value *text_binary(const ir::Instruction &i, llvm::Value *a,
                             llvm::Value *b) {
+    using B = hir::BinaryOp;
+    if (i.binary == B::equal || i.binary == B::not_equal) {
+      auto *equal = text_equal(a, b);
+      return i.binary == B::equal ? equal : builder.CreateNot(equal);
+    }
     const auto input_type = value_types.at(i.inputs[0]);
     auto *left = value_address(input_type, a), *right = value_address(input_type, b);
-    using B = hir::BinaryOp;
     if (i.binary == B::add) {
       auto *out = storage(lower_type(i.type));
       start_lifetime(out);
@@ -19,8 +47,6 @@
     auto *order = runtime("lang_text_compare_v1", builder.getInt32Ty(), {left, right});
     auto *zero = builder.getInt32(0);
     switch (i.binary) {
-    case B::equal: return builder.CreateICmpEQ(order, zero);
-    case B::not_equal: return builder.CreateICmpNE(order, zero);
     case B::less: return builder.CreateICmpSLT(order, zero);
     case B::less_equal: return builder.CreateICmpSLE(order, zero);
     case B::greater: return builder.CreateICmpSGT(order, zero);

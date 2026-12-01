@@ -319,8 +319,41 @@ pub func value_address(type_id usize, value emitcore.Value, state inout emitcore
     return address;
 }
 
+func text_equal(left emitcore.Value, right emitcore.Value, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let left_data = e_text_pointer(left, inout state);
+    let right_data = e_text_pointer(right, inout state);
+    let left_bytes = e_text_length(left, inout state);
+    let right_bytes = e_text_length(right, inout state);
+    let same_length = emitcore.result("i1", "icmp eq " + emitcore.typed(left_bytes) + ", " + right_bytes.reference, inout state);
+    // Immutable views with the same start and byte length are equal.
+    let same_data = emitcore.result("i1", "icmp eq " + emitcore.typed(left_data) + ", " + right_data.reference, inout state);
+    let empty = emitcore.result("i1", "icmp eq " + emitcore.typed(left_bytes) + ", 0", inout state);
+    let known_equal = emitcore.result("i1", "or " + emitcore.typed(same_data) + ", " + empty.reference, inout state);
+    let unknown = emitcore.result("i1", "xor " + emitcore.typed(known_equal) + ", true", inout state);
+    let needs_compare = emitcore.result("i1", "and " + emitcore.typed(same_length) + ", " + unknown.reference, inout state);
+    let entry = emitcore.here(state);
+    let function_index = emitcore.current_function(state);
+    let compare = emitcore.new_block(function_index, "text.equal.compare", inout state);
+    let done = emitcore.new_block(function_index, "text.equal.done", inout state);
+    emitcore.terminate("br " + emitcore.typed(needs_compare) + ", label " + compare.reference + ", label " + done.reference, inout state);
+    emitcore.position(compare, inout state);
+    let equal = emitcore.runtime("lang_text_bytes_equal_v1", "i1", [left_data, right_data, left_bytes], inout state);
+    emitcore.terminate("br label " + done.reference, inout state);
+    emitcore.position(done, inout state);
+    return emitcore.result("i1", "phi i1 [ " + same_length.reference + ", " + entry.reference + " ], [ " +
+        equal.reference + ", " + compare.reference + " ]", inout state);
+}
+
 pub func text_binary(instruction nativeir.Instruction, left emitcore.Value, right emitcore.Value,
                  state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    if e_binary_is(instruction.binary, hir.BinaryOp.Equal) {
+        return text_equal(left, right, inout state);
+    }
+    if e_binary_is(instruction.binary, hir.BinaryOp.NotEqual) {
+        let equal = text_equal(left, right, inout state);
+        return emitcore.result("i1", "xor " + emitcore.typed(equal) + ", true", inout state);
+    }
     let input_type = emitcore.value_type(state, instruction.inputs[0]);
     let left_address = value_address(input_type, left, inout state);
     let right_address = value_address(input_type, right, inout state);
@@ -338,13 +371,6 @@ pub func text_binary(instruction nativeir.Instruction, left emitcore.Value, righ
     vec.push(compare_args, left_address);
     vec.push(compare_args, right_address);
     let order = emitcore.runtime("lang_text_compare_v1", "i32", compare_args, inout state);
-    let zero = "0";
-    if e_binary_is(instruction.binary, hir.BinaryOp.Equal) {
-        return emitcore.result("i1", "icmp eq " + emitcore.typed(order) + ", 0", inout state);
-    }
-    if e_binary_is(instruction.binary, hir.BinaryOp.NotEqual) {
-        return emitcore.result("i1", "icmp ne " + emitcore.typed(order) + ", 0", inout state);
-    }
     if e_binary_is(instruction.binary, hir.BinaryOp.Less) {
         return emitcore.result("i1", "icmp slt " + emitcore.typed(order) + ", 0", inout state);
     }

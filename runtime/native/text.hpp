@@ -18,6 +18,9 @@ extern "C" {
 void lang_text_concat_v1(LangText *out, const LangText *a,
                          const LangText *b) noexcept;
 int32_t lang_text_compare_v1(const LangText *a, const LangText *b) noexcept;
+// The inputs are equally sized readable ranges. Null is allowed when bytes is zero.
+bool lang_text_bytes_equal_v1(const uint8_t *a, const uint8_t *b,
+                             uint64_t bytes) noexcept;
 uint32_t lang_text_at_v1(const LangText *text, uint64_t index) noexcept;
 void lang_text_slice_v1(LangText *out, const LangText *text,
                         uint64_t start, uint64_t end) noexcept;

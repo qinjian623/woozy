@@ -91,6 +91,9 @@ void search_guard_page() {
     uint8_t copy[64];
     for (uint64_t i = 0; i < size; ++i) copy[i] = data[i];
     LangText other{copy, size, size, nullptr};
+    need(lang_text_bytes_equal_v1(data, copy, size) &&
+             lang_text_bytes_equal_v1(copy, data, size),
+         "guard-page equal byte ranges differ");
     LangText prefix{data, size - 1, size - 1, nullptr};
     need(lang_text_compare_v1(&ascii, &other) == 0 &&
              lang_text_compare_v1(&prefix, &ascii) == -1 &&
@@ -98,6 +101,9 @@ void search_guard_page() {
          "guard-page equal or shared-prefix comparison differs");
     for (uint64_t i = 0; i < size; ++i) {
       copy[i] = data[i] - 1;
+      need(!lang_text_bytes_equal_v1(data, copy, size) &&
+               !lang_text_bytes_equal_v1(copy, data, size),
+           "guard-page differing byte ranges compare equal");
       need(lang_text_compare_v1(&ascii, &other) == 1 &&
                lang_text_compare_v1(&other, &ascii) == -1,
            "guard-page differing byte comparison differs");
@@ -120,6 +126,7 @@ void values() {
   LangText empty{};
   need(empty.bytes == 0 && empty.length == 0 && !empty.owner, "invalid empty");
   need(lang_text_find_rune_v1(&empty, 0, 'a') == 0, "search empty differs");
+  need(lang_text_bytes_equal_v1(nullptr, nullptr, 0), "empty byte ranges differ");
   search_guard_page();
   auto zero = text({}); need(!zero.data && !zero.owner && !zero.length, "empty allocated");
   LangText literal{mixed, sizeof(mixed), 7, nullptr};

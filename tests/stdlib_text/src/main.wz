@@ -1065,6 +1065,8 @@ func check_owned_comparisons() i32 {
     // The left operand must survive an effect while evaluating the right.
     if left != replace_and_return(inout left, greater, same) { return 937; }
     if left != greater { return 938; }
+    if left != left[0:3] || left == left[0:2] { return 939; }
+    if left[0:0] != "" || left[0:0] == left { return 940; }
     return 0;
 }
 
