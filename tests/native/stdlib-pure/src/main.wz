@@ -84,6 +84,14 @@ func main() i32 throws strconv.Error {
        !math.isinf(math.ldexp(1.0, 1024)) ||
        math.ldexp(1.0, -2147483648) != 0.0 ||
        !math.isinf(math.ldexp(1.0, 2147483647)) { return 38; }
+    let far = math.ldexp(1.0, 900);
+    let minimum_normal = strconv.parse_f64("2.2250738585072014e-308");
+    if math.fmod(-far, -3.0) != -1.0 ||
+       math.fmod(minimum_normal, boundary_value) != subnormal ||
+       math.fmod(math.ldexp(7.0, -1074), math.ldexp(3.0, -1074)) != subnormal ||
+       !math.signbit(math.fmod(-8.0, 2.0)) ||
+       math.fmod(-5.5, infinity) != -5.5 ||
+       !math.isnan(math.fmod(1.0, 0.0)) { return 39; }
     let two52 = math.ldexp(1.0, 52);
     if math.trunc(two52 - 0.5) != two52 - 1.0 ||
        math.trunc(-(two52 - 0.5)) != -(two52 - 1.0) ||
