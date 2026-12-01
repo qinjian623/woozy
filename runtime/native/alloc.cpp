@@ -54,7 +54,7 @@ namespace {
 // the same header, with the low bit of `owner` marking a pooled allocation.
 struct AllocHeader {
   uintptr_t owner;
-  uint64_t size;
+  uint64_t size; // Direct mapping size or a freed pooled slot's next link.
 };
 static_assert(sizeof(AllocHeader) == 16, "allocation header size changed");
 
@@ -78,6 +78,7 @@ constexpr uint64_t kLegacyMaxSmallPayload =
     kLegacyClassMaxSize - sizeof(AllocHeader);
 constexpr uint64_t kAlignmentLimit = 0x10000000ULL;
 constexpr uint64_t kSmallAlignMax = 16;
+static_assert(alignof(AllocHeader) <= kSmallAlignMax);
 // Larger slots would leave almost half of each 64 KiB pool page unused.
 // Give those requests direct, page-rounded mappings instead.
 constexpr uint64_t kSmallClassSizes[] = {
@@ -94,14 +95,10 @@ constexpr uint64_t kDirectCacheBudget = 8 * 1024 * 1024;
 constexpr uint64_t kPageUnit = 4096;
 constexpr uint64_t kDirectSizeBins = kDirectCacheBudget / kPageUnit;
 
-struct FreeSlot {
-  FreeSlot *next;
-};
-
 struct PoolPage {
   PoolPage *next_free;
   PoolPage *prev_free;
-  FreeSlot *free_list;
+  AllocHeader *free_list;
   uint32_t active;
   uint32_t class_index;
   uint32_t slot_count;
@@ -115,9 +112,9 @@ constexpr uint64_t kPoolSlotOffset = (sizeof(PoolPage) + 15) & ~uint64_t{15};
 static_assert(kPoolSlotOffset + 2 * kSmallClassSizes[kSmallClassCount - 1] <=
               kPoolPageSize);
 
-static inline FreeSlot *pool_slot(PoolPage *page, uint32_t index) noexcept {
+static inline AllocHeader *pool_slot(PoolPage *page, uint32_t index) noexcept {
   const uint64_t size = kSmallClassSizes[page->class_index];
-  return reinterpret_cast<FreeSlot *>(
+  return reinterpret_cast<AllocHeader *>(
       reinterpret_cast<unsigned char *>(page) + kPoolSlotOffset +
       static_cast<uintptr_t>(index) * size);
 }
@@ -366,14 +363,15 @@ static void *small_alloc(uint64_t size) noexcept {
       return nullptr;
   }
 
-  FreeSlot *slot = page->free_list;
+  AllocHeader *slot = page->free_list;
   if (slot) {
     // Reuse a slot freed by an earlier allocation before carving new space.
-    page->free_list = slot->next;
+    page->free_list = reinterpret_cast<AllocHeader *>(slot->size);
   } else if (page->reserved < page->slot_count) {
     // No freed slot is available: carve the next untouched slot on demand.
     // Starting at slot 0 keeps the first allocation on the metadata page.
     slot = pool_slot(page, page->reserved);
+    slot->owner = reinterpret_cast<uintptr_t>(page) | 1;
     ++page->reserved;
   } else {
     // A page with active < slot_count always has either a freed or an
@@ -390,10 +388,7 @@ static void *small_alloc(uint64_t size) noexcept {
   if (page->active == page->slot_count)
     remove_nonfull(page);
 
-  auto *header = reinterpret_cast<AllocHeader *>(slot);
-  header->owner = reinterpret_cast<uintptr_t>(page) | 1;
-  header->size = 0;
-  return reinterpret_cast<unsigned char *>(header) + sizeof(AllocHeader);
+  return reinterpret_cast<unsigned char *>(slot) + sizeof(AllocHeader);
 }
 
 } // namespace
@@ -405,6 +400,17 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   // Guard against unrealistic alignment overflow
   if (align > kAlignmentLimit)
     return nullptr;
+  if (align <= kSmallAlignMax && size <= kMaxSmallPayload) {
+    void *pointer = small_alloc(size);
+    if (!pointer && drop_direct_cache())
+      pointer = small_alloc(size);
+    if (pointer || size <= kLegacyMaxSmallPayload)
+      return pointer;
+    // A newly pooled medium request can fail to map its 64 KiB page under a
+    // tight RLIMIT_AS.  Keep the historical direct mmap path available for
+    // those sizes; legacy small classes remain pooled-only.
+  }
+
   if (align < alignof(AllocHeader))
     align = alignof(AllocHeader);
 
@@ -416,17 +422,6 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   if (size > 0xFFFFFFFFFFFFFFFFULL - header_space)
     return nullptr;
   uint64_t needed = header_space + size;
-
-  if (align <= kSmallAlignMax && size <= kMaxSmallPayload) {
-    void *pointer = small_alloc(size);
-    if (!pointer && drop_direct_cache())
-      pointer = small_alloc(size);
-    if (pointer || size <= kLegacyMaxSmallPayload)
-      return pointer;
-    // A newly pooled medium request can fail to map its 64 KiB page under a
-    // tight RLIMIT_AS.  Keep the historical direct mmap path available for
-    // those sizes; legacy small classes remain pooled-only.
-  }
 
 #if defined(__APPLE__)
   const uint64_t page_mask = static_cast<uint64_t>(getpagesize()) - 1;
@@ -470,9 +465,8 @@ extern "C" void lang_free_v1(void *ptr) noexcept {
       const bool was_full = page->active == page->slot_count;
       --page->active;
 
-      auto *slot = reinterpret_cast<FreeSlot *>(hdr);
-      slot->next = page->free_list;
-      page->free_list = slot;
+      hdr->size = reinterpret_cast<uintptr_t>(page->free_list);
+      page->free_list = hdr;
       if (was_full)
         add_nonfull(page);
 
