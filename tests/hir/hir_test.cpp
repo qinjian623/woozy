@@ -352,18 +352,16 @@ void inout_tests() {
     for (const auto &d : valid.diagnostics)
       std::cerr << d.message << '\n';
   require(valid.success(), "writable scalar inout fixture rejected");
-  for (auto backend : {Backend::native, Backend::python})
-    for (unsigned width : {32u, 64u}) {
-      auto m = f.m;
-      auto project = std::make_shared<modules::Project>(*f.project);
-      project->backend = backend == Backend::native ? "native" : "python";
-      project->word_bits = width;
-      auto resolved = std::make_shared<modules::ResolvedProject>(*f.resolved);
-      resolved->project = project;
-      m.resolved = resolved;
-      m.config = {backend, width};
-      require(verify(m).success(), "inout rejected under target profile");
-    }
+  for (unsigned width : {32u, 64u}) {
+    auto m = f.m;
+    auto project = std::make_shared<modules::Project>(*f.project);
+    project->word_bits = width;
+    auto resolved = std::make_shared<modules::ResolvedProject>(*f.resolved);
+    resolved->project = project;
+    m.resolved = resolved;
+    m.config = {Backend::native, width};
+    require(verify(m).success(), "inout rejected under target profile");
+  }
   invalid(f, "inout parameter source mode", [&](auto &m) {
     Type t = *m.types.find(f.signature);
     t.parameters[0].mode = ParamMode::ordinary;
@@ -1017,55 +1015,52 @@ int main() {
                 cancelled.exit_code() == ExitCode::cancelled &&
                 int(cancelled.exit_code()) == 130,
             "cancellation");
-    // All four backend/word-width identities are independently verified.
-    for (auto backend : {Backend::native, Backend::python})
-      for (unsigned width : {32u, 64u}) {
-        auto m = f.m;
-        auto project_copy = std::make_shared<modules::Project>(*f.project);
-        project_copy->backend =
-            backend == Backend::native ? "native" : "python";
-        project_copy->word_bits = width;
-        auto resolved_copy =
-            std::make_shared<modules::ResolvedProject>(*f.resolved);
-        resolved_copy->project = project_copy;
-        m.resolved = resolved_copy;
-        m.config = {backend, width};
-        Type target;
-        target.kind = TypeKind::Isize;
-        auto isize = m.types.intern(target);
-        target.kind = TypeKind::Usize;
-        auto usize = m.types.intern(target);
-        require(isize != usize &&
-                    bit_width(*m.types.find(isize), m.config) == width &&
-                    bit_width(*m.types.find(usize), m.config) == width,
-                "target width/identity");
-        HirNodeId literal_id{m.nodes.size()};
-        m.nodes.push_back({isize,
-                           f.main_src,
-                           f.main_scope,
-                           {},
-                           IntegerLiteral{"2147483647", 2147483647}});
-        HirNodeId statement_id{m.nodes.size()};
-        m.nodes.push_back({f.unit,
-                           f.main_src,
-                           f.main_scope,
-                           {literal_id},
-                           ExpressionStatement{}});
-        auto &children = m.nodes[f.root.value].children;
-        children.insert(children.begin(), statement_id);
-        auto valid = verify(m);
-        require(valid.success() && valid.value->config() == m.config,
-                "target profile rejected/lost");
-        m.nodes[literal_id.value].data =
-            IntegerLiteral{"2147483648", 2147483648};
-        require(verify(m).success() == (width == 64),
-                "isize range used host width");
-        m.nodes[literal_id.value].type = usize;
-        m.nodes[literal_id.value].data =
-            IntegerLiteral{"4294967296", 4294967296};
-        require(verify(m).success() == (width == 64),
-                "usize range used host width");
-      }
+    // Verify both native word widths independently.
+    for (unsigned width : {32u, 64u}) {
+      auto m = f.m;
+      auto project_copy = std::make_shared<modules::Project>(*f.project);
+      project_copy->word_bits = width;
+      auto resolved_copy =
+          std::make_shared<modules::ResolvedProject>(*f.resolved);
+      resolved_copy->project = project_copy;
+      m.resolved = resolved_copy;
+      m.config = {Backend::native, width};
+      Type target;
+      target.kind = TypeKind::Isize;
+      auto isize = m.types.intern(target);
+      target.kind = TypeKind::Usize;
+      auto usize = m.types.intern(target);
+      require(isize != usize &&
+                  bit_width(*m.types.find(isize), m.config) == width &&
+                  bit_width(*m.types.find(usize), m.config) == width,
+              "target width/identity");
+      HirNodeId literal_id{m.nodes.size()};
+      m.nodes.push_back({isize,
+                         f.main_src,
+                         f.main_scope,
+                         {},
+                         IntegerLiteral{"2147483647", 2147483647}});
+      HirNodeId statement_id{m.nodes.size()};
+      m.nodes.push_back({f.unit,
+                         f.main_src,
+                         f.main_scope,
+                         {literal_id},
+                         ExpressionStatement{}});
+      auto &children = m.nodes[f.root.value].children;
+      children.insert(children.begin(), statement_id);
+      auto valid = verify(m);
+      require(valid.success() && valid.value->config() == m.config,
+              "target profile rejected/lost");
+      m.nodes[literal_id.value].data =
+          IntegerLiteral{"2147483648", 2147483648};
+      require(verify(m).success() == (width == 64),
+              "isize range used host width");
+      m.nodes[literal_id.value].type = usize;
+      m.nodes[literal_id.value].data =
+          IntegerLiteral{"4294967296", 4294967296};
+      require(verify(m).success() == (width == 64),
+              "usize range used host width");
+    }
     // Verify additional scalar node shapes without a source-language checker.
     {
       auto m = f.m;

@@ -280,21 +280,6 @@ def main():
             executed = run([str(out_dir / "program")], root, env)
             check(executed.returncode == EXPECTED + 10, "importer used a stale constant", failures)
 
-        manifest.write_text(manifest.read_text().replace(
-            'backend = "native"', 'backend = "python"',
-        ))
-        override = build(woozyc, manifest, out_dir, None, env, root, backend="native")
-        check(override.returncode == 0, "worker lost the Native backend override", failures)
-        if override.returncode == 0:
-            executed = run([str(out_dir / "program")], root, env)
-            check(executed.returncode == EXPECTED + 10, "backend override program value", failures)
-            report = json.loads((out_dir / "make-report.json").read_text())
-            check(report.get("prepared_projects") == 1, "project was not prepared once", failures)
-            check(len(report["packages"]) == 3 and all(
-                package["declaration_scope"] == "shared-semantic-declarations"
-                for package in report["packages"]
-            ), "cold workers lost shared declaration preparation", failures)
-
         saved_make_log = (out_dir / "make.log").read_text()
         math_file.write_text(original_math.replace("value * 2", "unknown_in_math") + constants)
         uncached_unknown = build(woozyc, manifest, out_dir, None, env, root, backend="native")

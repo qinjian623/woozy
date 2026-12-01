@@ -1,6 +1,6 @@
 # Python 与 C++ 互操作开发契约
 
-状态：待实现。绑定只描述编译器允许使用的接口，不能替代真实库，也不表示动态库所有行为都能静态证明。语法基线见 [词法语法规范](../../baseline/LEXICAL_SYNTAX.md)，运行语义见 [SEMANTICS.md](../../docs/SEMANTICS.md)，代码生成见 [BACKENDS.md](BACKENDS.md)。
+本文保留早期互操作设计。当前支持的 C 绑定见 [FFI](../../docs/FFI.md)。绑定只描述编译器允许使用的接口，不能替代真实库，也不表示动态库所有行为都能静态证明。语法基线见 [词法语法规范](../../baseline/LEXICAL_SYNTAX.md)，运行语义见 [SEMANTICS.md](../../docs/SEMANTICS.md)，代码生成见 [BACKENDS.md](BACKENDS.md)。
 
 ## 1 共同原则
 

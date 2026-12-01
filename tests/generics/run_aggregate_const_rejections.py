@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'native'))
 import string_cases
 
 CAP = 'E_CAPABILITY_UNAVAILABLE'
@@ -27,24 +27,26 @@ string_cases.REJECTED = {
 }
 
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--cli',type=Path,required=True)
-    parser.add_argument('--out',type=Path,required=True)
-    parser.add_argument('--backends',nargs='+',choices=('native','python'),
-                        default=['native','python'])
-    args=parser.parse_args();args.out.mkdir(parents=True,exist_ok=True)
-    report={'status':'failed','backends':{},'not_run':{
-        name:'backend not selected by this build configuration'
-        for name in ('native','python') if name not in args.backends}}
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--cli', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--check-only', action='store_true')
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    report = {'status': 'failed', 'cases': [], 'check_only': args.check_only}
     try:
-        for backend in args.backends:
-            for ident in ('private-field','private-constructor'):
-                module=args.out/backend/'rejected'/ident/'src/hidden/lib.wz'
-                module.parent.mkdir(parents=True,exist_ok=True)
-                module.write_text('package hidden;pub struct S{x i32;}pub const Value=S(x:1);')
-            report['backends'][backend]=string_cases.rejection_checks(args.cli,backend,args.out/backend)
-        report['status']='passed'
+        for ident in ('private-field', 'private-constructor'):
+            module = args.out / 'rejected' / ident / 'src/hidden/lib.wz'
+            module.parent.mkdir(parents=True, exist_ok=True)
+            module.write_text('package hidden;pub struct S{x i32;}pub const Value=S(x:1);')
+        report['cases'] = string_cases.rejection_checks(
+            args.cli, 'native', args.out, check_only=args.check_only)
+        report['status'] = 'passed'
     finally:
-        (args.out/'results.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
-    print(json.dumps({'status':report['status'],'cases':sum(map(len,report['backends'].values()))}))
-if __name__=='__main__':main()
+        (args.out / 'results.json').write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+    print(json.dumps({'status': report['status'], 'cases': len(report['cases'])}))
+
+
+if __name__ == '__main__':
+    main()

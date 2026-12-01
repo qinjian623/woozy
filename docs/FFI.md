@@ -1,6 +1,6 @@
 # 调用 C 库
 
-Woozy 程序可以按声明的 C 签名调用目标平台的 C 库。Linux x86_64 的绑定目标是 `x86_64-linux-gnu`，库可以是 `.a` 或 `.so`。Wz 版编译器在 macOS arm64 上用 `arm64-apple-darwin` 绑定 `.a` 或 `.dylib`。Python 后端不支持 C 绑定。
+Woozy 程序可以按声明的 C 签名调用目标平台的 C 库。Linux x86_64 的绑定目标是 `x86_64-linux-gnu`，库可以是 `.a` 或 `.so`。Wz 版编译器在 macOS arm64 上用 `arm64-apple-darwin` 绑定 `.a` 或 `.dylib`。
 
 构建环境见 [构建说明](../development/docs/BUILD.md)，编译器实现和开发协作见 [开发资料](../development/README.md)。
 
@@ -127,7 +127,7 @@ C record 的 `size`、`align` 和字段 `offset` 必须符合自然 C 布局。�
 
 `resource` 是拥有值：复制一个拥有副本会调用 `retain_symbol`，每个拥有副本清理时都会调用 `release_symbol`；目标何时析构由库在最后一次引用释放时决定。callable 返回 resource 时必须使用 `ownership: "owned"`，并给出与 resource 声明一致的释放符号。若 resource 没有 `retain_symbol`，普通复制会被拒绝；借用值不调用释放。
 
-C 调用没有 `throws` 效果，也不会自动把错误变成 `py.Error`。C 返回的错误码仍是声明类型上的普通值；`errno` 通过声明的获取接口读取，例如 glibc 的 `__errno_location()` 返回 `PtrMut[i32]`，或 getter 直接返回 `i32`。`ownership` 字段只描述值、借用、拥有或 `Unit`，不是错误处理机制。
+C 调用没有 `throws` 效果。C 返回的错误码仍是声明类型上的普通值；`errno` 通过声明的获取接口读取，例如 glibc 的 `__errno_location()` 返回 `PtrMut[i32]`，或 getter 直接返回 `i32`。`ownership` 字段只描述值、借用、拥有或 `Unit`，不是错误处理机制。
 
 普通 callback 参数接受直接写出的无捕获、不抛错函数名，完整签名必须与 callback 声明一致。C 可以保存函数地址并从自己的线程调用；这不会保留 Woozy 局部变量。捕获闭包、函数值变量和绑定方法使用下面的注册接口。
 

@@ -78,13 +78,6 @@ pub func backend_is(value model.Backend, expected model.Backend) bool {
         case model.Backend.Native: {
             switch expected {
                 case model.Backend.Native: return true;
-                case model.Backend.Python: return false;
-            }
-        }
-        case model.Backend.Python: {
-            switch expected {
-                case model.Backend.Native: return false;
-                case model.Backend.Python: return true;
             }
         }
     }

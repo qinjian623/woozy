@@ -36,8 +36,6 @@ if options.toolchains:
     corpus.DEFAULT_LLVM = options.toolchains.resolve() / "llvm-22.1.8"
     corpus.DEFAULT_STRACE = (options.toolchains.resolve() /
                              "strace-7.2/usr/bin/strace")
-    corpus.DEFAULT_PYTHON = (options.toolchains.resolve() /
-                             "t10-python-cpu/venv/bin/python")
     corpus.DEFAULT_LIBXML = (options.toolchains.resolve() /
                              "libxml2-legacy-2.13.9/usr/lib")
 
@@ -342,8 +340,7 @@ def check_public_cli_expectations():
         assert case.get("expected"), case["id"]
         assert not corpus.run_expectation_errors(case), case["id"]
         expected = case["expected"]
-        if expected.get("status") == "ok" and case["operation"] in (
-                "build_native", "build_python"):
+        if expected.get("status") == "ok" and case["operation"] == "build_native":
             assert corpus.recorded_run_expectation(case), case["id"]
         if expected.get("status") == "error" and case.get("evidence"):
             assert expected.get("exit") == 1, case["id"]
@@ -918,7 +915,6 @@ def probe_context(work):
         "tools": {},
         "reference_extra": [],
         "strace": corpus.DEFAULT_STRACE.resolve(),
-        "python": corpus.DEFAULT_PYTHON.resolve(),
         "env": dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
         "timeout": 0.2,
         "roots": [project],
@@ -933,7 +929,6 @@ def run_probe_case(work, name, compiler, case):
 
 def check_timeout_signal_artifacts_and_cleanup():
     error_json = json.dumps(document())
-    ok_json = json.dumps(document(status="ok"))
     with tempfile.TemporaryDirectory(prefix="woozy-corpus-failures-") as directory:
         work = Path(directory)
         source = base64.b64encode(b"package x; ?").decode("ascii")
@@ -978,18 +973,9 @@ def check_timeout_signal_artifacts_and_cleanup():
         assert record["status"] == "failed", record
         assert candidate["run"]["artifacts"]["published"] == ["program.o"]
 
-        timeout_build = write_fixture(
-            work, "build_nonterminating_program",
-            "import pathlib,sys\n"
-            "out=pathlib.Path(sys.argv[sys.argv.index('--out-dir')+1])\n"
-            "out.mkdir()\n"
-            "(out/'program.py').write_text('import time\\ntime.sleep(5)\\n')\n"
-            "(out/'langrt.py').write_text('')\n"
-            "print(" + repr(ok_json) + ")\n")
-        case = {"id": "nonterminating-is-panic",
-                "operation": "build_python", "manifest": "lang.toml",
-                "expected": {"status": "ok"},
-                "run_expectation": {"status": "panic"}}
+        timeout_build = write_fake_compiler(work, "nonterminating-program", ["timeout"])
+        case = fake_repeat_case("nonterminating-is-panic")
+        case["run_expectation"] = {"status": "panic"}
         record = run_probe_case(work, "execution-timeout", timeout_build, case)
         candidate = record["variants"][0]["candidates"][0]
         assert record["status"] == "failed", record
@@ -1293,8 +1279,6 @@ def check_generated_project_controls():
         seeded = {
             "program": encoded(b"preserve-program"),
             "program.o": encoded(b"preserve-program.o"),
-            "program.py": encoded(b"preserve-program.py"),
-            "langrt.py": encoded(b"preserve-langrt.py"),
             "unrelated": encoded(b"preserve-unrelated"),
         }
         build = {
@@ -1564,7 +1548,6 @@ def run_harness():
             "--candidate", str(STAGE0),
             "--llvm", str(corpus.DEFAULT_LLVM),
             "--strace", str(corpus.DEFAULT_STRACE),
-            "--python", str(corpus.DEFAULT_PYTHON),
             "--libxml-dir", str(corpus.DEFAULT_LIBXML),
             "--scope", "harness-selfcheck",
             "--out", str(out),
@@ -1574,7 +1557,7 @@ def run_harness():
         assert result["status"] == "passed", result["status"]
         assert result["complete"] is False
         assert result["full_corpus_executed"] is False
-        assert len(result["selected_cases"]) == 6
+        assert len(result["selected_cases"]) == 5
         assert result["not_run"]
         for case in result["cases"]:
             assert case["status"] == "passed", case
@@ -1592,21 +1575,6 @@ def run_harness():
                         for key in ("stdout_path", "stderr_path", "trace_path"):
                             assert (run_dir / execution[key]).is_file(), (
                                 run_dir, key)
-        python_case = next(
-            case for case in result["cases"]
-            if case["id"] == "harness:build-python-run")
-        execution = python_case["variants"][0]["candidates"][0]["run"][
-            "execution"]
-        assert execution["exit"] == 0
-        assert execution["cleanup_complete"] is True
-        assert execution["stdout_sha256"] == corpus.digest_bytes(b"")
-        assert execution["stderr_sha256"] == corpus.digest_bytes(b"")
-        assert execution["trace"]["status"] == "ok"
-        execute_dir = out / python_case["variants"][0]["candidates"][0][
-            "run"]["directory"]
-        execution = python_case["variants"][0]["candidates"][0]["run"][
-            "execution"]
-        assert (execute_dir / execution["trace_path"]).is_file()
 
 
 def check_native_helper_guard():
@@ -1615,8 +1583,7 @@ def check_native_helper_guard():
     args = argparse.Namespace(
         root=CORPUS_ROOT, reference=STAGE0, candidate=[STAGE0],
         llvm=corpus.DEFAULT_LLVM, strace=corpus.DEFAULT_STRACE,
-        python=corpus.DEFAULT_PYTHON,
-        require_python_version="3.12.15", require_llvm_version="22.1.8",
+        require_llvm_version="22.1.8",
         libxml_dir=corpus.DEFAULT_LIBXML, reference_helper=None,
         repository_root=[CORPUS_ROOT], timeout=300)
     context = corpus.preflight(args)
@@ -1639,8 +1606,14 @@ def check_native_helper_guard():
         assert record["status"] == "failed", record
         variant = record["variants"][0]
         assert variant["reference"]["status"] == "passed", variant["reference"]
-        assert variant["reference"]["execution"]["exit"] == 0
-        assert variant["reference"]["execution"]["trace"]["status"] == "ok"
+        execution = variant["reference"]["execution"]
+        assert execution["exit"] == 0
+        assert execution["cleanup_complete"] is True
+        assert execution["stdout_sha256"] == corpus.digest_bytes(b"Hello, world!\n")
+        assert execution["stderr_sha256"] == corpus.digest_bytes(b"")
+        assert execution["trace"]["status"] == "ok"
+        run_dir = Path(directory) / variant["reference"]["directory"]
+        assert (run_dir / execution["trace_path"]).is_file()
         assert "program" in variant["reference"]["artifacts"]["published"]
         assert "program.o" in variant["reference"]["artifacts"]["published"]
         candidate = variant["candidates"][0]

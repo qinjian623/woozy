@@ -88,22 +88,19 @@ func check_forward_resolve(input model.ResolveResult) hir.HirResult {
     return result;
 }
 
-func check_native(backend model.Backend) bool {
-    switch backend { case model.Backend.Native: return true; case model.Backend.Python: return false; }
-}
-
 func check_config(project model.Project, supplied option.Option[model.CheckConfig])
     model.CheckConfig throws semacore.Error {
-    if project.backend != "native" && project.backend != "python" {
+    if project.backend != "native" {
         throw semacore.internal_error("invalid project backend");
     }
-    var backend = model.Backend.Native;
-    if project.backend == "python" { backend = model.Backend.Python; }
-    let config = model.CheckConfig(backend: backend, word_bits: project.word_bits);
+    let config = model.CheckConfig(backend: model.Backend.Native,
+        word_bits: project.word_bits);
     switch supplied {
         case option.Option.Some(value): {
-            if check_native(value.backend) != check_native(config.backend) ||
-               value.word_bits != config.word_bits {
+            switch value.backend {
+                case model.Backend.Native: {}
+            }
+            if value.word_bits != config.word_bits {
                 throw semacore.internal_error("CheckConfig does not match Project target");
             }
         }

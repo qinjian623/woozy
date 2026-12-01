@@ -216,9 +216,8 @@ func worker_finish(options Options, sources Vec[model.Source],
 }
 
 func make_config(project_value model.Project) model.CheckConfig {
-    var backend = model.Backend.Native;
-    if project_value.backend == "python" { backend = model.Backend.Python; }
-    return model.CheckConfig(backend: backend, word_bits: project_value.word_bits);
+    return model.CheckConfig(backend: model.Backend.Native,
+        word_bits: project_value.word_bits);
 }
 
 func project_function_count(resolved model.ResolvedProject) usize {
@@ -292,10 +291,6 @@ pub func source_make_build(input Options, original model.Project,
     if original.backend != "native" || original.word_bits != 64 {
         return fail(input, manager.snapshots, "E_CAPABILITY_UNAVAILABLE", "codegen",
             "source make requires native/64", model.FailureKind.Unsupported);
-    }
-    if input.std_binding != "" {
-        return fail(input, manager.snapshots, "E_CAPABILITY_UNAVAILABLE", "codegen",
-            "source make does not support --std-binding", model.FailureKind.Unsupported);
     }
     var packages = vec.empty[MakePackage]();
     for module_value in original.modules {

@@ -23,15 +23,12 @@ property data for the package-internal `wz_grapheme_boundaries` scanner in
 
 ## Pinned sources
 
-The generator consumes `runtime/python/unicode18.py`, the captured Unicode
-18.0.0 / utf8proc 2.12.0 runtime, SHA-256:
+The generator uses a host C compiler to read Unicode 18.0.0 data from the
+vendored utf8proc 2.12.0 sources in `runtime/native/unicode/vendor/utf8proc`.
+The SHA-256 of `utf8proc_data.c` is
+`b4911d4162d216afa612317a9b981851e15d672f4d93b25f3a1eb986f8c0aedb`.
 
-`3d665f58f129b1e335ac57a2246c4be51be2cf827df007398de329cebdb46775`
-
-That captured runtime was generated from the fixed utf8proc sources and is
-validated by `tests/python/unicode18_test.py` against the official
-NormalizationTest, CaseFolding and GraphemeBreakTest files.  The official UCD
-inputs behind it are pinned below; `--ucd-dir` verifies their hashes.
+The `--ucd-dir` option verifies the hashes of the official UCD files below.
 
 | File | Upstream URL | SHA-256 | Used for |
 | --- | --- | --- | --- |
@@ -61,9 +58,9 @@ the pinned provenance for the assigned properties.
 - 1,631 non-default runs before block splitting;
 - 143 non-default 256-code-point blocks;
 - 1,671 block-local range-tree leaves;
-- 2,168 total property runs in the captured runtime (including default runs);
-- generated file: 453,911 bytes, SHA-256
-  `c3b3736c8499746e8a64c0579ed978b8d67283a1a3e6a5df3ce2b7c74bdcc407`.
+- 2,168 total property runs in utf8proc (including default runs);
+- generated file: 453,659 bytes, SHA-256
+  `5798afbb0d2eca0d837137bfdafab7f4a8d93d7c7ed288badebd24f3b85901a1`.
 
 The lookup is a `switch` on `rune >> 8` followed by a small balanced range tree
 over the low byte.  It allocates nothing and decodes no page.
@@ -85,9 +82,8 @@ text cursor operation 234, applies the same `grapheme_break_step` state
 machine, and emits each cluster as a retained source view through operation
 235.  It neither copies the UTF-8 source nor materializes a boundary vector.
 
-`--ucd-dir` checks the four pinned files above; it does not re-derive the
-unassigned-code-point defaults, which intentionally follow the captured
-utf8proc runtime.  `verify_tables.py` parses every generated leaf and compares
-all 1,114,112 code points with `runtime/python/unicode18.py`; the conformance
-runner uses only the public `std/unicode.boundaries`, `grapheme_count` and
-`graphemes`, and compares each grapheme part to the official boundary slice.
+Unassigned code points follow the vendored utf8proc defaults.
+`verify_tables.py` parses every generated leaf and compares all 1,114,112
+code points with utf8proc. The conformance runner calls the three public
+grapheme functions and compares their results against the official boundary
+data.

@@ -334,12 +334,10 @@ class Resolver {
       scope.parent = &prelude;
       for (size_t i = 0; i < m.foreign_exports.size(); ++i) {
         const auto &e = m.foreign_exports[i];
-        auto source = e.c_type
-            ? out.project->c_type(*e.c_type).source
-            : e.c_callable
-                  ? out.project->c_callable(*e.c_callable).source
-                  : out.project->foreign_binding(
-                        e.declaration ? *e.declaration : e.candidates.at(0)).source;
+        // Python schema-v1 exports are no longer loaded; every foreign
+        // export now comes from a C ABI declaration.
+        auto source = e.c_type ? out.project->c_type(*e.c_type).source
+                               : out.project->c_callable(*e.c_callable).source;
         auto id = add(scope, e.name, e.kind == ForeignExportKind::type ? SymbolKind::type :
              e.kind == ForeignExportKind::function ? SymbolKind::function : SymbolKind::value,
             {}, source, true);

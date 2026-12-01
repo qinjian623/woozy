@@ -150,46 +150,10 @@ def same(label: str, actual, want) -> None:
 # ---------------------------------------------------------------------------
 # Fixtures and mutations.
 
-PY_FULL = (REPO / "contracts" / "python_bindings.example.json").read_text(
-    encoding="utf-8")
 C_FIXTURE = (REPO / "tests" / "native" / "c_ffi" / "bindings" /
              "fixture.json").read_text(encoding="utf-8")
 C_EVENTS = (HERE / "fixtures" / "c_events.json").read_text(encoding="utf-8")
 C_OTHER = (HERE / "fixtures" / "c_other.json").read_text(encoding="utf-8")
-
-PY_SMALL = (
-    '{"schema_version":1,"contract":"compiler-dev/1",'
-    '"review_status":"draft_requires_conformance",'
-    '"allowed_backends":["python"],'
-    '"package_requirements":[{"package":"host","version_policy":"test"}],'
-    '"modules":[{"logical_path":"py","host_module":"host",'
-    '"provider":"python_package"}],'
-    '"types":[{"id":"host.Thing","module":"py","name":"Thing",'
-    '"kind":"host_reference","host_attribute":["Thing"],'
-    '"copy":"shared_reference"}],'
-    '"values":[{"module":"py","name":"v","type":"i64",'
-    '"host_attribute":["v"]}],'
-    '"callables":[{"id":"host.run","module":"py","name":"run",'
-    '"call_kind":"function","owner_type":null,"host_attribute":["run"],'
-    '"parameters":[{"name":"x","type":"i64",'
-    '"kind":"positional_or_keyword","optional":false,"mode":"ordinary",'
-    '"escapes":"no"}],"return_type":"Unit","error_type":null,'
-    '"ownership":{"return":"unit","storage":"no_tensor_storage"},'
-    '"effects":[],"receiver_escapes":"not_applicable"}],'
-    '"conformance_required":["check"]}')
-
-PY_EXTRA = (
-    '{"schema_version":1,"contract":"compiler-dev/1",'
-    '"review_status":"draft_requires_conformance",'
-    '"allowed_backends":["python"],'
-    '"package_requirements":[{"package":"extra","version_policy":"test"}],'
-    '"modules":[{"logical_path":"extra","host_module":"extra",'
-    '"provider":"python_package"}],'
-    '"types":[{"id":"extra.Thing","module":"extra","name":"Thing",'
-    '"kind":"host_reference","host_attribute":["Thing"],'
-    '"copy":"shared_reference"}],"values":[],"callables":[],'
-    '"conformance_required":[]}')
-
 
 C_NULL_BASE = (
     '{"schema_version":2,"contract":"compiler-dev/1","abi":"c",'
@@ -222,39 +186,6 @@ C_NULL_MANAGED = (
     '"registers":{"callback_parameter":"cb","userdata_parameter":"ctx",'
     '"callback_userdata_parameter":"context"}}]}')
 
-PY_UTF8_IDENTITY = (
-    '{"schema_version":1,"contract":"compiler-dev/1",'
-    '"review_status":"draft_requires_conformance",'
-    '"allowed_backends":["python"],'
-    '"package_requirements":[{"package":"host","version_policy":"汉😀\\u0000v"}],'
-    '"modules":[{"logical_path":"py","host_module":"host",'
-    '"provider":"python_package"},{"logical_path":"std/py",'
-    '"host_module":"langrt","provider":"language_runtime"}],'
-    '"types":[{"id":"Host/汉😀","module":"py","name":"Thing",'
-    '"kind":"host_reference","host_attribute":["Thing"],'
-    '"copy":"shared_reference"},{"id":"lang.py.Error","module":"std/py",'
-    '"name":"Error","kind":"runtime_error","host_attribute":["Error"],'
-    '"copy":"error_payload_copy"}],"values":[],'
-    '"callables":[{"id":"方法/😀","module":"py","name":"act",'
-    '"call_kind":"method","owner_type":"Host/汉😀",'
-    '"host_attribute":["act"],"parameters":[{"name":"x","type":"i32",'
-    '"kind":"positional_or_keyword","optional":false,"mode":"ordinary",'
-    '"escapes":"no"}],"return_type":"Unit","error_type":null,'
-    '"ownership":{"return":"unit","storage":"no_tensor_storage"},'
-    '"effects":[],"receiver_escapes":"no"}],'
-    '"properties":[{"id":"property.item","module":"py",'
-    '"owner_type":"Host/汉😀","name":"item","type":"i32",'
-    '"getter":["item"],"setter":null,"error_type":"lang.py.Error"}],'
-    '"indexers":[{"id":"index.item","module":"py",'
-    '"owner_type":"Host/汉😀","index_type":"i32",'
-    '"result_type":"Host/汉😀","readable":true,"writable":false,'
-    '"error_type":"lang.py.Error"}],'
-    '"slices":[{"id":"slice.item","module":"py",'
-    '"owner_type":"Host/汉😀","start_type":null,"end_type":"i64",'
-    '"result_type":"Host/汉😀","readable":true,"writable":false,'
-    '"error_type":"lang.py.Error"}],'
-    '"conformance_required":["check"]}')
-
 
 def json_bundle(text: str, mutate) -> str:
     value = json.loads(text)
@@ -271,50 +202,9 @@ def c_managed_null(mutate) -> str:
 
 
 def replace_once(text: str, old: str, new: str) -> str:
-    if text.count(old) < 1:
+    if text.find(old) < 0:
         raise Fail(f"mutation target missing: {old!r}")
     return text.replace(old, new, 1)
-
-
-def py_json(**changes) -> str:
-    value = json.loads(PY_FULL)
-    value.update(changes)
-    return json.dumps(value, ensure_ascii=False, indent=2)
-
-
-def duplicate_callable(identity: str, new_identity: str) -> str:
-    value = json.loads(PY_FULL)
-    for callable_value in value["callables"]:
-        if callable_value["id"] == identity:
-            copy = json.loads(json.dumps(callable_value))
-            copy["id"] = new_identity
-            value["callables"].append(copy)
-            return json.dumps(value, ensure_ascii=False, indent=2)
-    raise Fail(f"callable missing: {identity}")
-
-
-def mutate_callable(identity: str, new_identity: str, path: list[str],
-                    value) -> str:
-    payload = json.loads(PY_FULL)
-    for callable_value in payload["callables"]:
-        if callable_value["id"] == identity:
-            copy = json.loads(json.dumps(callable_value))
-            copy["id"] = new_identity
-            target = copy
-            for key in path[:-1]:
-                target = target[key]
-            target[path[-1]] = value
-            payload["callables"].append(copy)
-            return json.dumps(payload, ensure_ascii=False, indent=2)
-    raise Fail(f"callable missing: {identity}")
-
-
-def access_bundle(properties=(), indexers=(), slices=()) -> str:
-    value = json.loads(PY_FULL)
-    value["properties"] = list(properties)
-    value["indexers"] = list(indexers)
-    value["slices"] = list(slices)
-    return json.dumps(value, ensure_ascii=False, indent=2)
 
 
 def c_json(text: str, mutate) -> str:
@@ -323,26 +213,10 @@ def c_json(text: str, mutate) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2)
 
 
-PROPERTY = {
-    "id": "py.torch.Tensor.device.projection", "module": "torch",
-    "owner_type": "py.torch.Tensor", "name": "device", "type": "string",
-    "getter": ["device"], "setter": None, "error_type": "lang.py.Error"}
-INDEXER = {
-    "id": "py.torch.Tensor.index.projection", "module": "torch",
-    "owner_type": "py.torch.Tensor", "index_type": "i64",
-    "result_type": "py.torch.Tensor", "readable": True, "writable": False,
-    "error_type": "lang.py.Error"}
-SLICE = {
-    "id": "py.torch.Tensor.slice.projection", "module": "torch",
-    "owner_type": "py.torch.Tensor", "start_type": "i64", "end_type": "i64",
-    "result_type": "py.torch.Tensor", "readable": True, "writable": False,
-    "error_type": "lang.py.Error"}
-
-
 @dataclass
 class Dep:
     name: str
-    kind: str          # python | native
+    kind: str          # native
     module: str
     host: str
     file: str
@@ -367,393 +241,10 @@ class Case:
             self.ops = list(range(len(self.deps)))
 
 
-def python_case(name: str, text: str, *, module: str = "numpy",
-                host: str = "numpy", **kwargs) -> Case:
-    return Case(name, [Dep(module.split("/")[0], "python", module, host,
-                           "bundle.json", text)], **kwargs)
-
-
 def c_case(name: str, text: str, *, module: str = "events/lib",
            hosted: bool = True, **kwargs) -> Case:
     return Case(name, [Dep(module.split("/")[0], "native", module, "",
                            "bundle.json", text)], hosted=hosted, **kwargs)
-
-
-def mutate_effects() -> str:
-    payload = json.loads(PY_FULL)
-    for callable_value in payload["callables"]:
-        if callable_value["id"] == "numpy.linspace.scalar":
-            callable_value["effects"] = 0
-            return json.dumps(payload, ensure_ascii=False, indent=2)
-    raise Fail("callable missing: numpy.linspace.scalar")
-
-
-def python_cases() -> list[Case]:
-    cases: list[Case] = [
-        python_case("python-contract-example", PY_FULL),
-        python_case("python-contract-example-torch", PY_FULL, module="torch",
-                    host="torch"),
-        python_case("python-utf8-crlf", json.dumps(
-            dict(json.loads(PY_FULL),
-                 conformance_required=["汉字校验", "emoji \U0001f600"]),
-            ensure_ascii=False, indent=2).replace("\n", "\r\n")),
-        python_case("python-access-valid",
-                    access_bundle([PROPERTY], [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        Case("python-multi-bundle",
-             [Dep("extra", "python", "extra", "extra", "extra.json", PY_EXTRA),
-              Dep("numpy", "python", "numpy", "numpy", "full.json", PY_FULL)]),
-        Case("python-cache-repeat",
-             [Dep("numpy", "python", "numpy", "numpy", "full.json", PY_FULL)],
-             imports=["numpy", "numpy"], ops=[0, 0]),
-        Case("python-identity-conflict",
-             [Dep("numpy", "python", "numpy", "numpy", "full.json", PY_FULL),
-              Dep("py", "python", "py", "host", "conflict.json",
-                  PY_SMALL.replace("host.Thing", "numpy.linspace.scalar"))]),
-        Case("python-rollback-after-success",
-             [Dep("numpy", "python", "numpy", "numpy", "full.json", PY_FULL),
-              Dep("torch", "python", "torch", "torch", "bad.json",
-                  PY_FULL.replace('"schema_version": 1',
-                                  '"schema_version": 9', 1))]),
-        python_case("python-missing-id-field",
-                    replace_once(PY_FULL, '"id": "numpy.linspace.scalar",',
-                                 '"missing_id": "numpy.linspace.scalar",')),
-        python_case("python-unknown-declaration-field",
-                    replace_once(PY_FULL,
-                                 '"id": "numpy.linspace.scalar",',
-                                 '"unknown": 0, "id": "numpy.linspace.scalar",')),
-        python_case("python-version-float",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": 1.0')),
-        python_case("python-version-two",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": 2')),
-        python_case("python-contract-value",
-                    replace_once(PY_FULL, '"contract": "compiler-dev/1"',
-                                 '"contract": "compiler-dev/2"')),
-        python_case("python-review-status",
-                    replace_once(PY_FULL,
-                                 '"draft_requires_conformance"', '"unchecked"')),
-        python_case("python-allowed-backends",
-                    replace_once(PY_FULL,
-                                 '\"allowed_backends\": [\n    \"python\"\n  ]',
-                                 '\"allowed_backends\": [\n    \"native\"\n  ]')),
-        python_case("python-duplicate-package",
-                    replace_once(PY_FULL,
-                                 '"package": "numpy",\n      "version_policy": "T10按实际通过conformance的CPU环境写入lock"\n    },\n    {\n      "package": "torch"',
-                                 '"package": "numpy",\n      "version_policy": "T10按实际通过conformance的CPU环境写入lock"\n    },\n    {\n      "package": "numpy"')),
-        python_case("python-app-reserved-module",
-                    replace_once(PY_FULL, '"logical_path": "numpy"',
-                                 '"logical_path": "app/numpy"')),
-        python_case("python-std-provider",
-                    replace_once(PY_FULL, '"provider": "language_runtime"',
-                                 '"provider": "python_package"')),
-        python_case("python-bad-host-module",
-                    replace_once(PY_FULL, '"host_module": "torch.nn"',
-                                 '"host_module": "torch/nn"')),
-        python_case("python-duplicate-module",
-                    replace_once(PY_FULL, '"logical_path": "torch"',
-                                 '"logical_path": "numpy"')),
-        python_case("python-type-kind-copy-mismatch",
-                    replace_once(PY_FULL, '"copy": "error_payload_copy"',
-                                 '"copy": "shared_reference"')),
-        python_case("python-runtime-error-identity",
-                    replace_once(PY_FULL, '"id": "lang.py.Error"',
-                                 '"id": "lang.py.Other"')),
-        python_case("python-reserved-declaration-id",
-                    replace_once(PY_FULL, '"id": "numpy.linspace.scalar"',
-                                 '"id": "i64"')),
-        python_case("python-unknown-value-type",
-                    replace_once(PY_FULL, '"type": "py.numpy.DTypeSpec"',
-                                 '"type": "Any"')),
-        python_case("python-empty-value-attribute",
-                    replace_once(PY_FULL,
-                                 '"host_attribute": [\n        "float32"\n      ]',
-                                 '"host_attribute": []')),
-        python_case("python-discard-export",
-                    replace_once(PY_FULL, '"name": "float32"',
-                                 '"name": "_"')),
-        python_case("python-function-owner",
-                    replace_once(PY_FULL, '"owner_type": null',
-                                 '"owner_type": "py.numpy.ndarray"')),
-        python_case("python-method-missing-owner",
-                    replace_once(PY_FULL,
-                                 '"owner_type": "py.torch.nn.Linear"',
-                                 '"owner_type": null')),
-        python_case("python-receiver-escape",
-                    replace_once(PY_FULL,
-                                 '"receiver_escapes": "may_retain"',
-                                 '"receiver_escapes": "not_applicable"')),
-        python_case("python-callable-attribute",
-                    replace_once(PY_FULL,
-                                 '"owner_type": "py.torch.nn.Linear",\n      "host_attribute": [],',
-                                 '"owner_type": "py.torch.nn.Linear",\n      "host_attribute": ["forward"],')),
-        python_case("python-constructor-target",
-                    replace_once(PY_FULL,
-                                 '"return_type": "py.torch.nn.Linear"',
-                                 '"return_type": "py.torch.Tensor"')),
-        python_case("python-return-ownership",
-                    replace_once(PY_FULL,
-                                 '"return": "python_reference"',
-                                 '"return": "value"')),
-        python_case("python-unknown-error-type",
-                    replace_once(PY_FULL,
-                                 '"error_type": "lang.py.Error"',
-                                 '"error_type": "unknown.Type"')),
-        python_case("python-error-not-runtime",
-                    replace_once(PY_FULL,
-                                 '"error_type": "lang.py.Error"',
-                                 '"error_type": "py.numpy.ndarray"')),
-        python_case("python-duplicate-parameter",
-                    replace_once(PY_FULL, '"name": "stop"',
-                                 '"name": "start"')),
-        python_case("python-discard-parameter",
-                    replace_once(PY_FULL, '"name": "start"',
-                                 '"name": "_"')),
-        python_case("python-parameter-kind-order",
-                    replace_once(PY_FULL, '"kind": "positional_or_keyword"',
-                                 '"kind": "keyword_only"')),
-        python_case("python-optional-positional",
-                    replace_once(PY_FULL, '"name": "start",\n          "type": "f64",\n          "kind": "positional_or_keyword",\n          "optional": false',
-                                 '"name": "start",\n          "type": "f64",\n          "kind": "positional_or_keyword",\n          "optional": true')),
-        python_case("python-inout-escape",
-                    replace_once(PY_FULL,
-                                 '"mode": "ordinary",\n          "escapes": "may_retain"',
-                                 '"mode": "inout",\n          "escapes": "may_retain"')),
-        python_case("python-duplicate-signature", duplicate_callable(
-            "numpy.linspace.scalar", "numpy.linspace.duplicate")),
-        python_case("python-duplicate-effect",
-                    replace_once(PY_FULL,
-                                 '"effects": [\n        "reads_arguments"\n      ]',
-                                 '"effects": [\n        "reads_arguments",\n        "reads_arguments"\n      ]')),
-        python_case("python-retains-mismatch",
-                    replace_once(PY_FULL,
-                                 '"escapes": "may_retain"',
-                                 '"escapes": "no"')),
-        python_case("python-receiver-escape-effect",
-                    replace_once(PY_FULL,
-                                 '"effects": [\n        "reads_arguments",\n        "retains_receiver"\n      ]',
-                                 '"effects": [\n        "reads_arguments"\n      ]')),
-        python_case("python-mutates-receiver-function",
-                    replace_once(PY_FULL,
-                                 '"effects": [\n        "reads_arguments"\n      ]',
-                                 '"effects": [\n        "mutates_receiver",\n        "reads_arguments"\n      ]')),
-        python_case("python-unknown-effect",
-                    replace_once(PY_FULL, '"reads_arguments"',
-                                 '"unknown_effect"')),
-        python_case("python-duplicate-json-key",
-                    replace_once(PY_FULL, '"contract": "compiler-dev/1",',
-                                 '"contract": "compiler-dev/1", "contract": "compiler-dev/1",')),
-        python_case("python-nul-json-key",
-                    replace_once(PY_FULL, '"schema_version": 1,',
-                                 '"schema_version": 1, "schema_version\\u0000hidden": 1,')),
-        python_case("python-trailing-content", PY_FULL + "x"),
-        python_case("python-missing-field",
-                    replace_once(PY_FULL, '"review_status"', '"missing_status"')),
-        python_case("python-unknown-root-field",
-                    replace_once(PY_FULL, '{\n  "schema_version"',
-                                 '{\n  "unknown": 0,\n  "schema_version"')),
-        python_case("python-host-attribute-identifier",
-                    replace_once(PY_FULL, '"ndarray"\n      ]',
-                                 '"ndarray()"\n      ]')),
-        python_case("python-indexer-writable",
-                    access_bundle([PROPERTY], [dict(INDEXER, readable=False,
-                                                    writable=False)], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-property-getter-empty",
-                    access_bundle([dict(PROPERTY, getter=[])], [INDEXER],
-                                  [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-property-conflict",
-                    access_bundle([dict(PROPERTY,
-                                        owner_type="py.torch.nn.Linear",
-                                        name="parameters")],
-                                  [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-duplicate-property",
-                    access_bundle([PROPERTY, dict(PROPERTY, id="x.y.z")],
-                                  [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-duplicate-indexer",
-                    access_bundle([PROPERTY],
-                                  [INDEXER, dict(INDEXER, id="x.y.z")],
-                                  [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-duplicate-slice",
-                    access_bundle([PROPERTY], [INDEXER],
-                                  [SLICE, dict(SLICE, id="x.y.z")]),
-                    module="torch", host="torch"),
-        python_case("python-access-owner",
-                    access_bundle([dict(PROPERTY, owner_type="missing.Type")],
-                                  [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-access-owner-kind",
-                    access_bundle([dict(PROPERTY,
-                                        owner_type="lang.py.Error")],
-                                  [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-index-type",
-                    access_bundle([PROPERTY],
-                                  [dict(INDEXER, index_type="f64")], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-slice-start-type",
-                    access_bundle([PROPERTY], [INDEXER],
-                                  [dict(SLICE, start_type="f64")]),
-                    module="torch", host="torch"),
-        python_case("python-access-unit",
-                    access_bundle([dict(PROPERTY, type="Unit")], [INDEXER],
-                                  [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-access-error",
-                    access_bundle([dict(PROPERTY,
-                                        error_type="py.torch.Tensor")],
-                                  [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-setter-empty",
-                    access_bundle([dict(PROPERTY, setter=[])], [INDEXER],
-                                  [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-overload-function", mutate_callable(
-            "numpy.linspace.scalar", "numpy.linspace.integer",
-            ["parameters", 0, "type"], "i64")),
-        python_case("python-overload-constructor",
-                    mutate_callable("torch.nn.Linear.constructor",
-                                    "torch.nn.Linear.other",
-                                    ["parameters", 0, "type"], "i32"),
-                    module="torch/nn", host="torch"),
-        python_case("python-access-nullable-slice",
-                    access_bundle([PROPERTY], [INDEXER],
-                                  [dict(SLICE, start_type=None,
-                                        end_type=None)]),
-                    module="torch", host="torch"),
-        python_case("python-access-setter",
-                    access_bundle([dict(PROPERTY, setter=["device"])],
-                                  [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-export-name-collision",
-                    replace_once(PY_FULL, '"name": "float32"',
-                                 '"name": "ndarray"')),
-        python_case("python-constructor-name",
-                    replace_once(PY_FULL,
-                                 '"id": "torch.nn.Linear.constructor",\n      "module": "torch/nn",\n      "name": "Linear"',
-                                 '"id": "torch.nn.Linear.constructor",\n      "module": "torch/nn",\n      "name": "linear_missing"')),
-        python_case("python-function-conflict",
-                    replace_once(PY_FULL,
-                                 '"name": "linspace",\n      "call_kind": "function"',
-                                 '"name": "ndarray",\n      "call_kind": "function"')),
-        python_case("python-owner-module",
-                    replace_once(PY_FULL,
-                                 '"owner_type": "py.torch.nn.Linear"',
-                                 '"owner_type": "py.torch.Tensor"')),
-        python_case("python-storage-missing",
-                    replace_once(PY_FULL, '"storage": "copy"',
-                                 '"missing_storage": "copy"')),
-        python_case("python-protocol-attribute",
-                    replace_once(PY_FULL,
-                                 '"kind": "opaque_protocol",\n      "host_attribute": []',
-                                 '"kind": "opaque_protocol",\n      "host_attribute": ["x"]')),
-        python_case("python-runtime-error-provider",
-                    replace_once(PY_FULL,
-                                 '"id": "lang.py.Error",\n      "module": "std/py"',
-                                 '"id": "lang.py.Error",\n      "module": "numpy"')),
-        python_case("python-slice-end-type",
-                    access_bundle([PROPERTY], [INDEXER],
-                                  [dict(SLICE, end_type="f64")]),
-                    module="torch", host="torch"),
-        python_case("python-slice-writable",
-                    access_bundle([PROPERTY], [INDEXER],
-                                  [dict(SLICE, readable=False,
-                                        writable=False)]),
-                    module="torch", host="torch"),
-        python_case("python-property-getter-identifier",
-                    access_bundle([dict(PROPERTY, getter=["device()"])],
-                                  [INDEXER], [SLICE]),
-                    module="torch", host="torch"),
-        python_case("python-owner-field-missing",
-                    replace_once(PY_FULL, '"owner_type": null,',
-                                 '"missing_owner": null,')),
-        python_case("python-parameter-optional-missing",
-                    replace_once(PY_FULL,
-                                 '"optional": false,\n          "mode": "ordinary",\n          "escapes": "no"',
-                                 '"missing_optional": false,\n          "mode": "ordinary",\n          "escapes": "no"')),
-        python_case("python-conformance-not-array",
-                    py_json(conformance_required=1)),
-        python_case("python-allowed-backends-extra",
-                    py_json(allowed_backends=["python", "native"])),
-        python_case("python-missing-schema-version",
-                    py_json(**{}) if False else
-                    json.dumps({k: v for k, v in json.loads(PY_FULL).items()
-                                if k != "schema_version"},
-                               ensure_ascii=False, indent=2)),
-        python_case("python-version-policy-missing",
-                    replace_once(PY_FULL, '"version_policy"',
-                                 '"missing_policy"')),
-        python_case("python-effects-not-array", mutate_effects()),
-        python_case("python-version-exponent",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": 1e0')),
-        python_case("python-version-nan",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": NaN')),
-        python_case("python-duplicate-decoded-key",
-                    replace_once(PY_FULL, '"contract": "compiler-dev/1",',
-                                 '"contract": "compiler-dev/1", '
-                                 '"contr\\u0061ct": "compiler-dev/1",')),
-        python_case("python-nul-value", json.dumps(dict(
-            json.loads(PY_FULL),
-            package_requirements=[{"package": "numpy",
-                                   "version_policy": "safe\u0000policy"}])[
-                0] if False else None) if False else
-            json.dumps({**json.loads(PY_FULL),
-                        "package_requirements": [
-                            {"package": "numpy",
-                             "version_policy": "safe\u0000policy"}]},
-                       ensure_ascii=False, indent=2)),
-        Case("python-bom",
-             [Dep("numpy", "python", "numpy", "numpy", "bundle.json",
-                  b"\xef\xbb\xbf" + PY_FULL.encode("utf-8"))]),
-        python_case("python-utf8-identity", PY_UTF8_IDENTITY, module="py",
-                    host="host"),
-        python_case("python-properties-null", py_json(properties=None)),
-        python_case("python-optional-null", json_bundle(
-            PY_FULL, lambda value: value["callables"][0]["parameters"][0]
-            .update(optional=None))),
-        python_case("python-readable-null", access_bundle(
-            [PROPERTY], [dict(INDEXER, readable=None)], [SLICE]),
-            module="torch", host="torch"),
-        python_case("python-schema-bool",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": false')),
-        python_case("python-version-policy-bool", json_bundle(
-            PY_FULL, lambda value: value["package_requirements"][0]
-            .update(version_policy=False))),
-        python_case("python-empty-version-policy", json_bundle(
-            PY_FULL, lambda value: value["package_requirements"][0]
-            .update(version_policy=""))),
-        python_case("python-schema-u64-upper",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": 9223372036854775808')),
-        python_case("python-unused-u64-overflow", replace_once(
-            PY_FULL, '"schema_version": 1,',
-            '"schema_version": 1, "unused": 18446744073709551616,')),
-        python_case("python-unused-i64-underflow", replace_once(
-            PY_FULL, '"schema_version": 1,',
-            '"schema_version": 1, "unused": -9223372036854775809,')),
-        python_case("python-schema-null",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": null')),
-        python_case("python-schema-zero",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": 0')),
-        python_case("python-schema-negative",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": -1')),
-        python_case("python-schema-leading-zero",
-                    replace_once(PY_FULL, '"schema_version": 1',
-                                 '"schema_version": 00')),
-        python_case("python-bad-json", "{\n"),
-    ]
-    return cases
 
 
 def events_json(mutate) -> str:
@@ -1199,15 +690,6 @@ def c_cases() -> list[Case]:
                   C_OTHER.replace('"id": "other.Handler"',
                                   '"id": "events.Callback"'))],
              hosted=True),
-        Case("python-invalid-source-nul",
-             [Dep("numpy", "python", "numpy", "numpy", "bundle.json",
-                  b'{"schema_version": 1}\x00')]),
-        Case("python-invalid-source-cr",
-             [Dep("numpy", "python", "numpy", "numpy", "bundle.json",
-                  b'{"schema_version": 1}\r')]),
-        Case("python-invalid-source-utf8",
-             [Dep("numpy", "python", "numpy", "numpy", "bundle.json",
-                  b'{"x": "\xff"}')]),
     ]
     cases.append(Case("c-missing-file",
                       [Dep("events", "native", "events/lib", "",
@@ -1257,17 +739,11 @@ def prepare_case(work: Path, case: Case) -> Path:
                 (root / dep.file).write_bytes(dep.data)
             else:
                 (root / dep.file).write_bytes(dep.data.encode("utf-8"))
-        if dep.kind == "python":
-            manifest.append(f'[dependencies.{dep.name}]')
-            manifest.append('kind="python"')
-            manifest.append(f'binding="{dep.file}"')
-            manifest.append(f'host_package="{dep.host}"')
-        else:
-            manifest.append(f'[dependencies.{dep.name}]')
-            manifest.append('kind="native"')
-            manifest.append(f'binding="{dep.file}"')
-            manifest.append('libraries=[]')
-            manifest.append('library_dirs=[]')
+        manifest.append(f'[dependencies.{dep.name}]')
+        manifest.append('kind="native"')
+        manifest.append(f'binding="{dep.file}"')
+        manifest.append('libraries=[]')
+        manifest.append('library_dirs=[]')
     source = "package main;\n"
     for module in case.imports:
         source += f'import "{module}" as m{len(source)};\n'
@@ -1298,7 +774,6 @@ def compare(case: Case, oracle, candidate, opt: str) -> None:
 
     previous_sizes = None
     previous_by_path: dict[str, tuple[int, int]] = {}
-    python_success = 0
     c_success = 0
     for position, dep_index in enumerate(case.ops):
         dep = case.deps[dep_index]
@@ -1319,12 +794,8 @@ def compare(case: Case, oracle, candidate, opt: str) -> None:
                 if sizes[0] != old_snapshots:
                     raise Fail(f"{case.name} O{opt}: cache read extra snapshot")
             else:
-                if dep.kind == "python":
-                    want = python_success
-                    python_success += 1
-                else:
-                    want = c_success
-                    c_success += 1
+                want = c_success
+                c_success += 1
                 if value != want:
                     raise Fail(f"{case.name} O{opt}: bundle index {value} != "
                                f"{want}")
@@ -1469,14 +940,8 @@ def main(argv: list[str] | None = None) -> int:
     binaries = build_candidate(work, stage0, project)
     print("PASS: stage0 check and O0/O2 builds")
 
-    cases = python_cases() + c_cases()
+    cases = c_cases()
     accepted = {
-        "python-contract-example", "python-contract-example-torch",
-        "python-utf8-crlf", "python-access-valid", "python-multi-bundle",
-        "python-cache-repeat", "python-overload-function",
-        "python-overload-constructor", "python-access-setter",
-        "python-nul-value", "python-access-nullable-slice",
-        "python-utf8-identity", "python-empty-version-policy",
         "c-nested-record", "c-opaque-pointer", "c-buffer-mut",
         "c-c-name-null", "c-registration-null-opaque",
         "c-registration-null-resource", "c-resource-retain-null",
@@ -1497,7 +962,7 @@ def main(argv: list[str] | None = None) -> int:
                  decode(oracle_result.stderr))
         oracle = parse_tree(oracle_result.stdout)
         request = {"hosted": case.hosted, "ops": [
-            {"kind": "python" if case.deps[dep_index].kind == "python" else "c",
+            {"kind": "c",
              "path": str((root / case.deps[dep_index].file).resolve())}
             for dep_index in case.ops]}
         payload = json.dumps(request, ensure_ascii=False).encode("utf-8")

@@ -3,14 +3,10 @@
 // Unicode 18.0.0 UAX #29 extended grapheme cluster data for the
 // package-internal scanner behind std/unicode.boundaries.
 //
-// Source of truth: runtime/python/unicode18.py (Unicode 18.0.0,
-// utf8proc 2.12.0), SHA-256 3d665f58f129b1e335ac57a2246c4be51be2cf827df007398de329cebdb46775.
-// That captured runtime is generated from the fixed utf8proc sources and
-// checked against the official GraphemeBreakTest-18.0.0.txt,
-// NormalizationTest-18.0.0.txt and CaseFolding-18.0.0.txt by
-// tests/python/unicode18_test.py.
+// Source: runtime/native/unicode/vendor/utf8proc (version 2.12.0).
+// utf8proc_data.c SHA-256 b4911d4162d216afa612317a9b981851e15d672f4d93b25f3a1eb986f8c0aedb.
 //
-// Pinned official inputs behind that runtime (verified by --ucd-dir):
+// Pinned official inputs (verified by --ucd-dir):
 //   auxiliary/GraphemeBreakProperty.txt (Grapheme_Cluster_Break)
 //     https://www.unicode.org/Public/18.0.0/ucd/auxiliary/GraphemeBreakProperty.txt
 //     SHA-256 0839dcb79e4ac639ecd538b1abf7c9d22e3f9dd265b7e182d33627aa4d75b45a

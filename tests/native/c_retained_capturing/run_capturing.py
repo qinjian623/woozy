@@ -64,19 +64,17 @@ SOURCE_PROJECTS = (
     "cleanup_observation",
 )
 
-# The five integration negatives are skipped only by the legacy auto/skip path
-# when the public CLI has not integrated the registration surface.  The two
-# static-only rows deliberately stay runnable in that legacy path.
+# The integration negatives are skipped only by the legacy auto/skip path when
+# the public CLI has not integrated the registration surface.  The static-only
+# row deliberately stays runnable in that legacy path.
 INTEGRATION_NEGATIVES = {
     "throws": ("native", "E_CALL_ARGUMENT"),
     "signature": ("native", "E_CALL_ARGUMENT"),
     "mode": ("native", "E_CAPABILITY_UNAVAILABLE"),
     "bad_metadata": ("native", "E_BINDING_INVALID"),
-    "python_unsupported": ("python", "E_CAPABILITY_UNAVAILABLE"),
 }
 STATIC_NEGATIVES = {
     "static_capture": ("native", "E_CAPABILITY_UNAVAILABLE"),
-    "python_static_unsupported": ("python", "E_CAPABILITY_UNAVAILABLE"),
 }
 ALL_NEGATIVES = {**INTEGRATION_NEGATIVES, **STATIC_NEGATIVES}
 NO_OUTPUT_BUILDS = {
@@ -384,18 +382,6 @@ def proposal_rows(corpus_cases):
             "expected": case.get("expected"),
             "tags": case.get("tags", []),
         }
-        if manifest in (
-            FAMILY_PREFIX + "negative/python_unsupported/lang.toml",
-            FAMILY_PREFIX + "negative/python_static_unsupported/lang.toml",
-        ):
-            row["backend"] = "python"
-            row["operation"] = "check"
-            row["operations"] = ["check"]
-            row["correction"] = (
-                "The original runner only executes check --backend python; "
-                "it never builds or executes a Python program for this row. "
-                "The catalog's build_native/native placeholder is replaced."
-            )
         rows.append(row)
     rows.sort(key=lambda item: item["manifest"])
     return rows
@@ -2038,12 +2024,6 @@ class Runner:
                     "the freestanding core O0 build/readelf/run is runner-only "
                     "evidence.  Its catalog mapping is a separate task "
                     "(091c984); this run does not claim that task's result."
-                ),
-                "python_rows": (
-                    "python_unsupported and python_static_unsupported are "
-                    "check-only: the original runner never builds a Python "
-                    "program for them; their backend/operation placeholder is "
-                    "corrected here."
                 ),
             },
             "evidence": {

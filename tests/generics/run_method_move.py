@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute inherent-method move fixtures on both backends and inspect ownership."""
+"""Execute inherent-method move fixtures as Native programs and inspect ownership."""
 import argparse
 import hashlib
 import json
@@ -214,217 +214,14 @@ def assert_native(case, observations, allocations):
             observations.index(('free', 0)), observations
 
 
-def assert_python(case, data):
-    assert data['main_return'] == 0, data
-    assert not data['alive'], data
-    assert data.get('frames_clean', 0) >= 1, data
-    assert data['events'] == EXPECTED_EVENTS[case], data
-    assert len(data['allocations']) == EXPECTED_ALLOCATIONS[case], data
-    assert sorted(data['frees']) == sorted(item['object']
-                                          for item in data['allocations']), data
-    assert len(set(data['frees'])) == len(data['frees']), data
-    sequence = [item for item in data['operations']
-                if item[0] in ('event', 'free')]
-    if case == 'positive':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['alias']['object'] == snapshots['result']['object'], data
-        assert snapshots['static_alias']['object'] == \
-            snapshots['static_result']['object'], data
-        assert snapshots['box_alias'] == snapshots['box_result'], data
-        assert snapshots['kept_alias'] == snapshots['kept_result'], data
-    elif case == 'error-before':
-        assert sequence == [['event', 9], ['event', 2], ['free', 1],
-                            ['event', 3], ['free', 0]], sequence
-    elif case == 'error-after':
-        assert sequence == [['event', 9], ['event', 2], ['free', 0],
-                            ['free', 1], ['event', 3]], sequence
-    elif case == 'receiver-fails':
-        assert sequence == [['event', 2], ['free', 1], ['event', 3],
-                            ['free', 0]], sequence
-        assert any(error['function'] == 'bad_make' and
-                   error['type'] == 'app.E' for error in data['errors']), data
-    elif case == 'enum-static':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['alias']['object'] == snapshots['result']['object'], data
-        assert snapshots['box_alias'] == snapshots['box_result'], data
-        assert snapshots['payload_alias'] == snapshots['payload_result'], data
-    elif case == 'generic-explicit':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['alias']['object'] == snapshots['result']['object'], data
-        assert snapshots['box_alias'] == snapshots['box_result'], data
-        assert snapshots['kept_alias'] == snapshots['kept_result'], data
-    elif case == 'generic-impl':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['alias']['object'] == snapshots['result']['object'], data
-        assert snapshots['static_alias']['object'] == \
-            snapshots['static_result']['object'], data
-        assert snapshots['kept_alias']['object'] == snapshots['kept_result']['object'], data
-        assert snapshots['maybe_alias']['object'] == \
-            snapshots['maybe_result']['object'], data
-        assert snapshots['inner_alias'][1]['object'] == \
-            snapshots['inner'][1]['object'], data
-        assert snapshots['moved_box'][1]['object'] == \
-            snapshots['inner'][1]['object'], data
-    elif case == 'generic-impl-own':
-        snapshots = data.get('snapshots', {})
-        for alias, result in (('y_alias', 'ry'), ('z_alias', 'rz'),
-                              ('s0_alias', 'rs0'), ('s2_alias', 'rs2'),
-                              ('m2_alias', 'rm'), ('fw_alias', 'fwr'),
-                              ('named_alias', 'named'), ('kept_alias',
-                                                         'kept_result'),
-                              ('e1_alias', 're')):
-            assert snapshots[alias]['object'] == snapshots[result]['object'], data
-        assert snapshots['y_alias']['items'] == [15], data
-        assert snapshots['z_alias']['items'] == [16], data
-        assert snapshots['s0_alias']['items'] == [17], data
-        assert snapshots['s2_alias']['items'] == [18], data
-        assert snapshots['m2_alias']['items'] == [19], data
-        assert snapshots['fw_alias']['items'] == [20], data
-        assert snapshots['named_alias']['items'] == [21], data
-        assert snapshots['kept_alias']['items'] == [22], data
-        assert snapshots['e1_alias']['items'] == [27], data
-    elif case == 'generic-impl-own-errors':
-        assert sequence == [
-            ['event', 9], ['event', 2], ['free', 2], ['free', 1],
-            ['event', 3], ['event', 9], ['event', 2], ['free', 3],
-            ['free', 5], ['free', 4], ['event', 3], ['event', 2],
-            ['free', 8], ['free', 7], ['event', 3], ['free', 13],
-            ['free', 12], ['free', 11], ['event', 3], ['free', 15],
-            ['free', 14], ['free', 10], ['free', 9], ['free', 6],
-            ['free', 0]], sequence
-        assert any(error['function'] == 'bad' and error['type'] == 'app.E'
-                   for error in data['errors']), data
-        assert any(error['function'] == 'bad_make' and
-                   error['type'] == 'app.E' for error in data['errors']), data
-        assert any(error['function'] == 'fail' and error['type'] == 'app.E'
-                   for error in data['errors']), data
-    elif case == 'trait-generic-move':
-        assert sequence == [
-            ['free', 2], ['free', 4], ['free', 6], ['free', 8],
-            ['free', 10], ['event', 3], ['free', 13], ['free', 15],
-            ['free', 14], ['free', 12], ['free', 11], ['free', 9],
-            ['free', 7], ['free', 5], ['free', 3], ['free', 1],
-            ['free', 0]], sequence
-        assert not data['errors'], data
-    elif case == 'trait-generic-move-errors':
-        assert sequence == [
-            ['event', 2], ['free', 2], ['event', 4], ['event', 4],
-            ['free', 6], ['free', 8], ['free', 10], ['free', 9],
-            ['free', 7], ['free', 5], ['free', 4], ['free', 3],
-            ['free', 1], ['free', 0]], sequence
-        assert [(error['function'], error['type'])
-                for error in data['errors']] == [
-                    ('bad_box', 'app.Fail'), ('failing_code', 'app.Fail'),
-                    ('failing_code', 'app.Fail'), ('take', 'app.Fail'),
-                    ('fail_static', 'app.Fail')], data
-    elif case == 'trait-modes':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['log'] == 7132 and snapshots['flog'] == 732, data
-        assert snapshots['rlog'] == 1, data
-        assert snapshots['r'] == 32 and snapshots['br'] == 32, data
-        assert snapshots['alias'] == [{'object': 0, 'items': [8]}], data
-        assert snapshots['balias'] == [7, {'object': 2, 'items': [8]}], data
-        assert snapshots['qlog'] == 732 and snapshots['qrlog'] == 1, data
-        assert snapshots['q'] == -30, data
-        assert snapshots['qalias'] == [{'object': 4, 'items': [8]}], data
-        assert data['frees'] == [1, 3, 5, 4, 2, 0], data
-    elif case == 'constrained-inherent':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['a'][0]['items'] == [5], data
-        assert snapshots['b'][1][0]['items'] == [16], data
-        assert snapshots['b_alias'][1][0]['object'] == \
-            snapshots['b'][1][0]['object'], data
-        assert snapshots['c'][0]['items'] == [17], data
-        assert snapshots['i2_alias'][0]['object'] == \
-            snapshots['c'][0]['object'], data
-        assert snapshots['d'][1][0]['items'] == [19], data
-        assert snapshots['u1_alias'][1][0]['object'] == \
-            snapshots['d'][1][0]['object'], data
-        assert snapshots['e'][1][0]['items'] == [10], data
-        assert snapshots['f'][1][0]['items'] == [11], data
-        assert snapshots['g'] == 33 and snapshots['h'] == 24, data
-        assert snapshots['k'] == 15, data
-        assert snapshots['n'][1]['items'] == [18], data
-        assert snapshots['bi_alias'][1]['object'] == \
-            snapshots['n'][1]['object'], data
-        assert snapshots['m'] == 1, data
-        assert snapshots['z'][0]['items'] == [16], data
-        assert snapshots['st'][1][0]['items'] == [18], data
-        assert snapshots['sti'][0]['items'] == [19], data
-        assert snapshots['ordered'][1][0]['items'] == [17], data
-        assert snapshots['log'] == 1256789, data
-        assert snapshots['order'] == 32, data
-    elif case == 'generic-impl-errors':
-        assert sequence == [
-            ['event', 9], ['event', 2], ['free', 2], ['free', 1],
-            ['event', 3], ['event', 9], ['event', 2], ['free', 3],
-            ['free', 5], ['free', 4], ['event', 3], ['event', 2],
-            ['free', 8], ['free', 7], ['event', 3], ['free', 13],
-            ['free', 12], ['free', 11], ['event', 3], ['free', 15],
-            ['free', 14], ['free', 10], ['free', 9], ['free', 6],
-            ['free', 0]], sequence
-        assert any(error['function'] == 'bad' and error['type'] == 'app.E'
-                   for error in data['errors']), data
-        assert any(error['function'] == 'bad_make' and error['type'] == 'app.E'
-                   for error in data['errors']), data
-        assert any(error['function'] == 'fail' and error['type'] == 'app.E'
-                   for error in data['errors']), data
-    elif case == 'trait-type-call-factory':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['log'] == 32 and snapshots['ok_log'] == 4, data
-        assert snapshots['ordered_value'] == [23], data
-        assert any(error['function'] == 'checked_bad' and
-                   error['type'] == 'app.E' for error in data['errors']), data
-    elif case == 'trait-type-call-owned':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['values_alias']['items'] == [11], data
-        assert snapshots['base_alias'][0]['items'] == [7], data
-        assert snapshots['r2'][1] == 3, data
-        assert snapshots['ok'][1] == 12, data
-        assert any(error['function'] == 'check' and
-                   error['type'] == 'app.E' for error in data['errors']), data
-    elif case == 'trait-type-call-self':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['a'] == [7] and snapshots['b'] == [8], data
-        assert snapshots['c'] == [9] and snapshots['d'] == [10], data
-        assert not data['errors'], data
-    elif case == 'trait-generic-phantom':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['forwarded'] == 66, data
-        assert snapshots['direct'] == 66, data
-        assert not data['errors'], data
-        assert data['events'] == [], data
-        assert data['allocations'] == [] and data['frees'] == [], data
-    elif case == 'trait-generic-multi':
-        snapshots = data.get('snapshots', {})
-        for alias, result in (('relayed', 'va'), ('made', 'ma'),
-                              ('ordered', 'ordered_alias'),
-                              ('saved', 'saved_alias')):
-            assert snapshots[alias]['object'] == snapshots[result]['object'], data
-        assert snapshots['relayed']['items'] == [17], data
-        assert snapshots['made']['items'] == [18], data
-        assert snapshots['ordered']['items'] == [19], data
-        assert snapshots['saved']['items'] == [21], data
-        assert snapshots['picked'] == 3 and snapshots['log'] == 93, data
-        assert snapshots['early_alias']['items'] == [10], data
-        assert data['events'] == [9, 3], data
-        assert [(error['function'], error['value'][1][0])
-                for error in data['errors']] == [
-                    ('failing_vec', 4), ('failing_one', 3), ('relay', 7),
-                    ('make', 8), ('relay', 7), ('via', 7)], data
-    else:
-        assert any(error['function'] == 'consume' and
-                   error['type'] == 'app.E' for error in data['errors']), data
-
-
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'probe', 'helper', 'root', 'clang', 'runtime',
-                 'python', 'out'):
+    for name in ('cli', 'probe', 'root', 'clang', 'runtime',
+                 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--only', action='append', choices=CASES)
     args = parser.parse_args()
-    for name in ('cli', 'helper', 'root', 'python', 'out'):
+    for name in ('cli', 'root', 'out'):
         setattr(args, name, getattr(args, name).resolve())
     args.probe = args.probe.resolve()
     args.clang = args.clang.resolve()
@@ -434,10 +231,9 @@ def main():
         args.clang.parent.parent / 'libxml2-legacy-2.13.9/usr/lib',
         args.clang.parent.parent.parent / 'libxml2-legacy-2.13.9/usr/lib')
         if candidate.is_dir()), None)
-    observer = args.root / 'tests/python/observe_ownership.py'
     vec_observer = args.root / 'tests/native/vec_observer.cpp'
     report = dict(task='T07 inherent method move', status='failed',
-                  python=run([args.python, '--version']), runs=[])
+                  runs=[])
     cases = tuple(args.only) if args.only else CASES
     try:
         for case in cases:
@@ -445,16 +241,15 @@ def main():
             sources = {str(path.relative_to(manifest.parent)): digest(path)
                        for path in sorted(manifest.parent.rglob('*'))
                        if path.is_file()}
-            for backend in ('native', 'python'):
-                check = run([args.cli, 'check', '--project', manifest,
-                             '--backend', backend, '--format', 'json'],
-                            library=library)
-                row = dict(case=case, backend=backend, check=check,
-                           source_sha256=sources, status='failed')
-                report['runs'].append(row)
-                check_ok(check, 'check ' + backend)
-                assert json.loads(check['stdout'])['status'] == 'ok', check
-                row['status'] = 'passed'
+            check = run([args.cli, 'check', '--project', manifest,
+                         '--backend', 'native', '--format', 'json'],
+                        library=library)
+            row = dict(case=case, backend='native', check=check,
+                       source_sha256=sources, status='failed')
+            report['runs'].append(row)
+            check_ok(check, 'check ' + 'native')
+            assert json.loads(check['stdout'])['status'] == 'ok', check
+            row['status'] = 'passed'
 
             for opt in (0, 2):
                 row = dict(case=case, opt=opt, source_sha256=sources,
@@ -492,44 +287,6 @@ def main():
                 row['program_sha256'] = digest(native / 'cli/program')
                 row['object_sha256'] = digest(native / 'cli/program.o')
                 row['status'] = 'passed'
-
-            python = args.out / case / 'python'
-            build = run([args.cli, 'build', '--project', manifest,
-                         '--backend', 'python', '--out-dir', python,
-                         '--format', 'json'], library=library)
-            row = dict(case=case, python=True, source_sha256=sources,
-                       build=build, status='failed')
-            report['runs'].append(row)
-            check_ok(build, 'python build')
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run([args.python, '-s',
-                                             python / 'program.py'],
-                                            library=library)
-            check_ok(executed, 'python execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            metadata = args.out / case / 'python-metadata'
-            emit = run([args.helper, '--project', manifest,
-                        '--out-dir', metadata], library=library)
-            row['emit'] = emit
-            check_ok(emit, 'python helper')
-            assert digest(python / 'program.py') == digest(metadata / 'program.py'), \
-                'helper differs from CLI output'
-            assert digest(python / 'langrt.py') == digest(metadata / 'langrt.py'), \
-                'helper runtime differs from CLI output'
-            (python / 'metadata.json').write_bytes(
-                (metadata / 'metadata.json').read_bytes())
-            observed = run([args.python, '-s', observer, python],
-                           library=library)
-            row['observe'] = observed
-            check_ok(observed, 'python observe')
-            data = json.loads(observed['stdout'])
-            assert_python(case, data)
-            row['python_observation'] = data
-            row['generated_sha256'] = {
-                name: digest(python / name)
-                for name in ('program.py', 'langrt.py', 'metadata.json')
-            }
-            row['status'] = 'passed'
 
         if not args.only:
             manifest = args.root / 'tests/generics/method-move/reject/lang.toml'
@@ -573,7 +330,7 @@ def main():
             row['status'] = 'passed'
 
             # The former declaration-only actual-Self reject source is now
-            # legal. Keep its bytes unchanged and exercise both backends and
+            # legal. Keep its bytes unchanged and exercise Native and
             # the real native executable as a reclassified control.
             generic_control = (args.root /
                                'tests/generics/method-move/'
@@ -582,18 +339,17 @@ def main():
                 str(path.relative_to(generic_control.parent)): digest(path)
                 for path in sorted(generic_control.parent.rglob('*'))
                 if path.is_file()}
-            for backend in ('native', 'python'):
-                row = dict(case='trait-generic-move-reclassified',
-                           backend=backend, source_sha256=generic_sources,
-                           status='failed')
-                report['runs'].append(row)
-                row['check'] = checked = run(
-                    [args.cli, 'check', '--project', generic_control,
-                     '--backend', backend, '--format', 'json'],
-                    library=library)
-                check_ok(checked, 'reclassified actual-self check')
-                assert json.loads(checked['stdout'])['status'] == 'ok', checked
-                row['status'] = 'passed'
+            row = dict(case='trait-generic-move-reclassified',
+                       backend='native', source_sha256=generic_sources,
+                       status='failed')
+            report['runs'].append(row)
+            row['check'] = checked = run(
+                [args.cli, 'check', '--project', generic_control,
+                 '--backend', 'native', '--format', 'json'],
+                library=library)
+            check_ok(checked, 'reclassified actual-self check')
+            assert json.loads(checked['stdout'])['status'] == 'ok', checked
+            row['status'] = 'passed'
             native = args.out / 'trait-generic-move-reclassified'
             shutil.rmtree(native, ignore_errors=True)
             row = dict(case='trait-generic-move-reclassified',
@@ -609,23 +365,6 @@ def main():
             row['execute'] = executed = run([native / 'program'],
                                             library=library)
             check_ok(executed, 'reclassified actual-self native execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            row['status'] = 'passed'
-            python = args.out / 'trait-generic-move-reclassified-python'
-            shutil.rmtree(python, ignore_errors=True)
-            row = dict(case='trait-generic-move-reclassified',
-                       kind='python', source_sha256=generic_sources,
-                       status='failed')
-            report['runs'].append(row)
-            row['build'] = built = run(
-                [args.cli, 'build', '--project', generic_control,
-                 '--backend', 'python', '--out-dir', python,
-                 '--format', 'json'], library=library)
-            check_ok(built, 'reclassified actual-self python build')
-            assert json.loads(built['stdout'])['status'] == 'ok', built
-            row['execute'] = executed = run(
-                [args.python, '-s', python / 'program.py'], library=library)
-            check_ok(executed, 'reclassified actual-self python execute')
             assert not executed['stdout'] and not executed['stderr'], executed
             row['status'] = 'passed'
         report['status'] = 'passed'

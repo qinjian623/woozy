@@ -40,7 +40,7 @@ required to exit 0.  The original runner does **not** require empty stdout or
 stderr, so this runner does not add such a gold value.  The programs' own
 assertions remain the source of the positive checks.
 
-The seven rejections and their exact codes are:
+The five rejections and their exact codes are:
 
 | Project | Backend | Expected code |
 | --- | --- | --- |
@@ -48,15 +48,12 @@ The seven rejections and their exact codes are:
 | `signature` | native | `E_CALL_ARGUMENT` |
 | `mode` | native | `E_CAPABILITY_UNAVAILABLE` |
 | `bad_metadata` | native | `E_BINDING_INVALID` |
-| `python_unsupported` | python | `E_CAPABILITY_UNAVAILABLE` |
 | `static_capture` | native | `E_CAPABILITY_UNAVAILABLE` |
-| `python_static_unsupported` | python | `E_CAPABILITY_UNAVAILABLE` |
 
 A rejection passes only with a real integer exit 1, JSON `status = error`, the
 exact original code, no timeout, no signal, complete process cleanup and no
 published `program`/`program.py`.  A timeout, a signal, a spawn error or a
-different exit code is never accepted as a rejection.  The two Python rows are
-check-only; no Python program is built or executed.  `bad_metadata` and
+different exit code is never accepted as a rejection.  `bad_metadata` and
 `static_capture` additionally get one O0 build that must fail with exit 1, the
 same code, and no output executable.
 
@@ -180,11 +177,9 @@ run.  Generated `libc_capturing.so`, its link copy, the lifecycle binary and
 every published `program`/`program.o` tree are hashed right after creation and
 again at the end.
 
-The proposal written by `--proposal-out` contains only the original 20 family
-rows, all `enabled=false`.  The two Python rows are corrected from the
-catalog's `build_native`/`native` placeholder to `check`/`python`, because the
-original runner only invokes `check --backend python`.  The proposal does not
-write or append to the Root catalog.  The freestanding core is runner-only
+The proposal written by `--proposal-out` contains only the original Native
+family rows, all `enabled=false`.  The proposal does not write or append to the
+Root catalog.  The freestanding core is runner-only
 evidence for this family; its catalog mapping is a separate task (091c984),
 and this run does not claim that task's result.  The runner does not add a
 Nativeobs driver, a product API, a helper Source build or a relink of the

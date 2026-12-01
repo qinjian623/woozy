@@ -80,7 +80,7 @@ woozyc build --project examples/hello/lang.toml --backend native --out-dir build
 ./build/hello/program
 ```
 
-输出 `Hello, world!`。运行生成的 Python 代码需要 Python 3.12。`--package-objects` 使用 Ninja，`--source-make` 由 Woozy 编译器直接安排分包编译。TLS 需要单独构建附加库。[构建说明](development/docs/BUILD.md#安装自举版工具链) · [标准库说明](docs/STDLIB.md)
+输出 `Hello, world!`。`--package-objects` 使用 Ninja，`--source-make` 由 Woozy 编译器直接安排分包编译。TLS 需要单独构建附加库。[构建说明](development/docs/BUILD.md#安装自举版工具链) · [标准库说明](docs/STDLIB.md)
 
 ## 编辑器配置
 
@@ -110,7 +110,7 @@ python3 development/editor/setup.py --editor vim-emacs
 
 ## 当前范围
 
-已有整数与浮点、字符串值、函数值与捕获闭包、struct/enum、Vec、Slice、受约束泛型、trait 与 `dyn Trait`、模块、typed throws 和块级 defer。程序可以生成 Native 代码或 Python 代码；语言规则不会随所选后端改变。
+已有整数与浮点、字符串值、函数值与捕获闭包、struct/enum、Vec、Slice、受约束泛型、trait 与 `dyn Trait`、模块、typed throws 和块级 defer。Woozy 编译为原生代码。
 
 标准库提供输入输出、文件系统、字符串与容器、JSON、数学、时间、随机数、网络、进程与并发接口，见 [标准库](docs/STDLIB.md)。系统接口用于 Linux x86_64 和 macOS arm64 的原生程序，使用 C 风格名称与参数顺序，失败时抛出声明的错误，锁误用产生 Panic。不开放原始 syscall 接口。
 
@@ -118,7 +118,7 @@ python3 development/editor/setup.py --editor vim-emacs
 
 `std/thread` 用无捕获函数和显式参数来创建并等待线程，`std/sync` 提供互斥锁、条件变量和原子整数。共享可变数据需要程序员自行同步，原子 ARC 只保护引用计数。
 
-Native 与 Python 都会自动回收由 Vec、Box 和闭包环境形成的纯 Woozy 强引用环。Native 还支持 async/await、计时器与描述符等待，以及未启动或已完成 Task 的纯 Woozy 引用环回收；异步函数的普通拥有参数在创建 Task 时复制并持有。执行器为单线程，Python 后端暂不支持 async，用法见[线程与异步](docs/CONCURRENCY.md)。外部 Python/C 对象自身的环由宿主管理。
+Woozy 会回收 Vec、Box、闭包环境和未启动或已完成 Task 形成的纯 Woozy 引用环。支持 async/await、计时器和描述符等待。创建 Task 时复制并持有异步函数的普通拥有参数。单线程执行器的用法见[线程与异步](docs/CONCURRENCY.md)。外部 C 库负责处理自身对象的引用环。
 
 `std/rwlock` 提供读写锁，`std/cancel` 提供协作取消。`std/channel` 提供有界或无界队列，以及超时和取消等待；`std/task` 提供固定工作线程的线程池与 Future，需要显式调用 shutdown。
 

@@ -80,7 +80,7 @@ def verify(release, version, commit):
             cwd=work, timeout=600)
         for suite in ("sort", "text", "regex"):
             manifest = ROOT / f"tests/stdlib_{suite}/lang.toml"
-            for mode in ("native-o0", "native-o2", "python"):
+            for mode in ("native-o0", "native-o2"):
                 run([sys.executable, "-B", tooling / "stdlib_project_test.py", compiler,
                      manifest, mode], cwd=work, timeout=240)
         check_chat(compiler, work)

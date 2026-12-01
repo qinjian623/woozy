@@ -23,16 +23,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="woozy-project-test-") as temporary:
         sandbox = Path(temporary)
         root = sandbox / "project"
-        launcher = sandbox / "bin/python3.12"
-        launcher.parent.mkdir()
-        launcher.write_text('#!/bin/sh\nprintf "%s" "$1" > "$WOOZY_TEST_MARKER"\n'
-                            'exec "$WOOZY_TEST_PYTHON" "$@"\n')
-        launcher.chmod(0o755)
-        marker = sandbox / "python-invoked"
-        python = shutil.which("python3.12")
-        assert python, "python3.12 is required for this integration test"
-        env = {**os.environ, "WOOZY_TEST_PYTHON": python, "WOOZY_TEST_MARKER": str(marker),
-               "PATH": str(launcher.parent) + os.pathsep + os.environ.get("PATH", "")}
+        env = dict(os.environ)
         app = "package app; func main() i32 { return 0; }"
         project(root, "native", app)
 
@@ -50,7 +41,6 @@ def main():
              'package app; import "std/io" as io; import "std/os" as os; '
              'func main() i32 throws os.Error { io.println("run failure"); return 7; }'),
             ("c_build", "native", "invalid source"),
-            ("b_python", "python", app),
             ("a native", "native",
              'package app; import "std/fs" as fs; import "std/os" as os; '
              'func main() i32 throws os.Error { if fs.read_text("fixture.txt") == "hello" { '
@@ -65,16 +55,16 @@ def main():
         before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
         rows = run(1)["suites"]
         assert [(row["suite"], row["status"]) for row in rows] == [
-            ("a native", "passed"), ("b_python", "passed"),
+            ("a native", "passed"),
             ("c_build", "build_failed"), ("d_run", "run_failed"),
         ], rows
-        assert "E_" in rows[2]["output"]
-        assert (rows[3]["exit_code"], rows[3]["output"]) == (7, "run failure\n")
-        assert Path(marker.read_text()).name == "program.py"
+        assert "E_" in rows[1]["output"]
+        assert (rows[2]["exit_code"], rows[2]["output"]) == (7, "run failure\n")
         assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
         for name in ("c_build", "d_run"):
             shutil.rmtree(root / "tests" / name)
-        assert len(run(0)["suites"]) == 2
+        rows = run(0)["suites"]
+        assert [(row["suite"], row["status"]) for row in rows] == [("a native", "passed")], rows
     print("project test CLI: passed")
 
 

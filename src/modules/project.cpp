@@ -55,7 +55,7 @@ bool dotted(std::string_view s) {
   return logical(path) && s.find('/') == s.npos;
 }
 struct Dependency {
-  std::string kind, host;
+  std::string kind;
   fs::path source, binding;
   std::vector<std::string> libraries;
   std::vector<fs::path> library_dirs;
@@ -75,9 +75,7 @@ struct Loader {
   std::map<std::string, Config> configs;
   std::map<std::string, ModuleId> identities;
   std::map<std::string, std::string> logical_sources;
-  std::map<std::string, size_t> bundle_ids;
   std::map<std::string, size_t> c_bundle_ids;
-  std::map<std::string, SourceSpan> binding_identities;
   std::map<std::string, SourceSpan> c_type_identities, c_callable_identities;
   std::shared_ptr<const SourceSnapshot> binding_source;
   std::map<std::string, SourceSpan> binding_spans;
@@ -185,8 +183,9 @@ struct Loader {
           d.source = path.parent_path() / required((*t), "path");
         } else if (d.kind == "python") {
           keys({"kind", "binding", "host_package"});
-          d.binding = path.parent_path() / required((*t), "binding");
-          d.host = required((*t), "host_package");
+          fail("E_CAPABILITY_UNAVAILABLE",
+               "Python dependencies are no longer supported; migrate to a native C binding",
+               span, FailureKind::unsupported);
         } else if (d.kind == "native") {
           keys({"kind", "binding", "libraries", "library_dirs"});
           d.binding = path.parent_path() / required((*t), "binding");
@@ -265,7 +264,11 @@ struct Loader {
         fail("E_MANIFEST_INVALID", "word_bits must be an integer", span);
       project.backend =
           table["build"]["backend"].value_or(std::string("native"));
-      if (project.backend != "native" && project.backend != "python")
+      if (project.backend == "python")
+        fail("E_CAPABILITY_UNAVAILABLE",
+             "Python backend has been removed; only native is supported", span,
+             FailureKind::unsupported);
+      if (project.backend != "native")
         fail("E_MANIFEST_INVALID", "invalid backend", span);
       auto bits = table["build"]["word_bits"].value_or(int64_t(64));
       if (bits != 32 && bits != 64)
@@ -427,353 +430,6 @@ struct Loader {
                    "u64", "isize", "usize", "f32", "f64", "string"})
       if (name == s) return true;
     return false;
-  }
-  size_t bundle(const fs::path &p) {
-    auto path = canonical(p);
-    auto key = path.string();
-    if (bundle_ids.contains(key)) return bundle_ids.at(key);
-    binding_source = read(path);
-    auto span = binding_source->raw_span(0, binding_source->original.size());
-    const auto &text = binding_source->original;
-    auto tok = std::unique_ptr<json_tokener, decltype(&json_tokener_free)>(json_tokener_new(), json_tokener_free);
-    json_tokener_set_flags(tok.get(), JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-    if (text.size() >= size_t(std::numeric_limits<int>::max()))
-      fail("E_BINDING_INVALID", "binding JSON is too large", span);
-    auto raw = json_tokener_parse_ex(tok.get(), text.data(), static_cast<int>(text.size()));
-    auto obj = std::unique_ptr<json_object, decltype(&json_object_put)>(raw, json_object_put);
-    if (json_tokener_get_error(tok.get()) != json_tokener_success || !raw)
-      fail("E_BINDING_INVALID", "invalid JSON binding bundle", span);
-    for (size_t i = json_tokener_get_parse_end(tok.get()); i < text.size(); ++i)
-      if (text[i] != ' ' && text[i] != '\n' && text[i] != '\r' && text[i] != '\t')
-        fail("E_BINDING_INVALID", "trailing JSON content", binding_source->raw_span(i, i + 1));
-    index_json();
-    Json root{raw, ""};
-    object(root, {"schema_version", "contract", "review_status", "allowed_backends",
-                  "package_requirements", "modules", "types", "values", "callables",
-                  "conformance_required"},
-           {"properties", "indexers", "slices"});
-    BindingBundle b;
-    b.path = path; b.json = text; b.sha256 = sha256(text); b.source = span;
-    auto version = field(root, "schema_version");
-    if (!json_object_is_type(version.value, json_type_int) || json_object_get_int64(version.value) != 1)
-      invalid(version, "schema_version must be 1");
-    b.schema_version = 1;
-    b.contract = choice(field(root, "contract"), {"compiler-dev/1"});
-    b.review_status = choice(field(root, "review_status"), {"draft_requires_conformance", "verified_against_lock"});
-    b.allowed_backends = strings(field(root, "allowed_backends"));
-    if (b.allowed_backends != std::vector<std::string>{"python"})
-      invalid(field(root, "allowed_backends"), "allowed_backends must be [python]");
-    b.conformance_required = strings(field(root, "conformance_required"));
-    std::set<std::string> packages;
-    for (auto j : array(field(root, "package_requirements"))) {
-      object(j, {"package", "version_policy"});
-      PackageRequirement req{identity(field(j, "package")), string(field(j, "version_policy")), location(j)};
-      if (!packages.insert(req.package).second) invalid(j, "duplicate package requirement");
-      b.package_requirements.push_back(std::move(req));
-    }
-    std::map<std::string, size_t> mods;
-    for (auto j : array(field(root, "modules"))) {
-      object(j, {"logical_path", "host_module", "provider"});
-      BindingModule m{string(field(j, "logical_path")), string(field(j, "host_module")),
-                      choice(field(j, "provider"), {"python_package", "language_runtime"}), location(j)};
-      if (!logical(m.logical_path)) invalid(field(j, "logical_path"), "invalid logical module");
-      if (!dotted(m.host_module)) invalid(field(j, "host_module"), "invalid host module");
-      if ((m.logical_path == "std" || m.logical_path.starts_with("std/")) && m.provider != "language_runtime")
-        invalid(field(j, "provider"), "std requires language_runtime provider");
-      if (m.logical_path == "app" || m.logical_path.starts_with("app/"))
-        invalid(field(j, "logical_path"), "app is reserved for source modules");
-      if (!mods.emplace(m.logical_path, b.modules.size()).second) invalid(j, "duplicate binding module");
-      b.modules.push_back(std::move(m));
-    }
-    size_t bundle_id = project.bindings.size();
-    std::vector<ForeignDeclaration> declarations;
-    std::map<std::string, SourceSpan> ids;
-    for (auto category : {"types", "values", "callables", "properties", "indexers", "slices"}) {
-      json_object *list = nullptr;
-      // The first three categories are required by object(root, ...). The
-      // access arrays are additive and absent in every pre-FFI02 bundle.
-      // Use get_ex's return value: an explicit JSON null is present and must
-      // be rejected by array(), not treated as an omitted optional field.
-      if (!json_object_object_get_ex(root.value, category, &list))
-        continue;
-      for (auto j : array({list, "/" + std::string(category)})) {
-        check_cancelled(stop);
-        bool type = std::string_view(category) == "types", value = std::string_view(category) == "values";
-        bool callable = std::string_view(category) == "callables";
-        bool property = std::string_view(category) == "properties";
-        bool indexer = std::string_view(category) == "indexers";
-        bool slice = std::string_view(category) == "slices";
-        if (type) object(j, {"id", "module", "name", "kind", "host_attribute", "copy"});
-        else if (value) object(j, {"module", "name", "type", "host_attribute"});
-        else if (callable) object(j, {"id", "module", "name", "call_kind", "owner_type", "host_attribute", "parameters",
-                         "return_type", "error_type", "ownership", "effects", "receiver_escapes"});
-        else if (property) object(j, {"id", "module", "owner_type", "name", "type", "getter", "setter", "error_type"});
-        else if (indexer) object(j, {"id", "module", "owner_type", "index_type", "result_type",
-                                      "readable", "writable", "error_type"});
-        else object(j, {"id", "module", "owner_type", "start_type", "end_type", "result_type",
-                         "readable", "writable", "error_type"});
-        ForeignDeclaration d;
-        d.id = ForeignBindingId(project.foreign_bindings.size() + declarations.size());
-        d.bundle = bundle_id; d.source = location(j); d.json_pointer = j.pointer;
-        d.module = string(field(j, "module"));
-        if (!mods.contains(d.module)) invalid(field(j, "module"), "undeclared module");
-        if (!indexer && !slice) d.name = identifier(field(j, "name"));
-        if (d.name == "_") invalid(field(j, "name"), "export cannot be _");
-        if (type || value || callable)
-          d.host_attribute = strings(field(j, "host_attribute"), true);
-        d.identity = value ? d.module + "/" + d.name : identity(field(j, "id"));
-        if (!value) {
-          if (builtin(d.identity) || !ids.emplace(d.identity, d.source).second || binding_identities.contains(d.identity))
-            invalid(field(j, "id"), "duplicate or reserved declaration id");
-        }
-        for (const auto &part : {b.contract, b.sha256, d.module, std::string(category), d.identity})
-          d.stable_identity += std::to_string(part.size()) + ":" + part;
-        if (type) {
-          d.detail = BindingType{choice(field(j, "kind"), {"host_reference", "opaque_protocol", "runtime_error"}),
-                                 choice(field(j, "copy"), {"shared_reference", "error_payload_copy"})};
-        } else if (value) d.detail = BindingValue{identity(field(j, "type"))};
-        else if (property) {
-          BindingProperty p;
-          p.owner_type = identity(field(j, "owner_type"));
-          p.name = identifier(field(j, "name"));
-          p.type = identity(field(j, "type"));
-          p.getter = strings(field(j, "getter"), true);
-          auto setter = field(j, "setter");
-          if (!json_object_is_type(setter.value, json_type_null)) {
-            p.setter = strings(setter, true);
-            if (p.setter.empty())
-              invalid(setter, "property setter path must not be empty");
-          }
-          p.error_type = identity(field(j, "error_type"));
-          d.name = p.name;
-          d.detail = std::move(p);
-        } else if (indexer) {
-          d.detail = BindingIndexer{identity(field(j, "owner_type")),
-                                    identity(field(j, "index_type")),
-                                    identity(field(j, "result_type")),
-                                    identity(field(j, "error_type")),
-                                    boolean(field(j, "readable")),
-                                    boolean(field(j, "writable"))};
-        } else if (slice) {
-          d.detail = BindingSlice{identity(field(j, "owner_type")),
-                                  identity(field(j, "result_type")),
-                                  identity(field(j, "error_type")),
-                                  nullable(field(j, "start_type")),
-                                  nullable(field(j, "end_type")),
-                                  boolean(field(j, "readable")),
-                                  boolean(field(j, "writable"))};
-        } else {
-          BindingCallable c;
-          c.call_kind = choice(field(j, "call_kind"), {"function", "constructor", "method", "callable"});
-          c.owner_type = nullable(field(j, "owner_type"));
-          c.return_type = identity(field(j, "return_type"));
-          c.error_type = nullable(field(j, "error_type"));
-          if (c.error_type && *c.error_type != "lang.py.Error") invalid(field(j, "error_type"), "invalid error type");
-          c.receiver_escapes = choice(field(j, "receiver_escapes"), {"no", "may_retain", "not_applicable"});
-          auto own = field(j, "ownership");
-          object(own, {"return", "storage"});
-          c.return_ownership = choice(field(own, "return"), {"python_reference", "unit", "value"});
-          c.storage = choice(field(own, "storage"), {"host_defined", "copy", "view_or_alias", "no_tensor_storage"});
-          for (auto e : array(field(j, "effects")))
-            c.effects.push_back(choice(e, {"reads_arguments", "mutates_receiver", "retains_arguments", "mutates_host_rng",
-                                           "autograd", "consumes_iterator", "retains_receiver"}));
-          for (auto p2 : array(field(j, "parameters"))) {
-            object(p2, {"name", "type", "kind", "optional", "mode", "escapes"});
-            c.parameters.push_back({identifier(field(p2, "name")), identity(field(p2, "type")),
-                choice(field(p2, "kind"), {"positional_only", "positional_or_keyword", "keyword_only"}),
-                boolean(field(p2, "optional")), choice(field(p2, "mode"), {"ordinary", "move", "inout"}),
-                choice(field(p2, "escapes"), {"no", "may_retain"}), location(p2)});
-          }
-          d.detail = std::move(c);
-        }
-        declarations.push_back(std::move(d));
-      }
-    }
-    // All fields have passed format checks before references and combinations
-    // are inspected. A failed bundle is never added to Project's public tables.
-    std::map<std::string, ForeignDeclaration *> types;
-    for (auto &d : declarations)
-      if (std::holds_alternative<BindingType>(d.detail)) types.emplace(d.identity, &d);
-    auto type_ref = [&](const std::string &name, Json at) -> ForeignDeclaration * {
-      if (builtin(name)) return nullptr;
-      auto it = types.find(name);
-      if (it == types.end()) invalid(at, "unknown type: " + name);
-      return it->second;
-    };
-    std::map<std::pair<std::string, std::string>, const ForeignDeclaration *> names;
-    for (const auto &d : declarations) {
-      Json j{nullptr, d.json_pointer};
-      if (auto t = std::get_if<BindingType>(&d.detail)) {
-        if ((t->kind == "runtime_error") != (t->copy == "error_payload_copy")) invalid(j, "type kind/copy mismatch");
-        if ((t->kind == "opaque_protocol") != d.host_attribute.empty()) invalid(j, "type host_attribute mismatch");
-        if (t->kind == "runtime_error" && (d.identity != "lang.py.Error" || d.module != "std/py" ||
-            b.modules.at(mods.at(d.module)).provider != "language_runtime")) invalid(j, "invalid runtime error identity/provider");
-      }
-      if (std::holds_alternative<BindingType>(d.detail) || std::holds_alternative<BindingValue>(d.detail)) {
-        if (!names.emplace(std::pair{d.module, d.name}, &d).second) invalid(j, "duplicate export name");
-      }
-      if (auto v = std::get_if<BindingValue>(&d.detail)) {
-        type_ref(v->type, field(j, "type"));
-        if (d.host_attribute.empty()) invalid(j, "value requires a host attribute");
-      }
-    }
-    std::set<std::string> signatures;
-    for (const auto &d : declarations) {
-      auto c = std::get_if<BindingCallable>(&d.detail);
-      if (!c) continue;
-      Json j{nullptr, d.json_pointer};
-      bool receiver = c->call_kind == "method" || c->call_kind == "callable";
-      if (receiver != c->owner_type.has_value()) invalid(field(j, "owner_type"), "call kind/owner mismatch");
-      if (receiver == (c->receiver_escapes == "not_applicable")) invalid(field(j, "receiver_escapes"), "call kind/receiver escape mismatch");
-      if ((c->call_kind == "callable") != d.host_attribute.empty()) invalid(field(j, "host_attribute"), "call kind/host attribute mismatch");
-      if (receiver) {
-        auto owner = type_ref(*c->owner_type, field(j, "owner_type"));
-        if (!owner || owner->module != d.module || std::get<BindingType>(owner->detail).kind == "runtime_error")
-          invalid(field(j, "owner_type"), "owner must be an object type in the same module");
-        std::get<BindingType>(owner->detail).members.push_back(d.id);
-      } else if (c->call_kind == "constructor") {
-        auto it = names.find({d.module, d.name});
-        if (it == names.end() || !std::holds_alternative<BindingType>(it->second->detail)) invalid(j, "constructor requires same-name type");
-        auto target = it->second;
-        if (target->identity != c->return_type || std::get<BindingType>(target->detail).kind != "host_reference" ||
-            target->host_attribute != d.host_attribute) invalid(j, "constructor target/return mismatch");
-      } else {
-        if (names.contains({d.module, d.name})) invalid(j, "function conflicts with type/value export");
-      }
-      auto ret = type_ref(c->return_type, field(j, "return_type"));
-      auto expected = ret ? "python_reference" : c->return_type == "Unit" ? "unit" : "value";
-      if (c->return_ownership != expected || (!ret && c->storage != "no_tensor_storage"))
-        invalid(field(j, "ownership"), "return type/ownership/storage mismatch");
-      if (c->error_type) {
-        auto error = type_ref(*c->error_type, field(j, "error_type"));
-        if (!error || std::get<BindingType>(error->detail).kind != "runtime_error") invalid(field(j, "error_type"), "error must reference runtime_error");
-      }
-      std::set<std::string> parameters;
-      int previous_kind = 0;
-      bool optional_positional = false, retains = false;
-      // Parameter names/kinds/modes/types/omission define a candidate. Return,
-      // effects and host spelling cannot distinguish duplicate signatures.
-      std::string signature;
-      auto append = [&](const std::string &s) { signature += std::to_string(s.size()) + ":" + s; };
-      append(d.module); append(c->owner_type.value_or("")); append(c->call_kind); append(d.name);
-      for (size_t i = 0; i < c->parameters.size(); ++i) {
-        const auto &p2 = c->parameters[i];
-        Json at{nullptr, j.pointer + "/parameters/" + std::to_string(i)};
-        if (!parameters.insert(p2.name).second || p2.name == "_") invalid(at, "duplicate or discard parameter name");
-        type_ref(p2.type, field(at, "type"));
-        int kind = p2.kind == "positional_only" ? 0 : p2.kind == "positional_or_keyword" ? 1 : 2;
-        if (kind < previous_kind) invalid(at, "invalid parameter kind order");
-        previous_kind = kind;
-        if (kind < 2) {
-          if (optional_positional && !p2.optional) invalid(at, "required positional parameter after optional parameter");
-          optional_positional |= p2.optional;
-        }
-        if (p2.mode == "inout" && p2.escapes != "no") invalid(at, "inout parameter cannot escape");
-        retains |= p2.escapes == "may_retain";
-        append(p2.name); append(p2.type); append(p2.kind); append(p2.mode); append(p2.optional ? "optional" : "required");
-      }
-      if (!signatures.insert(signature).second) invalid(j, "duplicate callable signature");
-      std::set<std::string> effects(c->effects.begin(), c->effects.end());
-      if (effects.size() != c->effects.size()) invalid(field(j, "effects"), "duplicate effect");
-      if (retains != effects.contains("retains_arguments")) invalid(field(j, "effects"), "parameter escape/retains_arguments mismatch");
-      if ((c->receiver_escapes == "may_retain") != effects.contains("retains_receiver")) invalid(field(j, "effects"), "receiver escape/retains_receiver mismatch");
-      if (!receiver && effects.contains("mutates_receiver")) invalid(field(j, "effects"), "mutates_receiver requires an owner");
-    }
-    // Access declarations are validated after callables so property/method
-    // name conflicts and per-owner uniqueness are checked against the complete
-    // declaration set. No host module is imported or probed here.
-    auto access_owner = [&](const ForeignDeclaration &d, const std::string &owner_name,
-                            Json at) -> ForeignDeclaration * {
-      auto it = types.find(owner_name);
-      if (it == types.end()) invalid(at, "unknown owner type: " + owner_name);
-      if (it->second->module != d.module)
-        invalid(at, "owner type must be declared in the same module");
-      const auto &t = std::get<BindingType>(it->second->detail);
-      if (t.kind != "host_reference" && t.kind != "opaque_protocol")
-        invalid(at, "owner type must be a host object type");
-      return it->second;
-    };
-    auto access_value = [&](const std::string &name, Json at) {
-      if (builtin(name)) {
-        if (name == "Unit") invalid(at, "Unit is not a host access value type");
-        return;
-      }
-      auto it = types.find(name);
-      if (it == types.end()) invalid(at, "unknown type: " + name);
-      const auto &t = std::get<BindingType>(it->second->detail);
-      if (t.kind != "host_reference" && t.kind != "opaque_protocol")
-        invalid(at, "host access value must be scalar or host reference");
-    };
-    auto access_integer = [&](const std::string &name, Json at) {
-      static const std::set<std::string> integers{
-          "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize"};
-      if (!integers.contains(name)) invalid(at, "expected a builtin integer type");
-    };
-    auto access_index = [&](const std::string &name, Json at) {
-      if (builtin(name)) {
-        access_integer(name, at);
-        return;
-      }
-      auto it = types.find(name);
-      if (it == types.end()) invalid(at, "unknown type: " + name);
-      const auto &t = std::get<BindingType>(it->second->detail);
-      if (t.kind != "host_reference" && t.kind != "opaque_protocol")
-        invalid(at, "index type must be integer or a host object");
-    };
-    auto access_error = [&](const std::string &name, Json at) {
-      if (name != "lang.py.Error") invalid(at, "error_type must be lang.py.Error");
-      auto it = types.find(name);
-      if (it == types.end() || std::get<BindingType>(it->second->detail).kind != "runtime_error")
-        invalid(at, "error must reference runtime_error");
-    };
-    std::set<std::pair<std::string, std::string>> property_names;
-    for (auto &d : declarations) {
-      Json j{nullptr, d.json_pointer};
-      if (auto property = std::get_if<BindingProperty>(&d.detail)) {
-        auto owner = access_owner(d, property->owner_type, field(j, "owner_type"));
-        if (property->getter.empty())
-          invalid(field(j, "getter"), "property getter path must not be empty");
-        if (!property_names.emplace(property->owner_type, property->name).second)
-          invalid(field(j, "name"), "duplicate property declaration");
-        for (const auto &other : declarations)
-          if (auto call = std::get_if<BindingCallable>(&other.detail);
-              call && call->owner_type && *call->owner_type == property->owner_type &&
-              other.name == property->name)
-            invalid(field(j, "name"), "property conflicts with a callable");
-        access_value(property->type, field(j, "type"));
-        access_error(property->error_type, field(j, "error_type"));
-        std::get<BindingType>(owner->detail).properties.push_back(d.id);
-      } else if (auto index = std::get_if<BindingIndexer>(&d.detail)) {
-        auto owner = access_owner(d, index->owner_type, field(j, "owner_type"));
-        if (!index->readable && !index->writable)
-          invalid(field(j, "readable"), "indexer must be readable or writable");
-        access_index(index->index_type, field(j, "index_type"));
-        access_value(index->result_type, field(j, "result_type"));
-        access_error(index->error_type, field(j, "error_type"));
-        auto &indices = std::get<BindingType>(owner->detail).indexers;
-        if (!indices.empty()) invalid(j, "duplicate indexer for owner");
-        indices.push_back(d.id);
-      } else if (auto slice = std::get_if<BindingSlice>(&d.detail)) {
-        auto owner = access_owner(d, slice->owner_type, field(j, "owner_type"));
-        if (!slice->readable && !slice->writable)
-          invalid(field(j, "readable"), "slice must be readable or writable");
-        if (slice->start_type) access_integer(*slice->start_type, field(j, "start_type"));
-        if (slice->end_type) access_integer(*slice->end_type, field(j, "end_type"));
-        access_value(slice->result_type, field(j, "result_type"));
-        access_error(slice->error_type, field(j, "error_type"));
-        auto &slices = std::get<BindingType>(owner->detail).slices;
-        if (!slices.empty()) invalid(j, "duplicate slice for owner");
-        slices.push_back(d.id);
-      }
-    }
-    project.bindings.push_back(std::move(b));
-    for (auto &d : declarations) {
-      project.bindings.back().declarations.push_back(d.id);
-      project.foreign_bindings.push_back(std::move(d));
-    }
-    binding_identities.insert(ids.begin(), ids.end());
-    bundle_ids.emplace(key, bundle_id);
-    return bundle_id;
   }
   // -----------------------------------------------------------------------
   // C ABI binding schema v2. Nothing in this section shares Python v1
@@ -1511,51 +1167,6 @@ struct Loader {
       project.modules[id.value].foreign_exports.push_back(std::move(e));
     return id;
   }
-  ModuleId foreign(std::string name, const fs::path &path,
-                   const std::string &host, std::optional<SourceSpan> where) {
-    auto b = bundle(path);
-    const auto &bundle = project.bindings.at(b);
-    auto module = std::find_if(bundle.modules.begin(), bundle.modules.end(), [&](const auto &m) { return m.logical_path == name; });
-    if (module == bundle.modules.end())
-      fail("E_BINDING_INVALID", "bundle does not declare module " + name, where ? where : std::optional<SourceSpan>(bundle.source));
-    if (!host.empty() && std::none_of(bundle.package_requirements.begin(), bundle.package_requirements.end(),
-                                     [&](const auto &r) { return r.package == host; }))
-      fail("E_BINDING_INVALID", "bundle does not declare host package " + host, bundle.source);
-    std::string identity = "binding:" + bundle.path.string() + ":" + name;
-    claim(name, identity, where);
-    if (identities.contains(identity)) return identities.at(identity);
-    ModuleId id(project.modules.size());
-    identities.emplace(identity, id);
-    project.modules.push_back({id, name, identity, name, {}, {}, {}, BindingModuleRef{b, size_t(module - bundle.modules.begin())}});
-    std::map<std::string, ForeignExport> exports;
-    for (auto binding : bundle.declarations) {
-      const auto &d = project.foreign_binding(binding);
-      if (d.module != name) continue;
-      if (std::holds_alternative<BindingCallable>(d.detail) ||
-          std::holds_alternative<BindingProperty>(d.detail) ||
-          std::holds_alternative<BindingIndexer>(d.detail) ||
-          std::holds_alternative<BindingSlice>(d.detail))
-        continue;
-      bool type = std::holds_alternative<BindingType>(d.detail);
-      exports.emplace(d.name, ForeignExport{d.name, d.stable_identity,
-          type ? ForeignExportKind::type : ForeignExportKind::value, b, binding, {}});
-    }
-    for (auto binding : bundle.declarations) {
-      const auto &d = project.foreign_binding(binding);
-      if (d.module != name) continue;
-      auto c = std::get_if<BindingCallable>(&d.detail);
-      if (!c || c->owner_type) continue;
-      if (c->call_kind == "constructor") exports.at(d.name).candidates.push_back(binding);
-      else {
-        auto [it, inserted] = exports.try_emplace(d.name, ForeignExport{d.name, d.stable_identity,
-            ForeignExportKind::function, b, {}, {}});
-        (void)inserted;
-        it->second.candidates.push_back(binding);
-      }
-    }
-    for (auto &[n, e] : exports) project.modules[id.value].foreign_exports.push_back(std::move(e));
-    return id;
-  }
   void claim(const std::string &logical_name, const std::string &identity,
              std::optional<SourceSpan> where) {
     auto [it, ok] = logical_sources.emplace(logical_name, identity);
@@ -1576,10 +1187,10 @@ struct Loader {
     if (head == "app")
       root = c.root;
     else if (head == "std") {
-      if (options.std_source_root && options.std_binding_bundle)
-        fail("E_MODULE_CONFLICT", "two explicit std sources", where);
       if (options.std_binding_bundle)
-        return foreign(name, *options.std_binding_bundle, "", where);
+        fail("E_CAPABILITY_UNAVAILABLE",
+             "Python std binding bundles are no longer supported; use std source",
+             where, FailureKind::unsupported);
       if (!options.std_source_root)
         fail("E_IMPORT_NOT_FOUND", "std source is not configured", where);
       root = *options.std_source_root;
@@ -1591,7 +1202,9 @@ struct Loader {
         fail("E_IMPORT_NOT_FOUND", "undeclared dependency " + head, where);
       auto dep = it->second;
       if (dep.kind == "python")
-        return foreign(name, dep.binding, dep.host, where);
+        fail("E_CAPABILITY_UNAVAILABLE",
+             "Python dependencies are no longer supported; migrate to a native C binding",
+             where, FailureKind::unsupported);
       if (dep.kind == "native")
         return c_foreign(name, dep, context, where);
       root = canonical(dep.source);
@@ -1728,6 +1341,10 @@ struct Loader {
     result.failure = FailureKind::source;
     try {
       check_cancelled(stop);
+      if (options.std_binding_bundle)
+        fail("E_CAPABILITY_UNAVAILABLE",
+             "Python std binding bundles are no longer supported; use std source",
+             {}, FailureKind::unsupported);
       project.root = canonical(options.manifest).parent_path();
       auto c = config(options.manifest);
       project.entry = resolve(c.entry, c);

@@ -4,16 +4,13 @@
 #include "lang/syntax/format.hpp"
 #include "lang/syntax/parser.hpp"
 #include "lang/sema/check.hpp"
-#include "lang/backend/python.hpp"
 #include "lang/support/process.hpp"
-#include "lang/support/publish.hpp"
 #include "lang/support/resource.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <json-c/json.h>
 #include <limits>
 #include <iostream>
@@ -121,19 +118,6 @@ int report_resource_paths() {
         return 2;
     }
 }
-void write_python(const fs::path& out, const lang::backend::python::Output& output) {
-    lang::StagingDir stage(out, ".woozyc-XXXXXX");
-    auto write = [&](const char* name, const std::string& text) {
-        std::ofstream file;
-        file.exceptions(std::ios::failbit | std::ios::badbit);
-        file.open(stage.path() / name, std::ios::binary);
-        file << text;
-        file.close();
-    };
-    write("program.py", output.code);
-    write("langrt.py", output.runtime);
-    lang::publish_staged_files(stage, out, {"langrt.py", "program.py"});
-}
 void print_diagnostics(const lang::SourceManager& sources,
                        const std::vector<lang::Diagnostic>& diagnostics) {
     for (const auto& diagnostic : diagnostics) {
@@ -186,9 +170,9 @@ int format_file(const char* path, bool check) {
     }
 }
 
-int compile(const char* path, bool syntax, bool json, std::string_view backend,
+int compile(const char* path, bool syntax, bool json,
             const char* out = nullptr, const char* opt = nullptr, const char* target = nullptr,
-            const char* std_binding = nullptr, bool package_objects = false, const char* cache_directory = nullptr,
+            bool package_objects = false, const char* cache_directory = nullptr,
             bool debug_info = false) {
     lang::SourceManager sources;
     auto finish = [&](const auto& result) {
@@ -225,7 +209,6 @@ int compile(const char* path, bool syntax, bool json, std::string_view backend,
                     args.insert(args.end(), {"--cache-dir", cache_directory, "--driver-binary",
                         "/proc/" + std::to_string(::getpid()) + "/exe"});
                 }
-                if (std_binding) args.insert(args.end(), {"--std-binding", std_binding});
                 if (target) args.insert(args.end(), {"--target", target});
                 if (json) args.insert(args.end(), {"--format", "json"});
                 auto result = lang::run_process(args);
@@ -250,40 +233,13 @@ int compile(const char* path, bool syntax, bool json, std::string_view backend,
                             lang::FailureKind::unsupported, "codegen");
 #endif
             };
-            if (package_objects && out && backend != "python") return native_build();
-            auto project = lang::modules::load_project(
-                {path, {}, std_binding ? std::optional<fs::path>(std_binding) : std::optional<fs::path>{}}, sources);
+            if (package_objects && out) return native_build();
+            auto project = lang::modules::load_project({.manifest = path}, sources);
             if (!project.success()) return finish(project);
-            if (!backend.empty()) project.value->backend = backend;
-            if (out && project.value->backend == "native") return native_build();
-            if (debug_info)
-                return fail("E_DRIVER_ARGUMENT", "-g requires native build", lang::FailureKind::environment);
-            if (package_objects)
-                return fail("E_DRIVER_ARGUMENT", "--package-objects requires native build", lang::FailureKind::environment);
-            if (out && (opt || target))
-                return fail("E_DRIVER_ARGUMENT", "--opt and --target require native build",
-                            lang::FailureKind::environment);
+            if (out) return native_build();
             auto resolved = lang::modules::resolve_project(
                 std::make_shared<const lang::modules::Project>(std::move(*project.value)));
-            auto checked = lang::sema::check_project(resolved);
-            if (!checked.success() || !out) return finish(checked);
-            if (checked.value->config().backend != lang::hir::Backend::python)
-                return fail("E_CAPABILITY_UNAVAILABLE", "native build is not implemented",
-                            lang::FailureKind::unsupported, "codegen");
-            const auto& module = checked.value->module();
-            std::optional<lang::SymbolId> entry;
-            for (const auto& function : module.functions) {
-                const auto& symbol = module.resolved->symbols.at(function.symbol.value);
-                if (symbol.module == module.identity && symbol.name == "main")
-                    entry = symbol.id;
-            }
-            if (!entry)
-                return fail("E_CAPABILITY_UNAVAILABLE", "executable build requires main in the entry module",
-                            lang::FailureKind::unsupported, "codegen");
-            auto emitted = lang::backend::python::emit(*checked.value, *entry);
-            if (!emitted.success()) return finish(emitted);
-            write_python(out, *emitted.value);
-            return finish(emitted);
+            return finish(lang::sema::check_project(resolved));
         }
         auto input = lang::read_source(path, sources);
         if (!input.success()) return finish(input);
@@ -312,9 +268,8 @@ int main(int argc, char** argv) {
                      "       woozyc check --syntax-only [--format json] FILE\n"
                      "       woozyc fmt [--check] FILE|-\n"
                      "       woozyc lsp [--stdio]\n"
-                     "       woozyc check --project MANIFEST [--std-binding BUNDLE] [--backend native|python] [--format json]\n"
-                     "       woozyc build --project MANIFEST --backend python --out-dir DIR [--std-binding BUNDLE] [--format json]\n"
-                     "       woozyc build --project MANIFEST --backend native --out-dir DIR [--std-binding BUNDLE] [-g] [--opt 0|2] [--target TRIPLE] [--format json]\n"
+                     "       woozyc check --project MANIFEST [--backend native] [--format json]\n"
+                     "       woozyc build --project MANIFEST [--backend native] --out-dir DIR [-g] [--opt 0|2] [--target TRIPLE] [--format json]\n"
                      "Native package objects: --package-objects [--cache-dir DIR] (scalar frontend cache)\n"
                      "Native build requires LANG_ENABLE_LLVM=ON; capabilities is not implemented\n";
         return 0;
@@ -351,9 +306,8 @@ int main(int argc, char** argv) {
             const char* out = nullptr;
             const char* opt = nullptr;
             const char* target = nullptr;
-            const char* std_binding = nullptr;
             const char* cache_directory = nullptr;
-            std::string_view backend;
+            bool explicit_backend = false;
             for (int i = 2; i < argc; ++i) {
                 const std::string_view argument(argv[i]);
                 if (argument == "-g" && !debug_info) { debug_info = true; continue; }
@@ -374,14 +328,12 @@ int main(int argc, char** argv) {
                 } else if (argument == "--cache-dir" && command == "build" && i + 1 < argc && !cache_directory &&
                            !std::string_view(argv[i + 1]).empty() && !std::string_view(argv[i + 1]).starts_with('-')) {
                     cache_directory = argv[++i];
-                } else if (argument == "--std-binding" && i + 1 < argc && !std_binding &&
-                           !std::string_view(argv[i + 1]).empty() &&
-                           !std::string_view(argv[i + 1]).starts_with('-')) {
-                    std_binding = argv[++i];
-                } else if (argument == "--backend" && i + 1 < argc && backend.empty() &&
-                           (std::string_view(argv[i + 1]) == "native" ||
-                            std::string_view(argv[i + 1]) == "python")) {
-                    backend = argv[++i];
+                } else if (argument == "--backend" && i + 1 < argc && !explicit_backend) {
+                    if (std::string_view(argv[++i]) != "native") {
+                        std::cerr << "E_DRIVER_ARGUMENT: --backend must be native\n";
+                        return 2;
+                    }
+                    explicit_backend = true;
                 } else if (argument == "--opt" && command == "build" && i + 1 < argc && !opt &&
                            (std::string_view(argv[i + 1]) == "0" || std::string_view(argv[i + 1]) == "2")) {
                     opt = argv[++i];
@@ -395,17 +347,17 @@ int main(int argc, char** argv) {
                     path = argv[i];
                 }
             }
-            if (debug_info && (command != "build" || backend == "python")) {
+            if (debug_info && command != "build") {
                 std::cerr << "E_DRIVER_ARGUMENT: -g requires native build\n";
                 return 2;
             }
-            if ((syntax && (!path || project || !backend.empty() || std_binding || command == "build")) ||
+            if ((syntax && (!path || project || explicit_backend || command == "build")) ||
                 (!syntax && (!project || path)) || (command == "build" && !out) || (cache_directory && !package_objects)) {
                 std::cerr << "E_DRIVER_ARGUMENT: use check --syntax-only FILE, check --project MANIFEST, or build --project MANIFEST --out-dir DIR\n";
                 return 2;
             }
-            return compile(syntax ? path : project, syntax, json, backend, out, opt, target,
-                           std_binding, package_objects, cache_directory, debug_info);
+            return compile(syntax ? path : project, syntax, json, out, opt, target,
+                           package_objects, cache_directory, debug_info);
         }
         if (command == "capabilities") {
             std::cerr << "E_CAPABILITY_UNAVAILABLE: " << command

@@ -2,7 +2,7 @@
 // independent HIR verification, and NativeIR metadata rejection.
 //
 // Runtime emission and function-ownership execution belong to the parallel
-// Native/Python owners. This test never claims MEM01 execution.
+// Native owners. This test never claims MEM01 execution.
 #include "lang/hir/hir.hpp"
 #include "lang/ir/native.hpp"
 #include "lang/sema/check.hpp"
@@ -108,7 +108,7 @@ func main() i32 {
 }
 )WZ";
 
-const char *python_program = R"WZ(package app;
+const char *narrow_program = R"WZ(package app;
 import "std/weak" as weak;
 import "std/option" as option;
 import "std/box" as box;
@@ -129,10 +129,8 @@ func main() i32 {
 )WZ";
 
 std::shared_ptr<modules::ResolvedProject>
-retarget(std::shared_ptr<modules::ResolvedProject> resolved, Backend backend,
-         unsigned word_bits) {
+retarget(std::shared_ptr<modules::ResolvedProject> resolved, unsigned word_bits) {
   auto project = std::make_shared<modules::Project>(*resolved->project);
-  project->backend = backend == Backend::python ? "python" : "native";
   project->word_bits = word_bits;
   resolved->project = project;
   return resolved;
@@ -321,29 +319,15 @@ void suite(const fs::path &root) {
                "std/option" && option_symbol.name == "Option",
        "upgrade result is not the canonical std/option.Option");
 
-  // Python/64 uses the same source rules; only emission differs. The old
-  // Python emitter has no Weak value operations yet, so this is a frontend and
-  // capability result, not an execution claim.
-  Fixture python_fixture;
-  auto python_names =
-      python_fixture.resolve(python_program, root / "stdlib");
-  need(python_names.success(), "Python Weak fixture resolve failed\n" +
-                                   diagnostics(python_names));
-  auto python_resolved = retarget(
-      std::make_shared<modules::ResolvedProject>(*python_names.value),
-      Backend::python, 64);
-  auto python_checked = sema::check_project(python_resolved);
-  need(python_checked.success(),
-       "Python/64 Weak frontend rejected\n" + diagnostics(python_checked));
-
   // The 16-byte Weak ABI is defined only for the 64-bit profiles. A 32-bit
   // project must report an explicit capability failure, never define a
   // different layout.
-  auto narrow_names =
-      python_fixture.resolve(python_program, root / "stdlib");
+  Fixture narrow_fixture;
+  auto narrow_names = narrow_fixture.resolve(narrow_program, root / "stdlib");
+  need(narrow_names.success(), "Weak fixture resolve failed\n" + diagnostics(narrow_names));
   auto narrow_resolved = retarget(
       std::make_shared<modules::ResolvedProject>(*narrow_names.value),
-      Backend::native, 32);
+      32);
   auto narrow = sema::check_project(narrow_resolved);
   need(!narrow.success() && has(narrow, "E_CAPABILITY_UNAVAILABLE"),
        "32-bit Weak profile was not rejected\n" + diagnostics(narrow));

@@ -27,10 +27,11 @@ DEFAULT_STAGE0 = ROOT / "build" / "woozy-stdlib-native" / "woozyc"
 DEFAULT_WORK = ROOT / "build" / "foreign-signature-tests"
 DEFAULT_TIMEOUT = 1800.0
 MODULES = ("model", "types", "hir", "system", "foreign", "signature")
-ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a")
+ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
+               "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 247))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 252))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -38,7 +39,7 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245})
+                                  242, 243, 244, 245, 247, 248, 250, 251})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
@@ -260,6 +261,17 @@ def validate_registry_entries() -> None:
               '"string", {"string", "u64", "u64"}, 3, "std/text"},'),
         246: ('{SystemOperation::text_from_bytes_range, "__woozy_text_from_bytes_range", '
               '"Result[string,i32]", {"Vec[u8]", "usize", "usize"}, 3, "std/text"},'),
+        247: ('{SystemOperation::text_find_rune, "__woozy_text_find_rune", '
+              '"usize", {"string", "usize", "u32"}, 3, "std/text"},'),
+        248: ('{SystemOperation::text_append_utf8_range, "__woozy_text_append_utf8_range", '
+              '"Unit", {"Vec[u8]", "string", "usize", "usize"}, 4, "std/text"},'),
+        249: ('{SystemOperation::heap_try_clone_reserved_trivial, '
+              '"__woozy_heap_try_clone_reserved_trivial", '
+              '"Option[Vec[A]]", {"Vec[A]"}, 1, "std/heap", 1},'),
+        250: ('{SystemOperation::text_find_byte, "__woozy_text_find_byte", '
+              '"usize", {"Vec[u8]", "usize", "u8"}, 3, "std/text"},'),
+        251: ('{SystemOperation::text_append_cursor_range, "__woozy_text_append_cursor_range", '
+              '"Unit", {"Vec[u8]", "string", "u64", "u64"}, 4, "std/text"},'),
     }
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
@@ -361,6 +373,18 @@ def validate_registry_entries() -> None:
         246: ('OperationSpec(operation: 246, name: "__woozy_text_from_bytes_range", '
               'result: "Result[string,i32]", parameters: ["Vec[u8]", "usize", '
               '"usize"], owner: "std/text", type_arity: 0)'),
+        247: ('OperationSpec(operation: 247, name: "__woozy_text_find_rune", '
+              'result: "usize", parameters: ["string", "usize", "u32"], owner: "std/text", type_arity: 0)'),
+        248: ('OperationSpec(operation: 248, name: "__woozy_text_append_utf8_range", '
+              'result: "Unit", parameters: ["Vec[u8]", "string", "usize", "usize"], '
+              'owner: "std/text", type_arity: 0)'),
+        249: ('OperationSpec(operation: 249, name: "__woozy_heap_try_clone_reserved_trivial", '
+              'result: "Option[Vec[A]]", parameters: ["Vec[A]"], owner: "std/heap", type_arity: 1)'),
+        250: ('OperationSpec(operation: 250, name: "__woozy_text_find_byte", '
+              'result: "usize", parameters: ["Vec[u8]", "usize", "u8"], owner: "std/text", type_arity: 0)'),
+        251: ('OperationSpec(operation: 251, name: "__woozy_text_append_cursor_range", '
+              'result: "Unit", parameters: ["Vec[u8]", "string", "u64", "u64"], '
+              'owner: "std/text", type_arity: 0)'),
     }
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:
@@ -438,7 +462,7 @@ def validate_oracle(output: str) -> None:
         if not any(line.startswith(prefix) for line in lines):
             fail(f"oracle: missing type-arity rejection {label}")
     validate_registry_entries()
-    for label in ("python", "c", "private", "system"):
+    for label in ("c", "private", "system"):
         if not any(line.startswith(f"table {label} ") for line in lines):
             fail(f"oracle: missing table {label}")
     invalid = [line for line in lines if " invalid " in line]
@@ -447,8 +471,8 @@ def validate_oracle(output: str) -> None:
              "does not cover rejection paths")
     if not any(" requires its standard type module" in line for line in lines):
         fail("oracle: no missing-module rejection case")
-    if not any("foreign declaration index/identity mismatch" in line for line in lines):
-        fail("oracle: no foreign identity mismatch case")
+    if "case c_type.named-outside invalid C type index" not in lines:
+        fail("oracle: no out-of-range C type reference case")
     if not any("C registering callback is not named" in line for line in lines):
         fail("oracle: no registering callback boundary case")
 

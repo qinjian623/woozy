@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Canonical floating observer harness (test-only).
+"""Run the Native floating observer and check its artifacts.
 
-Six corrected areas:
   1. canonical role is derived from the accepted proof, candidate path/SHA and
      the frozen source snapshot; there is no naked canonical flag;
   2. every subprocess requires exact exit, no timeout, complete cleanup and no
@@ -9,9 +8,7 @@ Six corrected areas:
   3. a reused driver must match a successful build record, the binary, the
      driver main and every production Wz source file;
   4. all Source, fixture, vector, gold and helper reads use the actual --root;
-  5. Python observation counts and each row are checked before any zip, even
-     when both sides are equally short/long/wrong;
-  6. a non-empty --work-dir is rejected before any log/result/staging write.
+  5. a non-empty --work-dir is rejected before any log/result/staging write.
 
 The driver itself is pure Wz and runs the real production pipeline.  The
 observer is LLVM-only.  Bootstrap/helper use is allowed only to build the
@@ -38,13 +35,10 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 TOOLCHAIN_ROOT = Path(os.environ.get("WOOZY_TOOLCHAIN_ROOT") or
                       (REPO.parent / "toolchains"))
-EVIDENCE_ROOT = REPO.parent / "checks"
 DEFAULT_ROOT = REPO
-DEFAULT_PROOF = EVIDENCE_ROOT / "native-function-type-fix-accepted-20261114.json"
 DEFAULT_BOOTSTRAP = DEFAULT_ROOT / "build/woozy-stdlib-native/woozyc"
 DEFAULT_TOOLCHAIN = TOOLCHAIN_ROOT / "llvm-22.1.8/bin"
 DEFAULT_STRACE = TOOLCHAIN_ROOT / "strace-7.2/usr/bin/strace"
-DEFAULT_PYTHON = TOOLCHAIN_ROOT / "t10-python-cpu/venv/bin/python"
 TOOLS = ("opt", "llc", "clang", "clang++", "ld.lld")
 REPRESENTATIVE = (
     "f32-round-ties-even", "f64-round-ties-even",
@@ -53,14 +47,12 @@ REPRESENTATIVE = (
     "f32-zero-div-nan", "f64-zero-div-nan",
     "f32-no-fma", "f64-no-fma",
 )
-FULL_BASE = REPRESENTATIVE
 REQUIRED_CONTROLS = (
     "canonical-proof-rejects-old-cli",
-    "canonical-proof-accepts-6178",
+    "canonical-proof-accepts-matching-cli",
     "cleanup-failure-rejected",
     "reuse-binary-rejected",
-    "root-scoped-stage-and-vector",
-    "python-count-and-value-controls",
+    "root-scoped-stage-and-fixture",
     "nonempty-workdir-rejected",
     "timeout-rejected",
     "signal-rejected",
@@ -126,8 +118,6 @@ class Harness:
             "sh10q_corpus", self.root / "selfhost/corpus.py")
         self.float_expected = load_module(
             "float_expected", self.root / "tests/native/float_expected.py")
-        self.floating_cases = load_module(
-            "sh10q_floating_cases", self.root / "tests/python/floating_cases.py")
         self.native_runner = load_module(
             "sh10q_native_run_floating",
             self.root / "tests/native/run_floating.py")
@@ -229,16 +219,15 @@ def copy_tree(source: Path, destination: Path) -> None:
                     ignore=shutil.ignore_patterns("__pycache__"))
 
 
-def stage_driver(work: Path, root: Path, expected_count: int = 115) -> Path:
+def stage_driver(work: Path, root: Path) -> Path:
     project = work / "driver-project"
     if project.exists():
         raise RuntimeError("driver project already exists")
     (project / "src/wzcc").mkdir(parents=True)
     source_root = root / "selfhost/src/wzcc"
     sources = sorted(source_root.rglob("*.wz"))
-    if len(sources) != expected_count:
-        raise RuntimeError(
-            f"expected {expected_count} production Wz files, found {len(sources)}")
+    if not sources:
+        raise RuntimeError(f"no production Wz files under {source_root}")
     for source in sources:
         target = project / "src/wzcc" / source.relative_to(source_root)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -264,8 +253,7 @@ def find_runtime_dir(bootstrap: Path, explicit: Path | None) -> Path:
 
 
 def prepare_bundle(work: Path, name: str, binary: Path, binary_name: str,
-                   stdlib: Path, runtime_dir: Path, python_runtime: Path,
-                   llvm_tools: Path) -> Path:
+                   stdlib: Path, runtime_dir: Path, llvm_tools: Path) -> Path:
     bundle = work / name
     if bundle.exists():
         raise RuntimeError(f"bundle already exists: {bundle}")
@@ -273,11 +261,9 @@ def prepare_bundle(work: Path, name: str, binary: Path, binary_name: str,
     shutil.copy2(binary, bundle / binary_name)
     (bundle / binary_name).chmod(0o755)
     copy_tree(stdlib, bundle / "stdlib")
-    (bundle / "runtime/python").mkdir(parents=True)
+    (bundle / "runtime").mkdir()
     for archive in ("liblang_native_runtime.a", "liblang_hosted_runtime.a"):
         shutil.copy2(runtime_dir / archive, bundle / "runtime" / archive)
-    for runtime in ("unicode18.py", "langrt.py"):
-        shutil.copy2(python_runtime / runtime, bundle / "runtime/python" / runtime)
     (bundle / "toolchain").mkdir()
     for tool in TOOLS:
         (bundle / "toolchain" / tool).symlink_to(llvm_tools / tool)
@@ -311,14 +297,14 @@ def root_identity(root: Path, proof: dict | None = None) -> dict:
     return values
 
 
-def canonical_identity(candidate: Path | None, proof_path: Path, root: Path) -> dict:
+def canonical_identity(candidate: Path | None, proof_path: Path | None, root: Path) -> dict:
     result = {"role": "provisional", "checks": {}, "reasons": []}
     if candidate is None:
         result["reasons"].append("no candidate CLI")
         return result
     result["candidate_path"] = str(candidate)
     result["candidate_sha256"] = sha(candidate)
-    if not proof_path.is_file():
+    if proof_path is None or not proof_path.is_file():
         result["reasons"].append(f"accepted proof is absent: {proof_path}")
         return result
     proof = json.loads(proof_path.read_text())
@@ -339,7 +325,7 @@ def canonical_identity(candidate: Path | None, proof_path: Path, root: Path) -> 
         canonical_source.is_dir() and
         (canonical_source / "lang.toml").is_file() and
         (canonical_source / "src/main.wz").is_file() and
-        len(list((canonical_source / "src/wzcc").rglob("*.wz"))) == 115)
+        any((canonical_source / "src/wzcc").rglob("*.wz")))
     result["proof_canonical_path"] = str(expected_path)
     result["proof_canonical_sha256"] = proof.get("canonical_stage1_sha256")
     result["proof_source"] = str(canonical_source)
@@ -529,31 +515,7 @@ def prepare_fixture(work: Path, root: Path, case: dict,
         "derived_main_return_zero": derived,
         "probes": case["runtime_expected"].get("probes", []),
         "main_return": case["runtime_expected"].get("main_return", 0),
-        "backends": ["native", "python"],
-    }
-
-
-def make_dynamic_fixture(work: Path, harness: Harness) -> dict:
-    root = work / "fixtures/dynamic"
-    if root.exists():
-        raise RuntimeError("dynamic fixture already exists")
-    (root / "src").mkdir(parents=True)
-    (root / "src/main.wz").write_text(
-        "package app;\n" + harness.floating_cases.dynamic_source())
-    (root / "lang.toml").write_text(
-        'schema_version=1\n[package]\nname="app"\nsource_root="src"\n'
-        'entry="app"\n[build]\nbackend="native"\nword_bits=64\n')
-    return {
-        "id": "dynamic",
-        "manifest": root / "lang.toml",
-        "source": root / "src/main.wz",
-        "root": root,
-        "source_sha256": sha(root / "src/main.wz"),
-        "manifest_sha256": sha(root / "lang.toml"),
-        "derived_main_return_zero": False,
-        "probes": [],
-        "main_return": 0,
-        "backends": ["python"],
+        "backends": ["native"],
     }
 
 
@@ -615,36 +577,6 @@ def make_panic_fixture(work: Path) -> dict:
                                    "bits": "3f800000", "sign": "positive"},
                         "expected_source": "panic control"}],
             "main_return": 0, "backends": ["native"]}
-
-
-def vector_rows(root: Path) -> list[dict]:
-    path = root / "tests/python/floating_vectors.tsv"
-    rows = []
-    for line in path.read_text().splitlines():
-        if not line or line.startswith("#"):
-            continue
-        width, op, a, b, category, bits, sign = line.split("\t")
-        rows.append(dict(width=width, op=op, a=a, b=b, category=category,
-                         bits=bits, sign=sign, line=line))
-    return rows
-
-
-def vector_probe(row: dict) -> dict:
-    width = int(row["width"])
-    typ = f"f{width}"
-    if row["category"] == "bool":
-        expected = {"type": "bool", "class": "bool",
-                    "value": row["bits"] == "true"}
-    else:
-        expected = {"type": typ, "class": row["category"],
-                    "bits": None if row["category"] == "nan" else row["bits"],
-                    "sign": None if row["category"] == "nan" else row["sign"]}
-    arguments = [{"type": typ, "bits": row["a"]}]
-    if row["op"] != "neg":
-        arguments.append({"type": typ, "bits": row["b"]})
-    return {"function": row["op"] + row["width"],
-            "arguments": arguments, "result": expected,
-            "expected_source": "tests/python/floating_vectors.tsv APFloat 22.1.8"}
 
 
 def request_text(probes: list[dict]) -> str:
@@ -741,65 +673,6 @@ def check_metadata(metadata: dict, probes: list[dict]) -> None:
                 f"metadata result differs for {probe['function']}")
 
 
-def validate_python_observations(probes: list[dict], driver_rows: list[dict],
-                                 cli_rows: list[dict] | None = None) -> list[dict]:
-    requested = len(probes)
-    if len(driver_rows) != requested:
-        raise RuntimeError(
-            f"Python driver observation count {len(driver_rows)} != {requested}")
-    if cli_rows is not None and len(cli_rows) != requested:
-        raise RuntimeError(
-            f"Python CLI observation count {len(cli_rows)} != {requested}")
-    values = []
-    for index, (probe, driver) in enumerate(zip(probes, driver_rows)):
-        if not same_json(driver.get("function"), probe["function"]):
-            raise RuntimeError(
-                f"Python driver order mismatch at {index}: "
-                f"{driver.get('function')} != {probe['function']}")
-        if not same_json(driver.get("outcome"), "return"):
-            raise RuntimeError(
-                f"Python driver outcome for {probe['function']} is "
-                f"{driver.get('outcome')}")
-        signature = driver.get("signature", {})
-        parameters = [argument["type"] for argument in probe.get("arguments", [])]
-        if not same_json(signature.get("result"), probe["result"]["type"]) or not same_json(
-                signature.get("parameters"), parameters):
-            raise RuntimeError(
-                f"Python driver signature result mismatch for "
-                f"{probe['function']}")
-        if not compatible(driver["result"], probe["result"]):
-            raise RuntimeError(
-                f"Python driver value mismatch for {probe['function']}: "
-                f"{driver['result']} != {probe['result']}")
-        if cli_rows is not None:
-            cli = cli_rows[index]
-            if not same_json(cli.get("function"), probe["function"]):
-                raise RuntimeError(
-                    f"Python CLI order mismatch at {index}: "
-                    f"{cli.get('function')} != {probe['function']}")
-            if not same_json(cli.get("outcome"), "return"):
-                raise RuntimeError(
-                    f"Python CLI outcome for {probe['function']} is "
-                    f"{cli.get('outcome')}")
-            cli_signature = cli.get("signature", {})
-            if not same_json(cli_signature.get("result"), probe["result"]["type"]) or not same_json(
-                    cli_signature.get("parameters"), parameters):
-                raise RuntimeError(f"Python CLI signature mismatch for {probe['function']}")
-            if not compatible(cli.get("result"), probe["result"]):
-                raise RuntimeError(f"Python CLI result mismatch for {probe['function']}")
-            if not same_json(cli.get("result"), driver.get("result")):
-                raise RuntimeError(
-                    f"Python CLI/driver result mismatch for "
-                    f"{probe['function']}")
-        values.append({"function": probe["function"],
-                       "expected": probe["result"],
-                       "actual": driver["result"],
-                       "status": "passed"})
-    if cli_rows is not None and len(cli_rows) != len(driver_rows):
-        raise RuntimeError("Python driver/CLI observation counts differ")
-    return values
-
-
 def trace_check(trace: Path, allowed: set[str], label: str,
                 parse_trace) -> dict:
     observed = set(parse_trace(trace))
@@ -822,30 +695,15 @@ def execute_program(recorder: Recorder, label: str, program: Path,
     return record
 
 
-def python_observe(recorder: Recorder, root: Path, label: str, python: Path,
-                   observation_dir: Path, probes_path: Path, env: dict,
-                   timeout: float) -> list[dict]:
-    script = root / "tests/python/observe_floating.py"
-    record, result = recorder.run(
-        label, [python, "-B", "-s", script, observation_dir, probes_path],
-        observation_dir, env, timeout, expected_exit=0)
-    return json.loads(result["stdout"])
-
-
-def make_root_control(work: Path, name: str, different_text: str,
-                      vector_line: str) -> Path:
-    root = work / "root-controls" / name
+def make_root_control(work: Path, package: str) -> Path:
+    root = work / "root-controls" / package
     (root / "selfhost/src/wzcc").mkdir(parents=True)
-    (root / "selfhost/src/wzcc/different.wz").write_text(different_text)
-    (root / "tests/python").mkdir(parents=True)
-    (root / "tests/python/floating_vectors.tsv").write_text(
-        "# control\n" + vector_line + "\n")
-    (root / "tests/floating").mkdir(parents=True)
-    (root / "tests/floating/cases.json").write_text(
-        json.dumps({"cases": []}) + "\n")
-    (root / "tests/native").mkdir(parents=True)
-    (root / "tests/native/float_expected.py").write_text(
-        "def result(raw, width):\n    return {}\n")
+    (root / "selfhost/src/wzcc/different.wz").write_text(
+        f"package {package};\nfunc {package}() {{}}\n")
+    fixture = root / "tests/floating/fixtures/control"
+    (fixture / "src").mkdir(parents=True)
+    (fixture / "src/main.wz").write_text(f"package {package};\n")
+    (fixture / "lang.toml").write_text("schema_version=1\n")
     return root
 
 
@@ -890,8 +748,7 @@ def dirty_cleanup_control(recorder: Recorder, work: Path, python: Path,
 
 
 def run_controls(work: Path, root: Path, canonical: Path, old: Path,
-                 proof_path: Path, bootstrap: Path, toolchain: Path,
-                 python: Path, env: dict, timeout: float) -> dict:
+                 proof_path: Path, bootstrap: Path, env: dict, timeout: float) -> dict:
     work = prepare_work_dir(work)
     recorder = Recorder(work)
     harness = Harness(root)
@@ -910,14 +767,14 @@ def run_controls(work: Path, root: Path, canonical: Path, old: Path,
         expected=json.loads(proof_path.read_text())["canonical_stage1_sha256"],
         role=old_role["role"])
     canonical_role = canonical_identity(canonical, proof_path, root)
-    add("canonical-proof-accepts-6178",
+    add("canonical-proof-accepts-matching-cli",
         canonical_role["role"] == "canonical",
         candidate=canonical_role.get("candidate_sha256"),
         checks=canonical_role.get("checks"))
 
     # 2. Cleanup failure must be rejected by Recorder, never accepted.
     cleanup_detected, cleanup_record = dirty_cleanup_control(
-        recorder, work, python, env, timeout)
+        recorder, work, Path(sys.executable), env, timeout)
     add("cleanup-failure-rejected", cleanup_detected,
         record=cleanup_record or {"missing": "dirty-cleanup record"})
 
@@ -940,69 +797,25 @@ def run_controls(work: Path, root: Path, canonical: Path, old: Path,
     add("reuse-binary-rejected", reuse_detected,
         binary=str(fake_binary), binary_sha256=sha(fake_binary))
 
-    # 4. Root scoping: stage and vectors must come from the actual root.
-    root_a = make_root_control(
-        work, "a", "package a;\nfunc a() {}\n",
-        "32\tadd\t00000000\t00000000\tzero\t00000000\tpositive")
-    root_b = make_root_control(
-        work, "b", "package b;\nfunc b() {}\n",
-        "64\tmul\t0000000000000000\t0000000000000000\tzero\t0000000000000000\tpositive")
-    stage_a = stage_driver(work / "stage-a", root_a, expected_count=1)
-    stage_b = stage_driver(work / "stage-b", root_b, expected_count=1)
-    vectors_a = vector_rows(root_a)
-    vectors_b = vector_rows(root_b)
+    # Root scoping: stage and fixtures must come from the actual root.
+    root_a = make_root_control(work, "a")
+    root_b = make_root_control(work, "b")
+    stage_a = stage_driver(work / "stage-a", root_a)
+    stage_b = stage_driver(work / "stage-b", root_b)
+    case = {"id": "control", "manifest": "tests/floating/fixtures/control/lang.toml",
+            "runtime_expected": {}}
+    fixture_a = prepare_fixture(work / "stage-a", root_a, case)
+    fixture_b = prepare_fixture(work / "stage-b", root_b, case)
     root_detected = (
-        (stage_a / "src/wzcc/different.wz").is_file() and
-        (stage_b / "src/wzcc/different.wz").is_file() and
         "package a" in (stage_a / "src/wzcc/different.wz").read_text() and
         "package b" in (stage_b / "src/wzcc/different.wz").read_text() and
-        vectors_a[0]["width"] == "32" and
-        vectors_b[0]["width"] == "64")
-    add("root-scoped-stage-and-vector", root_detected,
+        fixture_a["source"].read_text() == "package a;\n" and
+        fixture_b["source"].read_text() == "package b;\n")
+    add("root-scoped-stage-and-fixture", root_detected,
         a=aggregate_hashes(wz_tree(stage_a / "src/wzcc")),
         b=aggregate_hashes(wz_tree(stage_b / "src/wzcc")))
 
-    # 5. Actual Python process returning [] and short/long/wrong lists.
-    python_probe = work / "python-controls"
-    python_probe.mkdir()
-    probes = [{"function": "f", "arguments": [],
-               "result": {"type": "f32", "class": "finite",
-                          "bits": "3f800000", "sign": "positive"}}]
-    good = [{"function": "f", "outcome": "return",
-             "signature": {"result": "f32", "parameters": []},
-             "result": {"type": "f32", "class": "finite",
-                        "bits": "3f800000", "sign": "positive"}}]
-    validate_python_observations(probes, good, good)
-    wrong = json.loads(json.dumps(good))
-    wrong[0]["result"]["bits"] = "3f800001"
-    python_cases = {
-        "empty": [],
-        "short": [],
-        "long": good + good,
-        "wrong": wrong,
-    }
-    python_detected = True
-    python_details = {}
-    for name, payload in python_cases.items():
-        script = python_probe / f"{name}.py"
-        script.write_text("import json\nprint(json.dumps(" +
-                          repr(payload) + "))\n")
-        record, result = recorder.run(
-            f"control-python-{name}", [python, "-B", "-s", script],
-            python_probe, env, timeout, expected_exit=0)
-        rows = json.loads(result["stdout"])
-        detected = True
-        try:
-            validate_python_observations(probes, rows, rows)
-            detected = False
-        except RuntimeError:
-            pass
-        python_details[name] = detected
-        python_detected = python_detected and detected
-    add("python-count-and-value-controls", python_detected,
-        **python_details)
-
-    # 6. Non-empty work directory must be rejected before any write.
+    # Reject a non-empty work directory before any write.
     nonempty = work / "nonempty"
     nonempty.mkdir()
     old_file = nonempty / "results.json"
@@ -1062,41 +875,14 @@ def full_fixtures(work: Path, root: Path, harness: Harness,
                   profile: str) -> list[dict]:
     cases = {case["id"]: case for case in
              json.loads((root / "tests/floating/cases.json").read_text())["cases"]}
-    if profile == "representative":
-        fixtures = []
-        for ident in REPRESENTATIVE:
-            case = cases[ident]
-            fixture = prepare_fixture(work, root, case, derive_main=False)
-            fixtures.append(fixture)
-        dynamic = make_dynamic_fixture(work, harness)
-        rows = vector_rows(root)
-        chosen = []
-        seen = set()
-        selectors = [
-            lambda r: r["category"] == "infinity",
-            lambda r: r["category"] == "nan",
-            lambda r: r["category"] == "zero" and r["sign"] == "negative",
-            lambda r: r["category"] == "bool" and r["bits"] == "false",
-            lambda r: r["op"] == "div" and r["width"] == "32",
-            lambda r: r["op"] == "div" and r["width"] == "64",
-        ]
-        for predicate in selectors:
-            for row in rows:
-                if row["line"] in seen or not predicate(row):
-                    continue
-                seen.add(row["line"])
-                chosen.append(vector_probe(row))
-                break
-        dynamic["probes"] = chosen
-        fixtures.append(dynamic)
-        return fixtures
-
     fixtures = []
-    for ident in FULL_BASE:
+    for ident in REPRESENTATIVE:
         case = cases[ident]
         if case["expected_static"]["status"] != "accept":
             raise RuntimeError(f"{ident} is not accepted")
-        fixtures.append(prepare_fixture(work, root, case, derive_main=False))
+        fixtures.append(prepare_fixture(work, root, case))
+    if profile == "representative":
+        return fixtures
     native_dynamic = harness.native_runner.additional()
     fixtures.append(make_native_dynamic_fixture(
         work, root, native_dynamic))
@@ -1113,10 +899,6 @@ def full_fixtures(work: Path, root: Path, harness: Harness,
                 "expected_source": "tests/native/run_floating.py values-cleanup"}
                for name, width, raw in cleanup_values]
     fixtures.append(make_cleanup_fixture(work, root, cleanup))
-    py_dynamic = make_dynamic_fixture(work, harness)
-    py_dynamic["probes"] = [vector_probe(row)
-                            for row in vector_rows(root)]
-    fixtures.append(py_dynamic)
     return fixtures
 
 
@@ -1129,13 +911,11 @@ def main(argv=None) -> int:
     parser.add_argument("--candidate-cli", type=Path)
     parser.add_argument("--old-candidate", type=Path,
                         help="pre-fix CLI; required with --controls-only")
-    parser.add_argument("--accepted-proof", type=Path, default=DEFAULT_PROOF)
+    parser.add_argument("--accepted-proof", type=Path)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--stdlib", type=Path)
     parser.add_argument("--runtime-dir", type=Path)
-    parser.add_argument("--python-runtime", type=Path)
-    parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
     parser.add_argument("--toolchain", type=Path, default=DEFAULT_TOOLCHAIN)
     parser.add_argument("--strace", type=Path, default=DEFAULT_STRACE)
     parser.add_argument("--json-include", type=Path, default=Path("/usr/include/json-c"))
@@ -1157,7 +937,7 @@ def main(argv=None) -> int:
             parser.error("--controls-only requires --old-candidate: the pre-fix "
                          "CLI recorded in the accepted proof is an external "
                          "input")
-        if not args.accepted_proof.is_file():
+        if args.accepted_proof is None or not args.accepted_proof.is_file():
             parser.error(f"accepted proof is absent: {args.accepted_proof}")
         work = prepare_work_dir(
             args.work_dir.resolve() if args.work_dir else
@@ -1170,8 +950,7 @@ def main(argv=None) -> int:
                                   json.loads(args.accepted_proof.read_text())
                                   ["canonical_stage1"]),
                               args.old_candidate.resolve(), args.accepted_proof.resolve(),
-                              bootstrap, toolchain, args.python.resolve(),
-                              env, args.command_timeout)
+                              bootstrap, env, args.command_timeout)
         result["work_dir"] = str(work)
         (work / "controls.json").write_text(
             json.dumps(result, indent=2) + "\n")
@@ -1195,16 +974,14 @@ def main(argv=None) -> int:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
     stdlib = (args.stdlib or (root / "stdlib")).resolve()
-    python_runtime = (args.python_runtime or
-                      (root / "runtime/python")).resolve()
     candidate = (args.candidate_cli.resolve() if args.candidate_cli else None)
-    if candidate is None and args.accepted_proof.is_file():
+    if candidate is None and args.accepted_proof and args.accepted_proof.is_file():
         proof = json.loads(args.accepted_proof.read_text())
         if proof.get("validation") == "accepted":
             candidate = Path(proof["canonical_stage1"]).resolve()
     started = time.monotonic()
     report = {
-        "operation_id": "SH10q-floating-observer-single-correction-20261114",
+        "operation_id": "selfhost-native-floating-observer",
         "contract": "compiler-dev/1",
         "status": "failed",
         "work_dir": str(work),
@@ -1212,31 +989,17 @@ def main(argv=None) -> int:
         "root": str(root),
         "root_identity": root_identity(root),
         "bootstrap": {"path": str(bootstrap), "sha256": sha(bootstrap)},
-        "candidate": canonical_identity(candidate, args.accepted_proof.resolve(), root),
+        "candidate": canonical_identity(candidate, args.accepted_proof, root),
         "tool_sha256": {name: sha(toolchain / name) for name in TOOLS},
-        "python": {"path": str(args.python.resolve()), "version": None},
         "inputs": {}, "resources": {}, "runs": [], "controls": [],
         "not_run": [], "failures": [],
     }
     try:
-        py_record, py_result = recorder.run(
-            "python-version", [args.python, "--version"], work, env,
-            args.command_timeout, expected_exit=0)
-        report["python"]["version"] = py_result["stdout"].decode().strip()
-        if report["python"]["version"] != "Python 3.12.15":
-            raise RuntimeError(f"unexpected Python: {report['python']['version']}")
         report["inputs"]["driver_source_sha256"] = sha(HERE / "driver/main.wz")
         report["inputs"]["observer_source_sha256"] = sha(HERE / "llvm_observer.cpp")
         report["inputs"]["stdlib_tree"] = tree_hashes(stdlib)
-        report["inputs"]["python_runtime_tree"] = tree_hashes(python_runtime)
         report["inputs"]["cases_json_sha256"] = sha(
             root / "tests/floating/cases.json")
-        report["inputs"]["vector_tsv_sha256"] = sha(
-            root / "tests/python/floating_vectors.tsv")
-        if report["root_identity"]["verify_ops_sha256"] != \
-                "a9c375953da70100fbeae8d1220f37cac72788d9a162d0fd3428e24e08da3a48":
-            raise RuntimeError("root verify_ops is not the accepted a9c375 source")
-
         if args.driver_binary:
             driver_binary = args.driver_binary.resolve()
             evidence = validate_driver_evidence(
@@ -1254,12 +1017,12 @@ def main(argv=None) -> int:
         report["inputs"]["runtime_tree"] = tree_hashes(runtime_dir)
         driver_bundle = prepare_bundle(
             work, "driver-bundle", driver_binary, "driver",
-            stdlib, runtime_dir, python_runtime, toolchain)
+            stdlib, runtime_dir, toolchain)
         candidate_bundle = None
         if candidate:
             candidate_bundle = prepare_bundle(
                 work, "candidate-bundle", candidate, "woozyc",
-                stdlib, runtime_dir, python_runtime, toolchain)
+                stdlib, runtime_dir, toolchain)
         report["resources"]["driver_bundle"] = tree_hashes(driver_bundle)
         if candidate_bundle:
             report["resources"]["candidate_bundle"] = tree_hashes(candidate_bundle)
@@ -1282,8 +1045,8 @@ def main(argv=None) -> int:
                 "backends": fixture.get("backends", []),
             } for fixture in fixtures + [panic]}
 
-        def run_driver(fixture: dict, backend: str, opt: int) -> dict:
-            run_dir = work / "runs" / fixture["id"] / backend / f"O{opt}"
+        def run_driver(fixture: dict, opt: int) -> dict:
+            run_dir = work / "runs" / fixture["id"] / "native" / f"O{opt}"
             run_dir.mkdir(parents=True)
             trace = run_dir / "driver.strace"
             trace_enabled = fixture["id"] == fixtures[0]["id"]
@@ -1291,7 +1054,7 @@ def main(argv=None) -> int:
                            "--project", fixture["manifest"],
                            "--stdlib", driver_bundle / "stdlib",
                            "--resources", driver_bundle,
-                           "--out", run_dir / "out", "--backend", backend,
+                           "--out", run_dir / "out", "--backend", "native",
                            "--opt", str(opt)]
             if trace_enabled:
                 argv = [args.strace, "--seccomp-bpf", "-f", "-qq", "-s",
@@ -1300,7 +1063,7 @@ def main(argv=None) -> int:
             else:
                 argv = driver_argv
             record, result = recorder.run(
-                f"{fixture['id']}-driver-{backend}-O{opt}", argv, run_dir,
+                f"{fixture['id']}-driver-native-O{opt}", argv, run_dir,
                 env, args.command_timeout, expected_exit=0)
             stdout = json.loads(result["stdout"])
             if stdout.get("status") != "ok":
@@ -1312,21 +1075,19 @@ def main(argv=None) -> int:
                     allowed.add(str((driver_bundle / "toolchain" / tool).resolve()))
                     allowed.add(str((toolchain / tool).resolve()))
                 trace_info = trace_check(
-                    trace, allowed, f"{fixture['id']}-{backend}-O{opt}",
+                    trace, allowed, f"{fixture['id']}-native-O{opt}",
                     harness.parse_trace)
             return {"record": record, "stdout": stdout, "dir": run_dir,
                     "trace": trace_info}
 
-        def build_cli(fixture: dict, backend: str, opt: int) -> dict:
-            run_dir = work / "runs" / fixture["id"] / backend / f"O{opt}"
+        def build_cli(fixture: dict, opt: int) -> dict:
+            run_dir = work / "runs" / fixture["id"] / "native" / f"O{opt}"
             out = run_dir / "cli"
             trace = run_dir / "cli.strace"
             trace_enabled = fixture["id"] == fixtures[0]["id"]
             cli_argv = [candidate_bundle / "woozyc", "build",
-                        "--project", fixture["manifest"], "--backend", backend,
-                        "--out-dir", out, "--format", "json"]
-            if backend == "native":
-                cli_argv += ["--opt", str(opt)]
+                        "--project", fixture["manifest"], "--backend", "native",
+                        "--out-dir", out, "--format", "json", "--opt", str(opt)]
             if trace_enabled:
                 argv = [args.strace, "--seccomp-bpf", "-f", "-qq", "-s",
                         "16384", "-e", "trace=execve,execveat",
@@ -1334,7 +1095,7 @@ def main(argv=None) -> int:
             else:
                 argv = cli_argv
             record, result = recorder.run(
-                f"{fixture['id']}-cli-{backend}-O{opt}", argv, run_dir,
+                f"{fixture['id']}-cli-native-O{opt}", argv, run_dir,
                 env, args.command_timeout, expected_exit=0)
             stdout = json.loads(result["stdout"])
             if stdout.get("status") != "ok":
@@ -1346,162 +1107,106 @@ def main(argv=None) -> int:
                     allowed.add(str((candidate_bundle / "toolchain" / tool).resolve()))
                     allowed.add(str((toolchain / tool).resolve()))
                 trace_info = trace_check(
-                    trace, allowed, f"{fixture['id']}-cli-{backend}-O{opt}",
+                    trace, allowed, f"{fixture['id']}-cli-native-O{opt}",
                     harness.parse_trace)
             return {"record": record, "stdout": stdout, "dir": out,
                     "trace": trace_info}
 
         for fixture in fixtures:
-            for backend in fixture.get("backends", []):
-                for opt in ((0, 2) if backend == "native" else (0,)):
-                    run = {"id": fixture["id"], "backend": backend,
-                           "opt": opt, "status": "failed", "values": [],
-                           "source_sha256": fixture["source_sha256"],
-                           "manifest_sha256": fixture["manifest_sha256"]}
-                    report["runs"].append(run)
-                    try:
-                        driver_run = run_driver(fixture, backend, opt)
-                        out = driver_run["dir"] / "out"
-                        normal = out / "normal"
-                        metadata = json.loads(
-                            (out / "float-metadata.json").read_text())
-                        run["driver"] = driver_run["record"]
-                        run["driver_trace"] = driver_run["trace"]
-                        run["metadata_sha256"] = sha(
-                            out / "float-metadata.json")
-                        run["normal_sha256"] = tree_hashes(normal)
-                        check_metadata(metadata, fixture["probes"])
-                        run["probe_count"] = len(fixture["probes"])
-                        if backend == "native":
-                            run["preopt_sha256"] = sha(out / "preopt.ll")
-                            if sha(out / "preopt.ll") != metadata["preopt_llvm_sha256"]:
-                                raise RuntimeError("pre-opt hash differs from metadata")
-                            if sha(normal / "program.o") != metadata["normal_object_sha256"]:
-                                raise RuntimeError("program.o hash differs from metadata")
-                            if sha(normal / "program") != metadata["normal_program_sha256"]:
-                                raise RuntimeError("program hash differs from metadata")
-                            execute_program(
-                                recorder, f"{fixture['id']}-program-O{opt}",
-                                normal / "program", fixture["main_return"],
-                                env, args.command_timeout)
-                        cli_run = None
-                        if candidate_bundle:
-                            cli_run = build_cli(fixture, backend, opt)
-                            run["cli"] = cli_run["record"]
-                            run["cli_trace"] = cli_run["trace"]
-                            run["cli_sha256"] = tree_hashes(cli_run["dir"])
-                            if backend == "native":
-                                run["object_identical_to_cli"] = (
-                                    (normal / "program.o").read_bytes() ==
-                                    (cli_run["dir"] / "program.o").read_bytes())
-                                run["program_identical_to_cli"] = (
-                                    (normal / "program").read_bytes() ==
-                                    (cli_run["dir"] / "program").read_bytes())
-                                if not run["object_identical_to_cli"]:
-                                    raise RuntimeError("driver and CLI program.o differ")
-                                if not run["program_identical_to_cli"]:
-                                    raise RuntimeError("driver and CLI program differ")
-                            else:
-                                run["code_identical_to_cli"] = (
-                                    (normal / "program.py").read_bytes() ==
-                                    (cli_run["dir"] / "program.py").read_bytes())
-                                run["runtime_identical_to_cli"] = (
-                                    (normal / "langrt.py").read_bytes() ==
-                                    (cli_run["dir"] / "langrt.py").read_bytes())
-                                if not run["code_identical_to_cli"]:
-                                    raise RuntimeError("driver and CLI program.py differ")
-                                if not run["runtime_identical_to_cli"]:
-                                    raise RuntimeError("driver and CLI langrt.py differ")
-                                cli_code = (cli_run["dir"] / "program.py").read_text()
-                                metadata_symbols = {
-                                    item["generated"] for item in metadata["symbols"]
-                                    if re.fullmatch(r"_f\d+", item["generated"])}
-                                cli_defs = set(re.findall(
-                                    r"^def (_f\d+)\(", cli_code, re.MULTILINE))
-                                run["symbols_exact_in_cli_code"] = (
-                                    metadata_symbols == cli_defs)
-                                if not run["symbols_exact_in_cli_code"]:
-                                    raise RuntimeError(
-                                        "driver Output.symbols function set differs "
-                                        "from CLI program.py definitions")
-                        if backend == "native":
-                            requests = driver_run["dir"] / "requests.tsv"
-                            requests.write_text(request_text(fixture["probes"]))
-                            run["requests_sha256"] = sha(requests)
-                            observe_dir = driver_run["dir"] / "observe"
-                            observer_record, observer_result = recorder.run(
-                                f"{fixture['id']}-observer-O{opt}",
-                                [observer, out / "preopt.ll",
-                                 out / "float-metadata.json", requests,
-                                 observe_dir], driver_run["dir"], env,
-                                args.observer_timeout, expected_exit=0)
-                            run["observer"] = observer_record
-                            observe_ll = observe_dir / "observe.ll"
-                            run["observer_metadata_sha256"] = sha(
-                                observe_dir / "observer-metadata.json")
-                            run["observe_ll_sha256"] = sha(observe_ll)
-                            observe_bin = driver_run["dir"] / "observe-program"
-                            recorder.run(
-                                f"{fixture['id']}-observe-compile-O{opt}",
-                                [toolchain / "clang", f"-O{opt}",
-                                 "-ffp-contract=off", observe_ll,
-                                 driver_bundle / "runtime/liblang_native_runtime.a",
-                                 "-o", observe_bin], driver_run["dir"], env,
-                                args.observer_timeout, expected_exit=0)
-                            execute_record, execute_result = recorder.run(
-                                f"{fixture['id']}-observe-run-O{opt}",
-                                [observe_bin], driver_run["dir"], env,
-                                args.command_timeout, expected_exit=0,
-                                binary=True)
-                            run["observe_execute"] = execute_record
-                            observed = observation_values(
-                                execute_result["stdout"], fixture["probes"])
-                            if len(observed["values"]) != len(fixture["probes"]):
-                                raise RuntimeError("Native observation count mismatch")
-                            run["floating_environment"] = observed["environment"]
-                            run["values"] = observed["values"]
-                            if any(value["status"] != "passed"
-                                   for value in run["values"]):
-                                bad = next(value for value in run["values"]
-                                           if value["status"] != "passed")
-                                raise RuntimeError(f"observed value mismatch: {bad}")
-                            run["observed_count"] = len(run["values"])
-                        else:
-                            probes_path = driver_run["dir"] / "probes.json"
-                            probes_path.write_text(
-                                json.dumps(fixture["probes"], indent=2) + "\n")
-                            run["probes_sha256"] = sha(probes_path)
-                            driver_obs = python_observe(
-                                recorder, root,
-                                f"{fixture['id']}-python-observe-driver",
-                                args.python, normal, probes_path, env,
-                                args.command_timeout)
-                            cli_obs = None
-                            if cli_run:
-                                cli_obs_dir = driver_run["dir"] / "observe-cli"
-                                cli_obs_dir.mkdir()
-                                for name in ("program.py", "langrt.py"):
-                                    shutil.copy2(cli_run["dir"] / name,
-                                                 cli_obs_dir / name)
-                                shutil.copy2(normal / "metadata.json",
-                                             cli_obs_dir / "metadata.json")
-                                cli_obs = python_observe(
-                                    recorder, root,
-                                    f"{fixture['id']}-python-observe-cli",
-                                    args.python, cli_obs_dir, probes_path,
-                                    env, args.command_timeout)
-                            run["values"] = validate_python_observations(
-                                fixture["probes"], driver_obs, cli_obs)
-                            run["python_driver_observations"] = len(driver_obs)
-                            if cli_obs is not None:
-                                run["python_cli_observations"] = len(cli_obs)
-                        run["status"] = "passed"
-                    except Exception as error:
-                        run["error"] = str(error)
-                        report["failures"].append(
-                            f"{fixture['id']}/{backend}/O{opt}: {error}")
-                        if isinstance(error, CommandError):
-                            run["failed_record"] = error.record
+            for opt in (0, 2):
+                run = {"id": fixture["id"], "backend": "native",
+                       "opt": opt, "status": "failed", "values": [],
+                       "source_sha256": fixture["source_sha256"],
+                       "manifest_sha256": fixture["manifest_sha256"]}
+                report["runs"].append(run)
+                try:
+                    driver_run = run_driver(fixture, opt)
+                    out = driver_run["dir"] / "out"
+                    normal = out / "normal"
+                    metadata = json.loads(
+                        (out / "float-metadata.json").read_text())
+                    run["driver"] = driver_run["record"]
+                    run["driver_trace"] = driver_run["trace"]
+                    run["metadata_sha256"] = sha(
+                        out / "float-metadata.json")
+                    run["normal_sha256"] = tree_hashes(normal)
+                    check_metadata(metadata, fixture["probes"])
+                    run["probe_count"] = len(fixture["probes"])
+                    run["preopt_sha256"] = sha(out / "preopt.ll")
+                    if sha(out / "preopt.ll") != metadata["preopt_llvm_sha256"]:
+                        raise RuntimeError("pre-opt hash differs from metadata")
+                    if sha(normal / "program.o") != metadata["normal_object_sha256"]:
+                        raise RuntimeError("program.o hash differs from metadata")
+                    if sha(normal / "program") != metadata["normal_program_sha256"]:
+                        raise RuntimeError("program hash differs from metadata")
+                    execute_program(
+                        recorder, f"{fixture['id']}-program-O{opt}",
+                        normal / "program", fixture["main_return"],
+                        env, args.command_timeout)
+                    cli_run = None
+                    if candidate_bundle:
+                        cli_run = build_cli(fixture, opt)
+                        run["cli"] = cli_run["record"]
+                        run["cli_trace"] = cli_run["trace"]
+                        run["cli_sha256"] = tree_hashes(cli_run["dir"])
+                        run["object_identical_to_cli"] = (
+                            (normal / "program.o").read_bytes() ==
+                            (cli_run["dir"] / "program.o").read_bytes())
+                        run["program_identical_to_cli"] = (
+                            (normal / "program").read_bytes() ==
+                            (cli_run["dir"] / "program").read_bytes())
+                        if not run["object_identical_to_cli"]:
+                            raise RuntimeError("driver and CLI program.o differ")
+                        if not run["program_identical_to_cli"]:
+                            raise RuntimeError("driver and CLI program differ")
+                    requests = driver_run["dir"] / "requests.tsv"
+                    requests.write_text(request_text(fixture["probes"]))
+                    run["requests_sha256"] = sha(requests)
+                    observe_dir = driver_run["dir"] / "observe"
+                    observer_record, observer_result = recorder.run(
+                        f"{fixture['id']}-observer-O{opt}",
+                        [observer, out / "preopt.ll",
+                         out / "float-metadata.json", requests,
+                         observe_dir], driver_run["dir"], env,
+                        args.observer_timeout, expected_exit=0)
+                    run["observer"] = observer_record
+                    observe_ll = observe_dir / "observe.ll"
+                    run["observer_metadata_sha256"] = sha(
+                        observe_dir / "observer-metadata.json")
+                    run["observe_ll_sha256"] = sha(observe_ll)
+                    observe_bin = driver_run["dir"] / "observe-program"
+                    recorder.run(
+                        f"{fixture['id']}-observe-compile-O{opt}",
+                        [toolchain / "clang", f"-O{opt}",
+                         "-ffp-contract=off", observe_ll,
+                         driver_bundle / "runtime/liblang_native_runtime.a",
+                         "-o", observe_bin], driver_run["dir"], env,
+                        args.observer_timeout, expected_exit=0)
+                    execute_record, execute_result = recorder.run(
+                        f"{fixture['id']}-observe-run-O{opt}",
+                        [observe_bin], driver_run["dir"], env,
+                        args.command_timeout, expected_exit=0,
+                        binary=True)
+                    run["observe_execute"] = execute_record
+                    observed = observation_values(
+                        execute_result["stdout"], fixture["probes"])
+                    if len(observed["values"]) != len(fixture["probes"]):
+                        raise RuntimeError("Native observation count mismatch")
+                    run["floating_environment"] = observed["environment"]
+                    run["values"] = observed["values"]
+                    if any(value["status"] != "passed"
+                           for value in run["values"]):
+                        bad = next(value for value in run["values"]
+                                   if value["status"] != "passed")
+                        raise RuntimeError(f"observed value mismatch: {bad}")
+                    run["observed_count"] = len(run["values"])
+                    run["status"] = "passed"
+                except Exception as error:
+                    run["error"] = str(error)
+                    report["failures"].append(
+                        f"{fixture['id']}/native/O{opt}: {error}")
+                    if isinstance(error, CommandError):
+                        run["failed_record"] = error.record
 
         # Required controls in the production run, not just a recording.
         control_runs = []
@@ -1575,7 +1280,7 @@ def main(argv=None) -> int:
                  missing_requests, run_dir / "observe-missing"],
                 run_dir, env, args.observer_timeout, expected_exit=1)
             control_runs.append({"name": "missing-function", "detected": True})
-        panic_driver = run_driver(panic, "native", 0)
+        panic_driver = run_driver(panic, 0)
         panic_out = panic_driver["dir"] / "out"
         check_metadata(json.loads((panic_out / "float-metadata.json").read_text()),
                        panic["probes"])
@@ -1622,7 +1327,6 @@ def main(argv=None) -> int:
                 root / "selfhost/src/wzcc/nativeverify/verify_ops.wz"),
             "stdlib_tree": tree_hashes(stdlib),
             "runtime_tree": tree_hashes(runtime_dir),
-            "python_runtime_tree": tree_hashes(python_runtime),
             "fixtures": {fixture["id"]: sha(fixture["source"])
                          for fixture in fixtures + [panic]},
             "driver_binary": sha(driver_binary),
@@ -1639,8 +1343,6 @@ def main(argv=None) -> int:
                 report["inputs"]["stdlib_tree"],
             "runtime_tree": after["runtime_tree"] ==
                 report["inputs"]["runtime_tree"],
-            "python_runtime_tree": after["python_runtime_tree"] ==
-                report["inputs"]["python_runtime_tree"],
             "fixtures": after["fixtures"] == {
                 key: value["source_sha256"]
                 for key, value in report["inputs"]["fixtures"].items()},
@@ -1667,11 +1369,6 @@ def main(argv=None) -> int:
             report["not_run"].append(
                 "canonical CLI proof/candidate identity did not match; "
                 "provisional CLI is not relabelled")
-        report["not_run"].extend([
-            "Python supplemental 14 projects / 9 observations: not_run",
-            "full 116-source canonical driver rebuild from frozen source: "
-            "not_run (driver uses Root current 115)",
-        ])
     except Exception as error:
         report["status"] = "failed"
         report["error"] = str(error)

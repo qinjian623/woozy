@@ -16,7 +16,7 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    for key in ("cli", "probe", "root", "python", "cxx", "runtime", "out"):
+    for key in ("cli", "probe", "root", "cxx", "runtime", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--case", action="append")
     args = parser.parse_args()
@@ -141,30 +141,6 @@ def main():
                     "frees": frees,
                     "live": live,
                 }
-
-            python_out = args.out / ident / "python"
-            python_out.mkdir(parents=True, exist_ok=True)
-            python_build = command(
-                [
-                    args.cli,
-                    "build",
-                    "--project",
-                    manifest,
-                    "--backend",
-                    "python",
-                    "--out-dir",
-                    python_out,
-                    "--format",
-                    "json",
-                ]
-            )
-            row["python-build"] = python_build
-            ok(python_build)
-            assert json.loads(python_build["stdout"])["status"] == "ok", python_build
-            python_run = command([args.python, "-s", python_out / "program.py"])
-            row["python-run"] = python_run
-            assert python_run["exit"] == case["main_return"], python_run
-            assert not python_run["stdout"] and not python_run["stderr"], python_run
 
             row["hashes"] = {
                 str(p.relative_to(args.out)): digest(p)

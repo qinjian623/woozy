@@ -22,9 +22,8 @@ uint32_t lang_text_at_v1(const LangText *text, uint64_t index) noexcept;
 void lang_text_slice_v1(LangText *out, const LangText *text,
                         uint64_t start, uint64_t end) noexcept;
 // Private std/text cursor protocol. Native positions are byte offsets at
-// Unicode boundaries in the same source string. The Python implementation
-// uses scalar offsets. read packs the scalar in the high 32 bits and the
-// forward step in the low 32 bits. Forward reads require a position
+// Unicode boundaries in the same source string. read packs the scalar in
+// the high 32 bits and the forward step in the low 32 bits. Forward reads require a position
 // before the end.
 // A nonempty Native cursor slice retains its original source storage.
 uint64_t lang_text_cursor_at_v1(const LangText *text, uint64_t index) noexcept;

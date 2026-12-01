@@ -49,12 +49,11 @@ def main():
                         assert result['stderr'] == 'LANG_NATIVE_PANIC:v1:runtime-handle-misuse:0:0:0\n', result
                     else:
                         assert result['stderr_hex'] == '', result
-        for backend in ('python',):
-            result = command([args.cli, 'check', '--project',
-                              args.root / 'tests/native/concurrency/basic/lang.toml',
-                              '--backend', backend, '--format', 'json'], args.root)
-            report[backend] = result
-            assert result['exit'] != 0 and 'E_CAPABILITY_UNAVAILABLE' in result['stdout'], result
+        result = command([args.cli, 'check', '--project',
+                          args.root / 'tests/native/concurrency/basic/lang.toml',
+                          '--backend', 'python', '--format', 'json'], args.root)
+        report['python'] = result
+        assert result['exit'] == 2 and 'E_DRIVER_ARGUMENT' in result['stderr'], result
         report['status'] = 'passed'
     finally:
         (args.out / 'summary.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')

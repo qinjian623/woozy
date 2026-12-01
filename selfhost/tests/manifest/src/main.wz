@@ -162,7 +162,7 @@ func test_main_config(stats inout Stats, base string) throws os.Error {
         "source_root = \"src-link\"",
         "entry = \"app\"",
         "[build]",
-        "backend = \"python\"",
+        "backend = \"native\"",
         "word_bits = 32",
         "[build.native]",
         "runtime = \"hosted\"",
@@ -170,9 +170,10 @@ func test_main_config(stats inout Stats, base string) throws os.Error {
         "kind = \"source\"",
         "path = \"vendor/zeta\"",
         "[dependencies.alpha]",
-        "kind = \"python\"",
+        "kind = \"native\"",
         "binding = \"bindings/a.json\"",
-        "host_package = \"host\"",
+        "libraries = []",
+        "library_dirs = []",
         "[dependencies.beta]",
         "kind = \"native\"",
         "binding = \"bindings/b.json\"",
@@ -198,7 +199,7 @@ func test_main_config(stats inout Stats, base string) throws os.Error {
         "main canonical source root through symlink");
     check(inout stats,config.package_name == "demo","main package name");
     check(inout stats,config.entry == "app","main entry");
-    check(inout stats,config.backend == "python","main backend");
+    check(inout stats,config.backend == "native","main backend");
     check(inout stats,config.word_bits == 32,"main word_bits");
     check(inout stats,config.hosted,"main hosted runtime");
     check(inout stats,vec.len(manager.snapshots) == 1 &&
@@ -219,13 +220,13 @@ func test_main_config(stats inout Stats, base string) throws os.Error {
         let beta = config.dependencies[1];
         let zeta = config.dependencies[2];
         check(inout stats,alpha.name == "alpha","main dependency order alpha");
-        check(inout stats,alpha.kind == "python" &&
+        check(inout stats,alpha.kind == "native" &&
             alpha.binding == paths.join(manifest_dir,"bindings/a.json") &&
-            alpha.host_package == "host" &&
+            alpha.host_package == "" &&
             alpha.source == "" &&
             vec.len(alpha.libraries) == 0 &&
             vec.len(alpha.library_dirs) == 0,
-            "main python dependency fields");
+            "main native dependency fields");
         check(inout stats,beta.name == "beta" && beta.kind == "native" &&
             beta.binding == paths.join(manifest_dir,"bindings/b.json") &&
             beta.host_package == "" && beta.source == "",
@@ -419,15 +420,12 @@ func test_invalid_cases(stats inout Stats, base string) throws os.Error {
         BadCase(name: "source-unknown-key", text: BASE+
             "[dependencies.foo]\nkind = \"source\"\npath = \"x\"\nextra = 1\n",
             message: "unknown dependency key: extra", is_main: true),
-        BadCase(name: "python-missing-binding", text: BASE+
-            "[dependencies.foo]\nkind = \"python\"\nhost_package = \"h\"\n",
-            message: "missing or invalid binding", is_main: true),
-        BadCase(name: "python-missing-host", text: BASE+
-            "[dependencies.foo]\nkind = \"python\"\nbinding = \"b.json\"\n",
-            message: "missing or invalid host_package", is_main: true),
-        BadCase(name: "python-nul-binding", text: BASE+
-            "[dependencies.foo]\nkind = \"python\"\nbinding = \"b\\u0000.json\"\nhost_package = \"h\"\n",
-            message: "missing or invalid binding", is_main: true),
+        BadCase(name: "python-dependency-rejected", text: BASE+
+            "[dependencies.foo]\nkind = \"python\"\nbinding = \"b.json\"\nhost_package = \"h\"\n",
+            message: "Python dependencies are not supported; use kind = \"native\" or \"source\"", is_main: true),
+        BadCase(name: "backend-python-rejected", text: BASE+
+            "[build]\nbackend = \"python\"\n",
+            message: "the Python backend is not supported; use backend = \"native\"", is_main: true),
         BadCase(name: "native-missing-libraries", text: BASE+
             "[dependencies.foo]\nkind = \"native\"\nbinding = \"b.json\"\n",
             message: "native dependency requires a libraries array", is_main: true),

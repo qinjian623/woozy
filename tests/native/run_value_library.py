@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute the same text/Vec program on both backends and count native frees."""
+"""Execute the text/Vec program on Native and count native frees."""
 import argparse
 import json
 from pathlib import Path
@@ -7,13 +7,13 @@ import re
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from string_cases import command, succeeded
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'root', 'clang', 'lld', 'runtime', 'python', 'out'):
+    for name in ('cli', 'root', 'clang', 'lld', 'runtime', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -26,7 +26,7 @@ def main():
             args.root/'tests/native/value_library/lifetime_probe.cpp', '-o', probe])
         succeeded(row)
         manifest = args.root/'tests/native/value_library/lang.toml'
-        for backend, opt in (('native', 0), ('native', 2), ('python', None)):
+        for backend, opt in (('native', 0), ('native', 2)):
             out = args.out / f'{backend}-{opt}'
             argv = [args.cli, 'build', '--project', manifest, '--backend', backend,
                     '--out-dir', out, '--format', 'json']
@@ -35,8 +35,7 @@ def main():
             row = dict(backend=backend, opt=opt, build=command(argv))
             report['executions'].append(row)
             succeeded(row['build'])
-            row['execute'] = run = command([out/'program'] if backend == 'native'
-                                          else [args.python, '-B', '-s', out/'program.py'])
+            row['execute'] = run = command([out/'program'])
             succeeded(run)
             if backend == 'native':
                 binary = args.out / f'lifetime-{opt}'
@@ -67,17 +66,15 @@ def main():
                 'entry="app"\n[build]\nbackend="native"\nword_bits=64\n')
             (project/'src/main.wz').write_text(
                 'package app;import "std/vec" as vec;func main() i32 {' + body + 'return 0;}')
-            for backend in ('native', 'python'):
-                out = project / backend
-                row = dict(case=name, backend=backend, build=command([
-                    args.cli, 'build', '--project', project/'lang.toml', '--backend', backend,
-                    '--out-dir', out, '--format', 'json']))
-                report['panics'].append(row)
-                succeeded(row['build'])
-                row['execute'] = run = command([out/'program'] if backend == 'native'
-                                              else [args.python, '-B', '-s', out/'program.py'])
-                marker = f'LANG_NATIVE_PANIC:v1:{cause}:' if backend == 'native' else 'LANG_PANIC:'
-                assert run['returncode'] == 101 and marker in run['stderr'], run
+            out = project / 'native'
+            row = dict(case=name, backend='native', build=command([
+                args.cli, 'build', '--project', project/'lang.toml', '--backend', 'native',
+                '--out-dir', out, '--format', 'json']))
+            report['panics'].append(row)
+            succeeded(row['build'])
+            row['execute'] = run = command([out/'program'])
+            marker = f'LANG_NATIVE_PANIC:v1:{cause}:'
+            assert run['returncode'] == 101 and marker in run['stderr'], run
         report['status'] = 'passed'
     finally:
         path = args.out/'value-library-results.json'

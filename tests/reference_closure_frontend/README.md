@@ -55,13 +55,11 @@ with the real backend and executes it:
 ```sh
 python3 tests/reference_closure_frontend/run_reference_closure_cases.py \
   --woozyc build/llvm-clang22/woozyc \
-  --root . --python /path/to/python3.12
+  --root .
 ```
 
 Native O0/O2 must return 0 for all thirteen closure/bound/function/indirect/
-thread cases. Python 3.12 returns 0 for twelve; `thread-capture-scalar-arg` is
-reported `not_run` on Python because the parallel Python backend still rejects
-that call signature. Source `Weak` runtime cases are not part of this task.
+thread cases. Source `Weak` runtime cases are not part of this task.
 
 ## Verification performed
 
@@ -73,14 +71,9 @@ that call signature. Source `Weak` runtime cases are not part of this task.
   Function was POD/unsupported).
 - new closure frontend test: passed.
 - Native O0 and O2: all thirteen runtime fixtures returned 0.
-- Python 3.12.15: twelve runtime fixtures returned 0; thread capture is
-  `not_run` with the backend diagnostic recorded.
 
 ## Explicit remaining limitations
 
-- Python/64 still rejects `thread.spawn` with a capturing entry
-  (`E_CAPABILITY_UNAVAILABLE: backend does not support this call signature`);
-  Native O0/O2 execute it. This belongs to the parallel Python backend.
 - Source `Weak` operations/runtime remain with the parallel owners; only the
   shared Weak schema/frontend from the snapshot is assumed here.
 - Bound method values through a constrained `T` value receiver (trait method

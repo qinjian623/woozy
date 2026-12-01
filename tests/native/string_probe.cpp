@@ -78,6 +78,8 @@ int main(int argc, char **argv) {
       if (s.name == "main" && s.kind == modules::SymbolKind::function) entry = s.id;
     backend::native::Options options;
     options.optimization = unsigned(std::stoul(argv[3]));
+    // generated.o is compared byte-for-byte with the CLI executable object.
+    options.standalone_executable = true;
     auto emitted = backend::native::emit(*lowered.value, entry, options);
     need(emitted.success(), "emit strings");
     need(checked.value->module().types.size() == type_count, "shared TypeContext changed");

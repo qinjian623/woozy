@@ -15,19 +15,14 @@ import "std/option" as option;
 import "std/vec" as vec;
 
 func run_verification(state inout hircore.Verifier, externals Vec[ExternalFunction]) throws hircore.Invalid {
-    hircore.need(hircore.backend_is(state.m.config.backend, model.Backend.Native) ||
-         hircore.backend_is(state.m.config.backend, model.Backend.Python),
+    hircore.need(hircore.backend_is(state.m.config.backend, model.Backend.Native),
         "invalid backend");
     hircore.need(state.m.config.word_bits == 32 || state.m.config.word_bits == 64,
         "invalid target word width");
     let project = state.m.resolved.project;
     hircore.need(project.word_bits == state.m.config.word_bits,
         "HIR target differs from project target");
-    var project_backend = "python";
-    if hircore.backend_is(state.m.config.backend, model.Backend.Native) {
-        project_backend = "native";
-    }
-    hircore.need(project.backend == project_backend,
+    hircore.need(project.backend == "native",
         "HIR target differs from project target");
     hircore.need(state.m.identity < vec.len(project.modules) &&
          project.modules[state.m.identity].id == state.m.identity,

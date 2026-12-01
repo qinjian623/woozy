@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check list inference and execute the same program on both backends."""
+"""Check list inference and execute the Native program."""
 import argparse
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import run_unbound_methods as common
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'root', 'python', 'out'):
+    for name in ('cli', 'root', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--library', type=Path)
     args = parser.parse_args()

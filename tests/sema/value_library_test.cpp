@@ -43,11 +43,9 @@ struct Fixture {
     fs::create_directories((path/name).parent_path());
     std::ofstream out(path/name); out << text; need(bool(out), "fixture write failed");
   }
-  auto check(const std::string &source, const fs::path &stdlib, Backend backend=Backend::native) {
+  auto check(const std::string &source, const fs::path &stdlib) {
     write("lang.toml", "schema_version=1\n[package]\nname=\"values\"\nsource_root=\"src\"\n"
-                       "entry=\"app\"\n[build]\nbackend=\"" +
-                       std::string(backend==Backend::python?"python":"native") +
-                       "\"\nword_bits=64\n");
+                       "entry=\"app\"\n[build]\nbackend=\"native\"\nword_bits=64\n");
     write("src/main.wz", source);
     auto loaded = modules::load_project({path/"lang.toml", stdlib, {}}, sources);
     if (!loaded.success()) {
@@ -57,7 +55,7 @@ struct Fixture {
     }
     auto resolved = modules::resolve_project(
         std::make_shared<const modules::Project>(std::move(*loaded.value)));
-    return sema::check_types(resolved, Config{backend,64});
+    return sema::check_types(resolved, Config{Backend::native,64});
   }
 };
 const char *program = R"wz(package app;
@@ -158,11 +156,6 @@ void suite(const fs::path &root) {
   auto verified=verify_types(good);
   need(verified.success(),"value library verify failed\n"+diagnostics(verified));
   need(check_backend_capabilities(good).success(),"Native value capabilities rejected");
-  Fixture python_fixture;
-  auto python=python_fixture.check(program,root/"stdlib",Backend::python);
-  need(python.success(),"Python static checking failed\n"+diagnostics(python));
-  auto python_capabilities=check_backend_capabilities(*python.value);
-  need(python_capabilities.success(),"Python value capabilities rejected\n"+diagnostics(python_capabilities));
   std::set<SystemOperation> operations;
   for(const auto &node:good.nodes)
     if(auto *call=std::get_if<Call>(&node.data);call&&call->system) operations.insert(*call->system);
@@ -255,7 +248,7 @@ void suite(const fs::path &root) {
   auto absent=missing.check("package app; import \"std/text\" as text; func main() i32 { text.bad(65); return 0; }",missing.path/"stdlib");
   need(!absent.success()&&has(absent,"E_CAPABILITY_UNAVAILABLE")&&!has(absent,"E_INTERNAL_ERROR"),
        "missing standard nominal became an internal error\n"+diagnostics(absent));
-  std::cout<<"passed: String language operations, all value stdlib operations, generic substitution, Native/Python capabilities and source/HIR rejection\n";
+  std::cout<<"passed: String language operations, all value stdlib operations, generic substitution, Native capabilities and source/HIR rejection\n";
 }
 } // namespace
 int main(int argc,char **argv) {

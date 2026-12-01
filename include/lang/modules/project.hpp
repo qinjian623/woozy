@@ -4,6 +4,10 @@
 #include <variant>
 
 namespace lang::modules {
+// Python schema-v1 binding records are retained only as frozen compatibility
+// types for existing HIR/identity inspection. load_project no longer parses
+// these bundles, and the checker/capability verifier reject any Project that
+// carries one. New bindings must use the C ABI records below.
 // Parsed declarations only. Review status is a claim in the input, not proof
 // that a package was imported or checked against a dependency lock.
 struct BindingParameter {
@@ -33,8 +37,9 @@ struct BindingIndexer {
   std::string owner_type, index_type, result_type, error_type;
   bool readable = false, writable = false;
 };
-// A declared Python slice. A null endpoint type means that endpoint cannot be
-// supplied in source; an omitted endpoint is passed as None.
+// Compatibility record for a declared Python slice. A null endpoint type means
+// that endpoint cannot be supplied in source; an omitted endpoint is passed as
+// None. Not loaded or type-checked by the native-only frontend.
 struct BindingSlice {
   std::string owner_type, result_type, error_type;
   std::optional<std::string> start_type, end_type;
@@ -86,6 +91,8 @@ struct BindingBundle {
   SourceSpan source;
   int schema_version;
   std::string contract, review_status;
+  // Retained for deserialization compatibility; the native-only frontend no
+  // longer consults this list.
   std::vector<std::string> allowed_backends;
   std::vector<PackageRequirement> package_requirements;
   std::vector<BindingModule> modules;
@@ -212,12 +219,15 @@ struct ParseCache;
 struct ProjectOptions {
   std::filesystem::path manifest;
   std::optional<std::filesystem::path> std_source_root;
+  // Deprecated Python binding input. Resolution rejects it with
+  // E_CAPABILITY_UNAVAILABLE instead of loading a schema-v1 bundle.
   std::optional<std::filesystem::path> std_binding_bundle;
   std::shared_ptr<ParseCache> parse_cache;
 };
 struct Project {
   std::filesystem::path root;
-  std::string package_name, backend;
+  std::string package_name;
+  std::string backend; // "native"; "python" is rejected during resolution.
   unsigned word_bits = 64;
   bool hosted = false; // explicit [build.native] runtime = "hosted"
   ModuleId entry;

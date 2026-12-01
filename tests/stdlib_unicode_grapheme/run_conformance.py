@@ -164,7 +164,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--work-dir", "--out", type=Path, required=True)
-    parser.add_argument("--python", default=sys.executable)
     args = parser.parse_args()
     if args.work_dir.exists():
         raise SystemExit("work dir already exists: %s" % args.work_dir)
@@ -182,22 +181,18 @@ def main():
         env["LD_LIBRARY_PATH"] = str(legacy) + ":" + env.get("LD_LIBRARY_PATH", "")
     report = {"status": "failed", "cases": len(cases), "commands": []}
     try:
-        for backend, opt in (("native", 0), ("native", 2), ("python", None)):
-            out = args.work_dir / (backend + (str(opt) if opt is not None else ""))
+        for opt in (0, 2):
+            out = args.work_dir / f"native{opt}"
             argv = [args.compiler, "build", "--project", args.work_dir / "lang.toml",
-                    "--backend", backend, "--out-dir", out, "--format", "json"]
-            if opt is not None:
-                argv += ["--opt", str(opt)]
+                    "--backend", "native", "--out-dir", out, "--format", "json",
+                    "--opt", str(opt)]
             built = run(argv, env)
             report["commands"].append({"argv": [str(x) for x in argv],
                                        "exit": built.returncode,
                                        "stdout": built.stdout, "stderr": built.stderr})
             if built.returncode != 0:
                 raise SystemExit("build failed: %s" % built.stderr)
-            if backend == "native":
-                program = [out / "program"]
-            else:
-                program = [args.python, "-B", "-s", out / "program.py"]
+            program = [out / "program"]
             executed = run(program, env, timeout=3600)
             report["commands"].append({"argv": [str(x) for x in program],
                                        "exit": executed.returncode,
@@ -213,7 +208,7 @@ def main():
     finally:
         (args.work_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     (args.work_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print("passed: %d official cases on Native O0, Native O2 and Python" % len(cases))
+    print("passed: %d official cases on Native O0 and Native O2" % len(cases))
 
 
 if __name__ == "__main__":

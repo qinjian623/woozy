@@ -39,7 +39,7 @@ EXPECTED = {
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("cli", "probe", "helper", "root", "clang", "runtime", "python", "out"):
+    for name in ("cli", "probe", "root", "clang", "runtime", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
     for name in vars(args):
@@ -49,7 +49,7 @@ def main():
     report = dict(
         status="failed",
         rows=[],
-        tools={str(p): digest(p) for p in (args.cli, args.helper, args.probe, args.runtime)},
+        tools={str(p): digest(p) for p in (args.cli, args.probe, args.runtime)},
     )
 
     def command(row, key, argv):
@@ -63,30 +63,26 @@ def main():
         return result
 
     try:
-        version = run([args.python, "--version"])
-        ok(version, "fixed Python")
-        assert version["stdout"].strip() == "Python 3.12.15", version
         for case, wanted in EXPECTED.items():
             manifest = args.root / "tests/generics/receiver-modes" / case / "lang.toml"
             hashes = source_hashes(manifest.parent)
-            for backend in ("native", "python"):
-                r = row(case, "check", backend=backend, source_sha256=hashes)
-                checked = command(
-                    r,
+            r = row(case, "check", backend='native', source_sha256=hashes)
+            checked = command(
+                r,
+                "check",
+                [
+                    args.cli,
                     "check",
-                    [
-                        args.cli,
-                        "check",
-                        "--project",
-                        manifest,
-                        "--backend",
-                        backend,
-                        "--format",
-                        "json",
-                    ],
-                )
-                ok(checked, "check")
-                r["status"] = "passed"
+                    "--project",
+                    manifest,
+                    "--backend",
+                    'native',
+                    "--format",
+                    "json",
+                ],
+            )
+            ok(checked, "check")
+            r["status"] = "passed"
             for opt in (0, 2):
                 r = row(case, "native", opt=opt, source_sha256=hashes)
                 target = args.out / case / f"O{opt}"
@@ -181,103 +177,6 @@ def main():
                         for x in sequence[bad + 1 : catch]
                     ) == 1, sequence
                 r["status"] = "passed"
-            r = row(case, "python", source_sha256=hashes)
-            target = args.out / case / "python"
-            shutil.rmtree(target, ignore_errors=True)
-            ok(
-                command(
-                    r,
-                    "build",
-                    [
-                        args.cli,
-                        "build",
-                        "--project",
-                        manifest,
-                        "--backend",
-                        "python",
-                        "--format",
-                        "json",
-                        "--out-dir",
-                        target,
-                    ],
-                ),
-                "Python build",
-            )
-            ok(
-                command(
-                    r,
-                    "compile",
-                    [
-                        args.python,
-                        "-B",
-                        "-s",
-                        "-c",
-                        'from pathlib import Path;import sys;[compile(p.read_bytes(),str(p),"exec") for p in Path(sys.argv[1]).glob("*.py")]',
-                        target,
-                    ],
-                ),
-                "whole module compile",
-            )
-            executed = command(r, "execute", [args.python, "-B", "-s", target / "program.py"])
-            ok(executed, "Python execution")
-            assert not executed["stdout"] and not executed["stderr"], executed
-            metadata = target.with_name("metadata")
-            ok(
-                command(r, "emit", [args.helper, "--project", manifest, "--out-dir", metadata]),
-                "metadata helper",
-            )
-            assert all(
-                digest(target / name) == digest(metadata / name)
-                for name in ("program.py", "langrt.py")
-            ), "CLI/helper differ"
-            shutil.copyfile(metadata / "metadata.json", target / "metadata.json")
-            observed = command(
-                r,
-                "observe",
-                [
-                    args.python,
-                    "-B",
-                    "-s",
-                    args.root
-                    / (
-                        "tests/generics/observe_receiver_modes.py"
-                        if case == "owning-move-borrow"
-                        else "tests/python/observe_ownership.py"
-                    ),
-                    target,
-                ],
-            )
-            ok(observed, "Python owner observer")
-            data = json.loads(observed["stdout"])
-            r["observation"] = data
-            assert data["main_return"] == 0 and not data["alive"] and data["frames_clean"] > 0, data
-            assert data["events"] == wanted["events"], data
-            assert len(data["allocations"]) == len(data["frees"]) == wanted["vec"], data
-            if case == "core":
-                operations = data["operations"]
-                a = operations.index(["event", 7])
-                b = operations.index(["event", 9])
-                assert [x for x in operations[a + 1 : b] if x[0] == "free"] == [["free", 8]], (
-                    operations
-                )
-                a = operations.index(["event", 4])
-                b = operations.index(["event", 5])
-                assert [x for x in operations[a + 1 : b] if x[0] == "free"] == [
-                    ["free", 10],
-                    ["free", 9],
-                ], operations
-            if case == "owning-move-borrow":
-                operations = data["operations"]
-                first = operations.index(["event", 1])
-                bad, catch = operations.index(["event", 2]), operations.index(["event", 3])
-                assert operations.index(["free", 0]) < first, operations
-                assert bad < operations.index(["free", 1]) < catch, operations
-                calls = data["borrow_calls"]
-                assert (
-                    sum(x[0] == "begin" for x in calls) == sum(x[0] == "end" for x in calls) == 2
-                ), calls
-                assert data["active_borrows"] == 0, data
-            r["status"] = "passed"
         for case, (source, code) in REJECTS.items():
             project = args.out / "reject-sources" / case
             (project / "src").mkdir(parents=True, exist_ok=True)
@@ -286,48 +185,45 @@ def main():
             manifest.write_text(
                 'schema_version=1\n[package]\nname="app"\nsource_root="src"\nentry="app"\n[build]\nbackend="native"\nword_bits=64\n'
             )
-            for backend in ("native", "python"):
-                for kind in ("check", "fresh", "stale"):
-                    r = row(case, kind, backend=backend, source_sha256=source_hashes(project))
-                    argv = [
-                        args.cli,
-                        "check" if kind == "check" else "build",
-                        "--project",
-                        manifest,
-                        "--backend",
-                        backend,
-                        "--format",
-                        "json",
-                    ]
-                    output = args.out / "rejects" / case / (backend + "-" + kind)
-                    before = None
-                    if kind != "check":
-                        shutil.rmtree(output, ignore_errors=True)
-                        argv += ["--out-dir", output]
-                        if kind == "stale":
-                            output.mkdir(parents=True)
-                            for name in (
-                                "program",
-                                "program.o",
-                                "program.py",
-                                "langrt.py",
-                                "unrelated",
-                            ):
-                                (output / name).write_text("keep " + name)
-                            before = {p.name: digest(p) for p in output.iterdir()}
-                            r["before"] = before
-                    result = command(r, "command", argv)
-                    assert result["exit"] == 1 and diagnostic_codes(result) == {code}, (
-                        case,
-                        code,
-                        result,
-                    )
-                    if kind == "fresh":
-                        assert not output.exists() or not list(output.rglob("*")), output
+            for kind in ("check", "fresh", "stale"):
+                r = row(case, kind, backend='native', source_sha256=source_hashes(project))
+                argv = [
+                    args.cli,
+                    "check" if kind == "check" else "build",
+                    "--project",
+                    manifest,
+                    "--backend",
+                    'native',
+                    "--format",
+                    "json",
+                ]
+                output = args.out / "rejects" / case / ('native' + "-" + kind)
+                before = None
+                if kind != "check":
+                    shutil.rmtree(output, ignore_errors=True)
+                    argv += ["--out-dir", output]
                     if kind == "stale":
-                        r["after"] = {p.name: digest(p) for p in output.iterdir()}
-                        assert r["after"] == before, r
-                    r["status"] = "passed"
+                        output.mkdir(parents=True)
+                        for name in (
+                            "program",
+                            "program.o",
+                            "unrelated",
+                        ):
+                            (output / name).write_text("keep " + name)
+                        before = {p.name: digest(p) for p in output.iterdir()}
+                        r["before"] = before
+                result = command(r, "command", argv)
+                assert result["exit"] == 1 and diagnostic_codes(result) == {code}, (
+                    case,
+                    code,
+                    result,
+                )
+                if kind == "fresh":
+                    assert not output.exists() or not list(output.rglob("*")), output
+                if kind == "stale":
+                    r["after"] = {p.name: digest(p) for p in output.iterdir()}
+                    assert r["after"] == before, r
+                r["status"] = "passed"
         report["status"] = "passed"
     except Exception as error:
         report["error"] = repr(error)

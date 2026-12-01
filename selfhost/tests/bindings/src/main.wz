@@ -1,7 +1,7 @@
 // Test driver for app/wzcc/bindings.
 //
 // Reads one JSON request from standard input:
-//   {"hosted": bool, "ops": [{"kind": "python"|"c", "path": "..."}]}
+//   {"hosted": bool, "ops": [{"kind": "c", "path": "..."}]}
 // and executes the operations in order against one SourceManager and one
 // BindingStore. The report is a deterministic length-prefixed token tree:
 //   s<byte-len>:<bytes>   string
@@ -11,7 +11,7 @@
 //   [ ... ] / { ... }     list / record
 // The C++ oracle (oracle.cpp) prints the same tree for a project loaded by
 // src/modules/project.cpp, so the Python runner compares every published
-// binding record and every diagnostic byte for byte.
+// C binding record and every diagnostic byte for byte.
 package app;
 
 import "app/wzcc/bindings" as bindings;
@@ -477,9 +477,7 @@ func main() i32 throws os.Error {
             failure: model.FailureKind.Internal,
             diagnostics: vec.empty[model.Diagnostic](), has_value: false,
             value: 0);
-        if kind == "python" {
-            result = bindings.load_python(path, inout manager, inout store);
-        } else if kind == "c" {
+        if kind == "c" {
             result = bindings.load_c(path, inout manager, inout store);
         } else {
             return 2;

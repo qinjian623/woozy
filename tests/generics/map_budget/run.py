@@ -23,7 +23,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cli', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--python', type=Path, help='also build and run Python')
     parser.add_argument('--native', action='store_true', help='also build and run Native O0/O2')
     args = parser.parse_args()
     args.cli, args.out = args.cli.resolve(), args.out.resolve()
@@ -40,8 +39,8 @@ def main():
         report['runs'].append(row)
         return row
 
-    def check(manifest, backend, diagnostic=None, message=None):
-        row = run([args.cli, 'check', '--project', manifest, '--backend', backend,
+    def check(manifest, diagnostic=None, message=None):
+        row = run([args.cli, 'check', '--project', manifest, '--backend', 'native',
                    '--format', 'json'])
         response = json.loads(row['stdout'])
         assert not row['stderr'], row
@@ -69,31 +68,25 @@ def main():
                 for i in range(size))
             depth[size] = project(args.out, f'depth-{size}',
                                   chain + '\nfunc main() i32 { return f0[i32](); }')
-        for backend in ('native', 'python'):
-            check(combinations, backend)
-            check(depth[48], backend)
-            check(depth[49], backend, 'E_INSTANTIATION_LIMIT', 'depth budget exceeded (48)')
-            check(count, backend, 'E_INSTANTIATION_LIMIT',
-                  f'count budget exceeded ({INSTANCE_LIMIT})')
-            check(ROOT / 'tests/generics/fixtures/expanding-recursion/lang.toml',
-                  backend, 'E_INSTANTIATION_LIMIT', 'depth budget exceeded (48)')
-            check(ROOT / 'tests/ownership/fixtures/recursive-generic-growth/lang.toml',
-                  backend, 'E_CAPABILITY_UNAVAILABLE', 'ownership member/type expansion budget')
-        builds = [('native', str(opt)) for opt in (0, 2)] if args.native else []
-        if args.python:
-            builds.append(('python', None))
-        for backend, opt in builds:
-            output = args.out / (backend + (opt or ''))
-            command = [args.cli, 'build', '--project', combinations, '--backend', backend,
-                       '--out-dir', output, '--format', 'json']
-            if opt:
-                command += ['--opt', opt]
-            row = run(command)
-            assert row['exit'] == 0 and json.loads(row['stdout'])['status'] == 'ok', row
-            command = [output / 'program'] if backend == 'native' else [
-                args.python.resolve(), output / 'program.py']
-            row = run(command, cwd=output)
-            assert row['exit'] == 0 and not row['stdout'] and not row['stderr'], row
+        check(combinations)
+        check(depth[48])
+        check(depth[49], 'E_INSTANTIATION_LIMIT', 'depth budget exceeded (48)')
+        check(count, 'E_INSTANTIATION_LIMIT',
+              f'count budget exceeded ({INSTANCE_LIMIT})')
+        check(ROOT / 'tests/generics/fixtures/expanding-recursion/lang.toml',
+              'E_INSTANTIATION_LIMIT', 'depth budget exceeded (48)')
+        check(ROOT / 'tests/ownership/fixtures/recursive-generic-growth/lang.toml',
+              'E_CAPABILITY_UNAVAILABLE', 'ownership member/type expansion budget')
+        if args.native:
+            for opt in (0, 2):
+                output = args.out / f'native{opt}'
+                command = [args.cli, 'build', '--project', combinations,
+                           '--backend', 'native', '--out-dir', output,
+                           '--format', 'json', '--opt', opt]
+                row = run(command)
+                assert row['exit'] == 0 and json.loads(row['stdout'])['status'] == 'ok', row
+                row = run([output / 'program'], cwd=output)
+                assert row['exit'] == 0 and not row['stdout'] and not row['stderr'], row
         report['status'] = 'passed'
     finally:
         (args.out / 'results.json').write_text(json.dumps(report, indent=2) + '\n')

@@ -63,14 +63,12 @@ if(LANG_TEST_PYTHON)
     --out ${CMAKE_CURRENT_BINARY_DIR}/slice-source-results)
   set_tests_properties(native.slice_source PROPERTIES TIMEOUT 600)
 endif()
-if(LANG_TEST_PYTHON AND LANG_PYTHON312)
+if(LANG_TEST_PYTHON)
   add_test(NAME native.box_source COMMAND ${LANG_TEST_PYTHON}
     ${CMAKE_CURRENT_LIST_DIR}/box_source/run_box_source.py
     --cli $<TARGET_FILE:woozyc> --helper $<TARGET_FILE:lang_native_helper>
     --clang ${LLVM_TOOLS_BINARY_DIR}/clang --lld ${LLVM_TOOLS_BINARY_DIR}/ld.lld
     --runtime $<TARGET_FILE:lang_native_runtime> --root ${LANG_SOURCE_ROOT}
-    --python ${LANG_PYTHON312}
-    --python-helper $<TARGET_FILE:lang_python_emit>
     --out ${CMAKE_CURRENT_BINARY_DIR}/box-source-results)
   set_tests_properties(native.box_source PROPERTIES TIMEOUT 600)
 endif()
@@ -169,17 +167,17 @@ add_executable(lang_native_convert_probe convert_probe.cpp)
 target_include_directories(lang_native_convert_probe SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_options(lang_native_convert_probe PRIVATE -fno-rtti)
 target_link_libraries(lang_native_convert_probe PRIVATE lang_sema lang_native ${LANG_NATIVE_TEST_LLVM_LIBS})
-if(LANG_TEST_PYTHON AND LANG_PYTHON312)
+if(LANG_TEST_PYTHON)
   add_test(NAME native.conversions COMMAND ${LANG_TEST_PYTHON}
     ${LANG_SOURCE_ROOT}/tests/numeric/run_conversions.py
     --cli $<TARGET_FILE:woozyc> --probe $<TARGET_FILE:lang_native_convert_probe>
-    --root ${LANG_SOURCE_ROOT} --python ${LANG_PYTHON312}
+    --root ${LANG_SOURCE_ROOT}
     --clang ${LLVM_TOOLS_BINARY_DIR}/clang
     --runtime $<TARGET_FILE:lang_native_runtime>
     --out ${CMAKE_CURRENT_BINARY_DIR}/conversion-results)
   set_tests_properties(native.conversions PROPERTIES TIMEOUT 600)
 else()
-  message(STATUS "native.conversions: not_run (test Python 3.12 not configured)")
+  message(STATUS "native.conversions: not_run (test Python not configured)")
 endif()
 if(LANG_TEST_PYTHON)
   add_test(NAME native.floating COMMAND ${LANG_TEST_PYTHON}
@@ -279,7 +277,7 @@ add_executable(lang_native_unreachable_try_test unreachable_try_test.cpp)
 add_executable(lang_native_exit2_helper fake_exit2_helper.cpp)
 add_executable(langc_native_invalid_json_probe ${LANG_SOURCE_ROOT}/src/driver/main.cpp)
 target_link_libraries(langc_native_invalid_json_probe PRIVATE
-  lang_sema lang_backend_python lang_driver_process lang_editor json-c::json-c)
+  lang_sema lang_driver_process lang_editor json-c::json-c)
 target_compile_definitions(langc_native_invalid_json_probe PRIVATE
   LANG_NATIVE_HELPER="$<TARGET_FILE:lang_native_exit2_helper>")
 add_dependencies(langc_native_invalid_json_probe lang_native_exit2_helper)
@@ -290,7 +288,7 @@ if(LANG_TEST_PYTHON)
   add_test(NAME native.unreachable_try COMMAND ${LANG_TEST_PYTHON}
     ${CMAKE_CURRENT_LIST_DIR}/run_unreachable_try.py --cli $<TARGET_FILE:woozyc>
     --probe $<TARGET_FILE:lang_native_unreachable_try_test> --root ${LANG_SOURCE_ROOT}
-    --python ${LANG_TEST_PYTHON} --cxx ${LLVM_TOOLS_BINARY_DIR}/clang++
+    --cxx ${LLVM_TOOLS_BINARY_DIR}/clang++
     --runtime $<TARGET_FILE:lang_native_runtime>
     --out ${CMAKE_CURRENT_BINARY_DIR}/unreachable-try-results)
   set_tests_properties(native.unreachable_try PROPERTIES TIMEOUT 300)
@@ -380,12 +378,12 @@ add_test(NAME native.system_buffers COMMAND lang_native_system_buffers_test)
 add_executable(lang_native_value_library_test value_library_test.cpp)
 target_link_libraries(lang_native_value_library_test PRIVATE lang_sema lang_native_ir)
 add_test(NAME native.value_library_ir COMMAND lang_native_value_library_test ${LANG_SOURCE_ROOT})
-if(LANG_TEST_PYTHON AND LANG_PYTHON312)
+if(LANG_TEST_PYTHON)
   add_test(NAME native.value_library COMMAND ${LANG_TEST_PYTHON}
     ${CMAKE_CURRENT_LIST_DIR}/run_value_library.py --cli $<TARGET_FILE:woozyc>
     --root ${LANG_SOURCE_ROOT} --clang ${LLVM_TOOLS_BINARY_DIR}/clang
     --lld ${LLVM_TOOLS_BINARY_DIR}/ld.lld --runtime $<TARGET_FILE:lang_native_runtime>
-    --python ${LANG_PYTHON312} --out ${CMAKE_CURRENT_BINARY_DIR}/value-library-results)
+    --out ${CMAKE_CURRENT_BINARY_DIR}/value-library-results)
   set_tests_properties(native.value_library PROPERTIES TIMEOUT 240)
 endif()
 foreach(part IN ITEMS network numbers)
@@ -403,13 +401,13 @@ target_link_libraries(lang_native_math_runtime_test PRIVATE lang_native_runtime 
 add_test(NAME native.math_runtime COMMAND lang_native_math_runtime_test)
 set_tests_properties(native.math_runtime PROPERTIES TIMEOUT 60)
 
-if(LANG_TEST_PYTHON AND LANG_PYTHON312)
+if(LANG_TEST_PYTHON)
   add_test(NAME native.stdlib COMMAND ${LANG_TEST_PYTHON}
+    ${LANG_SOURCE_ROOT}/tests/run_isolated.py ${CMAKE_CURRENT_BINARY_DIR}/stdlib-results
     ${CMAKE_CURRENT_LIST_DIR}/run_stdlib.py --cli $<TARGET_FILE:woozyc>
     --root ${LANG_SOURCE_ROOT} --clang ${LLVM_TOOLS_BINARY_DIR}/clang
     --lld ${LLVM_TOOLS_BINARY_DIR}/ld.lld --runtime $<TARGET_FILE:lang_native_runtime>
-    --python ${LANG_PYTHON312} --role reference --helper $<TARGET_FILE:lang_native_helper>
-    --out ${CMAKE_CURRENT_BINARY_DIR}/stdlib-results)
+    --role reference --helper $<TARGET_FILE:lang_native_helper>)
   set_tests_properties(native.stdlib PROPERTIES TIMEOUT 300)
 endif()
 
@@ -449,22 +447,15 @@ if(LANG_TEST_PYTHON)
   set_tests_properties(native.stdlib_io_errors PROPERTIES TIMEOUT 180)
 endif()
 
-if(LANG_TEST_PYTHON AND LANG_PYTHON312)
+if(LANG_TEST_PYTHON)
   add_test(NAME native.collections COMMAND ${LANG_TEST_PYTHON}
     ${CMAKE_CURRENT_LIST_DIR}/run_collections.py --cli $<TARGET_FILE:woozyc>
-    --root ${LANG_SOURCE_ROOT} --python ${LANG_PYTHON312}
+    --root ${LANG_SOURCE_ROOT} --python ${LANG_TEST_PYTHON}
     --out ${CMAKE_CURRENT_BINARY_DIR}/collections-results)
   set_tests_properties(native.collections PROPERTIES TIMEOUT 600)
-endif()
-
-if(LANG_PYTHON312)
-  add_test(NAME python.recursive_json COMMAND ${LANG_PYTHON312}
-    ${LANG_SOURCE_ROOT}/tests/python/recursive_json_test.py --cli $<TARGET_FILE:woozyc>
-    --python ${LANG_PYTHON312} --out ${CMAKE_CURRENT_BINARY_DIR}/recursive-json-results)
-  set_tests_properties(python.recursive_json PROPERTIES TIMEOUT 300)
-  add_test(NAME generics.map_budget COMMAND ${LANG_PYTHON312}
+  add_test(NAME generics.map_budget COMMAND ${LANG_TEST_PYTHON}
     ${LANG_SOURCE_ROOT}/tests/generics/map_budget/run.py --cli $<TARGET_FILE:woozyc>
-    --python ${LANG_PYTHON312} --out ${CMAKE_CURRENT_BINARY_DIR}/map-budget-results --native)
+    --out ${CMAKE_CURRENT_BINARY_DIR}/map-budget-results --native)
   set_tests_properties(generics.map_budget PROPERTIES TIMEOUT 300)
 endif()
 
@@ -510,19 +501,16 @@ if(LANG_TEST_PYTHON)
   set_tests_properties(native.unicode_runtime PROPERTIES TIMEOUT 300)
 endif()
 
-if(LANG_PYTHON312)
-  add_test(NAME python.unicode18 COMMAND ${LANG_PYTHON312}
-    ${LANG_SOURCE_ROOT}/tests/python/unicode18_test.py)
-  set_tests_properties(python.unicode18 PROPERTIES TIMEOUT 180)
-  add_test(NAME values.unicode_source COMMAND ${LANG_PYTHON312}
+if(LANG_TEST_PYTHON)
+  add_test(NAME values.unicode_source COMMAND ${LANG_TEST_PYTHON}
     ${LANG_SOURCE_ROOT}/tests/run_isolated.py ${CMAKE_CURRENT_BINARY_DIR}/unicode-source-results
     ${LANG_SOURCE_ROOT}/tests/native/unicode/run_source.py --cli $<TARGET_FILE:woozyc>
-    --root ${LANG_SOURCE_ROOT} --python ${LANG_PYTHON312})
+    --root ${LANG_SOURCE_ROOT})
   set_tests_properties(values.unicode_source PROPERTIES TIMEOUT 300)
-  add_test(NAME values.unicode_grapheme COMMAND ${LANG_PYTHON312}
+  add_test(NAME values.unicode_grapheme COMMAND ${LANG_TEST_PYTHON}
     ${LANG_SOURCE_ROOT}/tests/run_isolated.py ${CMAKE_CURRENT_BINARY_DIR}/unicode-grapheme-results
     ${LANG_SOURCE_ROOT}/tests/stdlib_unicode_grapheme/run_conformance.py
-    --compiler $<TARGET_FILE:woozyc> --python ${LANG_PYTHON312})
+    --compiler $<TARGET_FILE:woozyc>)
   set_tests_properties(values.unicode_grapheme PROPERTIES TIMEOUT 300)
 endif()
 

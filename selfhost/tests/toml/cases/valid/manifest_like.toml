@@ -19,6 +19,5 @@ libraries = ["m", "z"]
 library_dirs = ["lib"]
 
 [dependencies.py]
-kind = "python"
-binding = "binding.json"
-host_package = "host"
+kind = "source"
+path = "vendor/py"

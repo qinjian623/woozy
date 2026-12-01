@@ -8,7 +8,6 @@
 
 [toolchain.policy.json](../../contracts/toolchain.policy.json) 是选择策略，不是已安装环境的证明。T00 生成真实 lock，记录工具版本、来源、物料摘要、构建选项和目标 SDK；不提交开发机专用的绝对路径。消费已有 LLVM 二进制库时，核对编译器、C++ runtime、RTTI/exception 配置和链接模式。前端可采用不依赖 LLVM 的独立构建目标。
 
-Python profile 以 Python 3.12.x 为首个支持基线；精确补丁版本由实际环境锁定。NumPy/PyTorch CPU 版本在 T10 的真实集成环境锁定，当前不伪造已验证的依赖组合。
 
 LLVM API 示例优先查 22.1.x 发布文档和 22.1.8 头文件，禁止从主分支复制接口后自行放宽版本检查。版本迁移需要同时更新 IR 发射、构建、测试与缓存 key。
 
@@ -21,7 +20,7 @@ LLVM API 示例优先查 22.1.x 发布文档和 22.1.8 头文件，禁止从主�
 1. 清单中的相对文件路径相对于清单目录；import 字符串始终是逻辑模块名。
 2. `std` 由选定工具链的标准库清单唯一解析，不允许项目依赖遮蔽。
 3. `app` 对应 `package.source_root`；`app/foo` 对应其下明确声明或可定位的 foo 模块。
-4. 其他首段必须出现在 dependencies。source 依赖指定来源，python 依赖指定绑定 bundle 与宿主包要求，native 依赖指定 ABI 声明及目标库。
+4. 其他首段必须出现在 dependencies。source 依赖指定来源。原生 C 依赖指定 ABI 声明及目标库。
 5. 安装在系统位置的库也先登记为逻辑依赖。第一版不实现通过任意 PATH 搜索隐式选择“第一个同名库”。
 6. 锁文件记录模块身份、内容摘要、绑定版本、来源和目标支持。两个位置提供同一逻辑模块时必须报冲突，不能靠扫描顺序决定。
 7. 包循环在构建图阶段拒绝；函数递归正常允许。当前不运行顶层动态初始化。
@@ -32,25 +31,18 @@ T03 采用以下目录约定：每个模块读取对应目录直接包含的 `.w
 
 ## 3 CLI 目标接口
 
-`woozyc` 已支持单文件词法/语法检查、项目类型/效果/所有权检查、Linux x86_64 原生构建，以及 Python 3.12 代码生成。泛型、方法和值操作的具体支持范围见 [GENERICS.md](GENERICS.md) 与 [SEMANTICS.md](../../docs/SEMANTICS.md)；尚未实现的合法语法报告 `E_CAPABILITY_UNAVAILABLE`。C++ 版和 Woozy 自举版都提供 `lsp` 和 `fmt`。以下按已支持的目标和类型执行，`capabilities` 为目标接口：
+`woozyc` 已支持单文件词法/语法检查、项目类型/效果/所有权检查、Linux x86_64 和 macOS arm64 原生构建。泛型、方法和值操作的具体支持范围见 [GENERICS.md](GENERICS.md) 与 [SEMANTICS.md](../../docs/SEMANTICS.md)；尚未实现的合法语法报告 `E_CAPABILITY_UNAVAILABLE`。C++ 版和 Woozy 自举版都提供 `lsp` 和 `fmt`。以下按已支持的目标和类型执行，`capabilities` 为目标接口：
 
 ```bash
 woozyc check --syntax-only examples/core.wz
 woozyc check --project lang.toml --backend native --format json
-woozyc check --project lang.toml --backend python --format json
-woozyc build --project lang.toml --backend native --emit llvm
-woozyc build --project lang.toml --backend native --target x86_64-unknown-linux-gnu
-woozyc build --project lang.toml --backend python --out-dir build/python
-woozyc check --project lang.toml --backend python --std-binding BUNDLE --format json
-woozyc build --project lang.toml --backend python --std-binding BUNDLE --out-dir build/python
+woozyc build --project lang.toml --out-dir build/native
 woozyc capabilities --format json
 woozyc lsp
 woozyc fmt [--check] FILE
 ```
 
-`check --syntax-only` 不要求依赖安装或链接器；全量 check 读取项目、绑定、目标能力并检查语义，但不运行代码、不启动 Python、不加载 LLVM 后端。build 才进行代码生成和链接；build 默认不执行产物。生成 Python 之后的运行是显式独立步骤。
-
-`--std-binding BUNDLE` 是可选的工具链标准声明文件，只用于 `check --project` 和 `build --project`。它通过现有 `ProjectOptions::std_binding_bundle` 交给项目加载器，不接受 `--syntax-only`，不读取项目依赖来猜标准库，也没有默认路径、环境变量或新配置格式。未传该参数时保持原行为；项目声明 `std` 依赖仍按清单规则拒绝。`build --backend native` 会把该参数转发给 `lang_native_helper`，helper 同样解析和加载它；Python 外部源在 native 下仍明确报 `E_CAPABILITY_UNAVAILABLE`，不会因该参数切换到 Python 后端。路径按 argv 原样传递，不做解释器探测或宿主包 import。
+`check --syntax-only` 不要求依赖安装或链接器；全量 check 读取项目、绑定、目标能力并检查语义，但不执行用户代码。build 生成并链接目标文件。
 
 ### 项目测试与依赖锁
 
@@ -63,11 +55,11 @@ woozyc lock --project lang.toml
 woozyc lock --project lang.toml --check
 ```
 
-项目测试按名称排序，发现清单目录下的 `tests/<suite>/lang.toml`。每套测试都是独立项目，使用自己的后端和 `main`。编译结果放在临时目录，测试程序的工作目录为该套件目录。Python 套件从 PATH 使用 `python3.12`。全部通过返回 0，套件构建或运行失败返回 1，清单无法读取或没有套件等发现错误返回 2。JSON 报告包含套件名、状态、退出码和失败时的合并输出。
+项目测试按名称排序，发现清单目录下的 `tests/<suite>/lang.toml`。每套测试都是带 `main` 的独立原生项目。编译结果放在临时目录，测试程序的工作目录为该套件目录。全部通过返回 0，套件构建或运行失败返回 1，清单无法读取或没有套件等发现错误返回 2。JSON 报告包含套件名、状态、退出码和失败时的合并输出。
 
 `lock` 在项目清单旁原子写入 `lang.lock`，保存声明的本地依赖位置和编译器实际加载的传递依赖文件及清单的 SHA-256。路径以清单目录为基准。项目自身源文件不记入锁中，导入新的依赖模块会改变已加载的文件集合。工具链自带的标准库也不记入此锁。
 
-有锁时，`check` 和 `build` 会对本次加载的源码快照进行校验。旧项目没有锁时仍可正常工作，`lock --check` 则要求锁存在。应检查锁文件差异后再提交。当前仅锁定本地 Woozy 源码依赖，遇到宿主 Python 包或原生 C 库依赖时会明确报错。
+有锁时，`check` 和 `build` 会对本次加载的源码快照进行校验。旧项目没有锁时仍可正常工作，`lock --check` 则要求锁存在。应检查锁文件差异后再提交。当前仅锁定本地 Woozy 源码依赖，遇到原生 C 库依赖时会明确报错。
 
 ### 3.1 退出码
 

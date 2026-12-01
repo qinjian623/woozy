@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Check the generated grapheme table against the pinned Unicode runtime.
+"""Check the generated grapheme table against the vendored utf8proc.
 
 The committed table backs the package-internal scanner called by
 std/unicode.boundaries.  It is a 256-code-point block switch with a small range
 tree per block.  This script parses every leaf, expands it back to property
-runs, and compares all 1,114,112 code points with runtime/python/unicode18.py
-(Unicode 18.0.0, utf8proc 2.12.0).  It also re-runs
+runs, and compares all 1,114,112 code points with the Unicode 18.0.0
+data extracted from utf8proc 2.12.0.  It also re-runs
 tools/generate_unicode_grapheme_wz.py --check for determinism.
 """
 
-import importlib.util
 import re
 import subprocess
 import sys
@@ -18,14 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = ROOT / "stdlib/unicode/unicode_grapheme_tables.wz"
 GENERATOR = ROOT / "tools/generate_unicode_grapheme_wz.py"
-REFERENCE = ROOT / "runtime/python/unicode18.py"
-
-
-def load_reference():
-    spec = importlib.util.spec_from_file_location("unicode18_reference", REFERENCE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+sys.path.insert(0, str(GENERATOR.parent))
+from generate_unicode_data import expand_properties, load_data
 
 
 def parse_tree():
@@ -125,8 +118,7 @@ def split_runs(runs):
 
 def main():
     text, leaves = parse_tree()
-    module = load_reference()
-    grapheme = module._unicode18_load_tables()[7]
+    grapheme = expand_properties(load_data()["grapheme_changes"], 1)
     expected = split_runs(expected_runs(grapheme))
     if leaves != expected:
         for index, (got, want) in enumerate(zip(leaves, expected)):
@@ -145,7 +137,7 @@ def main():
             value = 1
         if value != grapheme.get(cp, 1):
             raise SystemExit("code point U+%04X differs" % cp)
-    check = subprocess.run([sys.executable, str(GENERATOR), "--check"],
+    check = subprocess.run([sys.executable, "-B", str(GENERATOR), "--check"],
                            capture_output=True, text=True)
     if check.returncode != 0:
         raise SystemExit(check.stdout + check.stderr)

@@ -60,10 +60,9 @@
     {
       "id": "dyn-cycle",
       "manifest": "tests/trait_objects/fixtures/dyn-cycle/lang.toml",
-      "purpose": "pure-Woozy Vec[dyn Trait] self cycle is collected by the language GC without duplicate release; Python runs with host GC disabled",
+      "purpose": "pure-Woozy Vec[dyn Trait] self cycle is collected by the language GC without duplicate release",
       "expected": "accept",
-      "main_return": 0,
-      "python_observer": "observe_dyn_cycle.py"
+      "main_return": 0
     },
     {
       "id": "closure-dyn",
@@ -128,8 +127,7 @@
       "manifest": "tests/trait_objects/fixtures/dyn-retire/lang.toml",
       "purpose": "pure-Woozy dyn cycle whose concrete value owns a capturing function and a Slice; language GC retirement must traverse dyn and retire both wrappers before callbacks",
       "expected": "accept",
-      "main_return": 0,
-      "python_observer": "observe_dyn_cycle.py"
+      "main_return": 0
     },
     {
       "id": "object-unsafe-throws",

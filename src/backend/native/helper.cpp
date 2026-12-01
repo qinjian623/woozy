@@ -442,7 +442,7 @@ int run(int argc, char **argv) {
         continue;
       }
       if (key == "--help") {
-        std::cout << "lang_native_helper --project MANIFEST [--std-binding BUNDLE] "
+        std::cout << "lang_native_helper --project MANIFEST "
                      "[--entry NAME | --entry-symbol ID]\n"
                      "  [--check-only] [-g] [--opt 0|2] [--target "
                      "x86_64-unknown-linux-gnu]\n"
@@ -453,15 +453,12 @@ int run(int argc, char **argv) {
                      "  --package LOGICAL_PATH (with --out-object)\n";
         return 0;
       }
-      if (key != "--project" && key != "--std-binding" && key != "--entry" &&
+      if (key != "--project" && key != "--entry" &&
           key != "--entry-symbol" && key != "--opt" && key != "--target" &&
           key != "--out-object" && key != "--out-llvm" &&
           key != "--out-llvm-before" && key != "--out-native" &&
           key != "--out-dir" && key != "--format" && key != "--package" && key != "--cache-dir" && key != "--driver-fingerprint" && key != "--driver-binary")
         throw std::runtime_error("unknown option: " + key);
-      if (key == "--std-binding" &&
-          (a + 1 == argc || !argv[a + 1][0] || argv[a + 1][0] == '-'))
-        throw std::runtime_error("missing or invalid value for --std-binding");
       if (++a == argc || !args.emplace(key, argv[a]).second)
         throw std::runtime_error("missing or duplicate option: " + key);
     }
@@ -470,8 +467,6 @@ int run(int argc, char **argv) {
         throw std::runtime_error("--format must be json");
       json = true;
     }
-    if (args.contains("--std-binding") && args.at("--std-binding").empty())
-      throw std::runtime_error("empty option: --std-binding");
     executable = args.contains("--out-dir");
     if (debug_info && check_only)
       throw std::runtime_error("-g requires native build; cannot combine with --check-only");
@@ -518,15 +513,9 @@ int run(int argc, char **argv) {
       front_cache.emplace(fs::path(args.at("--cache-dir")) / "frontend", digest);
     }
     auto project = modules::load_project(
-        {args.at("--project"), {},
-         args.contains("--std-binding")
-             ? std::optional<fs::path>(args.at("--std-binding"))
-             : std::optional<fs::path>{}, parse_cache},
-        sources);
+        {.manifest = args.at("--project"), .parse_cache = parse_cache}, sources);
     if (!project.success())
       return report(project);
-    // Explicit native helper selection; word_bits remains the manifest's value.
-    project.value->backend = "native";
     auto resolved = modules::resolve_project(
         std::make_shared<const modules::Project>(std::move(*project.value)));
     if (!resolved.success())

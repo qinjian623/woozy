@@ -17,7 +17,7 @@
 - 第一版顶层只实施 `const`、类型、函数、trait/impl。顶层 `let/var` 即使可解析，也报告未支持；不引入隐式动态模块初始化。
 - 同一包的所有源文件必须声明一致的 package 名。导入路径以项目清单映射为准，磁盘枚举顺序不能改变含义。
 
-源作用域固定如下，Python 的函数级局部变量规则不能覆盖它们：
+各类声明的作用域见下表。
 
 | 构造 | 名称作用域 |
 | --- | --- |
@@ -32,11 +32,11 @@
 
 ## 3 基础类型与推断
 
-实现 `bool`、`i8/i16/i32/i64`、`u8/u16/u32/u64`、`isize/usize`、`f32/f64`、`string`、`Unit`。`isize/usize` 宽度来自目标描述；Python profile 初期按其声明的目标字宽工作，禁止直接按运行 Python 的宿主宽度推断。
+实现 `bool`、`i8/i16/i32/i64`、`u8/u16/u32/u64`、`isize/usize`、`f32/f64`、`string`、`Unit`。`isize/usize` 宽度来自目标描述。
 
 整数和浮点字面量先作为未定类型常量保留。有上下文时检查目标类型，无上下文时默认 i64/f64。负整数字面量在完成一元负号语义后检查范围，允许最小负整数；不能在 lexer 中先把正数字面量塞进宿主 i64。
 
-变量之间不隐式混合有符号、无符号、不同位宽或整数与浮点；字面量可以受上下文约束。赋值、实参、返回值均使用这一规则。显式转换使用 `T(x)`。整数到整数转换做范围检查；浮点到整数先向零截断，再按截断后的数学整数检查目标范围，NaN、无穷或越界产生 Panic。整数到浮点按目标精度采用 round-to-nearest ties-to-even。编译期能确定转换失败时直接报源码错误，只有动态失败才产生 Panic。这里规定转换行为，具体已支持的组合仍以两后端实现记录为准。
+变量之间不隐式混合有符号、无符号、不同位宽或整数与浮点；字面量可以受上下文约束。赋值、实参、返回值均使用这一规则。显式转换使用 `T(x)`。整数到整数转换做范围检查；浮点到整数先向零截断，再按截断后的数学整数检查目标范围，NaN、无穷或越界产生 Panic。整数到浮点按目标精度采用 round-to-nearest ties-to-even。编译期能确定转换失败时直接报源码错误，只有动态失败才产生 Panic。这里规定转换行为，具体已支持的组合仍以实现记录为准。
 
 函数接口必须显式声明参数和返回类型；省略返回类型是 Unit。局部推断不跨模块反推公开接口，不通过运行表达式来推断类型。空列表需上下文提供元素类型。
 
@@ -68,11 +68,9 @@ const 允许纯 struct/enum 的递归常量构造，以及常量字段读取；�
 
 基本运算按 f32/f64 的 IEEE 754、round-to-nearest ties-to-even 处理，保留 NaN、无穷与带符号零；默认禁用 fast-math，不隐式融合乘加。源语言 `%` 初期只接受整数。
 
-Python 的 f32 标量运算需显式舍入；浮点除零、NaN 和无穷不能直接继承 Python 异常行为。f32/f64 的运行时适配必须有独立预期值测试，在实现前对应能力维持未支持。仅外部 ndarray/Tensor 的 dtype 操作由外部库执行，不等同于已实现全部本语言 f32 标量语义。
-
 不保证不同平台 libm、外部库或浮点归约逐位一致。浮点测试分别验证分类、符号零和明确容差；不能仅用一个宽松容差掩盖整数或清理错误。
 
-不承诺 NaN payload 位模式或浮点异常标志。声称支持严格标量浮点的目标须满足约定舍入模式与 subnormal 行为；改变浮点环境的外部调用在支持前拒绝或隔离。十进制字面量应在确定目标精度后直接正确舍入，不能全部先解析成宿主 double 再转 f32。Python f32 适配还要验证溢出、subnormal 与边界值，不能仅用“f64 运算后 pack”就认定全部正确；无法保证的操作继续报告未支持。
+不承诺 NaN payload 位模式或浮点异常标志。声称支持严格标量浮点的目标须满足约定舍入模式与 subnormal 行为；改变浮点环境的外部调用在支持前拒绝或隔离。十进制字面量应在确定目标精度后直接正确舍入，不能全部先解析成宿主 double 再转 f32。
 
 显式 f64→f32 转换采用 IEEE round-to-nearest ties-to-even；溢出得到带符号的 Inf，保留正负零与 NaN，但不承诺 NaN payload。常量与动态转换使用相同规则；这类浮点窄化溢出不产生编译错误或 Panic。f32→f64 扩大转换保持原值。
 
@@ -131,12 +129,10 @@ Python 的 f32 标量运算需显式舍入；浮点除零、NaN 和无穷不能�
 | struct/enum | 按字段或活动变体递归 copy；活动字段仅销毁一次 |
 | string | 不可变 UTF-8 值；底层可共享存储，用户观察不到可变别名 |
 | Vec[T] | 共享同一个容器对象，新增拥有句柄；无隐式深复制或 COW |
-| Python ndarray/Tensor 等外部引用 | 保留原对象身份；所有权由绑定和 Python runtime 维护 |
-| py.Error | 共享同一 Error 载荷及原 Python Exception、cause、traceback 对象；语言清理只释放该拥有槽 |
 
-`let` 禁止重新绑定和修改本语言值字段；引用对象允许通过已声明的可变操作修改内部状态。Vec 的索引赋值修改共享容器，所有别名可观察到；这一点在 native 与 Python runtime 中必须相同。
+`let` 禁止重新绑定和修改本语言值字段；引用对象允许通过已声明的可变操作修改内部状态。Vec 的索引赋值修改共享容器，所有别名可观察到。
 
-原生 Vec 索引为非负整数，越界 Panic。切片 `[start:end]` 返回新的 Vec，复制元素的逻辑值，区间左闭右开，端点满足 `0 <= start <= end <= len`；元素为引用时依然共享对应元素对象。没有隐式 Python 负索引。外部 ndarray/Tensor 下标保持绑定声明的外部语义，不能套用 Vec 规则。
+原生 Vec 索引为非负整数，越界 Panic。切片 `[start:end]` 返回新的 Vec，复制元素的逻辑值，区间左闭右开，端点满足 `0 <= start <= end <= len`；元素为引用时依然共享对应元素对象。
 
 `std/vec` 提供创建、长度、容量、reserve、push、pop、resize 和 clear。容量属于共享的容器对象；pop/clear 保留容量。make/resize 的填充值按普通复制规则复制，因此填充值为 Vec 时，新增元素共享同一个内层 Vec；需要独立内层容器时逐个创建。活跃遍历中，不改变长度和存储的 reserve/resize 无操作可以执行；会扩容的 reserve 与改变长度的操作必须先 Panic。
 
@@ -146,15 +142,13 @@ Vec 对象或元素存储分配失败，以及分配大小计算溢出时，产�
 
 Vec 遍历使用进入循环时的长度，每轮读取当前索引元素并取得本次迭代所需的逻辑拥有值。活跃遍历期间，任何改变该 Vec 长度的操作必须在修改发生前产生 Panic；通过共享别名改变元素值仍可观察。实现维护活跃迭代状态并在结构修改入口检查，不能仅在下一轮比较长度而漏掉“修改后立即 break/return”或“删后再补回”等情况，也不能保留因扩容失效的裸元素指针。
 
-struct 按字段声明逆序销毁，enum 按活动载荷字段逆序销毁，Vec 对象最后释放时按元素索引逆序销毁。部分构造失败仅销毁已完成初始化的字段/元素，顺序与其初始化相反。对外部 Python 对象，宿主析构时机不属于本语言的跨后端保证；确定资源释放必须使用显式 defer 或受控包装协议。
-
-`py.Error` 可作为 `Vec` 元素、struct 字段和 enum payload 保存，也可位于嵌套泛型值中；它支持普通复制、整体 move、返回、越过 catch 继续持有以及再次 `throw`/`catch`。复制共享同一个语言 Error 载荷和原 Python `Exception`、cause、traceback 对象，不做异常深复制；语言 drop 只释放该拥有槽，不承诺 Python 立即析构，也不依赖 `__del__` 执行语言清理。上述容器的既有复制/销毁顺序、move 后不可读和部分 move 限制不变。普通外部引用（如 ndarray/Tensor）和 `py.Error` 的聚合保存只在对应 Python 后端范围开放，不扩大 Native FFI；外部 callable 仍不能作为聚合成员保存。
+struct 按字段声明逆序销毁，enum 按活动载荷字段逆序销毁，Vec 对象最后释放时按元素索引逆序销毁。部分构造失败仅销毁已完成初始化的字段/元素，顺序与其初始化相反。
 
 std/map、std/set 是以共享 Vec 实现的有类型容器，复制共享同一容器。std/json 的 Number 保存十进制原文，需要时显式转换；数组和对象最多嵌套 256 层。Native C 绑定支持有类型的 Ptr/PtrMut 和 Buffer/BufferMut，指针与缓冲区索引必须在 unsafe 块中进行；Buffer 检查长度，Ptr 的有效地址和生命期由调用者保证。
 
-Native/64 和 Python/64 提供 `Slice[T]` 和 `std/slice` 的 `view`、`len`、`sub`、`to_vec`。视图使用半开区间，持有 owner Vec 并保护其存储；共享别名在视图存活时改变长度或扩容会先 Panic。Slice 切片产生子视图，Vec 切片继续复制元素；`to_vec` 新建容器并按普通规则复制元素。两后端均按普通规则复制和清理 Slice；Python 还会在循环回收时处理视图持有的 owner。
+Native/64 提供 `Slice[T]` 和 `std/slice` 的 `view`、`len`、`sub`、`to_vec`。视图使用半开区间，持有 owner Vec 并保护其存储；共享别名在视图存活时改变长度或扩容会先 Panic。Slice 切片产生子视图，Vec 切片继续复制元素；`to_vec` 新建容器并按普通规则复制元素。Slice 按普通拥有值规则复制和清理。
 
-Native C 函数按绑定声明的固定签名调用，错误码是普通返回值，不自动转成 throws 或 py.Error。C resource 的每次拥有复制调用 retain_symbol，每个拥有副本清理时调用 release_symbol，由库决定最后一次引用释放时的析构；未声明 retain_symbol 的普通复制会被拒绝。借用指针和 C record 不自动释放目标。具体声明及限制见 [调用 C 库](FFI.md)。
+Native C 函数按绑定声明的固定签名调用，错误码是普通返回值，不自动转成 throws。C resource 的每次拥有复制调用 retain_symbol，每个拥有副本清理时调用 release_symbol，由库决定最后一次引用释放时的析构；未声明 retain_symbol 的普通复制会被拒绝。借用指针和 C record 不自动释放目标。具体声明及限制见 [调用 C 库](FFI.md)。
 
 ### 7.2 参数模式和移动
 
@@ -186,17 +180,15 @@ Linux x86_64 和 macOS arm64 的原生程序允许在线程间共享 Vec 等对�
 
 `std/ipc.Memory` 的句柄元数据属于各进程的普通 ARC，映射内容为 MAP_SHARED；同一进程的最后句柄释放时解除该进程的映射。共享内容只保存字节、整数和进程共享同步对象，不保存进程私有 ARC 指针。Mutex/Condvar/Semaphore 由程序显式初始化和销毁；进程退出不会自动恢复它持有的锁。正常锁操作不抛错，误用 Panic；定时等待超时返回 false。映射文件被并发截短仍可能触发 POSIX SIGBUS。信号支持同步等待及默认/忽略处理，不执行异步语言回调。接口见 [标准库](STDLIB.md)。
 
-Native 与 Python 后端都会自动回收由 Vec、Box 和闭包环境形成的纯 Woozy 强引用环，在分配压力下的稳定点和正常 runner 退出时处理，不保证某个源码作用域退出时立即回收。涉及任务或协程帧的环尚未完成，不能据此认为所有纯 Woozy 环都可回收。具体测试范围见 [LANGUAGE_DOC_FACTS.md](../development/docs/LANGUAGE_DOC_FACTS.md)。外部 Python/C 对象自身的环仍由宿主管理。
+Woozy 会自动回收由 Vec、Box 和闭包环境形成的纯 Woozy 强引用环，在分配压力下的稳定点和正常 runner 退出时处理，不保证某个源码作用域退出时立即回收。涉及任务或协程帧的环尚未完成，不能据此认为所有纯 Woozy 环都可回收。具体测试范围见 [LANGUAGE_DOC_FACTS.md](../development/docs/LANGUAGE_DOC_FACTS.md)。外部 C 对象自身的环仍由宿主管理。
 
 ## 8 typed throws 与 Panic
 
-`throws E` 是函数类型的一部分，E 可以是普通枚举。一个函数的已声明错误类型必须覆盖其未捕获调用；原生类型以精确匹配为基线，跨类型转换显式完成。`Result[T,E]` 不参与自动传播。
+`throws E` 是函数类型的一部分，E 可以是普通枚举。一个函数的已声明错误类型必须覆盖其未捕获调用；原生类型以精确匹配为基线，跨类型转换显式完成。`Result[T,E]` 不参与自动传播。错误类型在编译期用 TypeId 匹配。跨模块缓存使用稳定的逻辑类型身份。
 
 原生内部降低采用成功标记及 value/error 两个输出通道。成功仅初始化 value，失败仅初始化 error；非活动侧禁止读取或销毁。这个内部调用约定未承诺二进制稳定；不能直接用作 C/C++ 公共 ABI。
 
-Python 生成代码可通过专用异常承载源语言 typed error。编译期按 TypeId 检查匹配，生成产物用稳定逻辑类型身份或生成的类型对象匹配；会话内 TypeId 裸编号不能写入跨模块缓存。外部 Python `Exception` 在绑定边界转换为 `py.Error` 并保留 cause/traceback（其聚合保存与复制清理规则见 7.1 节）。不捕获所有 `BaseException`；KeyboardInterrupt、SystemExit 以及本语言 Panic 不能被误包装。
-
-Panic 表示除零、非法移位、越界等不可由 typed catch 恢复的运行失败。native 顶层终止程序；Python 使用 `langrt.Panic`（BaseException 子类）由生成的顶层 runner 转为失败诊断。两端不保证 Panic 后执行语言清理；Python 生成的 finally 必须避免把 Panic 路径误当普通错误路径执行语言 defer。由 Python 自身触发的对象析构也不作为可移植清理承诺。
+Panic 表示除零、非法移位、越界等不可由 typed catch 恢复的运行失败。Panic 终止当前进程。程序不能依赖 Panic 后执行语言清理或 defer。
 
 错误离开 main 时输出错误诊断并以非零状态结束。正常 `main() i32` 返回整数状态，`main() Unit` 返回成功；两种签名都支持声明或不声明 typed throws。程序退出码不与 `woozyc` 检查命令退出码混为一谈。
 
@@ -210,13 +202,9 @@ Panic 表示除零、非法移位、越界等不可由 typed catch 恢复的运�
 
 defer 不得向外 return/break/continue，也不得向外传播 typed error；其内部可以用 try/catch 消化错误，可以使用自己的内部循环。drop 同样不允许抛出 typed error。
 
-Python 实现应生成与这些词法块对应的 try/finally 或等价结构，不能依赖 `__del__` 或函数级一个 finally 来代替全部块级清理。Panic 路径按第 8 节的无保证规则隔离。
+## 10 外部能力
 
-## 10 Python 和外部能力
-
-Python profile 只接受其能力表声明的源语言操作。原始地址、原始 syscall、未映射 C++ 类型不允许静默擦除。`unsafe` 不关闭类型/效果检查，也不让未支持能力自动可用。
-
-ndarray/Tensor 的 shape、device、动态 dtype 和运行状态默认是运行时约束。绑定可表达已知参数类型，但不声称由静态类型保证矩阵乘一定可执行。`model(x)` 保持 Python 对象调用，不能改成 `.forward(x)`；不隐式调用 `.item()`、`.detach()`、`.cpu()` 或 `.numpy()`。
+原始地址、原始 syscall、未映射 C++ 类型不允许静默擦除。`unsafe` 不关闭类型/效果检查，也不让未支持能力自动可用。
 
 所有来自外部的必需信息都通过声明和显式调用获得。检查器只解析绑定文件；绑定的正确性需要独立 conformance 测试，不能由 schema 合法就推定真实库接口匹配。
 
@@ -224,10 +212,10 @@ ndarray/Tensor 的 shape、device、动态 dtype 和运行状态默认是运行�
 
 默认关闭 fast-math；回绕整数无条件禁止 `nsw/nuw`。`noalias`、`nonnull`、`inbounds` 等仅在经过证明或明确 ABI 契约保证时附加。IR verifier 通过不是语义正确性的证明。
 
-每条实施默认规则至少有一个正例和边界例；涉及资源的规则还需正常/错误控制流测试。两后端差分以公共子集为限，必须另有独立预期值，避免两个后端共同实现错了还互相通过。
+每条实施默认规则至少有一个正例和边界例；涉及资源的规则还需正常/错误控制流测试。原生执行测试使用独立预期值。
 
 ## 闭包与 Weak
 
 闭包捕获与 `move Self` 方法值绑定规则见 7.2 节；语言不增加只能调用一次的函数类型。
 
-`Weak[T]` 是内建类型；`std/weak` 只提供 `empty`、`downgrade`、`upgrade` 操作。Weak 接受 Vec、函数值、有引用计数的共享句柄和 `std/box.Box[T]`。普通按值 struct/enum、string、文件/套接字描述符及外部 Python/C 对象不直接作为目标。`weak.empty[T]()` 建立空弱引用，`weak.downgrade[T](value)` 从强引用建立 Weak，`weak.upgrade(w)` 返回 `std/option.Option[T]`；目标已经没有强引用时得到 `None`。Weak 不延长目标寿命。Box 是共享的可变值单元，复制 Box 保持同一个单元的身份；`box.new`、`box.get`、`box.set` 已支持 Native 和 Python。
+`Weak[T]` 是内建类型；`std/weak` 只提供 `empty`、`downgrade`、`upgrade` 操作。Weak 接受 Vec、函数值、有引用计数的共享句柄和 `std/box.Box[T]`。普通按值 struct/enum、string、文件/套接字描述符及外部 C 对象不直接作为目标。`weak.empty[T]()` 建立空弱引用，`weak.downgrade[T](value)` 从强引用建立 Weak，`weak.upgrade(w)` 返回 `std/option.Option[T]`；目标已经没有强引用时得到 `None`。Weak 不延长目标寿命。Box 是共享的可变值单元，复制 Box 保持同一个单元的身份。

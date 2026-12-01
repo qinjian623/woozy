@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute inherent-method scalar inout fixtures on both backends."""
+"""Execute inherent-method scalar inout fixtures as Native programs."""
 import argparse
 import hashlib
 import json
@@ -200,158 +200,14 @@ def assert_native(case, observations, allocations):
         assert frees == [1, 0, 3, 2, 5, 4, 9, 6, 8, 7, 11, 10, 12], frees
 
 
-def assert_python(case, data):
-    assert data['main_return'] == 0, data
-    assert not data['alive'], data
-    assert data.get('frames_clean', 0) >= 1, data
-    assert data['events'] == EXPECTED_EVENTS[case], data
-    assert len(data['allocations']) == EXPECTED_ALLOCATIONS[case], data
-    assert sorted(data['frees']) == sorted(item['object']
-                                          for item in data['allocations']), data
-    assert len(set(data['frees'])) == len(data['frees']), data
-    # Scalar inout has no runtime borrow registration in these backends; the
-    # observer still checks that every language frame has an empty borrow list
-    # and no live owner. Do not count an empty list as a dynamic registration.
-    if case == 'positive':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['v'] == 5 and snapshots['oldv'] == 26, data
-        assert snapshots['ad'] == 44 and snapshots['oldac'] == 40, data
-        assert snapshots['w'] == 33 and snapshots['x'] is True, data
-        assert snapshots['aa'] == 37 and snapshots['ab'] == 39, data
-    elif case == 'trait-modes':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['log'] == 1139282 and snapshots['order'] == 5, data
-        assert snapshots['flog'] == 33 and snapshots['forder'] == 7, data
-        assert snapshots['r'] == 2 and snapshots['x'] == 5, data
-        assert snapshots['y'] == 7 and snapshots['br'] == 4, data
-        assert snapshots['oldb'] == 8 and snapshots['z'] == 9, data
-        assert snapshots['t'] == 11, data
-        assert snapshots['delayed'] == 20 and snapshots['d'] == 21, data
-        assert snapshots['u'] == 30 and snapshots['order2'] == 4, data
-        errors = {(item['function'], item['type'])
-                  for item in data['errors']}
-        assert ('fail', 'app.E') in errors, data
-        assert ('bad', 'app.E') in errors, data
-    elif case == 'constrained-inherent':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['a'] == 3 and snapshots['olda'] == 1, data
-        assert snapshots['b'] == 5 and snapshots['oldb'] == 4, data
-        assert snapshots['c'] == 7 and snapshots['oldc'] == 6, data
-        assert snapshots['d'] == 9 and snapshots['oldd'] == 8, data
-        assert snapshots['e'] is True and snapshots['olde'] is False, data
-        assert snapshots['f'] == 2.5 and snapshots['oldf'] == 1.5, data
-        assert snapshots['g'] == 4.5 and snapshots['oldg'] == 3.5, data
-        assert snapshots['h'] == 11 and snapshots['oldh'] == 10, data
-        assert snapshots['i'] == 13 and snapshots['oldi'] == 12, data
-        assert snapshots['j'] == 15 and snapshots['k'] is True, data
-        assert snapshots['paired'] == 1, data
-        assert snapshots['l'] == 17 and snapshots['oldl'] == 16, data
-        assert snapshots['m'] == 19 and snapshots['oldm'] == 18, data
-        assert snapshots['n'] == 21 and snapshots['oldn'] == 20, data
-        assert snapshots['o'] == 23 and snapshots['p'] == 22, data
-        assert snapshots['q'] == 25 and snapshots['oldq'] == 24, data
-        assert snapshots['left_pick'] == 23, data
-        assert snapshots['right_pick'] == 14, data
-        assert snapshots['r'] == 27 and snapshots['s'] == 29, data
-        assert snapshots['oldt'] == 28 and snapshots['t'] == 29, data
-        assert snapshots['oldu'] == 30 and snapshots['u'] == 31, data
-        assert snapshots['ub'] is True and snapshots['oldub'] is False, data
-        assert snapshots['v'] == 35 and snapshots['oldv'] == 34, data
-        assert snapshots['oldw'] == 36 and snapshots['w'] == 5, data
-        assert snapshots['oldx'] == 40 and snapshots['x'] == 41, data
-        assert snapshots['y'] == 43 and snapshots['z'] == 45, data
-        assert snapshots['log'] == 3543463, data
-        assert snapshots['plog'] == 244, data
-        errors = {(item['function'], item['type'])
-                  for item in data['errors']}
-        assert ('fail_after', 'app.E') in errors, data
-        assert ('cleanup_fail', 'app.E') in errors, data
-    elif case == 'trait-self':
-        # The final block keeps the bool ConstraintCall result, its deferred
-        # write, and the later ordinary inout. The i32 block's moved Vec was
-        # released and never restored to the moved binding. Python records the
-        # typed failures from the throwing argument, receiver, and callee; the
-        # scalar inout path leaves the frame borrow list empty.
-        snapshots = data.get('snapshots', {})
-        assert snapshots['log'] == 564, data
-        assert snapshots['slot'] is True and snapshots['value'] is True, data
-        assert snapshots['receiver'] is False and snapshots['saved'] is True, data
-        assert snapshots['old'] is False and snapshots['next'] is True, data
-        assert snapshots['owned']['items'] == [6], data
-        assert snapshots['local']['items'] == [61], data
-        assert snapshots['read'] == 61, data
-        assert snapshots['first'] == 2 and snapshots['second'] == 3, data
-        errors = {(item['function'], item['type'])
-                  for item in data['errors']}
-        assert ('bad', 'app.Failure') in errors, data
-        assert ('bad_make', 'app.Failure') in errors, data
-        assert ('fail', 'app.Failure') in errors, data
-        assert ('relay_fail', 'app.Failure') in errors, data
-    elif case == 'trait-generic-inout':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['log'] == 112341149469569, data
-        assert snapshots['x'] == 2 and snapshots['p'] == 20, data
-        assert snapshots['q'] is False and snapshots['s'] == 41, data
-        assert snapshots['saved_slot'] == 101, data
-        errors = {(item['function'], item['type'])
-                  for item in data['errors']}
-        assert ('bad', 'app.Failure') in errors, data
-        assert ('failed', 'app.Failure') in errors, data
-    elif case == 'trait-qualified-inout':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['log'] == 113342553, data
-        assert snapshots['a'] == 2 and snapshots['b'] == 4, data
-        assert snapshots['c'] == 6 and snapshots['d'] == 8, data
-        assert snapshots['e'] is True and snapshots['h'] == 14, data
-        assert snapshots['receiver_log'] == 7, data
-    elif case == 'trait-qualified-own':
-        snapshots = data.get('snapshots', {})
-        assert snapshots['log'] == 77788, data
-        assert snapshots['x'] == 2 and snapshots['a'] == 1, data
-        assert snapshots['y'] == 4 and snapshots['b'] == 3, data
-        assert snapshots['w'] == 6 and snapshots['c'] == 5, data
-        assert snapshots['p'] == 7 and snapshots['q'] is False, data
-        assert snapshots['r'] == 8 and snapshots['s'] is True, data
-    elif case in ('trait-ordinary-holder-control',
-                  'trait-ordinary-return-control',
-                  'trait-function-cycle-reject',
-                  'trait-type-inout-return-reject'):
-        assert not data['allocations'], data
-        assert data['main_return'] == 0, data
-    elif case == 'trait-self-callback':
-        # Factory-returned and directly passed free functions both write the
-        # slot; the constrained forwarding path returns the old scalar in both
-        # impls. The final throwing call preserves its deferred slot update but
-        # frees the moved Vec and local Vec once each. Python metadata names the
-        # final saved/failed locals, which are the last observed bindings.
-        snapshots = data.get('snapshots', {})
-        assert snapshots['saved'] == 20, data
-        assert snapshots['slot'] == 51, data
-        assert snapshots['log'] == 3469, data
-        assert snapshots['direct'] is True and snapshots['forwarded'] is False, data
-        errors = {(item['function'], item['type'])
-                  for item in data['errors']}
-        assert ('failed', 'app.Failure') in errors, data
-    else:
-        snapshots = data.get('snapshots', {})
-        assert snapshots, data
-        assert snapshots['third'] == 30 and snapshots['fourth'] == 40, data
-        assert snapshots['sixth'] == 6 and snapshots['fifth'] == 55, data
-        errors = {(item['function'], item['type'])
-                  for item in data['errors']}
-        assert ('bad', 'app.E') in errors, data
-        assert ('fail_after', 'app.E') in errors, data
-        assert ('cleanup_fail', 'app.E') in errors, data
-
-
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'probe', 'helper', 'root', 'clang', 'runtime',
-                 'python', 'out'):
+    for name in ('cli', 'probe', 'root', 'clang', 'runtime',
+                 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--only', action='append', choices=CASES)
     args = parser.parse_args()
-    for name in ('cli', 'helper', 'root', 'python', 'out'):
+    for name in ('cli', 'root', 'out'):
         setattr(args, name, getattr(args, name).resolve())
     args.probe = args.probe.resolve()
     args.clang = args.clang.resolve()
@@ -361,10 +217,9 @@ def main():
         args.clang.parent.parent / 'libxml2-legacy-2.13.9/usr/lib',
         args.clang.parent.parent.parent / 'libxml2-legacy-2.13.9/usr/lib')
         if candidate.is_dir()), None)
-    observer = args.root / 'tests/python/observe_ownership.py'
     vec_observer = args.root / 'tests/native/vec_observer.cpp'
     report = dict(task='T07 inherent method scalar inout', status='failed',
-                  python=run([args.python, '--version']), runs=[],
+                  runs=[],
                   sanitizer_scope='generated Native programs are not sanitizer-instrumented')
     cases = tuple(args.only) if args.only else CASES
     try:
@@ -373,16 +228,15 @@ def main():
             sources = {str(path.relative_to(manifest.parent)): digest(path)
                        for path in sorted(manifest.parent.rglob('*'))
                        if path.is_file()}
-            for backend in ('native', 'python'):
-                check = run([args.cli, 'check', '--project', manifest,
-                             '--backend', backend, '--format', 'json'],
-                            library=library)
-                row = dict(case=case, backend=backend, check=check,
-                           source_sha256=sources, status='failed')
-                report['runs'].append(row)
-                check_ok(check, 'check ' + backend)
-                assert json.loads(check['stdout'])['status'] == 'ok', check
-                row['status'] = 'passed'
+            check = run([args.cli, 'check', '--project', manifest,
+                         '--backend', 'native', '--format', 'json'],
+                        library=library)
+            row = dict(case=case, backend='native', check=check,
+                       source_sha256=sources, status='failed')
+            report['runs'].append(row)
+            check_ok(check, 'check ' + 'native')
+            assert json.loads(check['stdout'])['status'] == 'ok', check
+            row['status'] = 'passed'
 
             for opt in (0, 2):
                 row = dict(case=case, opt=opt, source_sha256=sources,
@@ -421,44 +275,6 @@ def main():
                 row['object_sha256'] = digest(native / 'cli/program.o')
                 row['status'] = 'passed'
 
-            python = args.out / case / 'python'
-            build = run([args.cli, 'build', '--project', manifest,
-                         '--backend', 'python', '--out-dir', python,
-                         '--format', 'json'], library=library)
-            row = dict(case=case, python=True, source_sha256=sources,
-                       build=build, status='failed')
-            report['runs'].append(row)
-            check_ok(build, 'python build')
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run([args.python, '-s',
-                                             python / 'program.py'],
-                                            library=library)
-            check_ok(executed, 'python execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            metadata = args.out / case / 'python-metadata'
-            emit = run([args.helper, '--project', manifest,
-                        '--out-dir', metadata], library=library)
-            row['emit'] = emit
-            check_ok(emit, 'python helper')
-            assert digest(python / 'program.py') == digest(metadata / 'program.py'), \
-                'helper differs from CLI output'
-            assert digest(python / 'langrt.py') == digest(metadata / 'langrt.py'), \
-                'helper runtime differs from CLI output'
-            (python / 'metadata.json').write_bytes(
-                (metadata / 'metadata.json').read_bytes())
-            observed = run([args.python, '-s', observer, python],
-                           library=library)
-            row['observe'] = observed
-            check_ok(observed, 'python observe')
-            data = json.loads(observed['stdout'])
-            assert_python(case, data)
-            row['python_observation'] = data
-            row['generated_sha256'] = {
-                name: digest(python / name)
-                for name in ('program.py', 'langrt.py', 'metadata.json')
-            }
-            row['status'] = 'passed'
-
         if not args.only:
             for case in OWNING_CASES:
                 manifest = (args.root / 'tests/generics/method-inout' / case /
@@ -466,16 +282,15 @@ def main():
                 sources = {str(path.relative_to(manifest.parent)): digest(path)
                            for path in sorted(manifest.parent.rglob('*'))
                            if path.is_file()}
-                for backend in ('native', 'python'):
-                    check = run([args.cli, 'check', '--project', manifest,
-                                 '--backend', backend, '--format', 'json'],
-                                library=library)
-                    row = dict(case=case, backend=backend, check=check,
-                               source_sha256=sources, status='failed')
-                    report['runs'].append(row)
-                    check_ok(check, 'check ' + backend)
-                    assert json.loads(check['stdout'])['status'] == 'ok', check
-                    row['status'] = 'passed'
+                check = run([args.cli, 'check', '--project', manifest,
+                             '--backend', 'native', '--format', 'json'],
+                            library=library)
+                row = dict(case=case, backend='native', check=check,
+                           source_sha256=sources, status='failed')
+                report['runs'].append(row)
+                check_ok(check, 'check ' + 'native')
+                assert json.loads(check['stdout'])['status'] == 'ok', check
+                row['status'] = 'passed'
                 for opt in (0, 2):
                     row = dict(case=case, opt=opt, source_sha256=sources,
                                status='failed')
@@ -493,23 +308,6 @@ def main():
                     check_ok(executed, 'native execute')
                     assert not executed['stdout'] and not executed['stderr'], executed
                     row['status'] = 'passed'
-                row = dict(case=case, backend='python', source_sha256=sources,
-                           status='failed')
-                report['runs'].append(row)
-                destination = args.out / case / 'python'
-                shutil.rmtree(destination, ignore_errors=True)
-                build = run([args.cli, 'build', '--project', manifest,
-                             '--backend', 'python', '--out-dir', destination,
-                             '--format', 'json'], library=library)
-                row['build'] = build
-                check_ok(build, 'python build')
-                assert json.loads(build['stdout'])['status'] == 'ok', build
-                row['execute'] = executed = run(
-                    [args.python, '-s', destination / 'program.py'],
-                    library=library)
-                check_ok(executed, 'python execute')
-                assert not executed['stdout'] and not executed['stderr'], executed
-                row['status'] = 'passed'
         if not args.only:
             for reject_case in REJECT_CASES:
                 manifest = (args.root / 'tests/generics/method-inout' /

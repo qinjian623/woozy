@@ -98,6 +98,8 @@ TypeId system_operation_signature(TypeContext &, SystemOperation,
 struct HirModule;
 TypeId system_operation_signature(TypeContext &, const HirModule &, SystemOperation,
                                  const std::vector<TypeId> &args = {});
+// `python` is retained only so out-of-tree callers still compile; the
+// native-only verifier and checker reject it with E_CAPABILITY_UNAVAILABLE.
 enum class Backend { native, python };
 struct Config {
   Backend backend = Backend::native;

@@ -81,10 +81,9 @@ class Result:
 
 
 class Context:
-    def __init__(self, root, cli, python, opt):
+    def __init__(self, root, cli, opt):
         self.root = root
         self.cli = cli
-        self.python = python
         self.opt = opt
         self.cwd = Path.cwd()
         self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1',
@@ -197,44 +196,6 @@ def positive_case(name, context, results, temp):
         else:
             results['passed'].append(f"{name}: native O{opt}")
 
-    backends = getattr(context, 'case_backends', {}).get(name)
-    if backends is not None:
-        if (not isinstance(backends, list) or not backends
-                or any(item not in ('native', 'python') for item in backends)):
-            return fail(results, row,
-                        f"{name}: invalid backends metadata: {backends!r}")
-        if 'python' not in backends:
-            note = getattr(context, 'case_notes', {}).get(name)
-            if not isinstance(note, str) or not note.strip():
-                note = (f'declared backends {backends}; python is not a '
-                        f'declared target')
-            results['not_run'].append(f"{name}: {note}")
-            if row['status'] != 'failed':
-                row['status'] = 'not_run'
-            return None
-
-    pyout = temp / f"python-{name}"
-    try:
-        built = execute_phase(context, row, 'python_build', [
-            context.cli, "build", "--project",
-            context.root / "tests/reference_values/fixtures" / name / "lang.toml",
-            "--backend", "python", "--out-dir", pyout])
-    except CommandFailed as error:
-        return fail(results, row, f"{name}: python build {error}")
-    if built.returncode != 0:
-        return fail(results, row,
-                    f"{name}: python build failed: "
-                    f"{built.stdout}{built.stderr}")
-    try:
-        executed = execute_phase(context, row, 'python_execute', [
-            context.python, "-s", pyout / "program.py"])
-    except CommandFailed as error:
-        return fail(results, row, f"{name}: python execute {error}")
-    if executed.returncode != 0:
-        return fail(results, row,
-                    f"{name}: python returned {executed.returncode}: "
-                    f"{executed.stdout}{executed.stderr}")
-    results['passed'].append(f"{name}: python")
     if native_ok:
         row['status'] = 'passed'
     return None
@@ -335,14 +296,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--woozyc", required=True)
     parser.add_argument("--root", default=".")
-    parser.add_argument("--python", default="python3.12")
     parser.add_argument("--opt", type=int, choices=(0, 2), default=0)
     args = parser.parse_args()
     root = Path(args.root).resolve()
     results = {"passed": [], "not_run": [], "failed": [], "cases": []}
     try:
-        context = Context(root, Path(args.woozyc).resolve(), args.python,
-                          args.opt)
+        context = Context(root, Path(args.woozyc).resolve(), args.opt)
         with tempfile.TemporaryDirectory(prefix="woozy-closure-run-") as temp:
             temporary = Path(temp)
             for name in POSITIVE:

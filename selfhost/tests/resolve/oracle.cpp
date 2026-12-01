@@ -155,27 +155,39 @@ Project build_project(const std::string &case_dir) {
       const size_t file_index = number(fields[4]);
       const auto &file =
           *project.modules.at(module_index).files.at(file_index);
-      const size_t declaration_index = project.foreign_bindings.size();
-      ForeignDeclaration declaration;
-      declaration.id = ForeignBindingId(declaration_index);
-      declaration.bundle = 0;
-      declaration.source = file.node(file.root).span;
-      declaration.identity = fields[2];
-      declaration.module = "host";
-      declaration.name = fields[2];
-      declaration.detail = BindingValue{"i32"};
-      declaration.stable_identity = fields[2];
-      project.foreign_bindings.push_back(std::move(declaration));
       ForeignExport export_value;
       export_value.name = fields[2];
       export_value.identity = fields[2];
-      export_value.kind = number(fields[3]) == 0
-                              ? ForeignExportKind::type
-                              : number(fields[3]) == 2
-                                    ? ForeignExportKind::function
-                                    : ForeignExportKind::value;
-      export_value.bundle = 0;
-      export_value.declaration = ForeignBindingId(declaration_index);
+      const auto span = file.node(file.root).span;
+      const auto module = project.modules.at(module_index).logical_path;
+      if (fields[3] == "type") {
+        CTypeDecl declaration;
+        declaration.id = uint32_t(project.c_types.size() + 1);
+        declaration.source = span;
+        declaration.identity = fields[2];
+        declaration.module = module;
+        declaration.name = fields[2];
+        export_value.kind = ForeignExportKind::type;
+        export_value.c_type = declaration.id;
+        project.c_types.push_back(std::move(declaration));
+      } else if (fields[3] == "function") {
+        CCallableDecl declaration;
+        declaration.id = uint32_t(project.c_callables.size() + 1);
+        declaration.source = span;
+        declaration.identity = fields[2];
+        declaration.module = module;
+        declaration.name = fields[2];
+        declaration.symbol = fields[2];
+        declaration.result.type.scalar = "Unit";
+        declaration.result.ownership = "unit";
+        declaration.result.source = span;
+        declaration.stable_identity = fields[2];
+        export_value.kind = ForeignExportKind::function;
+        export_value.c_callable = declaration.id;
+        project.c_callables.push_back(std::move(declaration));
+      } else {
+        throw std::runtime_error("unknown C fixture export kind: " + fields[3]);
+      }
       project.modules.at(module_index).foreign_exports.push_back(
           std::move(export_value));
     }

@@ -107,7 +107,7 @@ path = "extra"
         copied_lock.unlink()
         config = copy / "alternate.toml"
         config.write_text(config.read_text() + '[dependencies.host]\n'
-                          'kind = "python"\nbinding = "missing.json"\nhost_package = "host"\n')
+                          'kind = "native"\nbinding = "unused.json"\nlibraries = ["unused"]\n')
         run(copy, "check", name="alternate.toml")
         run(copy, "lock", name="alternate.toml", code=1, diagnostic="E_CAPABILITY_UNAVAILABLE")
         assert not copied_lock.exists()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run whole-binding POD aggregate inout cases on both backends.
+"""Run whole-binding POD aggregate inout cases as Native programs.
 
 The fixtures intentionally use only named/active fields; no program compares
 padding.  Positive programs encode every observation in their exit status so
@@ -95,15 +95,13 @@ def codes(row):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cli', type=Path, required=True)
-    parser.add_argument('--helper', type=Path, required=True)
+
     parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--python', type=Path, required=True)
+
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     args.cli = args.cli.resolve()
-    args.helper = args.helper.resolve()
     args.root = args.root.resolve()
-    args.python = args.python.resolve()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     library = next((candidate for candidate in (
@@ -121,10 +119,6 @@ def main():
         status='failed',
         tools={
             'cli': {'path': str(args.cli), 'sha256': digest(args.cli)},
-            'helper': {'path': str(args.helper),
-                       'sha256': digest(args.helper)},
-            'python': {'path': str(args.python),
-                       'version': run([args.python, '--version'])},
         },
         sanitizer_scope='generated Native programs are not sanitizer-instrumented',
         runs=[],
@@ -135,17 +129,16 @@ def main():
             project = cases / case
             manifest = project / 'lang.toml'
             hashes = source_hashes(project)
-            for backend in ('native', 'python'):
-                row = dict(case=case, kind='check', backend=backend,
-                           source_sha256=hashes, status='failed')
-                report['runs'].append(row)
-                row['check'] = check = run(
-                    [args.cli, 'check', '--project', manifest,
-                     '--backend', backend, '--format', 'json'],
-                    library=library)
-                require_ok(check, 'check ' + backend)
-                assert json.loads(check['stdout'])['status'] == 'ok', check
-                row['status'] = 'passed'
+            row = dict(case=case, kind='check', backend='native',
+                       source_sha256=hashes, status='failed')
+            report['runs'].append(row)
+            row['check'] = check = run(
+                [args.cli, 'check', '--project', manifest,
+                 '--backend', 'native', '--format', 'json'],
+                library=library)
+            require_ok(check, 'check ' + 'native')
+            assert json.loads(check['stdout'])['status'] == 'ok', check
+            row['status'] = 'passed'
 
             for opt in (0, 2):
                 row = dict(case=case, kind='native', opt=opt,
@@ -168,52 +161,20 @@ def main():
                 row['object_sha256'] = digest(destination / 'cli/program.o')
                 row['status'] = 'passed'
 
-            row = dict(case=case, kind='python', source_sha256=hashes,
-                       status='failed')
-            report['runs'].append(row)
-            destination = args.out / case / 'python'
-            shutil.rmtree(destination, ignore_errors=True)
-            row['build'] = build = run(
-                [args.cli, 'build', '--project', manifest,
-                 '--backend', 'python', '--out-dir', destination,
-                 '--format', 'json'], library=library)
-            require_ok(build, 'python build')
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run(
-                [args.python, '-s', destination / 'program.py'],
-                library=library)
-            require_ok(executed, 'python execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            metadata = args.out / case / 'python-metadata'
-            shutil.rmtree(metadata, ignore_errors=True)
-            row['emit'] = emit = run(
-                [args.helper, '--project', manifest,
-                 '--out-dir', metadata], library=library)
-            require_ok(emit, 'python helper')
-            row['generated_sha256'] = {
-                name: digest(destination / name)
-                for name in ('program.py', 'langrt.py')}
-            for name in ('program.py', 'langrt.py'):
-                assert row['generated_sha256'][name] == digest(metadata / name), \
-                    'helper differs from CLI output: ' + name
-            row['helper_metadata_sha256'] = digest(metadata / 'metadata.json')
-            row['status'] = 'passed'
-
         for case in OWNING_POSITIVE:
             project = cases / case
             manifest = project / 'lang.toml'
             hashes = source_hashes(project)
-            for backend in ('native', 'python'):
-                row = dict(case=case, kind='owning-check', backend=backend,
-                           source_sha256=hashes, status='failed')
-                report['runs'].append(row)
-                row['check'] = check = run(
-                    [args.cli, 'check', '--project', manifest,
-                     '--backend', backend, '--format', 'json'],
-                    library=library)
-                require_ok(check, 'owning check ' + backend)
-                assert json.loads(check['stdout'])['status'] == 'ok', check
-                row['status'] = 'passed'
+            row = dict(case=case, kind='owning-check', backend='native',
+                       source_sha256=hashes, status='failed')
+            report['runs'].append(row)
+            row['check'] = check = run(
+                [args.cli, 'check', '--project', manifest,
+                 '--backend', 'native', '--format', 'json'],
+                library=library)
+            require_ok(check, 'owning check ' + 'native')
+            assert json.loads(check['stdout'])['status'] == 'ok', check
+            row['status'] = 'passed'
             for opt in (0, 2):
                 row = dict(case=case, kind='owning-native', opt=opt,
                            source_sha256=hashes, status='failed')
@@ -232,42 +193,23 @@ def main():
                 require_ok(executed, 'owning native execute')
                 assert not executed['stdout'] and not executed['stderr'], executed
                 row['status'] = 'passed'
-            row = dict(case=case, kind='owning-python', source_sha256=hashes,
-                       status='failed')
-            report['runs'].append(row)
-            destination = args.out / case / 'python'
-            shutil.rmtree(destination, ignore_errors=True)
-            row['build'] = build = run(
-                [args.cli, 'build', '--project', manifest,
-                 '--backend', 'python', '--out-dir', destination,
-                 '--format', 'json'], library=library)
-            require_ok(build, 'owning python build')
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run(
-                [args.python, '-s', destination / 'program.py'],
-                library=library)
-            require_ok(executed, 'owning python execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            row['status'] = 'passed'
-
         for case in C5_UNSUPPORTED:
             project = cases / case
             manifest = project / 'lang.toml'
             hashes = source_hashes(project)
-            for backend in ('native', 'python'):
-                row = dict(case=case, kind='c5-unsupported-check',
-                           backend=backend, source_sha256=hashes,
-                           status='failed')
-                report['runs'].append(row)
-                row['check'] = check = run(
-                    [args.cli, 'check', '--project', manifest,
-                     '--backend', backend, '--format', 'json'],
-                    library=library)
-                assert check['exit'] != 0, check
-                found = codes(check)
-                assert 'E_CAPABILITY_UNAVAILABLE' in found, (case, backend, found)
-                row['diagnostic_codes'] = found
-                row['status'] = 'passed'
+            row = dict(case=case, kind='c5-unsupported-check',
+                       backend='native', source_sha256=hashes,
+                       status='failed')
+            report['runs'].append(row)
+            row['check'] = check = run(
+                [args.cli, 'check', '--project', manifest,
+                 '--backend', 'native', '--format', 'json'],
+                library=library)
+            assert check['exit'] != 0, check
+            found = codes(check)
+            assert 'E_CAPABILITY_UNAVAILABLE' in found, (case, 'native', found)
+            row['diagnostic_codes'] = found
+            row['status'] = 'passed'
 
         for group in ('reject-owned', 'reject-alias', 'reject-correction'):
             for manifest in sorted((cases / group).glob('*/lang.toml')):
@@ -288,84 +230,80 @@ def main():
                     continue
                 project = manifest.parent
                 hashes = source_hashes(project)
-                for backend in ('native', 'python'):
-                    row = dict(case=case, kind='reject-check',
-                               backend=backend, source_sha256=hashes,
-                               status='failed')
-                    report['runs'].append(row)
-                    row['check'] = check = run(
-                        [args.cli, 'check', '--project', manifest,
-                         '--backend', backend, '--format', 'json'],
-                        library=library)
-                    assert check['exit'] != 0, check
-                    found = codes(check)
-                    assert found and set(found) <= reject_codes_for(case), \
-                        (case, backend, found, check)
-                    assert not (set(found) & FORBIDDEN_REJECT_CODES), check
-                    row['diagnostic_codes'] = found
-                    row['status'] = 'passed'
+                row = dict(case=case, kind='reject-check',
+                           backend='native', source_sha256=hashes,
+                           status='failed')
+                report['runs'].append(row)
+                row['check'] = check = run(
+                    [args.cli, 'check', '--project', manifest,
+                     '--backend', 'native', '--format', 'json'],
+                    library=library)
+                assert check['exit'] != 0, check
+                found = codes(check)
+                assert found and set(found) <= reject_codes_for(case), \
+                    (case, 'native', found, check)
+                assert not (set(found) & FORBIDDEN_REJECT_CODES), check
+                row['diagnostic_codes'] = found
+                row['status'] = 'passed'
 
-                for backend in ('native', 'python'):
-                    fresh = args.out / 'reject' / group / manifest.parent.name \
-                        / (backend + '-new')
-                    shutil.rmtree(fresh, ignore_errors=True)
-                    row = dict(case=case, kind='reject-fresh',
-                               backend=backend, source_sha256=hashes,
-                               status='failed')
-                    report['runs'].append(row)
-                    argv = [args.cli, 'build', '--project', manifest,
-                            '--backend', backend, '--out-dir', fresh,
-                            '--format', 'json']
-                    if backend == 'native':
-                        argv += ['--opt', '0']
-                    row['build'] = build = run(argv, library=library)
-                    assert build['exit'] != 0, build
-                    assert json.loads(build['stdout'])['status'] == 'error', build
-                    found = codes(build)
-                    assert found and set(found) <= reject_codes_for(case), \
-                        (case, backend, found, build)
-                    assert not (set(found) & FORBIDDEN_REJECT_CODES), build
-                    outputs = ['program', 'program.o', 'program.py',
-                               'langrt.py', 'metadata.json']
-                    row['outputs'] = sorted(
-                        str(path.relative_to(fresh))
-                        for name in outputs
-                        for path in [fresh / name] if path.exists())
-                    assert not row['outputs'], row
-                    row['diagnostic_codes'] = found
-                    row['status'] = 'passed'
+                fresh = args.out / 'reject' / group / manifest.parent.name \
+                    / ('native' + '-new')
+                shutil.rmtree(fresh, ignore_errors=True)
+                row = dict(case=case, kind='reject-fresh',
+                           backend='native', source_sha256=hashes,
+                           status='failed')
+                report['runs'].append(row)
+                argv = [args.cli, 'build', '--project', manifest,
+                        '--backend', 'native', '--out-dir', fresh,
+                        '--format', 'json']
+                if 'native' == 'native':
+                    argv += ['--opt', '0']
+                row['build'] = build = run(argv, library=library)
+                assert build['exit'] != 0, build
+                assert json.loads(build['stdout'])['status'] == 'error', build
+                found = codes(build)
+                assert found and set(found) <= reject_codes_for(case), \
+                    (case, 'native', found, build)
+                assert not (set(found) & FORBIDDEN_REJECT_CODES), build
+                outputs = ['program', 'program.o']
+                row['outputs'] = sorted(
+                    str(path.relative_to(fresh))
+                    for name in outputs
+                    for path in [fresh / name] if path.exists())
+                assert not row['outputs'], row
+                row['diagnostic_codes'] = found
+                row['status'] = 'passed'
 
-                    stale = args.out / 'reject' / group / manifest.parent.name \
-                        / (backend + '-old')
-                    stale.mkdir(parents=True, exist_ok=True)
-                    names = (('program', 'program.o') if backend == 'native'
-                             else ('program.py', 'langrt.py', 'metadata.json'))
-                    sentinels = {name: b'previous output ' + name.encode()
-                                 for name in names}
-                    for name, content in sentinels.items():
-                        (stale / name).write_bytes(content)
-                    before = {name: digest(stale / name) for name in sentinels}
-                    row = dict(case=case, kind='reject-stale',
-                               backend=backend, source_sha256=hashes,
-                               before_sha256=before, status='failed')
-                    report['runs'].append(row)
-                    argv = [args.cli, 'build', '--project', manifest,
-                            '--backend', backend, '--out-dir', stale,
-                            '--format', 'json']
-                    if backend == 'native':
-                        argv += ['--opt', '0']
-                    row['build'] = build = run(argv, library=library)
-                    assert build['exit'] != 0, build
-                    assert json.loads(build['stdout'])['status'] == 'error', build
-                    found = codes(build)
-                    assert found and set(found) <= reject_codes_for(case), \
-                        (case, backend, found, build)
-                    assert not (set(found) & FORBIDDEN_REJECT_CODES), build
-                    row['after_sha256'] = {name: digest(stale / name)
-                                           for name in sentinels}
-                    assert row['after_sha256'] == before, row
-                    row['diagnostic_codes'] = found
-                    row['status'] = 'passed'
+                stale = args.out / 'reject' / group / manifest.parent.name \
+                    / ('native' + '-old')
+                stale.mkdir(parents=True, exist_ok=True)
+                names = ('program', 'program.o')
+                sentinels = {name: b'previous output ' + name.encode()
+                             for name in names}
+                for name, content in sentinels.items():
+                    (stale / name).write_bytes(content)
+                before = {name: digest(stale / name) for name in sentinels}
+                row = dict(case=case, kind='reject-stale',
+                           backend='native', source_sha256=hashes,
+                           before_sha256=before, status='failed')
+                report['runs'].append(row)
+                argv = [args.cli, 'build', '--project', manifest,
+                        '--backend', 'native', '--out-dir', stale,
+                        '--format', 'json']
+                if 'native' == 'native':
+                    argv += ['--opt', '0']
+                row['build'] = build = run(argv, library=library)
+                assert build['exit'] != 0, build
+                assert json.loads(build['stdout'])['status'] == 'error', build
+                found = codes(build)
+                assert found and set(found) <= reject_codes_for(case), \
+                    (case, 'native', found, build)
+                assert not (set(found) & FORBIDDEN_REJECT_CODES), build
+                row['after_sha256'] = {name: digest(stale / name)
+                                       for name in sentinels}
+                assert row['after_sha256'] == before, row
+                row['diagnostic_codes'] = found
+                row['status'] = 'passed'
         report['status'] = 'passed'
     finally:
         (args.out / 'results.json').write_text(

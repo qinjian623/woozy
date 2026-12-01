@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Check, build and run the LANG03 field/index inout fixture set.
 
-Accepted fixtures must pass `check` on Native and Python, build with the Native
-backend at O0 and O2, run with the expected main return, and produce a static
-x86_64 ELF without PT_INTERP or DT_NEEDED. The Python backend must build and
-execute the same source with the same observable result. Rejected fixtures must
-fail both frontends with the recorded source diagnostic and produce no program.
+Accepted fixtures must pass `check` on Native, build with the Native backend at
+O0 and O2, run with the expected main return, and produce a static x86_64 ELF
+without PT_INTERP or DT_NEEDED. Rejected fixtures must fail the Native frontend
+with the recorded source diagnostic and produce no program.
 """
 from __future__ import annotations
 
@@ -70,13 +69,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--python", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--readelf", type=Path)
     args = parser.parse_args()
     args.cli = args.cli.resolve()
     args.root = args.root.resolve()
-    args.python = args.python.resolve()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     readelf = args.readelf or shutil.which("llvm-readelf") or shutil.which("readelf")
@@ -86,10 +83,6 @@ def main() -> int:
         "status": "failed",
         "tools": {
             "cli": {"path": str(args.cli), "sha256": digest(args.cli)},
-            "python": {
-                "path": str(args.python),
-                "version": run([args.python, "--version"])["stdout"].strip(),
-            },
             "readelf": str(readelf) if readelf else None,
         },
         "cases": [],
@@ -114,69 +107,63 @@ def main() -> int:
                 if path.is_file()
             }
 
-            for backend in ("native", "python"):
-                check = run(
-                    [
-                        args.cli,
-                        "check",
-                        "--project",
-                        manifest,
-                        "--backend",
-                        backend,
-                        "--format",
-                        "json",
-                    ]
+            check = run(
+                [
+                    args.cli,
+                    "check",
+                    "--project",
+                    manifest,
+                    "--backend",
+                    "native",
+                    "--format",
+                    "json",
+                ]
+            )
+            row["checks"]["native"] = check
+            if case["kind"] == "accept":
+                require_ok(check, f"{case['id']} native check")
+                body = json.loads(check["stdout"])
+                assert body["status"] == "ok", check
+            else:
+                assert check["exit"] == 1, (case["id"], check)
+                codes = [item.get("code") for item in diagnostics(check)]
+                assert case["expected_code"] in codes, (
+                    case["id"],
+                    codes,
+                    check,
                 )
-                row["checks"][backend] = check
-                if case["kind"] == "accept":
-                    require_ok(check, f"{case['id']} {backend} check")
-                    body = json.loads(check["stdout"])
-                    assert body["status"] == "ok", check
-                else:
-                    assert check["exit"] == 1, (case["id"], backend, check)
-                    codes = [item.get("code") for item in diagnostics(check)]
-                    assert case["expected_code"] in codes, (
-                        case["id"],
-                        backend,
-                        codes,
-                        check,
-                    )
 
             destination = args.out / case["id"]
             shutil.rmtree(destination, ignore_errors=True)
             if case["kind"] == "reject":
-                for backend in ("native", "python"):
-                    fresh = destination / f"{backend}-reject"
-                    argv = [
-                        args.cli,
-                        "build",
-                        "--project",
-                        manifest,
-                        "--backend",
-                        backend,
-                        "--out-dir",
-                        fresh,
-                        "--format",
-                        "json",
-                    ]
-                    if backend == "native":
-                        argv += ["--opt", "0"]
-                    build = run(argv)
-                    row["builds"].append({"backend": backend, "build": build})
-                    assert build["exit"] == 1, (case["id"], backend, build)
-                    codes = [item.get("code") for item in diagnostics(build)]
-                    assert case["expected_code"] in codes, (
-                        case["id"],
-                        backend,
-                        codes,
-                        build,
-                    )
-                    outputs = ["program", "program.o", "program.py", "langrt.py"]
-                    assert not any((fresh / name).exists() for name in outputs), (
-                        case["id"],
-                        backend,
-                        "rejected build left outputs",
-                    )
+                fresh = destination / "native-reject"
+                build = run([
+                    args.cli,
+                    "build",
+                    "--project",
+                    manifest,
+                    "--backend",
+                    "native",
+                    "--opt",
+                    "0",
+                    "--out-dir",
+                    fresh,
+                    "--format",
+                    "json",
+                ])
+                row["builds"].append({"backend": "native", "build": build})
+                assert build["exit"] == 1, (case["id"], build)
+                codes = [item.get("code") for item in diagnostics(build)]
+                assert case["expected_code"] in codes, (
+                    case["id"],
+                    codes,
+                    build,
+                )
+                outputs = ["program", "program.o"]
+                assert not any((fresh / name).exists() for name in outputs), (
+                    case["id"],
+                    "rejected build left outputs",
+                )
                 row["status"] = "passed"
                 continue
 
@@ -223,28 +210,6 @@ def main() -> int:
                 assert "INTERP" not in text, (case["id"], text)
                 assert "NEEDED" not in text, (case["id"], text)
 
-            python = destination / "python"
-            build = run(
-                [
-                    args.cli,
-                    "build",
-                    "--project",
-                    manifest,
-                    "--backend",
-                    "python",
-                    "--out-dir",
-                    python,
-                    "--format",
-                    "json",
-                ]
-            )
-            row["builds"].append({"backend": "python", "build": build})
-            require_ok(build, f"{case['id']} python build")
-            assert json.loads(build["stdout"])["status"] == "ok", build
-            executed = run([args.python, "-s", python / "program.py"])
-            require_ok(executed, f"{case['id']} python execute")
-            assert executed["exit"] == expected, (case["id"], "python", executed)
-            assert not executed["stdout"] and not executed["stderr"], executed
             row["status"] = "passed"
 
         report["status"] = "passed"

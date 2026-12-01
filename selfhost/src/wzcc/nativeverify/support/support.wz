@@ -385,7 +385,6 @@ pub func exit_is(kind nativeir.Exit, expected nativeir.Exit) bool {
 pub func backend_id(backend model.Backend) u32 {
     switch backend {
         case model.Backend.Native: return 0;
-        case model.Backend.Python: return 1;
     }
 }
 

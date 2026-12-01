@@ -33,8 +33,6 @@ class Controls(unittest.TestCase):
 
     def source_root(self):
         root = self.work / "root"
-        for index in range(114):
-            self.write(f"root/selfhost/src/wzcc/p{index}.wz", b"package fixture;\n")
         self.write("root/selfhost/src/wzcc/nativeverify/verify_ops.wz", b"fixture verify\n")
         return root
 
@@ -50,8 +48,6 @@ class Controls(unittest.TestCase):
         stdlib = self.write("stage0/stdlib/std.wz", b"package fixture;\n").parent
         for name in boot.RUNTIME_ARCHIVES:
             self.write("boot/resources/runtime/" + name)
-        for name in boot.PYTHON_RUNTIME:
-            self.write("boot/resources/runtime/python/" + name)
         for name in boot.TOOL_NAMES:
             self.write("boot/resources/toolchain/" + name)
         self.write("boot/resources/stage0/woozyc")
@@ -151,37 +147,45 @@ class Controls(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner.validate_driver_evidence(binary, path, root, compiler)
         bad = copy.deepcopy(original)
-        bad["argv"][bad["argv"].index("--backend") + 1] = "python"
+        bad["argv"][bad["argv"].index("--backend") + 1] = "unknown"
         path.write_text(json.dumps(bad))
         with self.assertRaises(RuntimeError):
             runner.validate_driver_evidence(binary, path, root, compiler)
 
-    def test_python_counts_types_and_both_signatures(self):
-        probes = [{"function": "f", "arguments": [],
-                   "result": {"type": "bool", "class": "bool", "value": False}}]
-        good = [{"function": "f", "outcome": "return",
-                 "signature": {"result": "bool", "parameters": []},
-                 "result": dict(probes[0]["result"])}]
-        runner.validate_python_observations(probes, good, good)
-        for bad in ([], good + good):
-            with self.assertRaises(RuntimeError):
-                runner.validate_python_observations(probes, bad, bad)
-        for kind in ("both-bool-int", "cli-bool-int", "both-parameters",
-                     "cli-signature", "both-result-type"):
-            left, right = copy.deepcopy(good), copy.deepcopy(good)
-            if kind == "both-bool-int":
-                left[0]["result"]["value"] = right[0]["result"]["value"] = 0
-            elif kind == "cli-bool-int":
-                right[0]["result"]["value"] = 0
-            elif kind == "both-parameters":
-                left[0]["signature"]["parameters"] = ["f64"]
-                right[0]["signature"]["parameters"] = ["f64"]
-            elif kind == "cli-signature":
-                right[0]["signature"] = {"result": "f64", "parameters": ["f64"]}
-            else:
-                left[0]["result"]["type"] = right[0]["result"]["type"] = "f64"
-            with self.subTest(kind=kind), self.assertRaises(RuntimeError):
-                runner.validate_python_observations(probes, left, right)
+    def test_native_metadata_and_output_types(self):
+        probes = [
+            {"function": "cmp", "arguments": [{"type": "f64"}],
+             "result": {"type": "bool", "class": "bool", "value": False}},
+            {"function": "value", "arguments": [],
+             "result": {"type": "f32", "class": "finite", "bits": "3f800000",
+                        "sign": "positive"}},
+        ]
+        metadata = {"functions": [
+            {"source_name": "cmp", "status": "covered", "parameters": ["f64"],
+             "result": "bool"},
+            {"source_name": "value", "status": "covered", "parameters": [],
+             "result": "f32"},
+        ]}
+        runner.check_metadata(metadata, probes)
+        for key, value in (("parameters", ["f32"]), ("result", "f64")):
+            bad = copy.deepcopy(metadata)
+            bad["functions"][0][key] = value
+            with self.subTest(field=key), self.assertRaises(RuntimeError):
+                runner.check_metadata(bad, probes)
+
+        runner.HarnessActive.float_expected = runner.load_module(
+            "float_observer_controls_expected",
+            runner.REPO / "tests/native/float_expected.py")
+        header = (0x1f80).to_bytes(4, "little")
+        good = header + b"\x00" + (0x3f800000).to_bytes(4, "little")
+        observed = runner.observation_values(good, probes)
+        self.assertEqual([row["status"] for row in observed["values"]],
+                         ["passed", "passed"])
+        for data in (good[:-1], good + b"\x00", header + b"\x02" + good[5:]):
+            with self.subTest(data=data), self.assertRaises(RuntimeError):
+                runner.observation_values(data, probes)
+        wrong = runner.observation_values(good[:-4] + bytes(4), probes)
+        self.assertEqual(wrong["values"][1]["status"], "failed")
 
     def test_own_dirty_child_and_signal_timeout(self):
         recorder = runner.Recorder(self.work)

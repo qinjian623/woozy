@@ -70,10 +70,7 @@ func verify_types_external(input hir.HirModule,
 
 func verify_binding_backends(module hir.HirModule) option.Option[VerifyResult] {
     let project = module.resolved.project;
-    var backend_name = "native";
-    if hircore.backend_is(module.config.backend, model.Backend.Python) {
-        backend_name = "python";
-    }
+    let backend_name = "native";
     for module_value in project.modules {
         switch module_value.binding {
             case option.Option.Some(reference): {

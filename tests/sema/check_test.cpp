@@ -184,14 +184,14 @@ void suite(const fs::path &published) {
     for (size_t i = 0; i < json_object_array_length(items); ++i) {
       auto item = json_object_array_get_idx(items, i);
       auto manifest = published / json_object_get_string(json_object_object_get(item, "manifest"));
-      for (const char *backend : {"native", "python"}) {
+      for (const char *backend : {"native"}) {
         auto r = check(manifest, backend);
         require(r.success(), manifest.string() + " " + backend + "\n" + messages(r));
       }
     }
   }
   for (const char *name : {"core", "numeric"})
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       Temp t;
       manifest(t.path, backend, 64);
       fs::copy_file(published / (std::string("examples/") + name + ".wz"),
@@ -209,7 +209,7 @@ void suite(const fs::path &published) {
       }
       std::cout << name << " " << backend << "64: passed (static HIR only)\n";
     }
-  for (const char *backend : {"native", "python"})
+  for (const char *backend : {"native"})
     for (unsigned w : {32u, 64u}) {
       source(
           "func f() { let x isize = -2147483648; let y usize = 4294967295; }",
@@ -465,7 +465,6 @@ void suite(const fs::path &published) {
               std::to_string(i - 1) + "; ";
     body += "pub const Make = C80; func f() i32 { return Make() - 7; }";
     source(body);
-    source(body, nullptr, "python");
   }
   source("func identity[T](x T) T { return x; } "
          "func outer[U](x U) U { const op=identity[U]; return op(x); } "
@@ -752,7 +751,7 @@ void suite(const fs::path &published) {
       require(found == 1, "missing long decimal literal");
     }
   }
-  for (const char *backend : {"native", "python"})
+  for (const char *backend : {"native"})
     for (const char *type : {"f32", "f64"})
       for (const char *op : {"<", "==", "!=", "<=", ">", ">="})
         for (const char *literal : {"1.0", "-1.0", "(1.0)", "(-1.0)",
@@ -773,7 +772,7 @@ void suite(const fs::path &published) {
           require(floats == (std::string(literal) == "(1.0 + 2.0)" ? 2 : 1),
                   "literal-left comparison nodes missing");
         }
-  for (const char *backend : {"native", "python"})
+  for (const char *backend : {"native"})
     for (const char *type : {"f32", "f64"})
       for (const char *op : {"+", "-", "*", "/"}) {
         auto r = typed_source("func p(x " + std::string(type) + ") " +
@@ -794,7 +793,7 @@ void suite(const fs::path &published) {
   // Float comparisons are compile-time values only when both operands are.
   // Each top-level const is observed as a materialized BoolLiteral at its use;
   // local const lookup takes the existing constant-backed local path.
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     std::string body;
     std::map<std::string, bool> expected;
     auto add = [&](const std::string &name, const std::string &expression,
@@ -869,7 +868,7 @@ void suite(const fs::path &published) {
   }
   // Strings follow the same const materialization path. Bytes, including an
   // embedded NUL and a non-BMP scalar, must survive aliases and local shadowing.
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     const std::string top =
         std::string("\x00" "A", 2) + std::string("\xf0\x9f\x98\x80", 4);
     auto r = source(
@@ -905,7 +904,7 @@ void suite(const fs::path &published) {
     require(observed.size() == expected.size(),
             "string const uses missing or duplicated");
   }
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     source("const Text=\"top\\0\\u{1F600}\";"
            "func copy[T](x T)string{const Alias=(Text);"
            "{const Text=Alias;return Text;}}"
@@ -975,7 +974,7 @@ void suite(const fs::path &published) {
            "func p(x f32) bool { return 1.0 < x; }",
            "func p(x f64) bool { return (-1.0) >= x; }",
            "func p(x f32) f32 { return (1.0 + 2.0) + x; }"})
-    source(body, nullptr, "python");
+    source(body);
   source("func f() { let x=-true; }", "E_TYPE_MISMATCH");
   source("func f() { let x=~true; }", "E_TYPE_MISMATCH");
   source("func f() { let x=+true; }", "E_TYPE_MISMATCH");
@@ -1103,26 +1102,6 @@ void suite(const fs::path &published) {
       "func odd(x i32) bool { if x==0 { return false; } return even(x-1); }");
   {
     Temp t;
-    manifest(t.path, "python", 64);
-    {
-      std::ofstream out(t.path / "lang.toml", std::ios::app);
-      out << "[dependencies.py]\nkind=\"python\"\nbinding=\"binding."
-             "json\"\nhost_package=\"host\"\n";
-    }
-    write(
-        t.path / "binding.json",
-        R"({"schema_version":1,"contract":"compiler-dev/1","review_status":"draft_requires_conformance","allowed_backends":["python"],"package_requirements":[{"package":"host","version_policy":"test fixture only"}],"modules":[{"logical_path":"py","host_module":"host","provider":"python_package"}],"types":[],"values":[],"callables":[{"module":"py","name":"run","call_kind":"function","id":"host.run","owner_type":null,"host_attribute":["run"],"parameters":[],"return_type":"Unit","error_type":null,"ownership":{"return":"unit","storage":"no_tensor_storage"},"effects":[],"receiver_escapes":"not_applicable"}],"conformance_required":[]})");
-    write(t.path / "src/main.wz",
-          "package app; import \"py\" as p; func f() { p.run(); }");
-    auto r = check(t.path / "lang.toml");
-    require(!r.value && r.failure == FailureKind::unsupported &&
-                has(r, "E_CAPABILITY_UNAVAILABLE"),
-            "foreign declaration rejection\n" + messages(r));
-    require(r.diagnostics[0].primary && r.diagnostics[0].phase == "type",
-            "foreign import diagnostic");
-  }
-  {
-    Temp t;
     manifest(t.path, "native", 64);
     {
       std::ofstream out(t.path / "lang.toml", std::ios::app);
@@ -1176,7 +1155,7 @@ void suite(const fs::path &published) {
     require(cancelled.state == PhaseState::cancelled && !cancelled.value &&
                 cancelled.exit_code() == ExitCode::cancelled,
             "checker cancellation");
-    require(sema::check_project(r, hir::Config{hir::Backend::python, 64})
+    require(sema::check_project(r, hir::Config{hir::Backend::native, 32})
                     .exit_code() == ExitCode::internal_error,
             "target mismatch");
     r.state = PhaseState::failed;

@@ -79,6 +79,7 @@ def main():
         assert "selfhost" in run([cli, "--version"]).stdout
         run([cli, "--help"])
         check_cli_errors(stage0, cli)
+        run([sys.executable, ROOT / "tests/tooling/native_only_test.py", "--cli", cli])
         editor = run([sys.executable, ROOT / "tests/tooling/editor_cli_test.py", "--cli", cli])
         semantics = run([sys.executable, ROOT / "tests/tooling/editor_semantics_test.py", "--cli", cli])
         run([cli, "check", "--syntax-only"], expected=2)
@@ -98,15 +99,11 @@ def main():
                 (bundle / "stdlib").symlink_to(ROOT / "stdlib", target_is_directory=True)
                 (bundle / "toolchain").symlink_to(stage0.parent / "toolchain", target_is_directory=True)
                 (bundle / "runtime").mkdir()
-                (bundle / "runtime/python").symlink_to(ROOT / "runtime/python", target_is_directory=True)
                 archive = "liblang_native_runtime.a"
                 (bundle / "runtime" / archive).symlink_to(stage0.parent / "native" / archive)
                 scripts = ROOT / "tests/tooling"
                 print(run([sys.executable, scripts / "dependency_lock_cli.py", executable]).stdout.strip())
-                if shutil.which("python3.12"):
-                    print(run([sys.executable, scripts / "project_test_cli.py", executable]).stdout.strip())
-                else:
-                    print("project test CLI not run: python3.12 unavailable")
+                print(run([sys.executable, scripts / "project_test_cli.py", executable]).stdout.strip())
             elf = run(["readelf", "-l", "-d", cli]).stdout
             assert "INTERP" not in elf and "NEEDED" not in elf, elf
     print("PASS: selfhost source smoke O0/O2")

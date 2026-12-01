@@ -845,7 +845,7 @@ pub func fixture() Fixture {
     let instances = vec.empty[hir.FunctionInstance]();
     vec.push(instances, hir.FunctionInstance(symbol: 13, origin: 0,
         type_args: [ids.i32_id, ids.bool_id], renamed: renamed,
-        target: model.CheckConfig(backend: model.Backend.Python,
+        target: model.CheckConfig(backend: model.Backend.Native,
             word_bits: 64)));
     let foreign_bindings = vec.empty[hir.ForeignBinding]();
     vec.push(foreign_bindings, hir.ForeignBinding(binding: 0,

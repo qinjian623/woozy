@@ -47,7 +47,6 @@ func opt_string(value string) option.Option[string] {
 func backend_id(value model.Backend) u32 {
     switch value {
         case model.Backend.Native: return 0;
-        case model.Backend.Python: return 1;
     }
 }
 

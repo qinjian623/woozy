@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Run the LANG04 user-Iterator fixtures on Native and Python.
+"""Run the LANG04 user-Iterator fixtures on Native.
 
-Accepted fixtures must pass both frontends, run at Native O0/O2 with the real
-main return, and execute again under the existing Native Vec allocation
+Accepted fixtures must pass the Native frontend, run at Native O0/O2 with the
+real main return, and execute again under the existing Native Vec allocation
 observer. The observer must show every allocation freed and no live object.
-Python must run the same source and import it through the existing ownership
-observer, which checks live language owners, frames and Vec frees. Rejected
-fixtures must fail both frontends with the recorded diagnostic and leave no
-program or Python output.
+Rejected fixtures must fail the Native frontend with the recorded diagnostic
+and leave no program output.
 """
 from __future__ import annotations
 
@@ -101,16 +99,14 @@ def native_observations(text):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)
-    parser.add_argument("--python-emit", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--python", type=Path, required=True)
     parser.add_argument("--clang", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--observer", type=Path)
     parser.add_argument("--readelf", type=Path)
     args = parser.parse_args()
-    for name in ("cli", "python_emit", "root", "python", "clang", "runtime", "out"):
+    for name in ("cli", "root", "clang", "runtime", "out"):
         setattr(args, name, getattr(args, name).resolve())
     args.observer = (args.observer or (args.root / "tests/native/vec_observer.cpp")).resolve()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -121,8 +117,6 @@ def main() -> int:
         "status": "failed",
         "tools": {
             "cli": {"path": str(args.cli), "sha256": digest(args.cli)},
-            "python_emit": {"path": str(args.python_emit), "sha256": digest(args.python_emit)},
-            "python": {"path": str(args.python), "version": run([args.python, "--version"], library=library)["stdout"].strip()},
             "clang": {"path": str(args.clang), "version": run([args.clang, "--version"], library=library)["stdout"].strip()},
             "runtime": {"path": str(args.runtime)},
             "observer": {"path": str(args.observer)},
@@ -141,36 +135,31 @@ def main() -> int:
                 str(path.relative_to(project)): digest(path)
                 for path in sorted(project.rglob("*")) if path.is_file()
             }
-            for backend in ("native", "python"):
-                check = run([args.cli, "check", "--project", manifest,
-                             "--backend", backend, "--format", "json"], library=library)
-                row["checks"][backend] = check
-                if case["kind"] == "accept":
-                    require_ok(check, f"{case['id']} {backend} check")
-                    assert json.loads(check["stdout"])["status"] == "ok", check
-                else:
-                    assert check["exit"] == 1, (case["id"], backend, check)
-                    codes = [item.get("code") for item in diagnostics(check)]
-                    assert case["expected_code"] in codes, (case["id"], backend, codes, check)
+            check = run([args.cli, "check", "--project", manifest,
+                         "--backend", "native", "--format", "json"], library=library)
+            row["checks"]["native"] = check
+            if case["kind"] == "accept":
+                require_ok(check, f"{case['id']} native check")
+                assert json.loads(check["stdout"])["status"] == "ok", check
+            else:
+                assert check["exit"] == 1, (case["id"], check)
+                codes = [item.get("code") for item in diagnostics(check)]
+                assert case["expected_code"] in codes, (case["id"], codes, check)
 
             destination = args.out / case["id"]
             shutil.rmtree(destination, ignore_errors=True)
             if case["kind"] == "reject":
-                for backend in ("native", "python"):
-                    fresh = destination / f"{backend}-reject"
-                    argv = [args.cli, "build", "--project", manifest,
-                            "--backend", backend, "--out-dir", fresh,
-                            "--format", "json"]
-                    if backend == "native":
-                        argv += ["--opt", "0"]
-                    build = run(argv, library=library)
-                    row["builds"].append({"backend": backend, "build": build})
-                    assert build["exit"] == 1, (case["id"], backend, build)
-                    codes = [item.get("code") for item in diagnostics(build)]
-                    assert case["expected_code"] in codes, (case["id"], backend, codes, build)
-                    outputs = ["program", "program.o", "program.py", "langrt.py", "metadata.json"]
-                    assert not any((fresh / name).exists() for name in outputs), (
-                        case["id"], backend, "rejected build left outputs")
+                fresh = destination / "native-reject"
+                build = run([args.cli, "build", "--project", manifest,
+                             "--backend", "native", "--opt", "0",
+                             "--out-dir", fresh, "--format", "json"], library=library)
+                row["builds"].append({"backend": "native", "build": build})
+                assert build["exit"] == 1, (case["id"], build)
+                codes = [item.get("code") for item in diagnostics(build)]
+                assert case["expected_code"] in codes, (case["id"], codes, build)
+                outputs = ["program", "program.o"]
+                assert not any((fresh / name).exists() for name in outputs), (
+                    case["id"], "rejected build left outputs")
                 row["status"] = "passed"
                 continue
 
@@ -207,33 +196,6 @@ def main() -> int:
                     assert metrics["allocations"] > 0, (case["id"], opt, metrics)
                 assert metrics["frees"] == metrics["allocations"], (case["id"], opt, metrics)
 
-            python = destination / "python"
-            build = run([args.cli, "build", "--project", manifest,
-                         "--backend", "python", "--out-dir", python,
-                         "--format", "json"], library=library)
-            row["builds"].append({"backend": "python", "build": build})
-            require_ok(build, f"{case['id']} python build")
-            assert json.loads(build["stdout"])["status"] == "ok", build
-            executed = run([args.python, "-s", python / "program.py"], library=library)
-            require_ok(executed, f"{case['id']} python execute")
-            assert executed["exit"] == expected, (case["id"], "python", executed)
-            assert not executed["stdout"] and not executed["stderr"], executed
-
-            if case.get("python_observer", True):
-                emitted = destination / "python-observe"
-                emit = run([args.python_emit, "--project", manifest,
-                            "--out-dir", emitted], library=library)
-                row["builds"].append({"backend": "python-emit", "run": emit})
-                require_ok(emit, f"{case['id']} python observer emit")
-                observed = run([args.python, "-s", args.root / "tests/python/observe_ownership.py", emitted], library=library)
-                require_ok(observed, f"{case['id']} python ownership observer")
-                data = json.loads(observed["stdout"])
-                row["python_observer"] = data
-                assert data["main_return"] == expected, (case["id"], data)
-                assert not data["alive"], (case["id"], data)
-                assert len(data["frees"]) == len(data["allocations"]), (case["id"], data)
-            else:
-                row["python_observer"] = {"status": "skipped", "reason": case.get("python_observer_note", "")}
             row["status"] = "passed"
 
         report["status"] = "passed"

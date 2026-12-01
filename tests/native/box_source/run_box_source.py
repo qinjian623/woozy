@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Verify the real std/box source API through the Native and Python backends.
+"""Verify the real std/box source API through the Native backend.
 
-The runner builds every positive fixture with the real CLI.  Native builds also
-run the real helper, inspect the emitted NativeIR/LLVM, execute the produced
-program, and link the existing allocation/Vec observer for single-threaded
-fixtures.  Python builds execute the generated program.  Negative fixtures must
-be rejected before any program is produced.  The Python collector case imports
-the generated program with CPython collection disabled and asks only the
-language collector to reclaim the Box cycle.
+The runner builds every positive fixture with the real CLI, runs the real
+helper, inspects the emitted NativeIR/LLVM, executes the produced program, and
+links the existing allocation/Vec observer for single-threaded fixtures.
+Negative fixtures must be rejected before any program is produced.
 """
 from __future__ import annotations
 
@@ -35,7 +32,6 @@ NEGATIVE = {
     "private-constructor": "E_PRIVATE_ACCESS",
     "no-extra-api": "E_NAME_NOT_FOUND",
 }
-PYTHON_GC = "python-cycle"
 REQUIRED_IR = ("lang_vec_new_v1",)
 OWNING_IR = ("lang_vec_at_v1", "lang_vec_set_v1")
 
@@ -158,8 +154,6 @@ def main():
     parser.add_argument("--clang", type=Path, required=True)
     parser.add_argument("--lld", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, required=True)
-    parser.add_argument("--python", type=Path, required=True)
-    parser.add_argument("--python-helper", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ld-library-path", default="")
@@ -170,14 +164,12 @@ def main():
     clangxx = args.clang.parent / "clang++"
     commands = []
     hashes = {}
-    summary = {"status": "failed", "native": {}, "python": {}, "negative": {},
-               "python_gc": {}, "hashes": hashes, "commands": commands}
+    summary = {"status": "failed", "native": {}, "negative": {},
+               "hashes": hashes, "commands": commands}
     env = os.environ.copy()
     if args.ld_library_path:
         env["LD_LIBRARY_PATH"] = (args.ld_library_path + ":" +
                                   env.get("LD_LIBRARY_PATH", ""))
-    pyenv = dict(env, PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
-    pyenv.pop("PYTHONPATH", None)
     try:
         module = args.root / "stdlib/box/box.wz"
         need(module.is_file(), f"missing module: {module}")
@@ -185,10 +177,10 @@ def main():
         for path in sorted((args.root / "stdlib/box").iterdir()):
             if path.is_file():
                 hashes[str(path.relative_to(args.root))] = sha256(path)
-        for name in (*SHARED, *NATIVE_ONLY, *NEGATIVE, PYTHON_GC):
+        for name in (*SHARED, *NATIVE_ONLY, *NEGATIVE):
             for path in sorted(fixture(args.root, name).glob("src/*.wz")):
                 hashes[str(path.relative_to(args.root))] = sha256(path)
-        for path in (args.cli, args.helper, args.python_helper, args.runtime):
+        for path in (args.cli, args.helper, args.runtime):
             hashes[str(path)] = sha256(path)
 
         # Native positives: real CLI, helper, execution, and static ELF check.
@@ -296,90 +288,26 @@ def main():
                          f"{name} O{opt} old elements stayed live: {record}")
                 summary["native"][name]["observer"][f"O{opt}"] = record
 
-        # Python positives through the real CLI and generated program.
-        for name in SHARED:
-            out = args.out / "python" / name
-            fresh(out)
-            manifest = write_manifest(args.root, args.out, name, "python")
-            build = run([args.cli, "build", "--project", manifest,
-                         "--backend", "python", "--out-dir", out / "cli",
-                         "--format", "json"], args.timeout, commands, env)
-            need(build["status"] == "exited" and build["exit"] == 0,
-                 f"python {name} build: {build}")
-            payload = json.loads(build["stdout"])
-            need(payload.get("status") == "ok", f"python {name}: {payload}")
-            generated = out / "cli"
-            for artifact in ("program.py", "langrt.py"):
-                need((generated / artifact).is_file(),
-                     f"python {name} missing {artifact}")
-                hashes[str((generated / artifact).relative_to(args.out))] = \
-                    sha256(generated / artifact)
-            execute = run([args.python, "-s", generated / "program.py"], 60,
-                          commands, pyenv)
-            need(execute["status"] == "exited" and execute["exit"] == 0
-                 and not execute["stdout"] and not execute["stderr"],
-                 f"python {name} execution: {execute}")
-            summary["python"][name] = {
-                "exit": execute["exit"], "generated": str(generated),
-                "program_sha256": sha256(generated / "program.py"),
-            }
-
-        # Native and Python both reject private fields and unknown API names.
+        # The Native frontend rejects private fields and unknown API names.
         for name, code in NEGATIVE.items():
             summary["negative"][name] = {}
-            for backend in ("native", "python"):
-                out = args.out / "negative" / name / backend
-                fresh(out)
-                manifest = write_manifest(args.root, args.out, name, backend)
-                argv = [args.cli, "build", "--project", manifest,
-                        "--backend", backend]
-                if backend == "native":
-                    argv += ["--opt", "0"]
-                argv += ["--out-dir", out, "--format", "json"]
-                result = run(argv, args.timeout, commands, env)
-                need(result["status"] == "exited" and result["exit"] != 0,
-                     f"negative {name}/{backend} unexpectedly succeeded: {result}")
-                codes = parse_negative(result)
-                need(code in codes,
-                     f"negative {name}/{backend} expected {code}, got {codes}")
-                need(not (out / "program").exists() and
-                     not (out / "program.py").exists(),
-                     f"negative {name}/{backend} produced a program")
-                summary["negative"][name][backend] = {
-                    "codes": codes, "backend": backend}
-
-        # Python pure-Woozy cycle with Box, host collection disabled.  The CLI
-        # build proves the public driver path; the Python helper supplies the
-        # source-to-generated symbol metadata used by the observer.
-        out = args.out / "python" / PYTHON_GC
-        fresh(out)
-        manifest = write_manifest(args.root, args.out, PYTHON_GC, "python")
-        build = run([args.cli, "build", "--project", manifest,
-                     "--backend", "python", "--out-dir", out / "cli",
-                     "--format", "json"], args.timeout, commands, env)
-        need(build["status"] == "exited" and build["exit"] == 0,
-             f"python cycle CLI build: {build}")
-        need(json.loads(build["stdout"]).get("status") == "ok",
-             "python cycle CLI build rejected")
-        helper = run([args.python_helper, "--project", manifest,
-                      "--out-dir", out / "helper"], args.timeout, commands,
-                     env)
-        need(helper["status"] == "exited" and helper["exit"] == 0,
-             f"python cycle helper build: {helper}")
-        need(json.loads(helper["stdout"]).get("status") == "ok",
-             "python cycle helper build rejected")
-        generated = out / "helper"
-        for artifact in ("program.py", "langrt.py", "metadata.json"):
-            hashes[str((generated / artifact).relative_to(args.out))] = \
-                sha256(generated / artifact)
-        observe = run([args.python, "-s",
-                       args.root / "tests/native/box_source/observe_box_cycle.py",
-                       generated], 60, commands, pyenv)
-        need(observe["status"] == "exited" and observe["exit"] == 0,
-             f"python cycle observer: {observe}")
-        summary["python_gc"] = json.loads(observe["stdout"].splitlines()[-1])
-        summary["python_gc"]["cli_build_stdout"] = build["stdout"].strip()
-        summary["python_gc"]["helper_build_stdout"] = helper["stdout"].strip()
+            backend = "native"
+            out = args.out / "negative" / name / backend
+            fresh(out)
+            manifest = write_manifest(args.root, args.out, name, backend)
+            argv = [args.cli, "build", "--project", manifest,
+                    "--backend", backend, "--opt", "0",
+                    "--out-dir", out, "--format", "json"]
+            result = run(argv, args.timeout, commands, env)
+            need(result["status"] == "exited" and result["exit"] != 0,
+                 f"negative {name}/{backend} unexpectedly succeeded: {result}")
+            codes = parse_negative(result)
+            need(code in codes,
+                 f"negative {name}/{backend} expected {code}, got {codes}")
+            need(not (out / "program").exists(),
+                 f"negative {name}/{backend} produced a program")
+            summary["negative"][name][backend] = {
+                "codes": codes, "backend": backend}
 
         summary["status"] = "passed"
         return 0

@@ -1,21 +1,20 @@
-# LLVM 与 Python 后端开发契约
+# LLVM 后端开发契约
 
-本文规定后端开发要求；当前实现范围见 [NATIVE_SCALARS](NATIVE_SCALARS.md)、[PYTHON_SCALARS](PYTHON_SCALARS.md)、两端的 T08 说明及 [T09执行记录](T09_EXECUTION.md)。有限无环 Vec/拥有聚合已实施；其他 ARC 组合和外部绑定仍未完成。严格标量浮点执行见两端的浮点说明，其余设计要求不代表已经实现。本文以 [SEMANTICS.md](../../docs/SEMANTICS.md) 的语言语义和 [IR_CONTRACTS.md](IR_CONTRACTS.md) 的 IR 定义为准，后端不能另起一套数值、所有权或清理规则。
+原生后端遵守 [SEMANTICS.md](../../docs/SEMANTICS.md) 的数值、错误和清理规则。前端与后端之间的 IR 见 [IR_CONTRACTS.md](IR_CONTRACTS.md)。历史实现记录见 [NATIVE_SCALARS](NATIVE_SCALARS.md) 与 [T09 执行记录](T09_EXECUTION.md)。
 
 ## 1 目标与模块边界
 
-采用 C++20。公共前端负责名称解析、类型检查、泛型约束和错误效果检查，输出带类型 HIR。Python 从 HIR 分流；原生后端经控制流 IR 再生成 LLVM IR。
+采用 C++20。公共前端负责名称解析、类型检查、泛型约束和错误效果检查，输出带类型 HIR。原生后端经控制流 IR 再生成 LLVM IR。
 
 | 模块职责 | 输入 | 输出 | 禁止依赖或行为 |
 | --- | --- | --- | --- |
-| Python lowering | 已检查 HIR、已解析绑定、Python 能力配置 | 结构化 Python AST、源码映射 | 不读取 LLVM IR；不为检查而导入 Python 包 |
 | Native lowering | 已检查 HIR、所有权信息、目标配置 | 原生控制流 IR | 不重新解析源码；不悄悄改变函数效果 |
-| LLVM emission | 已验证原生 IR、目标 ABI、运行库接口版本 | LLVM Module 或文本 IR | 不根据 AST 猜类型；不调用 Python 推断绑定 |
+| LLVM emission | 已验证原生 IR、目标 ABI、运行库接口版本 | LLVM Module 或文本 IR | 不根据 AST 猜类型 |
 | Toolchain driver | 目标文件、显式链接配置、运行库 | 可执行文件或库 | 不从宿主架构推断交叉目标；不自动安装 SDK |
 
 后端必须显式验证输入。遇到尚未实现的语言特性，应报 capability 诊断，不能靠跳过语句、返回零、调用动态 eval 或退回其他后端来假装成功。
 
-第一版不包含 MLIR、JIT、任意 Python 动态执行、直接导入完整 C++ 模板库、自定义 GPU kernel 编译。模块边界允许以后增加这些能力，但没有对应实现前不可宣称支持。
+第一版不包含 MLIR、JIT、直接导入完整 C++ 模板库、自定义 GPU kernel 编译。模块边界允许以后增加这些能力，但没有对应实现前不可宣称支持。
 
 ## 2 原生目标配置
 
@@ -101,7 +100,6 @@ struct ToolchainPaths {
 
 有符号除法向零截断。对 MIN / -1，语言结果为 MIN，余数为 0；LLVM lowering 应先判断并单独处理该边界，不能直接对该输入执行 sdiv/srem。除数为 0 进入 Panic 路径。移位数为负或不小于位宽先进入 Panic 路径，再在合法分支执行移位，不能指望目标机器的掩码行为替代检查。显式数值转换的范围检查同样遵守 SEMANTICS。
 
-Python 辅助函数复用同一组语言级数值测试。仅把源整数运算打印成 Python 运算符，会在溢出、负数整除和移位方面产生另一门语言。
 
 ## 4 原生错误通道与清理
 
@@ -148,79 +146,7 @@ defer 本身不得向外传播错误。移动、借用或异步行为是否允�
 
 在原生 IR 中先使用类型化的 ownership 操作，再降低为运行库调用。简单标量和可平凡复制值不得无条件装箱或计数。优化可以消除被证明多余的 retain/release，但不能跨越可能保存引用、观察对象身份或触发销毁副作用的调用。
 
-没有弱引用、循环引用策略、线程间所有权规则或适当限制之前，不得宣称 ARC 完整。暂不支持的组合应由能力检查阻止。native ARC 与 Python 对象引用管理是两套后端机制，不能把同一对象既交给 CPython 又交给自有对象头回收。
-
-## 6 Python 后端
-
-### 6.1 输出与运行环境
-
-输入为已检查 HIR 和显式绑定，输出为可读 .py、必要的运行时辅助模块和源位置映射。Python 运行基线为 3.12.x，精确补丁版本和依赖组合由工具链锁定任务记录。C++ 实现应使用结构化 AST/代码生成节点（如自有 PyAst）和确定性打印器，不需要内嵌 CPython，也禁止把任意用户文本交给 eval/exec。
-
-编译和 check 阶段不导入 numpy/torch，不启动 Python 子进程推断签名，不初始化 GPU。执行前单独检查锁定的 Python 环境和依赖版本；缺少库属于运行环境错误，不能伪装成源码语法错误。
-
-普通用户函数、枚举和结构体名称需要按 SymbolId 稳定改名，避免 Python 关键字、模块别名、内部临时名和块级遮蔽冲突。本语言块级作用域不得直接继承 Python 函数级局部变量作用域。
-
-### 6.2 语义映射
-
-| 本语言结构 | Python lowering 要求 |
-| --- | --- |
-| 固定宽度整数和显式转换 | 遵守 SEMANTICS；必要时使用辅助函数，不能直接继承任意精度整数行为 |
-| 浮点类型 | 保留精度、舍入和允许的转换；禁止默认忽略 f32 与 f64 差异 |
-| 参数与调用 | 按源码从左到右求值；命名参数重排前先保存各实参值 |
-| inout | 使用显式可写单元/位置对象或等价机制；不能用只在正常返回时执行的复制回写 |
-| move | 共享的静态检查保证移动后的合法性；不要隐式复制 Tensor 存储 |
-| Vec | 使用 langrt.Vec 或已证明等价的实现，保持共享容器、切片复制元素、活跃遍历期间禁止结构修改；不能直接套用 Python list/slice/for 的全部行为 |
-| enum/switch | 使用稳定类型/variant 标识和数据载荷，保留穷尽性与绑定规则 |
-| struct/enum 值复制 | 按类型递归复制值字段；嵌套 Vec/外部引用成员保持共享，不能用普通 Python 对象赋值替代全部逻辑 copy |
-| typed throws | 本语言错误载荷由内部异常载体保存；catch 根据语言类型匹配 |
-| 外部 Python 错误 | 在绑定调用边界包装为 py.Error，保留原异常信息和 cause |
-| unsafe/原生能力 | 没有对应实现时报后端能力错误；unsafe 不授予自动兼容能力 |
-
-函数对象调用和外部对象调用必须在 HIR 中区分。对于 model(x)，绑定记录的是对象调用能力，输出保持实例调用，不改为 model.forward(x)。外部调用的结果保持真实 ndarray/Tensor，不在返回时隐式 item、detach、cpu、numpy 或转成 list。
-
-### 6.3 defer 不能只包函数尾部
-
-defer 属于最近词法块，并且只有执行经过注册点后才生效。可用嵌套 try/finally 表达注册顺序：
-
-~~~text
-源代码的一个块：
-    before;
-    defer A;
-    middle;
-    defer B;
-    after;
-
-Python 结构：
-    before
-    allow_A = True
-    try:
-        middle
-        allow_B = True
-        try:
-            after
-        except langrt.Panic:
-            allow_B = False
-            raise
-        finally:
-            if allow_B:
-                B
-    except langrt.Panic:
-        allow_A = False
-        raise
-    finally:
-        if allow_A:
-            A
-~~~
-
-这不是把所有 defer 提前注册。before 失败不执行 A；middle 发生 typed error 只执行 A；正常完成或 after 发生 typed error 执行 B 后执行 A。Panic 则跳过语言 defer；若 B 自身 Panic，外层也跳过 A。每层标志都必须由生成器分配唯一的作用域局部名。return 的表达式在 finally 之前求值。清理代码必须读取正确的语言绑定，不能被 Python 闭包晚绑定或循环变量复用改变。
-
-三段式 for 降为 while 时，源码 continue 仍然必须执行步进语句。不能直接输出 Python continue 跳过步进。实现可通过携带 ControlTargetId 的结构化改写处理；嵌套循环、switch 的 break 和块清理要分别测试。
-
-### 6.4 Python 异常边界
-
-外部调用适配器只捕获 Exception 范围内的普通 Python 异常；不捕获 KeyboardInterrupt、SystemExit 等 BaseException 控制事件。langrt.Panic 继承 BaseException，不能被 typed catch 或 py.Error 适配器捕获；顶层入口单独转成失败诊断。内部语言错误载体应先识别并重新传播，避免被二次转换成 py.Error。包装保存原类型、消息、traceback/cause 与源调用位置。
-
-不能用一个覆盖整个生成函数的 except Exception 把编译器生成错误与真实库错误混为一谈。适配器应包围已知外部调用及绑定规定的外部属性/迭代操作。检查器也必须把这些可能失败的操作计入效果。
+没有弱引用、循环引用策略、线程间所有权规则或适当限制之前，不得宣称 ARC 完整。暂不支持的组合应由能力检查阻止。
 
 ## 7 目标文件与链接
 
@@ -230,7 +156,7 @@ Python 结构：
 
 原生可执行文件入口由驱动/运行库适配：源 main、操作系统入口和 C main 不是同一个符号约定。参数、退出码、顶层未处理错误和启动/退出清理由入口适配层规定。没有实现时先支持测试用无参数 main i32 子集，并明确诊断其他形式。
 
-Linux、Windows、macOS 使用各自的目标布局、链接输入和系统接口实现。std/os 是逻辑模块接口；直接系统调用和操作系统 SDK 调用不能由后端把名字替换一下就完成。Python-only 绑定在原生构建中必须被拒绝，除非显式启用了独立设计的嵌入 Python 能力。
+Linux、Windows、macOS 使用各自的目标布局、链接输入和系统接口实现。std/os 是逻辑模块接口；直接系统调用和操作系统 SDK 调用不能由后端把名字替换一下就完成。
 
 ## 8 验收测试
 
@@ -249,10 +175,9 @@ Linux、Windows、macOS 使用各自的目标布局、链接输入和系统接�
 | BE-09 | ARC 移动、共享、提前返回、错误清理 | 在可观察的测试运行库中无泄漏/重复释放/释放后使用 |
 | BE-10 | 32/64 位布局或两种目标布局 | 使用目标宽度，不依赖宿主 sizeof；不能在无法运行的目标上声称运行通过 |
 | BE-11 | 缺失目标 SDK/运行库 | 明确 toolchain 诊断，无成功产物 |
-| BE-12 | Python-only 模块进入 native 构建 | 能力检查阶段拒绝并定位导入或调用 |
-| BE-13 | Python 外部异常与控制事件 | py.Error 保留原因；KeyboardInterrupt/SystemExit 不被吞掉 |
+| BE-12 | 项目清单选择已移除的 Python 后端 | 拒绝清单并报告原因 |
 | BE-14 | NumPy/PyTorch CPU sample | 见 INTEROP 的训练与对象语义验收 |
-| BE-15 | 普通代码或 cleanup 发生 Panic | typed catch 不捕获；语言 defer 事件日志不出现随后被跳过的清理；Python finally 不意外扩大保证 |
+| BE-15 | 普通代码或 cleanup 发生 Panic | typed catch 不捕获；语言 defer 事件日志不出现随后被跳过的清理 |
 
 若开启 sanitizer，优先用它检查编译器自身内存错误和运行库错误。sanitizer 测试通过不能替代跨后端语义测试。
 
@@ -267,6 +192,5 @@ Linux、Windows、macOS 使用各自的目标布局、链接输入和系统接�
 - [LLVM exception handling](https://llvm.org/docs/ExceptionHandling.html)：平台异常机制；本版采用显式错误通道。
 - [Clang cross compilation](https://clang.llvm.org/docs/CrossCompilation.html)：目标平台、SDK 与链接配置。
 - [Swift SIL](https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md)：保留语言语义和所有权信息的中间层参考。
-- [Python exception rules](https://docs.python.org/3/tutorial/errors.html)：异常传播与 finally 行为。
 
 以上为参考项目资料；本语言的规范以本开发包中的规则为准，不从参考项目自动继承隐含语义。

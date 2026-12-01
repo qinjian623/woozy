@@ -51,7 +51,7 @@ func main() throws os.Error {
 }
 ```
 
-`std/io.println` writes a string followed by a newline and throws `os.Error` on failure. File and system interfaces use C-style names and argument order; see [std/os](OS.md) for file I/O, short writes, interruptions, and File lifetime, and the [standard library](STDLIB.md) for the module list. Modules that make system calls work only for native programs on Linux x86_64 and macOS arm64, not on the Python backend.
+`std/io.println` writes a string followed by a newline and throws `os.Error` on failure. File and system interfaces use C-style names and argument order; see [std/os](OS.md) for file I/O, short writes, interruptions, and File lifetime, and the [standard library](STDLIB.md) for the module list. Modules that make system calls work only for native programs on Linux x86_64 and macOS arm64.
 
 ## Bindings and types
 
@@ -232,7 +232,7 @@ Assigning a Vec shares the same container with no implicit deep copy; `let` does
 
 `std/box.Box[T]` is a shared mutable value cell; copying a Box yields the same cell, `box.get` reads it, and `box.set` replaces it.
 
-`Weak[T]` is a built-in weak reference type that does not extend its target's lifetime; `std/weak` provides only `empty`, `downgrade`, and `upgrade`. Valid targets are Vec, function values, `Box[T]`, and reference-counted shared handles; ordinary struct/enum values, string, file/socket descriptors, and foreign Python/C objects cannot be direct targets. `weak.empty[T]()` creates an empty weak reference, `weak.downgrade[T](value)` downgrades an existing strong reference, and `weak.upgrade(w)` returns `option.Option[T]`, yielding `None` once no strong references remain. Weak references can be stored in structs, enums, Vec, and generic values. See the [standard library](STDLIB.md) for the interface.
+`Weak[T]` is a built-in weak reference type that does not extend its target's lifetime; `std/weak` provides only `empty`, `downgrade`, and `upgrade`. Valid targets are Vec, function values, `Box[T]`, and reference-counted shared handles; ordinary struct/enum values, string, file/socket descriptors, and foreign C objects cannot be direct targets. `weak.empty[T]()` creates an empty weak reference, `weak.downgrade[T](value)` downgrades an existing strong reference, and `weak.upgrade(w)` returns `option.Option[T]`, yielding `None` once no strong references remain. Weak references can be stored in structs, enums, Vec, and generic values. See the [standard library](STDLIB.md) for the interface.
 
 Top-level declarations:
 
@@ -373,7 +373,7 @@ func main() i32 {
 }
 ```
 
-Modules consist of `.wz` files in directories; `app/geometry` maps to `geometry/` under the source root, and package dependencies cannot form cycles. The first path segment of any other import must be declared in the project manifest. Importing Python libraries also requires a matching binding declaration, and source checking does not execute foreign libraries.
+Modules consist of `.wz` files in directories; `app/geometry` maps to `geometry/` under the source root, and package dependencies cannot form cycles. The first path segment of any other import must be declared in the project manifest. Source checking reads binding declarations without executing foreign libraries.
 
 See [BUILD.md](../development/docs/BUILD.md) for running examples. The [tutorial](TUTORIAL.md) explains each step, the [standard library](STDLIB.md) covers APIs and resource rules, and [SEMANTICS.md](SEMANTICS.md) defines numbers, sharing, errors, and cleanup.
 

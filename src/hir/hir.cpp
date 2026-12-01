@@ -7760,25 +7760,20 @@ public:
         substituted(m.types) {}
   void run() {
     check_cancelled(stop);
-    need(m.config.backend == Backend::native ||
-             m.config.backend == Backend::python,
-         "invalid backend");
+    need(m.config.backend == Backend::native, "invalid backend");
     need(m.config.word_bits == 32 || m.config.word_bits == 64,
          "invalid target word width");
     need(m.resolved && m.resolved->project,
          "missing owning ResolvedProject/Project");
     const auto &project = *m.resolved->project;
     need(project.word_bits == m.config.word_bits &&
-             project.backend ==
-                 (m.config.backend == Backend::native ? "native" : "python"),
+             project.backend == "native",
          "HIR target differs from project target");
     need(m.identity.value < project.modules.size() &&
              project.modules[m.identity.value].id == m.identity,
          "module identity index");
-    auto projected = m.types;
-    auto expected_bindings = detail::binding_records(project, projected);
-    need(projected.size() == m.types.size() && expected_bindings == m.foreign_bindings,
-         "foreign typed records differ from declarations");
+    need(m.foreign_bindings.empty(),
+         "Python foreign bindings are no longer supported");
     declarations();
     // Hidden Iterator locals belong to exactly one ForIn, and only the actual
     // next child may use the synthetic source-method exemption.
@@ -8043,22 +8038,15 @@ PhaseResult<std::monostate> check_backend_capabilities(const HirModule &m,
   };
   try {
     const bool ownership_values =
-        (m.config.backend == Backend::native || m.config.backend == Backend::python) &&
-        m.config.word_bits == 64;
-    const bool foreign_values =
-        m.config.backend == Backend::python && m.config.word_bits == 64;
+        m.config.backend == Backend::native && m.config.word_bits == 64;
     const bool runtime_handle_values =
         m.config.backend == Backend::native && m.config.word_bits == 64;
     const bool slice_values =
-        (m.config.backend == Backend::native ||
-         m.config.backend == Backend::python) &&
-        m.config.word_bits == 64;
-    // Weak handle encodings are defined for the 64-bit profiles only. The
-    // source rules are backend-neutral; the emitters are separate owners.
+        m.config.backend == Backend::native && m.config.word_bits == 64;
+    // Weak handle encodings are defined for the 64-bit profile only. The
+    // source rules remain backend-neutral validation.
     const bool weak_values =
-        (m.config.backend == Backend::native ||
-         m.config.backend == Backend::python) &&
-        m.config.word_bits == 64;
+        m.config.backend == Backend::native && m.config.word_bits == 64;
     const bool c_values =
         m.config.backend == Backend::native && m.config.word_bits == 64;
     auto c_value = [](TypeKind kind) {
@@ -8091,7 +8079,7 @@ PhaseResult<std::monostate> check_backend_capabilities(const HirModule &m,
       if (runtime_handle(t.kind))
         return runtime_handle_values;
       if (t.kind == TypeKind::ForeignOpaque || t.kind == TypeKind::ForeignCallable)
-        return foreign_values;
+        return false;
       if (c_value(t.kind)) {
         if (!c_values) return false;
         for (auto arg : t.type_args)
@@ -8168,12 +8156,6 @@ PhaseResult<std::monostate> check_backend_capabilities(const HirModule &m,
           const auto value = *current_found;
           if (runtime_handle(value.kind)) {
             if (!runtime_handle_values)
-              return false;
-            continue;
-          }
-          if (value.kind == TypeKind::ForeignOpaque ||
-              value.kind == TypeKind::ForeignCallable) {
-            if (!foreign_values)
               return false;
             continue;
           }
@@ -8270,59 +8252,6 @@ PhaseResult<std::monostate> check_backend_capabilities(const HirModule &m,
           unavailable(n.source, "system operations require the Native/64 profile");
           return r;
         }
-        if (n.kind() == NodeKind::foreign_read ||
-            (std::holds_alternative<Call>(n.data) &&
-             std::get<Call>(n.data).kind == CalleeKind::foreign)) {
-          if (!foreign_values) {
-            unavailable(n.source,
-                        "foreign reads/calls/access require the Python/64 profile");
-            return r;
-          }
-          auto binding = n.kind() == NodeKind::foreign_read
-                             ? std::get<ForeignRead>(n.data).binding
-                             : *std::get<Call>(n.data).binding;
-          if (binding.value >= m.foreign_bindings.size()) {
-            unavailable(n.source, "foreign binding index is invalid");
-            return r;
-          }
-          const auto &declaration =
-              m.resolved->project->foreign_binding(binding);
-          if (const auto *callable =
-                  std::get_if<modules::BindingCallable>(&declaration.detail)) {
-            if (!callable->error_type ||
-                *callable->error_type != "lang.py.Error") {
-              unavailable(n.source,
-                          "Python foreign callable requires declared "
-                          "lang.py.Error");
-              return r;
-            }
-            for (const auto &parameter : callable->parameters)
-              if (parameter.mode != "ordinary") {
-                unavailable(n.source,
-                            "Python foreign callable supports ordinary "
-                            "parameters only");
-                return r;
-              }
-          }
-          if (const auto *property =
-                  std::get_if<modules::BindingProperty>(&declaration.detail);
-              property && property->error_type != "lang.py.Error") {
-            unavailable(n.source, "Python foreign property requires lang.py.Error");
-            return r;
-          }
-          if (const auto *index =
-                  std::get_if<modules::BindingIndexer>(&declaration.detail);
-              index && index->error_type != "lang.py.Error") {
-            unavailable(n.source, "Python foreign indexer requires lang.py.Error");
-            return r;
-          }
-          if (const auto *slice =
-                  std::get_if<modules::BindingSlice>(&declaration.detail);
-              slice && slice->error_type != "lang.py.Error") {
-            unavailable(n.source, "Python foreign slice requires lang.py.Error");
-            return r;
-          }
-        }
         switch (n.kind()) {
         case NodeKind::struct_init:
         case NodeKind::enum_init:
@@ -8404,21 +8333,6 @@ PhaseResult<VerifiedHirModule> verify(const HirModule &input,
     auto checked = mode == VerifyMode::backend
                        ? check_backend_capabilities(*module, stop)
                        : verify_types(*module, stop);
-    if (checked.success()) {
-      const auto &p = *module->resolved->project;
-      for (const auto &mod : p.modules)
-        if (mod.binding) {
-          const auto &backends = p.bindings.at(mod.binding->bundle).allowed_backends;
-          const std::string name = module->config.backend == Backend::python ? "python" : "native";
-          if (std::find(backends.begin(), backends.end(), name) == backends.end()) {
-            checked.value.reset(); checked.state = PhaseState::failed;
-            checked.failure = FailureKind::unsupported;
-            checked.diagnostics.push_back({"E_CAPABILITY_UNAVAILABLE", "type", "error",
-              "foreign source module is unavailable for this backend"});
-            break;
-          }
-        }
-    }
     if (!checked.success()) {
       r.state = checked.state;
       r.failure = checked.failure;

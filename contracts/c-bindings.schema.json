@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://woozy.local/contracts/c-bindings.schema.json",
   "title": "Woozy C ABI binding bundle v2",
-  "description": "Independent of python-bindings.schema.json. Used with [build.native] runtime = hosted and native dependencies.",
+  "description": "Used with [build.native] runtime = hosted and native dependencies.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "contract", "abi", "target", "requires_hosted", "modules", "types", "callables"],

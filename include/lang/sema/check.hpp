@@ -3,7 +3,8 @@
 
 namespace lang::sema {
 // A supplied configuration must match Project's target. Omitting it uses the
-// manifest's backend and word_bits; Python has no dependency on the host width.
+// manifest's word_bits. The native-only checker rejects a Python backend with
+// E_CAPABILITY_UNAVAILABLE.
 using CheckConfig = hir::Config;
 struct FrontCache;
 // Static T07 checking; this result does not grant permission to generate code.

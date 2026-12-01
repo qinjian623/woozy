@@ -179,9 +179,6 @@ def install(args):
                         ignore=shutil.ignore_patterns(".git", "build", "__pycache__"))
         for name in runtimes:
             shutil.copy2(runtime_dir / name, staged / "runtime" / name)
-        (staged / "runtime/python").mkdir()
-        for name in ("langrt.py", "unicode18.py"):
-            shutil.copy2(ROOT / "runtime/python" / name, staged / "runtime/python" / name)
         shutil.copytree(resource, toolchain / "lib/clang" / resource.name)
         for name, path in libraries.items():
             shutil.copy2(path, toolchain / "lib" / name)

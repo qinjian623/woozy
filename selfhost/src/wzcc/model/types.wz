@@ -41,7 +41,7 @@ pub struct Type {
     pub parameters Vec[ParameterType]; pub result usize; pub throws_type option.Option[usize];
     pub type_args Vec[usize]; pub c_type u32;
 }
-pub enum Backend { Native; Python; }
+pub enum Backend { Native; }
 pub struct CheckConfig { pub backend Backend; pub word_bits u32; }
 pub struct Substitution { pub symbol usize; pub type_id usize; }
 pub func empty_type(kind TypeKind) Type {

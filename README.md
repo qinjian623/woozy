@@ -82,7 +82,7 @@ woozyc build --project examples/hello/lang.toml --backend native --out-dir build
 ./build/hello/program
 ```
 
-This prints `Hello, world!`. Running generated Python code requires Python 3.12. The `--package-objects` mode uses Ninja. Woozy schedules `--source-make` package builds itself. TLS requires a separately built addon. See the [build guide](development/docs/BUILD.md#安装自举版工具链) and the [standard library guide](docs/STDLIB.md).
+This prints `Hello, world!`. The `--package-objects` mode uses Ninja. Woozy schedules `--source-make` package builds itself. TLS requires a separately built addon. See the [build guide](development/docs/BUILD.md#安装自举版工具链) and the [standard library guide](docs/STDLIB.md).
 
 ## Editor setup
 
@@ -112,7 +112,7 @@ Declare generics with `[T]` or `[T Trait]` and implement traits explicitly. The 
 
 ## Current support
 
-Woozy supports integers and floating-point numbers, strings, function values and capturing closures, structs and enums, Vec and Slice, constrained generics, traits and `dyn Trait`, modules, typed `throws`, and block-scoped `defer`. It can generate native or Python code, and both backends follow the same language rules.
+Woozy supports integers and floating-point numbers, strings, function values and capturing closures, structs and enums, Vec and Slice, constrained generics, traits and `dyn Trait`, modules, typed `throws`, and block-scoped `defer`. Woozy compiles to native code.
 
 The [standard library](docs/STDLIB.md) covers I/O, filesystems, text and collections, JSON, math, time, random numbers, networking, processes, and concurrency. The system interfaces target native programs on Linux x86_64 and macOS arm64 using C-style names and argument order; calls throw declared errors on failure, incorrect lock operations panic, and there is no raw syscall API.
 
@@ -120,7 +120,7 @@ The [standard library](docs/STDLIB.md) covers I/O, filesystems, text and collect
 
 Use `std/thread` to spawn threads with capture-free functions and explicit arguments and to join them; `std/sync` provides mutexes, condition variables, and atomic integers. Programs must synchronize shared mutable data themselves—atomic ARC protects reference counts only.
 
-Both backends collect pure Woozy cycles of strong references involving Vec, Box, and closure environments. The native backend also supports async/await, timer and file descriptor waits, and collection of pure Woozy reference cycles involving unstarted or completed tasks. Creating a Task copies and retains its ordinary owned arguments. The executor is single-threaded, and async is currently available only on the native backend; see [threads and async](docs/CONCURRENCY.md). The host manages cycles within foreign Python or C objects.
+Woozy collects pure reference cycles involving Vec, Box, closure environments, and unstarted or completed tasks. It supports async/await and waits on timers and file descriptors. Creating a Task copies and retains its ordinary owned arguments. The single-threaded executor is described in [threads and async](docs/CONCURRENCY.md). External C libraries manage cycles in their own objects.
 
 `std/rwlock` provides read-write locks, and `std/cancel` provides cooperative cancellation. `std/channel` supports bounded and unbounded queues, timeouts, and cancellable waits. `std/task` provides fixed-size thread pools and futures; shut pools down explicitly with `shutdown`.
 

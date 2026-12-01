@@ -4,7 +4,6 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 
@@ -37,11 +36,11 @@ def main():
         run([compiler, "check", "--project", ROOT / "examples/http_server/lang.toml",
              "--backend", "native"])
 
-        python = directory / "python"
-        iterator = ROOT / "tests/iterator/fixtures/concrete-counter/lang.toml"
-        run([compiler, "build", "--project", iterator, "--backend", "python", "--out-dir", python])
-        run([sys.executable, python / "program.py"])
-    print("Installed Woozy bundle passed Native Hello World, HTTP project check, and Python Iterator.")
+        iterator = directory / "iterator"
+        run([compiler, "build", "--project", ROOT / "tests/iterator/fixtures/concrete-counter/lang.toml",
+             "--backend", "native", "--out-dir", iterator])
+        run([iterator / "program"])
+    print("Installed Woozy bundle passed Native Hello World, HTTP project check, and Iterator.")
 
 
 if __name__ == "__main__":

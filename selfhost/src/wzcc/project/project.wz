@@ -297,68 +297,6 @@ func bundle_result(state inout Loader, result model.BundleResult) usize throws S
     if !render.succeeded(result.state,result.has_value,result.diagnostics) {throw Stop.Abort;}
     return result.value;
 }
-func python_module(state inout Loader,manager inout source.Manager,name string,
-                   bundle_path string,host string,where option.Option[model.Span]) usize throws Stop {
-    let canonical_bundle=canonical_path(bundle_path);
-    let result=bindings.load_python(canonical_bundle,inout manager,inout state.store);
-    let index=bundle_result(inout state,result);
-    let bundle=state.store.bindings[index];
-    var module_index option.Option[usize]=option.Option[usize].None;
-    for var item usize=0;item<vec.len(bundle.modules);item+=1 {
-        if bundle.modules[item].logical_path==name {module_index=option.Option[usize].Some(item);break;}
-    }
-    if option.is_none(module_index) {
-        fail(inout state,"E_BINDING_INVALID","bundle does not declare module "+name,
-            option.Option[model.Span].Some(option.unwrap_or(where,bundle.source)),model.FailureKind.Source);
-    }
-    if host!="" {
-        var present=false;
-        for requirement in bundle.package_requirements {if requirement.package_name==host {present=true;}}
-        if !present {fail(inout state,"E_BINDING_INVALID","bundle does not declare host package "+host,
-            option.Option[model.Span].Some(bundle.source),model.FailureKind.Source);}
-    }
-    let identity="binding:"+bundle.path+":"+name;
-    claim(inout state,name,identity,where);
-    switch known_identity(state,identity) {case option.Option.Some(id):return id;case option.Option.None:{}}
-    let id=new_module(inout state,name,identity,name);
-    state.project.modules[id].binding=option.Option[model.BindingModuleRef].Some(
-        model.BindingModuleRef(bundle:index,index:option.unwrap_or(module_index,0)));
-    let exports=vec.empty[model.ForeignExport]();
-    for binding in bundle.declarations {
-        let declaration=state.store.foreign_bindings[binding];
-        if declaration.module!=name {continue;}
-        switch declaration.detail {
-            case model.ForeignDetail.Type(detail): {
-                var item=new_export(declaration.name,declaration.stable_identity,model.ForeignExportKind.Type,index);
-                item.declaration=option.Option[usize].Some(binding);vec.push(exports,item);
-            }
-            case model.ForeignDetail.Value(detail): {
-                var item=new_export(declaration.name,declaration.stable_identity,model.ForeignExportKind.Value,index);
-                item.declaration=option.Option[usize].Some(binding);vec.push(exports,item);
-            }
-            default:{}
-        }
-    }
-    for binding in bundle.declarations {
-        let declaration=state.store.foreign_bindings[binding];
-        if declaration.module!=name {continue;}
-        switch declaration.detail {
-            case model.ForeignDetail.Callable(callable): {
-                if option.is_some(callable.owner_type) {continue;}
-                switch export_index(exports,declaration.name) {
-                    case option.Option.Some(existing):vec.push(exports[existing].candidates,binding);
-                    case option.Option.None: {
-                        var item=new_export(declaration.name,declaration.stable_identity,model.ForeignExportKind.Function,index);
-                        vec.push(item.candidates,binding);vec.push(exports,item);
-                    }
-                }
-            }
-            default:{}
-        }
-    }
-    sorted_exports(exports);state.project.modules[id].foreign_exports=exports;
-    return id;
-}
 func c_module(state inout Loader,manager inout source.Manager,name string,
               dependency model.Dependency,where option.Option[model.Span]) usize throws Stop {
     let canonical_bundle=canonical_path(dependency.binding);
@@ -415,7 +353,10 @@ func resolve(state inout Loader,manager inout source.Manager,name string,
             fail(inout state,"E_MODULE_CONFLICT","two explicit std sources",where,model.FailureKind.Source);
         }
         switch state.options.std_binding_bundle {
-            case option.Option.Some(bundle):return python_module(inout state,inout manager,name,bundle,"",where);
+            case option.Option.Some(bundle):
+                fail(inout state,"E_CAPABILITY_UNAVAILABLE",
+                    "Python binding bundles are not supported",where,
+                    model.FailureKind.Unsupported);
             case option.Option.None:{}
         }
         switch state.options.std_source_root {
@@ -431,7 +372,9 @@ func resolve(state inout Loader,manager inout source.Manager,name string,
             if dependency.name!=head {continue;}
             found=true;
             if dependency.kind=="python" {
-                return python_module(inout state,inout manager,name,dependency.binding,dependency.host_package,where);
+                fail(inout state,"E_CAPABILITY_UNAVAILABLE",
+                    "Python dependencies are not supported",where,
+                    model.FailureKind.Unsupported);
             }
             if dependency.kind=="native" {return c_module(inout state,inout manager,name,dependency,where);}
             root=canonical_path(dependency.source);

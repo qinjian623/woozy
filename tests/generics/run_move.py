@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the generic move fixtures on both backends and inspect ownership order."""
+"""Run the generic move fixtures as Native programs and inspect ownership order."""
 import argparse
 import hashlib
 import json
@@ -115,59 +115,19 @@ def assert_native_order(case, observations, allocations):
         assert first < free_at < last, observations
 
 
-def python_observation(case, data):
-    assert data['main_return'] == 0, data
-    assert not data['alive'], data
-    assert data.get('frames_clean', 0) >= 1, data
-    assert data['events'] == (EXPECTED_EVENTS[case] or []), data
-    if case.startswith('constrained-'):
-        assert len(data['allocations']) == EXPECTED_ALLOCATIONS[case], data
-        assert len(data['frees']) == len(data['allocations']), data
-        shape = [('event', item[1]) if item[0] == 'event' else ('free', None)
-                 for item in data['operations']
-                 if item[0] in ('event', 'free')]
-        if case == 'constrained-positive':
-            prefix = [('event', 1), ('free', None), ('event', 2)]
-        else:
-            prefix = [
-                ('event', 2), ('event', 3), ('event', 9),
-                ('event', 2), ('free', None), ('event', 3),
-                ('event', 5), ('free', None), ('free', None),
-                ('event', 3), ('event', 7), ('event', 9),
-                ('free', None), ('event', 7),
-            ]
-        assert shape[:len(prefix)] == prefix, data
-        assert all(item == ('free', None) for item in shape[len(prefix):]), data
-        return
-    if case == 'positive':
-        assert data['frees'] and len(data['frees']) == len(data['allocations']), data
-        snapshots = data.get('snapshots', {})
-        if 'alias' in snapshots and 'result' in snapshots:
-            assert snapshots['alias']['object'] == snapshots['result']['object'], data
-        return
-    sequence = [item for item in data['operations']
-                if item[0] in ('event', 'free')]
-    if case == 'error-before':
-        assert sequence == [['event', 2], ['event', 3], ['free', 0]], sequence
-    else:
-        assert sequence == [['event', 9], ['event', 2], ['free', 0],
-                            ['event', 3]], sequence
-
-
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'probe', 'helper', 'root', 'clang', 'runtime',
-                 'python', 'out'):
+    for name in ('cli', 'probe', 'root', 'clang', 'runtime',
+                 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
-    for name in ('cli', 'probe', 'helper', 'root', 'clang', 'runtime',
-                 'python', 'out'):
+    for name in ('cli', 'probe', 'root', 'clang', 'runtime',
+                 'out'):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
-    observer = args.root / 'tests/python/observe_ownership.py'
     vec_observer = args.root / 'tests/native/vec_observer.cpp'
     report = dict(task='T07 generic move', status='failed',
-                  python=run([args.python, '--version']), runs=[], checks=[])
+                  runs=[], checks=[])
     try:
         for case in CASES:
             manifest = args.root / f'tests/generics/move/{case}/lang.toml'
@@ -175,15 +135,14 @@ def main():
                        for path in sorted(manifest.parent.rglob('*'))
                        if path.is_file()}
             if case.startswith('constrained-'):
-                for backend in ('native', 'python'):
-                    checked = run([args.cli, 'check', '--project', manifest,
-                                   '--backend', backend, '--format', 'json'])
-                    row = dict(case=case, backend=backend, check=checked,
-                               source_sha256=sources, status='failed')
-                    report['checks'].append(row)
-                    check_ok(checked)
-                    assert json.loads(checked['stdout'])['status'] == 'ok', checked
-                    row['status'] = 'passed'
+                checked = run([args.cli, 'check', '--project', manifest,
+                               '--backend', 'native', '--format', 'json'])
+                row = dict(case=case, backend='native', check=checked,
+                           source_sha256=sources, status='failed')
+                report['checks'].append(row)
+                check_ok(checked)
+                assert json.loads(checked['stdout'])['status'] == 'ok', checked
+                row['status'] = 'passed'
             for opt in (0, 2):
                 row = dict(case=case, opt=opt, source_sha256=sources,
                            status='failed')
@@ -221,60 +180,23 @@ def main():
                 row['object_sha256'] = digest(native / 'cli/program.o')
                 row['status'] = 'passed'
 
-            python = args.out / case / 'python'
-            build = run([args.cli, 'build', '--project', manifest,
-                         '--backend', 'python', '--out-dir', python,
-                         '--format', 'json'])
-            row = dict(case=case, python=True, source_sha256=sources,
-                       build=build, status='failed')
-            report['runs'].append(row)
-            check_ok(build)
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run([args.python, '-s',
-                                             python / 'program.py'])
-            check_ok(executed)
-            assert not executed['stdout'] and not executed['stderr'], executed
-            metadata = args.out / case / 'python-metadata'
-            emit = run([args.helper, '--project', manifest,
-                        '--out-dir', metadata])
-            row['emit'] = emit
-            check_ok(emit)
-            assert digest(python / 'program.py') == digest(metadata / 'program.py'), \
-                'helper differs from CLI output'
-            assert digest(python / 'langrt.py') == digest(metadata / 'langrt.py'), \
-                'helper runtime differs from CLI output'
-            (python / 'metadata.json').write_bytes(
-                (metadata / 'metadata.json').read_bytes())
-            observed = run([args.python, '-s', observer, python])
-            row['observe'] = observed
-            check_ok(observed)
-            data = json.loads(observed['stdout'])
-            python_observation(case, data)
-            row['python_observation'] = data
-            row['generated_sha256'] = {
-                name: digest(python / name)
-                for name in ('program.py', 'langrt.py', 'metadata.json')
-            }
-            row['status'] = 'passed'
-
         # Approved owning inout: this former rejection source is a real
         # constrained generic swap over owning struct values now, so it is
-        # checked, built and executed on both backends instead of rejected.
+        # checked, built and executed as Native programs instead of rejected.
         owning = (args.root /
                   'tests/generics/move/constrained-reject-owning/lang.toml')
         owning_sources = {str(path.relative_to(owning.parent)): digest(path)
                           for path in sorted(owning.parent.rglob('*'))
                           if path.is_file()}
-        for backend in ('native', 'python'):
-            checked = run([args.cli, 'check', '--project', owning,
-                           '--backend', backend, '--format', 'json'])
-            row = dict(case='constrained-reject-owning', backend=backend,
-                       check=checked, source_sha256=owning_sources,
-                       status='failed')
-            report['runs'].append(row)
-            check_ok(checked)
-            assert json.loads(checked['stdout'])['status'] == 'ok', checked
-            row['status'] = 'passed'
+        checked = run([args.cli, 'check', '--project', owning,
+                       '--backend', 'native', '--format', 'json'])
+        row = dict(case='constrained-reject-owning', backend='native',
+                   check=checked, source_sha256=owning_sources,
+                   status='failed')
+        report['runs'].append(row)
+        check_ok(checked)
+        assert json.loads(checked['stdout'])['status'] == 'ok', checked
+        row['status'] = 'passed'
         for opt in (0, 2):
             row = dict(case='constrained-reject-owning', opt=opt,
                        source_sha256=owning_sources, status='failed')
@@ -291,22 +213,6 @@ def main():
             check_ok(executed)
             assert not executed['stdout'] and not executed['stderr'], executed
             row['status'] = 'passed'
-        row = dict(case='constrained-reject-owning', backend='python',
-                   source_sha256=owning_sources, status='failed')
-        report['runs'].append(row)
-        destination = args.out / 'constrained-reject-owning' / 'python'
-        shutil.rmtree(destination, ignore_errors=True)
-        built = run([args.cli, 'build', '--project', owning,
-                     '--backend', 'python', '--out-dir', destination,
-                     '--format', 'json'])
-        row['build'] = built
-        check_ok(built)
-        assert json.loads(built['stdout'])['status'] == 'ok', built
-        row['execute'] = executed = run(
-            [args.python, '-s', destination / 'program.py'])
-        check_ok(executed)
-        assert not executed['stdout'] and not executed['stderr'], executed
-        row['status'] = 'passed'
         report['status'] = 'passed'
     finally:
         (args.out / 'results.json').write_text(

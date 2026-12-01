@@ -22,7 +22,6 @@ pub struct Options {
     pub opt string;
     pub debug_info bool;
     pub target string;
-    pub std_binding string;
     pub backend string;
 }
 
@@ -43,7 +42,7 @@ pub func arguments(args Vec[string]) Options {
         error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, lock, fmt, lsp or capabilities",
         command: "", syntax: false, format_check: false, lock_check: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
         cache_directory: "", json: false,
-        path: "", project: "", output: "", opt: "", debug_info: false, target: "", std_binding: "", backend: "");
+        path: "", project: "", output: "", opt: "", debug_info: false, target: "", backend: "");
     if vec.len(args) < 2 { return options; }
     options.command = args[1];
     if options.command == "--help" || options.command == "--version" {
@@ -121,8 +120,12 @@ pub func arguments(args Vec[string]) Options {
         else if argument == "--format" && next == "json" { options.json = true; index += 1; }
         else if argument == "--project" && options.project == "" && not_flag(next) { options.project = next; index += 1; }
         else if argument == "--out-dir" && options.command == "build" && options.output == "" && not_flag(next) { options.output = next; index += 1; }
-        else if argument == "--std-binding" && options.std_binding == "" && not_flag(next) { options.std_binding = next; index += 1; }
-        else if argument == "--backend" && options.backend == "" && (next == "native" || next == "python") { options.backend = next; index += 1; }
+        else if argument == "--backend" && options.backend == "" && next == "native" { options.backend = next; index += 1; }
+        else if argument == "--backend" && options.backend == "" && next == "python" {
+            options.valid = false;
+            options.error = "E_DRIVER_ARGUMENT: the Python backend is not supported; use --backend native";
+            return options;
+        }
         else if argument == "--opt" && options.command == "build" && options.opt == "" && (next == "0" || next == "2") { options.opt = next; index += 1; }
         else if argument == "-g" && options.command == "build" && !options.debug_info { options.debug_info = true; }
         else if argument == "--target" && options.command == "build" && options.target == "" && not_flag(next) { options.target = next; index += 1; }
@@ -133,7 +136,7 @@ pub func arguments(args Vec[string]) Options {
     options.error = "E_DRIVER_ARGUMENT: use check --syntax-only FILE, check --project MANIFEST, or build --project MANIFEST --out-dir DIR";
     if options.syntax {
         options.valid = options.command == "check" && options.path != "" && options.project == "" &&
-            options.backend == "" && options.std_binding == "";
+            options.backend == "";
     } else {
         options.valid = options.project != "" && options.path == "" &&
             (options.command != "build" || options.output != "");
@@ -143,7 +146,5 @@ pub func arguments(args Vec[string]) Options {
     if options.source_make && options.command != "build" { options.valid = false; options.error = "E_DRIVER_ARGUMENT: --source-make requires build"; }
     if jobs_seen && !options.source_make { options.valid = false; options.error = "E_DRIVER_ARGUMENT: --jobs requires --source-make"; }
     if options.objects_only && !options.source_make { options.valid = false; options.error = "E_DRIVER_ARGUMENT: --objects-only requires --source-make"; }
-    if options.source_make && options.backend == "python" { options.valid = false; options.error = "E_DRIVER_ARGUMENT: --source-make requires the native backend"; }
-    if options.debug_info && options.backend == "python" { options.valid = false; options.error = "E_DRIVER_ARGUMENT: -g requires native build"; }
     return options;
 }

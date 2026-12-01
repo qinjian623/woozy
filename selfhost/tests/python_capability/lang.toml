@@ -1,8 +1,0 @@
-schema_version = 1
-[package]
-name = "python_capability_driver"
-source_root = "src"
-entry = "app"
-[build]
-backend = "native"
-word_bits = 64

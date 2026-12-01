@@ -51,7 +51,7 @@ func main() throws os.Error {
 }
 ```
 
-`std/io.println` 写出字符串并补一个换行，失败时抛出 `os.Error`。文件和系统接口使用 C 风格名称与参数顺序；文件读写、短写、中断和 File 生命周期见 [std/os](OS.md)，模块清单见 [标准库](STDLIB.md)。带系统调用的模块用于 Linux x86_64 和 macOS arm64 的原生程序。Python 后端不支持这些模块。
+`std/io.println` 写出字符串并补一个换行，失败时抛出 `os.Error`。文件和系统接口使用 C 风格名称与参数顺序；文件读写、短写、中断和 File 生命周期见 [std/os](OS.md)，模块清单见 [标准库](STDLIB.md)。带系统调用的模块用于 Linux x86_64 和 macOS arm64 的原生程序。
 
 ## 绑定与类型
 
@@ -232,7 +232,7 @@ Vec 赋值共享同一个容器，没有隐式深复制；`let` 不禁止修改�
 
 `std/box.Box[T]` 是共享的可变值单元；复制 Box 得到同一个单元，`box.get` 读取，`box.set` 替换。
 
-`Weak[T]` 是内建类型，保存不延长目标寿命的弱引用；`std/weak` 只提供 `empty`、`downgrade`、`upgrade` 操作。目标可以是 Vec、函数值、`Box[T]` 或带引用计数的共享句柄；普通 struct/enum 值、string、文件/套接字描述符和外部 Python/C 对象不能直接作为目标。`weak.empty[T]()` 建立空弱引用，`weak.downgrade[T](value)` 从现有强引用建立，`weak.upgrade(w)` 返回 `option.Option[T]`，目标已无强引用时得到 `None`。Weak 可以放在 struct、enum、Vec 和泛型值中。接口见 [标准库](STDLIB.md)。
+`Weak[T]` 是内建类型，保存不延长目标寿命的弱引用；`std/weak` 只提供 `empty`、`downgrade`、`upgrade` 操作。目标可以是 Vec、函数值、`Box[T]` 或带引用计数的共享句柄；普通 struct/enum 值、string、文件/套接字描述符和外部 C 对象不能直接作为目标。`weak.empty[T]()` 建立空弱引用，`weak.downgrade[T](value)` 从现有强引用建立，`weak.upgrade(w)` 返回 `option.Option[T]`，目标已无强引用时得到 `None`。Weak 可以放在 struct、enum、Vec 和泛型值中。接口见 [标准库](STDLIB.md)。
 
 顶层声明：
 
@@ -373,7 +373,7 @@ func main() i32 {
 }
 ```
 
-模块由目录中的 `.wz` 文件组成，`app/geometry` 对应源码根下的 `geometry/`；包依赖不能循环。其他导入路径的首段需要在项目清单中声明；导入 Python 库也要有对应绑定声明，源码检查不会执行外部库。
+模块由目录中的 `.wz` 文件组成，`app/geometry` 对应源码根下的 `geometry/`；包依赖不能循环。其他导入路径的首段需要在项目清单中声明。源码检查不会执行外部库。
 
 运行示例见 [BUILD.md](../development/docs/BUILD.md)。逐步讲解见 [教程](TUTORIAL.cn.md)，标准库接口和资源规则见 [标准库](STDLIB.md)，数值、共享、错误和清理的完整规则见 [SEMANTICS.md](SEMANTICS.md)。
 

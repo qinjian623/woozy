@@ -8,26 +8,22 @@ unchanged.
 
 Accept fixtures check:
 
-- Native and Python `check`.
+- Native `check`.
 - Native O0/O2 build and actual execution with the independent expected return.
 - Native allocation-observer link: every observed Vec allocation is freed and
   no live object remains.
-- Python execution and import through `tests/python/observe_ownership.py`:
-  no live language owners, balanced allocation/free records, and the same main
-  return.
 
 Accept fixtures also cover a generic `impl[T] Iterator[T] for Wrapper[T]`,
 an exact `T: Iterator[i32]` bound on a receiver that also implements
 `Iterator[bool]`, the existing explicit `(inout cursor).next()` entry, and the
 three pre-existing Vec, Slice and string for-in forms. The Slice case runs
-the normal Python CLI program but skips the shared ownership-observer import
-because that older observer cannot JSON-encode a Slice snapshot; its native
-observer and both backends' actual returns still run.
+the Native observer route only, because the older Python ownership observer
+cannot JSON-encode a Slice snapshot.
 
 Reject fixtures cover: missing implementation, a same-named fake
 `Iterator`/`Option`, two `Iterator[A]` applications for one Self, non-Option
 `next`, throwing `next`, ordinary `Self` instead of `inout Self`, and writing
-the read-only for-in element binding. Each must fail both frontends with
+the read-only for-in element binding. Each must fail the Native frontend with
 `E_TYPE_MISMATCH` and leave no generated program.
 
 The ownership static test also forges HIR protocol identities: a same-signature

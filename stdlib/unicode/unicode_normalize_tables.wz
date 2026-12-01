@@ -7,11 +7,8 @@
 // is a modified extraction of the Unicode 18.0.0 data shipped with the
 // repository.
 //
-// Source: runtime/python/unicode18.py
-//   SHA-256 3d665f58f129b1e335ac57a2246c4be51be2cf827df007398de329cebdb46775
-//   embedded payload SHA-256 90803e95c637a13e0c8049b24ef53da9e44e95de701033c38fc1ef7ea9fcb87b
-// The source helper is generated from the vendored utf8proc 2.12.0
-// sources under runtime/native/unicode/vendor/utf8proc.
+// Source: runtime/native/unicode/vendor/utf8proc (version 2.12.0).
+// utf8proc_data.c SHA-256 b4911d4162d216afa612317a9b981851e15d672f4d93b25f3a1eb986f8c0aedb
 //
 // Embedded utf8proc and Unicode data license notices.
 // Source: runtime/native/unicode/vendor/utf8proc/LICENSE.md

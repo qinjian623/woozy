@@ -35,11 +35,7 @@ func test_suite(directory string, compiler string) SuiteOutcome {
         let built = toolio.run([compiler, "build", "--project", directory + "/lang.toml",
             "--out-dir", stage.path], capture);
         if built.exit_code != 0 { return failed_suite_run("build_failed", built); }
-        var argv = [stage.path + "/program"];
-        if fs.exists(stage.path + "/program.py") {
-            argv = ["/usr/bin/env", "python3.12", stage.path + "/program.py"];
-        }
-        let ran = toolio.run(argv, capture);
+        let ran = toolio.run([stage.path + "/program"], capture);
         if ran.exit_code != 0 { return failed_suite_run("run_failed", ran); }
         return SuiteOutcome(status:"passed", exit_code:0, output:"");
     } catch problem toolio.Error {

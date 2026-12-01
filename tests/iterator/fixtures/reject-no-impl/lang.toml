@@ -6,5 +6,5 @@ source_root = "src"
 entry = "app"
 
 [build]
-backend = "python"
+backend = "native"
 word_bits = 64

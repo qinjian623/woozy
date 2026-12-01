@@ -52,27 +52,19 @@ keyword, intrinsic, heap ABI, compiler feature, public option, or utility API.
 
 ## 3 Backends and IR
 
-- Native and Python both use the real public CLI. Native builds also use the
-  real `lang_native_helper`; Python cycle metadata uses the real
-  `lang_python_emit` helper.
+- The Native test uses the real public CLI and the real `lang_native_helper`.
 - Native lowering uses the existing source Vec operations. Owning elements
   lower to `lang_vec_at_v1`/`lang_vec_set_v1` after checked reads/sets;
   non-owning elements use the existing direct element path after the same
   checked Vec operations. No `lang_box_*` symbol exists.
-- Python lowering uses the ordinary struct/tuple field and Vec `Index` paths.
-  The Python collector already traces struct fields down to Vec graph edges,
-  so a pure-Woozy cycle that passes through a `Box` field is a normal strong
-  cycle.
 
 ## 4 Acceptance coverage
 
 - Native O0/O2: aliases, owned `get`, overwrite, original-binding scope,
   scalar/struct/enum/string/Vec elements, `defer`, typed `throws`, nested
   `Box`, and Mutex-guarded multi-thread mutation.
-- Python: the same shared behavior fixtures through the CLI, plus a real Box
-  cycle reclaimed by the language collector with CPython collection disabled.
-- Both backends reject private field reads and private construction, and both
-  reject an unexported API name. No program is produced for those cases.
+- The Native backend rejects private field reads, private construction, and an
+  unexported API name. No program is produced for those cases.
 - Native observer evidence: every allocated Vec is freed exactly once, the
   live Vec set returns to zero, and repeated overwrite keeps the peak live Vec
   count bounded rather than leaking each old element.
@@ -87,7 +79,5 @@ keyword, intrinsic, heap ABI, compiler feature, public option, or utility API.
   merely stable for later recognition.
 - Cross-thread safety is not added by `Box`. Programs must synchronize shared
   mutation themselves; the Native fixture uses `std/sync.Mutex`.
-- Python collection remains limited to pure Woozy strong cycles. Foreign
-  Python/C objects and their cycles remain host-managed.
 - No arbitrary new utility API, extra manifest option, compiler build change,
   or root documentation change is part of this contract.

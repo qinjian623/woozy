@@ -55,9 +55,6 @@ PANIC = {
     "bounds-high": "vec-slice",
     "sub-bounds": "vec-slice",
 }
-# The former "python-slice" entry is now positive Python coverage in
-# tests/python/slice_source/fixtures/python-slice.  The manifest is deliberately
-# not selected by the Native runner, so this file does not execute it.
 NEGATIVE = {
     "type-mismatch": ("native", "E_TYPE_MISMATCH"),
     "wrong-arity": ("native", "E_TYPE_MISMATCH"),

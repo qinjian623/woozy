@@ -30,7 +30,6 @@ STAGE0_MACROS = (
     "LANG_NATIVE_LLD",
 )
 RUNTIME_ARCHIVES = ("liblang_native_runtime.a", "liblang_hosted_runtime.a")
-PYTHON_RUNTIME = ("langrt.py", "unicode18.py")
 STAGE0_FILE_MACROS = (
     "LANG_NATIVE_HELPER",
     "LANG_NATIVE_RUNTIME",
@@ -424,9 +423,6 @@ def _compare_stage0_inputs(stage0, resources):
             raise RuntimeError(
                 f"stage0 {name} differs from frozen copy: "
                 f"{stage0['runtime'][name]['path']} {actual} != {frozen}")
-    for name in PYTHON_RUNTIME:
-        if not (resources / "runtime/python" / name).is_file():
-            raise RuntimeError(f"frozen Python runtime is missing: {name}")
     frozen_helper = digest(resources / "stage0/lang_native_helper")
     actual_helper = digest(Path(stage0["helper"]["path"]))
     if actual_helper != frozen_helper:
@@ -508,9 +504,6 @@ def _frozen_inputs(output, stage0, toolchain, strict=True, env=None):
     for name in RUNTIME_ARCHIVES:
         _add_file(snapshot, f"runtime_archives/{name}",
                   output / "resources/runtime" / name, strict)
-    for name in PYTHON_RUNTIME:
-        _add_file(snapshot, f"python_runtime/{name}",
-                  output / "resources/runtime/python" / name, strict)
     for name in TOOL_NAMES:
         _add_file(snapshot, f"tools/{name}",
                   output / "resources/toolchain" / name, strict)
@@ -630,9 +623,6 @@ def run(args):
         runtime.mkdir()
         for name in RUNTIME_ARCHIVES:
             shutil.copyfile(args.runtime_dir / name, runtime / name)
-        (runtime / "python").mkdir()
-        for name in PYTHON_RUNTIME:
-            shutil.copyfile(ROOT / "runtime/python" / name, runtime / "python" / name)
         tools = resources / "toolchain"
         tools.mkdir()
         allowed_tools = set()

@@ -32,15 +32,15 @@ jobs:
           tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$RUNNER_TEMP"
           executable_sha=$(jq -er .artifact_hashes.python_executable_sha256 "$lock")
           printf '%s  %s\n' "$executable_sha" "$RUNNER_TEMP/python/bin/python3.12" | sha256sum -c -
-      - name: Build the frontend and Python backend
+      - name: Build the frontend
         run: |
           build="$RUNNER_TEMP/build"
           python="$RUNNER_TEMP/python/bin/python3.12"
           cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_TESTING=ON -DLANG_ENABLE_LLVM=OFF \
-            "-DLANG_TEST_PYTHON=$python" "-DLANG_PYTHON312=$python"
+            "-DLANG_TEST_PYTHON=$python"
           cmake --build "$build" --parallel 2
-      - name: Test the frontend and Python backend
+      - name: Test the frontend
         run: ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure --no-tests=error
 
   macos-arm64-runtime:

@@ -2725,7 +2725,7 @@ void extra(const fs::path &root) {
       saw_receiver = true;
     }
   need(saw_receiver, "method call missing");
-  for (const auto *backend : {"native", "python"})
+  for (const auto *backend : {"native"})
     for (unsigned width : {32u, 64u}) {
       auto scalar = source(
           "func id[T](x T) T{return x;} func main() i32{return id(7)-7;}",
@@ -2761,11 +2761,6 @@ void extra(const fs::path &root) {
   auto floating = good("func f(x f64) f64{return -x*x+1.0;} func main() i32{if "
                        "f(2.0)<0.0{return 1;}return 0;}");
   need(hir::verify(floating).success(), "native floating operations unavailable");
-  auto python_float = source(
-      "func f(x f64) f64{return -x*x+1.0;} func main() i32{if "
-      "f(2.0)<0.0{return 1;}return 0;}", "python");
-  need(python_float.success() && hir::verify(*python_float.value).success(),
-       "Python strict floating operations rejected");
   invalid(method, "Self owner missing", [](auto &x) {
     auto r = std::make_shared<modules::ResolvedProject>(*x.resolved);
     r->self_parameters.clear();
@@ -3445,40 +3440,6 @@ void generic_method_move(const fs::path &root) {
       "func main()i32{let h=H(marker:0);var v Vec[i32]=[1];"
       "let r=h.keep(move v,bump);return r[0]-1;}");
 
-  auto foreign_check = [&](const std::string &text) {
-    Temp t;
-    fs::copy_file(root / "contracts/python_bindings.example.json",
-                  t.path / "binding.json");
-    write(t.path / "lang.toml",
-          "schema_version=1\n[package]\nname=\"main\"\nsource_root=\"src\"\n"
-          "entry=\"app\"\n[build]\nbackend=\"python\"\n"
-          "[dependencies.numpy]\nkind=\"python\"\nbinding=\"binding.json\"\n"
-          "host_package=\"numpy\"\n");
-    write(t.path / "src/main.wz", "package app; " + text);
-    SourceManager sm;
-    auto loaded = modules::load_project(
-        {t.path / "lang.toml", {}, t.path / "binding.json"}, sm);
-    need(loaded.success(), messages(loaded));
-    auto resolved = modules::resolve_project(
-        std::make_shared<const modules::Project>(*loaded.value));
-    need(resolved.success(), messages(resolved));
-    return sema::check_types(resolved);
-  };
-  auto foreign = foreign_check(
-      "import \"std/py\" as py; import \"numpy\" as np; "
-      "struct H{marker i32;} impl H{"
-      "func take[T](self Self,value move T)T{return move value;}} "
-      "func use[T](h H,value T)T{let local=value;return h.take(move local);} "
-      "func make() np.ndarray throws py.Error{return np.linspace(-1.0,1.0);} "
-      "func main()i32 throws py.Error{let h=H(marker:0);"
-      "let r=use(h,make());return 0;}");
-  // Behavior update: the original negative Source bytes are retained, but a
-  // declared Python host reference now follows the shared move rules.  The
-  // concrete generic instance must therefore pass and publish verified HIR.
-  need(foreign.success(), "foreign generic method move rejected\n" +
-                              messages(foreign));
-  need(hir::verify(*foreign.value).success(),
-       "foreign generic method move HIR rejected");
 }
 
 void generic_impl_move() {
@@ -4664,39 +4625,6 @@ rsn[0]+rss+rp.items[0]+rq+e0[0]+re[0];}
       "func main()i32{let v=Tag[i32].A[bool](1);return 0;}",
       "E_CALL_ARGUMENT");
 
-  auto foreign_check = [&](const std::string &text) {
-    Temp t;
-    fs::copy_file(root / "contracts/python_bindings.example.json",
-                  t.path / "binding.json");
-    write(t.path / "lang.toml",
-          "schema_version=1\n[package]\nname=\"main\"\nsource_root=\"src\"\n"
-          "entry=\"app\"\n[build]\nbackend=\"python\"\n"
-          "[dependencies.numpy]\nkind=\"python\"\nbinding=\"binding.json\"\n"
-          "host_package=\"numpy\"\n");
-    write(t.path / "src/main.wz", "package app; " + text);
-    SourceManager sm;
-    auto loaded = modules::load_project(
-        {t.path / "lang.toml", {}, t.path / "binding.json"}, sm);
-    need(loaded.success(), messages(loaded));
-    auto resolved = modules::resolve_project(
-        std::make_shared<const modules::Project>(*loaded.value));
-    need(resolved.success(), messages(resolved));
-    return sema::check_types(resolved);
-  };
-  auto foreign = foreign_check(
-      "import \"std/py\" as py; import \"numpy\" as np; "
-      "struct Box[T]{value T;} impl[T] Box[T]{"
-      "func take[U](self Self,value move U)U{return move value;}} "
-      "func use[T](value T)T{let local=value;"
-      "let b=Box[i32](value:1);return b.take(move local);} "
-      "func make() np.ndarray throws py.Error{return np.linspace(-1.0,1.0);} "
-      "func main()i32 throws py.Error{let r=use(make());return 0;}");
-  // Behavior update: retain the original Source bytes; declared Python host
-  // references now use the same concrete move instance rules.
-  need(foreign.success(), "foreign generic impl own-method move rejected\n" +
-                              messages(foreign));
-  need(hir::verify(*foreign.value).success(),
-       "foreign generic impl own-method move HIR rejected");
 }
 
 void constrained_inherent_move(const fs::path &root) {
@@ -9336,7 +9264,7 @@ void trait_method_scalar_inout(const fs::path &root) {
          text + "\n" + messages(r));
   };
   auto unsupported_both = [&](const std::string &text) {
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(text, backend);
       need(!r.success() && r.failure == FailureKind::unsupported &&
                has(r, "E_CAPABILITY_UNAVAILABLE"),
@@ -9942,7 +9870,7 @@ func main() i32 {
   // F1: a recursive nominal function field reuses the top-level method
   // signature TypeId. The callback now depends on method-own U and real Self,
   // both concrete POD i32 here, so the complete application is legal.
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     auto r = source(R"(
 struct C[S, T] {
     f func(S, inout T, C[S, T]) Unit;
@@ -10001,7 +9929,7 @@ impl Factory for i32 {
     }
 }
 )";
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     auto r = source(factory_callback + R"(
 func route[T Factory](owner T, slot inout i32) (func(inout T, T) T) {
     return T.make(owner, inout slot);
@@ -11227,7 +11155,7 @@ void generic_trait_method_generics() {
          s + "\n" + messages(r));
   };
   auto unsupported_both = [&](const std::string &s) {
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(s, backend);
       need(!r.success() && r.failure == FailureKind::unsupported &&
                has(r, "E_CAPABILITY_UNAVAILABLE") &&
@@ -11333,7 +11261,7 @@ func main() i32 {
   const std::string holder =
       "struct Holder[T]{cb func(inout T);}";
   const std::string main_zero = "func main()i32{return 0;}";
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     for (const std::string &program : {
              holder +
                  "trait Work[A]{func run[U](owner Self,holder Holder[U]);}" +
@@ -11375,7 +11303,7 @@ func main() i32 {
 
   // Fixed callback data stays legal for generic and non-generic traits, and
   // the old ordinary non-generic path remains accepted.
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     auto fixed = source(
         holder +
             "trait Work[A]{func run[U](owner Self,holder Holder[i32]);}" +
@@ -12310,7 +12238,7 @@ void generic_trait_method_modes(const fs::path &root) {
 
   auto reject = [](const std::string &text, const std::string &code,
                    FailureKind failure = FailureKind::source) {
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(text, backend);
       need(!r.success() && r.failure == failure && has(r, code) &&
                !has(r, "E_IR_INVALID") && !has(r, "E_INTERNAL_ERROR"),
@@ -12318,7 +12246,7 @@ void generic_trait_method_modes(const fs::path &root) {
     }
   };
   auto accept = [](const std::string &text) {
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(text, backend);
       need(r.success(), std::string(backend) + ": " + text + "\n" +
                             messages(r));
@@ -12390,7 +12318,7 @@ void generic_trait_method_modes(const fs::path &root) {
   // Actual-self move/inout is deferred at the declaration and checked for
   // concrete data when the trait is applied.
   for (const char *mode : {"move", "inout"})
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto context = std::string("trait Closed[A]{func run[U](owner ") + mode +
                      " Self,value U)U;}func main()i32{return 0;}";
       auto r = source(context, backend);
@@ -12404,7 +12332,7 @@ void generic_trait_method_modes(const fs::path &root) {
   // same graphs are accepted as templates and rejected when a complete trait
   // application substitutes owning data.
   for (const char *argument : {"U", "A", "Self"}) {
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(std::string("struct Holder[T]{cb func(inout T);}") +
                           "trait Closed[A]{func run[U](owner Self,"
                           "slot inout i32,holder Holder[" + argument +
@@ -12419,7 +12347,7 @@ void generic_trait_method_modes(const fs::path &root) {
            std::string(backend) + ": dependent mode callback did not publish");
     }
   }
-  for (const char *backend : {"native", "python"}) {
+  for (const char *backend : {"native"}) {
     auto r = source(
         "struct Holder[T]{cb func(inout T);}"
         "trait Closed[A]{func run[U](owner Self,value move U)"
@@ -12594,7 +12522,7 @@ void trait_parameter_bounds(const fs::path &root) {
          s + "\n" + messages(r));
   };
   auto unsupported = [](const std::string &s) {
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(s, backend);
       need(!r.success() && r.failure == FailureKind::unsupported &&
                has(r, "E_CAPABILITY_UNAVAILABLE") &&
@@ -12965,7 +12893,7 @@ void ordinary_trait_receiver(const fs::path &root) {
       "struct Host{value i32;}"
       "trait Static[A]{func get[U](self U)i32;}"
       "impl Static[Host] for Host{func get[V](self V)i32{return 7;}}";
-  for (const char *backend : {"native", "python"})
+  for (const char *backend : {"native"})
     for (const auto &body : {
              "func main()i32{let h=Host(value:7);return h.get[Host]();}",
              "func read[T Static[T]](owner T)i32{return owner.get[T]();}"
@@ -13445,7 +13373,7 @@ void dependent_callback_completion(const fs::path &root) {
     return *r.value;
   };
   auto unsupported = [](const std::string &text) {
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(text, backend);
       need(!r.success() && r.failure == FailureKind::unsupported &&
                has(r, "E_CAPABILITY_UNAVAILABLE") &&
@@ -13741,7 +13669,7 @@ func main() i32 { return 0; }
 )WRAP";
   for (const auto &program : {recursive_return, mutual_next_first,
                               mutual_direct_first})
-    for (const char *backend : {"native", "python"}) {
+    for (const char *backend : {"native"}) {
       auto r = source(program, backend);
       auto text = messages(r);
       need(!r.success() && r.failure == FailureKind::unsupported &&
@@ -14861,7 +14789,7 @@ void common_list_inference() {
       "let v=[[1],2];",
       "let v=[2,[1]];",
   };
-  for (const auto &backend : {"native", "python"}) {
+  for (const auto &backend : {"native"}) {
     for (const auto &text : accepted) {
       auto checked = source(text, backend);
       need(checked.success(), "list inference rejected: " + text + "\n" + messages(checked));

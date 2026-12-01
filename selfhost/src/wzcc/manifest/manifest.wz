@@ -506,20 +506,8 @@ pub func load(path string, is_main bool,
                 }
                 dep.source = paths.join(manifest_dir,source_path);
             } else if dep.kind == "python" {
-                let message = unknown_key(dep_entries,
-                    ["kind","binding","host_package"],
-                    "unknown dependency key: ");
-                if message != "" { return invalid(span,message); }
-                let binding = required_field(dep_entries,"binding");
-                if !required_ok(binding) {
-                    return invalid(span,"missing or invalid binding");
-                }
-                dep.binding = paths.join(manifest_dir,binding);
-                let host = required_field(dep_entries,"host_package");
-                if !required_ok(host) {
-                    return invalid(span,"missing or invalid host_package");
-                }
-                dep.host_package = host;
+                return invalid(span,
+                    "Python dependencies are not supported; use kind = \"native\" or \"source\"");
             } else if dep.kind == "native" {
                 let message = unknown_key(dep_entries,
                     ["kind","binding","libraries","library_dirs"],
@@ -653,7 +641,11 @@ pub func load(path string, is_main bool,
                 case _: {}
             }
         }
-        if backend != "native" && backend != "python" {
+        if backend == "python" {
+            return invalid(span,
+                "the Python backend is not supported; use backend = \"native\"");
+        }
+        if backend != "native" {
             return invalid(span,"invalid backend");
         }
         if bits_index >= 0 {

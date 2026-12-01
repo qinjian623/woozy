@@ -86,8 +86,6 @@ timeout instead of `status:running` with `process:null`.
   rejects `NaN`, `Infinity`, `-Infinity`, and exponent overflow such as
   `1e1000` at any nesting depth; normal finite zero/negative/positive
   decimals remain valid.
-- `fixtures/python-slice` is the 20th manifest but is not selected by the
-  original Native route; it is not run as Native here.
 - The 15-mutation Slice forged CTest is a separate test and is not counted or
   claimed as migrated.
 

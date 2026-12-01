@@ -800,13 +800,6 @@ func same_config(left model.CheckConfig, right model.CheckConfig) bool {
         case model.Backend.Native: {
             switch right.backend {
                 case model.Backend.Native: same_backend = true;
-                case model.Backend.Python: {}
-            }
-        }
-        case model.Backend.Python: {
-            switch right.backend {
-                case model.Backend.Native: {}
-                case model.Backend.Python: same_backend = true;
             }
         }
     }

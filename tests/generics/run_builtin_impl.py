@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run built-in Vec/string/Unit impls on both backends.
+"""Run built-in Vec/string/Unit impls as Native programs.
 
 The Native side inspects actual generated Vec allocations/frees and string
 bytes through the existing private probes. The Python side imports the
@@ -182,14 +182,14 @@ def elf_checks(program):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'probe', 'helper', 'root', 'clang', 'runtime',
-                 'python', 'out'):
+    for name in ('cli', 'probe', 'root', 'clang', 'runtime',
+                 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--string-probe', type=Path, required=True)
     parser.add_argument('--before', type=Path)
     args = parser.parse_args()
-    for name in ('cli', 'probe', 'string_probe', 'helper', 'root', 'clang',
-                 'runtime', 'python', 'out'):
+    for name in ('cli', 'probe', 'string_probe', 'root', 'clang',
+                 'runtime', 'out'):
         setattr(args, name, getattr(args, name).resolve())
     if args.before:
         args.before = args.before.resolve()
@@ -203,7 +203,6 @@ def main():
                         os.environ.get('LD_LIBRARY_PATH', '').split(':')
                         if 'libxml2-legacy' in entry and Path(entry).is_dir()),
                        None)
-    observer = args.root / 'tests/python/observe_ownership.py'
     vec_observer = args.root / 'tests/native/vec_observer.cpp'
     report = dict(
         task='built-in Vec/string/Unit trait and inherent impl dispatch',
@@ -215,12 +214,8 @@ def main():
                                 'sha256': digest(args.probe)},
             'string_probe': {'path': str(args.string_probe),
                              'sha256': digest(args.string_probe)},
-            'helper': {'path': str(args.helper),
-                       'sha256': digest(args.helper)},
             'clang': {'path': str(args.clang),
                       'version': run([args.clang, '--version'])},
-            'python': {'path': str(args.python),
-                       'version': run([args.python, '--version'])},
         },
         sanitizer_scope='generated Native programs are not sanitizer-instrumented',
         runs=[],
@@ -231,17 +226,16 @@ def main():
             project = cases / case
             manifest = project / 'lang.toml'
             hashes = source_hashes(project)
-            for backend in ('native', 'python'):
-                row = dict(case=case, kind='check', backend=backend,
-                           source_sha256=hashes, status='failed')
-                report['runs'].append(row)
-                row['check'] = check = run(
-                    [args.cli, 'check', '--project', manifest,
-                     '--backend', backend, '--format', 'json'],
-                    library=library)
-                ok(check, 'check ' + backend)
-                assert json.loads(check['stdout'])['status'] == 'ok', check
-                row['status'] = 'passed'
+            row = dict(case=case, kind='check', backend='native',
+                       source_sha256=hashes, status='failed')
+            report['runs'].append(row)
+            row['check'] = check = run(
+                [args.cli, 'check', '--project', manifest,
+                 '--backend', 'native', '--format', 'json'],
+                library=library)
+            ok(check, 'check ' + 'native')
+            assert json.loads(check['stdout'])['status'] == 'ok', check
+            row['status'] = 'passed'
 
             for opt in (0, 2):
                 row = dict(case=case, kind='native', opt=opt,
@@ -320,164 +314,82 @@ def main():
                     row['string_no_retain'] = True
                 row['status'] = 'passed'
 
-            row = dict(case=case, kind='python', source_sha256=hashes,
-                       status='failed')
-            report['runs'].append(row)
-            python = args.out / case / 'python'
-            shutil.rmtree(python, ignore_errors=True)
-            row['build'] = build = run(
-                [args.cli, 'build', '--project', manifest,
-                 '--backend', 'python', '--out-dir', python,
-                 '--format', 'json'], library=library)
-            ok(build, 'python build')
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run(
-                [args.python, '-s', python / 'program.py'], library=library)
-            ok(executed, 'python execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            metadata_dir = args.out / case / 'python-metadata'
-            shutil.rmtree(metadata_dir, ignore_errors=True)
-            row['emit'] = emit = run(
-                [args.helper, '--project', manifest,
-                 '--out-dir', metadata_dir], library=library)
-            ok(emit, 'python helper')
-            row['generated_sha256'] = {
-                name: digest(python / name)
-                for name in ('program.py', 'langrt.py')}
-            for name in ('program.py', 'langrt.py'):
-                assert row['generated_sha256'][name] == digest(metadata_dir / name), \
-                    'helper differs from CLI output: ' + name
-            metadata = json.loads((metadata_dir / 'metadata.json').read_text())
-            (python / 'metadata.json').write_bytes(
-                (metadata_dir / 'metadata.json').read_bytes())
-
-            if case == 'string':
-                symbols = {item['source_name']: item['generated']
-                           for item in metadata['symbols']
-                           if item['source_name'] in STRING_EXPECTED}
-                assert set(symbols) == set(STRING_EXPECTED), symbols
-                code = (
-                    'import program,json\nresult={}\n'
-                    f'for name,generated in {symbols!r}.items():\n'
-                    ' value=getattr(program,generated)()\n'
-                    ' assert type(value) is str\n'
-                    ' data=value.encode("utf-8")\n'
-                    ' result[name]={"hex":data.hex(),"byte_length":len(data)}\n'
-                    'print(json.dumps(result,ensure_ascii=True))\n')
-                row['observe_import'] = imported = run(
-                    [args.python, '-s', '-c', code], cwd=python,
-                    library=library)
-                ok(imported, 'python string import')
-                actual = json.loads(imported['stdout'])
-                row['string_bytes'] = actual
-                assert set(actual) == set(STRING_EXPECTED), actual
-                for name, expected in STRING_EXPECTED.items():
-                    assert actual[name]['hex'] == expected.hex(), (
-                        name, actual[name], expected.hex())
-                    assert actual[name]['byte_length'] == len(expected), (
-                        name, actual[name], len(expected))
-
-            row['observe'] = observed = run(
-                [args.python, '-s', observer, python], library=library)
-            ok(observed, 'python ownership observer')
-            data = json.loads(observed['stdout'])
-            row['python_observation'] = data
-            assert data['main_return'] == 0 and not data['alive'], data
-            if case in VEC_CASES:
-                assert data['events'] == VEC_EVENTS[case], data
-                assert len(data['allocations']) == VEC_ALLOCATIONS[case], data
-                assert sorted(data['frees']) == sorted(
-                    item['object'] for item in data['allocations']), data
-                assert len(set(data['frees'])) == len(data['frees']), data
-            elif case == 'unit':
-                assert data['events'] == UNIT_EVENTS, data
-                assert not data['allocations'] and not data['frees'], data
-            elif case == 'string':
-                assert not data['allocations'] and not data['frees'], data
-                assert data['events'] == [], data
-            row['status'] = 'passed'
-
         for case, expected in REJECT.items():
             project = cases / case
             manifest = project / 'lang.toml'
             hashes = source_hashes(project)
-            for backend in ('native', 'python'):
-                row = dict(case=case, kind='reject-check', backend=backend,
-                           source_sha256=hashes, status='failed')
-                report['runs'].append(row)
-                row['check'] = check = run(
-                    [args.cli, 'check', '--project', manifest,
-                     '--backend', backend, '--format', 'json'],
-                    library=library)
-                assert_reject(check, expected, (case, backend))
-                row['diagnostic_codes'] = codes(check)
-                row['status'] = 'passed'
+            row = dict(case=case, kind='reject-check', backend='native',
+                       source_sha256=hashes, status='failed')
+            report['runs'].append(row)
+            row['check'] = check = run(
+                [args.cli, 'check', '--project', manifest,
+                 '--backend', 'native', '--format', 'json'],
+                library=library)
+            assert_reject(check, expected, (case, 'native'))
+            row['diagnostic_codes'] = codes(check)
+            row['status'] = 'passed'
 
-            for backend in ('native', 'python'):
-                fresh = args.out / 'reject' / case / (backend + '-new')
-                shutil.rmtree(fresh, ignore_errors=True)
-                row = dict(case=case, kind='reject-fresh', backend=backend,
-                           source_sha256=hashes, status='failed')
-                report['runs'].append(row)
-                argv = [args.cli, 'build', '--project', manifest,
-                        '--backend', backend, '--out-dir', fresh,
-                        '--format', 'json']
-                if backend == 'native':
-                    argv += ['--opt', '0']
-                row['build'] = build = run(argv, library=library)
-                assert_reject(build, expected, (case, backend, 'fresh'))
-                row['outputs'] = sorted(
-                    str(path.relative_to(fresh))
-                    for name in ('program', 'program.o', 'program.py',
-                                 'langrt.py', 'metadata.json')
-                    for path in [fresh / name] if path.exists())
-                assert not row['outputs'], row
-                row['diagnostic_codes'] = codes(build)
-                row['status'] = 'passed'
+            fresh = args.out / 'reject' / case / ('native' + '-new')
+            shutil.rmtree(fresh, ignore_errors=True)
+            row = dict(case=case, kind='reject-fresh', backend='native',
+                       source_sha256=hashes, status='failed')
+            report['runs'].append(row)
+            argv = [args.cli, 'build', '--project', manifest,
+                    '--backend', 'native', '--out-dir', fresh,
+                    '--format', 'json']
+            if 'native' == 'native':
+                argv += ['--opt', '0']
+            row['build'] = build = run(argv, library=library)
+            assert_reject(build, expected, (case, 'native', 'fresh'))
+            row['outputs'] = sorted(
+                str(path.relative_to(fresh))
+                for name in ('program', 'program.o')
+                for path in [fresh / name] if path.exists())
+            assert not row['outputs'], row
+            row['diagnostic_codes'] = codes(build)
+            row['status'] = 'passed'
 
-                stale = args.out / 'reject' / case / (backend + '-old')
-                stale.mkdir(parents=True, exist_ok=True)
-                names = (('program', 'program.o') if backend == 'native'
-                         else ('program.py', 'langrt.py', 'metadata.json'))
-                sentinels = {name: b'previous output ' + name.encode()
-                             for name in names}
-                for name, content in sentinels.items():
-                    (stale / name).write_bytes(content)
-                before = {name: digest(stale / name) for name in sentinels}
-                row = dict(case=case, kind='reject-stale', backend=backend,
-                           source_sha256=hashes, before_sha256=before,
-                           status='failed')
-                report['runs'].append(row)
-                argv = [args.cli, 'build', '--project', manifest,
-                        '--backend', backend, '--out-dir', stale,
-                        '--format', 'json']
-                if backend == 'native':
-                    argv += ['--opt', '0']
-                row['build'] = build = run(argv, library=library)
-                assert_reject(build, expected, (case, backend, 'stale'))
-                row['after_sha256'] = {name: digest(stale / name)
-                                       for name in sentinels}
-                assert row['after_sha256'] == before, row
-                row['diagnostic_codes'] = codes(build)
-                row['status'] = 'passed'
+            stale = args.out / 'reject' / case / ('native' + '-old')
+            stale.mkdir(parents=True, exist_ok=True)
+            names = ('program', 'program.o')
+            sentinels = {name: b'previous output ' + name.encode()
+                         for name in names}
+            for name, content in sentinels.items():
+                (stale / name).write_bytes(content)
+            before = {name: digest(stale / name) for name in sentinels}
+            row = dict(case=case, kind='reject-stale', backend='native',
+                       source_sha256=hashes, before_sha256=before,
+                       status='failed')
+            report['runs'].append(row)
+            argv = [args.cli, 'build', '--project', manifest,
+                    '--backend', 'native', '--out-dir', stale,
+                    '--format', 'json']
+            if 'native' == 'native':
+                argv += ['--opt', '0']
+            row['build'] = build = run(argv, library=library)
+            assert_reject(build, expected, (case, 'native', 'stale'))
+            row['after_sha256'] = {name: digest(stale / name)
+                                   for name in sentinels}
+            assert row['after_sha256'] == before, row
+            row['diagnostic_codes'] = codes(build)
+            row['status'] = 'passed'
 
         if args.before:
             for case in BEFORE:
                 project = args.before / case
                 manifest = project / 'lang.toml'
                 hashes = source_hashes(project)
-                for backend in ('native', 'python'):
-                    row = dict(case='before-' + case, kind='check',
-                               backend=backend, source_sha256=hashes,
-                               status='failed')
-                    report['runs'].append(row)
-                    row['check'] = check = run(
-                        [args.cli, 'check', '--project', manifest,
-                         '--backend', backend, '--format', 'json'],
-                        library=library)
-                    ok(check, 'before check ' + backend)
-                    assert json.loads(check['stdout'])['status'] == 'ok', check
-                    row['status'] = 'passed'
+                row = dict(case='before-' + case, kind='check',
+                           backend='native', source_sha256=hashes,
+                           status='failed')
+                report['runs'].append(row)
+                row['check'] = check = run(
+                    [args.cli, 'check', '--project', manifest,
+                     '--backend', 'native', '--format', 'json'],
+                    library=library)
+                ok(check, 'before check ' + 'native')
+                assert json.loads(check['stdout'])['status'] == 'ok', check
+                row['status'] = 'passed'
                 for opt in (0, 2):
                     row = dict(case='before-' + case, kind='native', opt=opt,
                                source_sha256=hashes, status='failed')
@@ -496,23 +408,6 @@ def main():
                     assert not executed['stdout'] and not executed['stderr'], executed
                     row['elf'] = elf_checks(native / 'cli/program')
                     row['status'] = 'passed'
-                row = dict(case='before-' + case, kind='python',
-                           source_sha256=hashes, status='failed')
-                report['runs'].append(row)
-                python = args.out / 'before' / case / 'python'
-                shutil.rmtree(python, ignore_errors=True)
-                row['build'] = build = run(
-                    [args.cli, 'build', '--project', manifest,
-                     '--backend', 'python', '--out-dir', python,
-                     '--format', 'json'], library=library)
-                ok(build, 'before python build')
-                row['execute'] = executed = run(
-                    [args.python, '-s', python / 'program.py'],
-                    library=library)
-                ok(executed, 'before python execute')
-                assert not executed['stdout'] and not executed['stderr'], executed
-                row['status'] = 'passed'
-
         report['status'] = 'passed'
     finally:
         (args.out / 'results.json').write_text(

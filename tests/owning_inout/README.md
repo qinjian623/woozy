@@ -6,7 +6,7 @@
 
 ## 范围
 
-已支持（每个类至少一个真实 Source，Native O0/O2 与 Python/64 都执行）：
+已支持（每个类至少一个真实 Source，Native O0/O2 执行）：
 
 - Vec：整体绑定替换、struct 拥有字段、`Vec[Vec[i32]]` 元素、`Vec[Struct]` 元素字段。
 - string：整体与字段替换（含嵌入 NUL 字节与存活副本）。
@@ -30,7 +30,7 @@
 ## 语义要点
 
 - 拥有值都是引用计数句柄，允许替换但不能 `move` 出借用槽。
-- 替换顺序是先发布完整新值，再在修改区间外释放旧值；C/Python 析构重入看不到旧成员。
+- 替换顺序是先发布完整新值，再在修改区间外释放旧值；C 析构重入看不到旧成员。
 - 借用的调用者存储本身从不 `destroy`；另有普通副本时旧对象按 ARC 继续存活。
 - 元素地址借用期间的未知共享别名保守拒绝；没有为未知别名生成 `noalias`。
 
@@ -38,16 +38,10 @@
 
 ```bash
 python3 tests/owning_inout/run_owning_inout.py \
-  --cli build/release/woozyc --root . --python $(command -v python3) \
+  --cli build/release/woozyc --root . \
   --readelf <llvm-bin>/llvm-readelf --out /tmp/owning_inout
 ```
 
-CTest 名称：`native.owning_inout`。运行器对每个正例执行 Native O0/O2 与 Python，
-检查 Native 程序为无 `INTERP`/`NEEDED` 的 ELF64 x86_64；拒绝项同时检查两个后端的
+CTest 名称：`native.owning_inout`。运行器对每个正例执行 Native O0/O2，
+检查 Native 程序为无 `INTERP`/`NEEDED` 的 ELF64 x86_64；拒绝项检查 Native
 诊断以及失败构建不留下产物。
-
-运行器还会执行 `python_places_test.py`，直接对真实运行库 `_rt.replace_place` 覆盖
-六种真实 place 形状（Owner、Cell、Field-over-Owner、Field-over-Cell、Index、
-Field-over-Index）以及 Owner 的 `_DEAD` 行为：每种都必须先发布完整新值，再恰好
-释放一次旧值，新所有者保持 `refs == 1`；Index/Field-over-Index 不得重复 drop，
-`Cell` 不得报错或漏 drop。

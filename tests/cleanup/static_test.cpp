@@ -73,7 +73,7 @@ HirModule accepted(const std::string &body, Backend b = Backend::native) {
   return std::move(*r.value);
 }
 void rejected(const std::string &body, std::string_view code) {
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     auto r = sema::check_types(resolve(body, b));
     need(!r.value && !r.success() && has(r, code),
          body + "\n" + diagnostics(r));
@@ -237,7 +237,7 @@ void module_probes() {
   write("src/b/lib.wz", "package b;pub enum E {Bad;}");
   const std::string prefix =
       "package app; import \"app/a\" as a;import \"app/b\" as b; ";
-  for (auto backend : {Backend::native, Backend::python}) {
+  for (auto backend : {Backend::native}) {
     write("src/main.wz",
           prefix + "func f() {try {defer {} a.fail();}catch e a.E {}}");
     auto good = project(temp.path / "lang.toml", backend);
@@ -542,7 +542,7 @@ void correction_probes() {
         return HirNodeId{i};
     throw std::runtime_error("correction instance operation missing");
   };
-  for (auto backend : {Backend::native, Backend::python}) {
+  for (auto backend : {Backend::native}) {
     for (bool equal : {true, false}) {
       auto m = accepted(generic + "func main() {try {g[E," +
                             (equal ? "E" : "F") + "](E.Bad);}catch e E {}}",
@@ -773,11 +773,11 @@ void unsafe_probes() {
       "func main()i32{empty();if only_return()!=1{return 1;}"
       "if shadow(1)!=0{return 2;}if generic(4)!=4{return 3;}"
       "if lambda()!=1{return 4;}return 0;}";
-  for (auto backend : {Backend::native, Backend::python})
+  for (auto backend : {Backend::native})
     supported(accepted(valid, backend));
 
   auto rejected_clean = [&](const std::string &body, std::string_view code) {
-    for (auto backend : {Backend::native, Backend::python}) {
+    for (auto backend : {Backend::native}) {
       auto r = sema::check_types(resolve(body, backend));
       need(!r.success() && !r.value && has(r, code) &&
                !has(r, "E_IR_INVALID") && !has(r, "E_INTERNAL_ERROR"),
@@ -807,7 +807,7 @@ void unsafe_probes() {
                  "func main(){unsafe{}}",
                  "E_CAPABILITY_UNAVAILABLE");
   auto rejected_resolve = [&](const std::string &body, std::string_view code) {
-    for (auto backend : {Backend::native, Backend::python}) {
+    for (auto backend : {Backend::native}) {
       SourceManager sm;
       auto src =
           sm.update(sm.add_file("t08-static.wz"), "package app; " + body);
@@ -912,7 +912,7 @@ void unsafe_probes() {
 void short_circuit_flow_probes() {
   const std::string prefix =
       "enum E {Bad;} func fail() bool throws E {throw E.Bad;} ";
-  for (auto backend : {Backend::native, Backend::python}) {
+  for (auto backend : {Backend::native}) {
     for (const auto *expression : {"false && fail()", "true || fail()"}) {
       auto m = accepted(prefix + "func f() i32 {try {let b=" + expression +
                             ";return 1;}catch e E{}}",
@@ -939,7 +939,7 @@ void fixtures(const fs::path &root) {
   auto cases = json_object_object_get(json, "cases");
   need(json_object_array_length(cases) == 19, "fixture count changed");
   std::map<std::string, HirModule> positive;
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     for (size_t i = 0; i < json_object_array_length(cases); ++i) {
       auto c = json_object_array_get_idx(cases, i);
       std::string id = json_object_get_string(json_object_object_get(c, "id"));

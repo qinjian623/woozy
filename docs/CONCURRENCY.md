@@ -260,7 +260,7 @@ func main() i32 throws os.Error {
 
 `std/cancel.request` 是协作式的：它设置取消标志并唤醒在这个 token 上登记的 channel 等待，但不会强杀线程，也不会打断普通的 `send`、`receive`、条件变量等待或正在运行的任务。任务要在安全位置调用 `is_cancelled` 或 `check` 自己决定退出。Token 副本共享状态；channel 等待的 subscribe/unsubscribe 是库内部接口，用户只传 token。
 
-这些等待接口不能组合成 select；当前不提供多个 channel 的原子选择，也不提供强制线程取消。Python 后端会拒绝这些线程和同步接口。
+这些等待接口不能组合成 select；当前不提供多个 channel 的原子选择，也不提供强制线程取消。
 
 ## async 与 await
 
@@ -336,4 +336,4 @@ async func main() i32 throws os.Error {
 
 `std/http_server` 用同一执行器处理 HTTP/1.1。每个连接一个任务，非阻塞读写，`WouldBlock` 后等待描述符。单个 watchdog 任务扫描连接表，超时后对描述符调用 `shutdown`，关闭连接由连接任务负责。`listen` 的 handler 同步运行，处理期间占用执行器线程。`listen_async` 和 `listen_stream` 的 handler 返回任务，等待 I/O 时执行器可以运行其他任务。`listen_stream` 允许逐段读请求正文和发送响应。 [HTTP 服务器](STDLIB.md#stdhttp_server)
 
-async 支持 Linux x86_64 和 macOS arm64 的 Native 程序。`inout` 参数会在编译时拒绝。async 的参数、局部值、结果或错误不能包含外部 C 资源句柄。对函数值和 dyn 的资源检查目前按程序中出现的类型保守处理，因此含同类值、但实际没有保存 C 资源的 async 函数也可能被拒绝。Python 后端暂不支持 async。
+async 支持 Linux x86_64 和 macOS arm64 的 Native 程序。`inout` 参数会在编译时拒绝。async 的参数、局部值、结果或错误不能包含外部 C 资源句柄。对函数值和 dyn 的资源检查目前按程序中出现的类型保守处理，因此含同类值、但实际没有保存 C 资源的 async 函数也可能被拒绝。

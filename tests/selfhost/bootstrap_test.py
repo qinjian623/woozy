@@ -145,9 +145,6 @@ def make_fixture(work, name, seed_body):
     (fixture / "selfhost/lang.toml").write_text("schema_version = 1\n")
     (fixture / "stdlib").mkdir()
     (fixture / "stdlib/std.wz").write_text("package std;\n")
-    (fixture / "runtime/python").mkdir(parents=True)
-    (fixture / "runtime/python/langrt.py").write_text("# runtime\n")
-    (fixture / "runtime/python/unicode18.py").write_text("# unicode\n")
     runtime = fixture / "seed-build/native"
     runtime.mkdir(parents=True)
     for archive in bootstrap.RUNTIME_ARCHIVES:
@@ -199,7 +196,6 @@ def make_fixture(work, name, seed_body):
         "stdlib": fixture / "stdlib/std.wz",
         "manifest": fixture / "selfhost/lang.toml",
         "compiler_source": fixture / "selfhost/src/main.wz",
-        "python_runtime": fixture / "runtime/python/langrt.py",
     }
 
 
@@ -323,9 +319,7 @@ def check_input_mutations(work):
         "native-runtime": "stage0/runtime/liblang_native_runtime.a",
         "native-runtime-frozen": "runtime_archives/liblang_native_runtime.a",
         "hosted-runtime": "stage0/runtime/liblang_hosted_runtime.a",
-        "python-runtime": "python_runtime/langrt.py",
         "runtime-extra-archive": "runtime_files/extra.a",
-        "runtime-extra-python": "runtime_files/python/extra.py",
         "runtime-missing-archive": "runtime_archives/liblang_native_runtime.a",
         "tool": "stage0/tools/clang",
         "seed": "stage0/seed",
@@ -347,12 +341,8 @@ def check_input_mutations(work):
                 "output", "resources/runtime/liblang_native_runtime.a"),
             "hosted-runtime": (
                 "absolute", fixture["runtime"] / "liblang_hosted_runtime.a"),
-            "python-runtime": (
-                "output", "resources/runtime/python/langrt.py"),
             "runtime-extra-archive": (
                 "output-add", "resources/runtime/extra.a"),
-            "runtime-extra-python": (
-                "output-add", "resources/runtime/python/extra.py"),
             "runtime-missing-archive": (
                 "output-remove", "resources/runtime/liblang_native_runtime.a"),
             "tool": ("absolute", fixture["tool"]),

@@ -14,11 +14,10 @@ if(LANG_ENABLE_LLVM AND BUILD_TESTING)
       "${CMAKE_CURRENT_LIST_DIR}/run_inout_places.py"
       --cli $<TARGET_FILE:woozyc>
       --root "${CMAKE_CURRENT_LIST_DIR}/../.."
-      --python "${LANG_INOUT_PYTHON}"
       --readelf "${LLVM_TOOLS_BINARY_DIR}/llvm-readelf"
       --out "${CMAKE_CURRENT_BINARY_DIR}/results")
     set_tests_properties(native.inout_places PROPERTIES TIMEOUT 600)
   else()
-    message(STATUS "native.inout_places: not_run (Python or woozyc unavailable)")
+    message(STATUS "native.inout_places: not_run (test Python or woozyc unavailable)")
   endif()
 endif()

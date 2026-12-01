@@ -131,13 +131,12 @@ pub struct FileInfo {
   need(std::any_of(good.ownership.uses.begin(), good.ownership.uses.end(), [&](const auto &use) {
     return use.consumer == HirNodeId{read} && use.kind == UseKind::borrow && use.operand == 1;
   }), "Vec system argument did not use ordinary borrow records");
-  for (const auto config : {Config{Backend::python,64}, Config{Backend::native,32}}) {
+  {
     auto target = good;
-    target.config = config;
+    target.config.word_bits = 32;
     auto resolved_target = std::make_shared<modules::ResolvedProject>(*target.resolved);
     auto project_target = std::make_shared<modules::Project>(*resolved_target->project);
-    project_target->backend = config.backend == Backend::python ? "python" : "native";
-    project_target->word_bits = config.word_bits;
+    project_target->word_bits = 32;
     resolved_target->project = project_target;
     target.resolved = resolved_target;
     auto result = check_backend_capabilities(target);

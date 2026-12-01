@@ -150,11 +150,10 @@ void rejected_ir(const ir::Module &good, const std::string &name,
 }
 
 std::shared_ptr<modules::ResolvedProject>
-target_resolved(const HirModule &module, Backend backend, unsigned word_bits) {
+target_resolved(const HirModule &module, unsigned word_bits) {
   auto resolved =
       std::make_shared<modules::ResolvedProject>(*module.resolved);
   auto project = std::make_shared<modules::Project>(*resolved->project);
-  project->backend = backend == Backend::python ? "python" : "native";
   project->word_bits = word_bits;
   resolved->project = project;
   return resolved;
@@ -356,22 +355,16 @@ void suite(const fs::path &root) {
     for (auto &instance : target.instances)
       instance.target = config;
     target.resolved =
-        target_resolved(source, config.backend, config.word_bits);
+        target_resolved(source, config.word_bits);
     return target;
   };
-  for (const auto config : {Config{Backend::python, 64},
-                            Config{Backend::native, 32}}) {
-    auto result = check_backend_capabilities(with_config(good, config));
-    need(!result.success() && has(result, "E_CAPABILITY_UNAVAILABLE"),
-         "unsupported runtime-handle profile accepted: " +
-             diagnostics(result));
-  }
+  auto narrow = check_backend_capabilities(with_config(good, Config{Backend::native, 32}));
+  need(!narrow.success() && has(narrow, "E_CAPABILITY_UNAVAILABLE"),
+       "unsupported runtime-handle profile accepted: " +
+           diagnostics(narrow));
   need(check_backend_capabilities(with_config(
              good, Config{Backend::native, 64})).success(),
        "native/64 runtime handles rejected");
-  need(!check_backend_capabilities(with_config(
-              good, Config{Backend::python, 32})).success(),
-       "python/32 runtime handles accepted");
 
   // A private std/thread function with a direct function(handle) parameter
   // proves capability rejection reaches handles nested inside function types.
@@ -386,14 +379,11 @@ void suite(const fs::path &root) {
   auto nested_checked = sema::check_types(nested_resolved);
   need(nested_checked.success(), "function-nested handle source failed\n" +
                                      diagnostics(nested_checked));
-  for (const auto config : {Config{Backend::python, 64},
-                            Config{Backend::native, 32}}) {
-    auto result = check_backend_capabilities(
-        with_config(*nested_checked.value, config));
-    need(!result.success() && has(result, "E_CAPABILITY_UNAVAILABLE"),
-         "function-nested runtime handle profile accepted: " +
-             diagnostics(result));
-  }
+  auto narrow_nested = check_backend_capabilities(
+      with_config(*nested_checked.value, Config{Backend::native, 32}));
+  need(!narrow_nested.success() && has(narrow_nested, "E_CAPABILITY_UNAVAILABLE"),
+       "function-nested runtime handle profile accepted: " +
+           diagnostics(narrow_nested));
 
   // The private spawn operation requires exactly one explicit type argument
   // even when the owner module writes the call itself.

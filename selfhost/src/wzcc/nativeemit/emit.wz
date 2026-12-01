@@ -103,9 +103,6 @@ func emit_selected(input nativeverify.VerifiedModule, entry usize, options Optio
         }
         switch module.hir.config.backend {
             case model.Backend.Native: {}
-            case model.Backend.Python:
-                return emit_failure("E_CAPABILITY_UNAVAILABLE", model.FailureKind.Unsupported,
-                    "native scalars require native/64 HIR");
         }
         if module.hir.config.word_bits != 64 {
             return emit_failure("E_CAPABILITY_UNAVAILABLE", model.FailureKind.Unsupported,
@@ -170,7 +167,7 @@ pub func emit_packages(input nativeverify.VerifiedModule, entry usize, options O
         if module.hir.config.word_bits != 64 || vec.len(module.hir.resolved.project.c_bindings) != 0 {
             vec.push(result, emit_failure("E_CAPABILITY_UNAVAILABLE", model.FailureKind.Unsupported, "package objects require native/64 without C adapters")); return result;
         }
-        switch module.hir.config.backend { case model.Backend.Native: {} case model.Backend.Python: throw emitcore.invalid("package objects require Native HIR"); }
+        switch module.hir.config.backend { case model.Backend.Native: {} }
         let keys = interface.index(module.hir);
         let order = package_function_order(module, keys);
         for selected in packages {

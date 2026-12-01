@@ -60,7 +60,6 @@ CURATED_MANIFESTS = [
     "examples/hello/lang.toml",
     "tests/async/basic/lang.toml",
     "tests/native/c_ffi/forged-project/lang.toml",
-    "tests/python_bindings/string-aggregate/lang.toml",
 ]
 EXPECTED_LIMITS = {
     "depth_exceeded.toml": "container nesting is too deep",

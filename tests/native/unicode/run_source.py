@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the same public Unicode API fixture on Native O0/O2 and Python."""
+"""Run the public Unicode API fixture on Native O0/O2."""
 import argparse
 import json
 import os
@@ -9,7 +9,7 @@ import subprocess
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('cli', 'root', 'out', 'python'):
+    for name in ('cli', 'root', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
@@ -30,23 +30,16 @@ def main():
         return row
 
     try:
-        for backend, opt in (('native', 0), ('native', 2), ('python', None)):
-            out = args.out / (backend + (str(opt) if opt is not None else ''))
+        for opt in (0, 2):
+            out = args.out / f'native{opt}'
             argv = [args.cli, 'build', '--project',
                     args.root / 'tests/native/unicode/source/project.toml',
-                    '--backend', backend, '--out-dir', out, '--format', 'json']
-            if opt is not None:
-                argv.extend(['--opt', str(opt)])
+                    '--backend', 'native', '--out-dir', out, '--format', 'json',
+                    '--opt', str(opt)]
             assert json.loads(run(argv)['stdout'])['status'] == 'ok'
-            if backend == 'native':
-                run([out / 'program'])
-                elf = run(['readelf', '-l', '-d', out / 'program'])['stdout']
-                assert 'INTERP' not in elf and 'NEEDED' not in elf, elf
-            else:
-                run([args.python, '-B', '-s', out / 'program.py'])
-                runtime = (out / 'langrt.py').read_text()
-                assert runtime.startswith(
-                    (args.root / 'runtime/python/unicode18.py').read_text())
+            run([out / 'program'])
+            elf = run(['readelf', '-l', '-d', out / 'program'])['stdout']
+            assert 'INTERP' not in elf and 'NEEDED' not in elf, elf
         report['status'] = 'passed'
     finally:
         (args.out / 'report.json').write_text(

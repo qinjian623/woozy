@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Build and execute the std/hash, std/map, std/set and std/json test programs.
 
-Every program is compiled with the native backend at -O0 and -O2 and (because
-the libraries are pure source) with the Python backend under the requested
-Python 3.12 interpreter.  The JSON fixture is additionally cross-checked
+Every program is compiled at -O0 and -O2. The JSON fixture is cross-checked
 against Python's json module with number tokens preserved verbatim.
 
 All build products and the generated JSON oracle source live under --out; the
@@ -124,9 +122,8 @@ def build(cli, manifest, backend, opt, out, env):
 
 
 def execute(backend, out, python, env):
-    if backend == "native":
-        return command([out / "program"], env)
-    return command([python, "program.py"], env, cwd=out)
+    del backend, python
+    return command([out / "program"], env)
 
 
 LEGAL = [
@@ -304,7 +301,7 @@ def make_oracle(out, python, env, cli):
 
     manifest = source_dir / "lang.toml"
     runs = []
-    for backend, opt in (("native", 0), ("native", 2), ("python", None)):
+    for backend, opt in (("native", 0), ("native", 2)):
         name = backend if opt is None else f"native-O{opt}"
         target = build_dir / name
         row = dict(backend=backend, opt=opt, status="failed",
@@ -358,7 +355,7 @@ def main():
         for manifest in manifests:
             fixture = manifest.parent
             before = tree_hash(fixture)
-            for backend, opt in (("native", 0), ("native", 2), ("python", None)):
+            for backend, opt in (("native", 0), ("native", 2)):
                 name = backend if opt is None else f"native-O{opt}"
                 target = out / fixture.name / name
                 if target.exists():

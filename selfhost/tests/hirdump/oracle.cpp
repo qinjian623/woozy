@@ -201,7 +201,7 @@ void build_module(const AstFile &file, TypeContext context, TypeId signature,
   auto scope_at = [](size_t index) { return ScopeId{index % 4}; };
 
   module.identity = ModuleId{7};
-  module.config = Config{Backend::python, 32};
+  module.config = Config{Backend::native, 32};
 
   // Generic/declaration records.
   const auto trait_ref_value =

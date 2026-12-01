@@ -386,7 +386,7 @@ func shared_cell() i32 {
 }
 ```
 
-`Weak[T]` is a built-in weak reference type that does not extend its target's lifetime, with `std/weak` providing three operations. Valid targets are Vec, function values, `Box[T]`, and reference-counted shared handles; plain struct and enum values, strings, file and socket descriptors, and foreign Python or C objects cannot be direct targets. `weak.empty[T]()` creates an empty weak reference, `weak.downgrade[T](value)` downgrades an existing strong reference, and `weak.upgrade(w)` returns `option.Option[T]`, yielding `None` once no strong references remain.
+`Weak[T]` is a built-in weak reference type that does not extend its target's lifetime, with `std/weak` providing three operations. Valid targets are Vec, function values, `Box[T]`, and reference-counted shared handles; plain struct and enum values, strings, file and socket descriptors, and foreign C objects cannot be direct targets. `weak.empty[T]()` creates an empty weak reference, `weak.downgrade[T](value)` downgrades an existing strong reference, and `weak.upgrade(w)` returns `option.Option[T]`, yielding `None` once no strong references remain.
 
 ```wz
 import "std/option" as option;

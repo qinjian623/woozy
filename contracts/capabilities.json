@@ -7,8 +7,7 @@
       "name": "syntax_v0_1",
       "task": "T02",
       "planned_backends": [
-        "native",
-        "python"
+        "native"
       ],
       "implemented": true,
       "verified": true,
@@ -37,27 +36,10 @@
       }
     },
     {
-      "name": "scalar_integers_python",
-      "task": "T06",
-      "planned_backends": [
-        "python"
-      ],
-      "implemented": true,
-      "verified": true,
-      "unsupported_diagnostic": "E_CAPABILITY_UNAVAILABLE",
-      "stages": {
-        "parse": true,
-        "check": true,
-        "generate": true,
-        "execute": true
-      }
-    },
-    {
       "name": "struct_enum_trait_generics",
       "task": "T07",
       "planned_backends": [
-        "native",
-        "python"
+        "native"
       ],
       "implemented": false,
       "verified": false,
@@ -73,8 +55,7 @@
       "name": "typed_throws_and_defer",
       "task": "T08",
       "planned_backends": [
-        "native",
-        "python"
+        "native"
       ],
       "implemented": true,
       "verified": true,
@@ -85,14 +66,13 @@
         "generate": true,
         "execute": true
       },
-      "notes": "已验证native/64 O0/O2和Python/64 3.12.15的平凡值及字面量字符串；拥有值留待T09。Python生成控制深度与缩进超范围时build拒绝，check可通过。见development/tests/native/T08_EXECUTION.md和development/docs/PYTHON_T08_EXECUTION.md。"
+      "notes": "Linux x86_64 Native O0/O2 的平凡值与字面量字符串。历史检查见 development/tests/native/T08_EXECUTION.md。"
     },
     {
       "name": "managed_vec_and_move",
       "task": "T09",
       "planned_backends": [
-        "native",
-        "python"
+        "native"
       ],
       "implemented": true,
       "verified": true,
@@ -103,7 +83,7 @@
         "generate": true,
         "execute": true
       },
-      "notes": "仅已验证的64位有限无环Vec/拥有struct与enum；native为Linux x86_64 O0/O2，Python为CPython3.12.15。完整ARC、动态字符串、循环拥有图、非平凡inout和外部对象仍不支持；没有公开长度修改API。见development/docs/T09_EXECUTION.md。"
+      "notes": "Linux x86_64 Native O0/O2 的有限无环 Vec、拥有 struct 和 enum。历史检查范围见 development/docs/T09_EXECUTION.md。"
     },
     {
       "name": "native_arc",
@@ -120,23 +100,7 @@
         "generate": true,
         "execute": true
       },
-      "notes": "仅已验证的64位有限无环Vec/拥有struct与enum；native为Linux x86_64 O0/O2，Python为CPython3.12.15。完整ARC、动态字符串、循环拥有图、非平凡inout和外部对象仍不支持；没有公开长度修改API。见development/docs/T09_EXECUTION.md。"
-    },
-    {
-      "name": "python_numpy_torch",
-      "task": "T10",
-      "planned_backends": [
-        "python"
-      ],
-      "implemented": false,
-      "verified": false,
-      "unsupported_diagnostic": "E_CAPABILITY_UNAVAILABLE",
-      "stages": {
-        "parse": false,
-        "check": false,
-        "generate": false,
-        "execute": false
-      }
+      "notes": "Linux x86_64 Native O0/O2 的有限无环 Vec、拥有 struct 和 enum。历史检查范围见 development/docs/T09_EXECUTION.md。"
     },
     {
       "name": "cxx_opaque_wrapper",
@@ -187,25 +151,10 @@
       }
     },
     {
-      "name": "capturing_closure",
-      "task": "future",
-      "planned_backends": [],
-      "implemented": false,
-      "verified": false,
-      "unsupported_diagnostic": "E_CAPABILITY_UNAVAILABLE",
-      "stages": {
-        "parse": false,
-        "check": false,
-        "generate": false,
-        "execute": false
-      }
-    },
-    {
       "name": "strict_float_complete",
       "task": "future",
       "planned_backends": [
-        "native",
-        "python"
+        "native"
       ],
       "implemented": false,
       "verified": false,
@@ -221,8 +170,7 @@
       "name": "dynamic_trait",
       "task": "LANG02",
       "planned_backends": [
-        "native",
-        "python"
+        "native"
       ],
       "implemented": true,
       "verified": false,
@@ -233,28 +181,13 @@
         "generate": true,
         "execute": true
       },
-      "notes": "Correction candidate: dyn Trait / dyn Trait[Args], object-safety diagnostics, Native fat-pointer/vtable, Python DynObject and dyn-aware GC retirement. tests/trait_objects covers Native O0/O2, Python 3.12 with host GC disabled, freestanding ELF, cycle cleanup and empty-trait rejection. Pending Root acceptance."
-    },
-    {
-      "name": "concurrent_arc",
-      "task": "future",
-      "planned_backends": [],
-      "implemented": false,
-      "verified": false,
-      "unsupported_diagnostic": "E_CAPABILITY_UNAVAILABLE",
-      "stages": {
-        "parse": false,
-        "check": false,
-        "generate": false,
-        "execute": false
-      }
+      "notes": "dyn Trait 与 dyn Trait[Args]、对象安全检查、原生胖指针与虚表。tests/trait_objects 验证 Native O0/O2。"
     },
     {
       "name": "strict_scalar_floating",
       "task": "T05",
       "planned_backends": [
-        "native",
-        "python"
+        "native"
       ],
       "implemented": true,
       "verified": true,
@@ -265,7 +198,7 @@
         "generate": true,
         "execute": true
       },
-      "notes": "当前支持同宽f32/f64四则、neg和六比较，无FMA；native/64 Linux x86_64的RNE/FTZ/DAZ环境及Python/64 CPython3.12.15已验证。浮点整数转换与浮点宽度转换仍未支持；NaN不承诺payload或sign。"
+      "notes": "Native/64 的同宽 f32/f64 四则、取负和比较。默认 IEEE 最近值、中间取偶舍入。"
     },
     {
       "name": "linux_typed_os",
@@ -282,7 +215,7 @@
         "generate": true,
         "execute": true
       },
-      "notes": "Linux x86_64 Native/64: std/os标准句柄、open/read/write/close/lseek、字节与UTF-8全量写入、unlink/mkdir/rmdir、getpid/exit；C风格名称和参数顺序，失败throws os.Error。Native O0/O2真实文件与输出检查，以及明确标为模拟的EINTR/短写/NoProgress/WouldBlock检查通过。Python、其他平台、原始syscall和C++包装未因本项开放。见docs/OS.md。"
+      "notes": "Linux x86_64 Native/64: std/os标准句柄、open/read/write/close/lseek、字节与UTF-8全量写入、unlink/mkdir/rmdir、getpid/exit；C风格名称和参数顺序，失败throws os.Error。Native O0/O2真实文件与输出检查，以及明确标为模拟的EINTR/短写/NoProgress/WouldBlock检查通过。其他平台、原始syscall和C++包装未因本项开放。见docs/OS.md。"
     }
   ],
   "rule": "parser覆盖不等于语义/生成/执行支持；实际编译器的capabilities命令必须从已实现能力生成"

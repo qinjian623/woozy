@@ -111,7 +111,6 @@ func param_mode_id(value model.ParamMode) u64 {
 func backend_id(value model.Backend) u64 {
     switch value {
         case model.Backend.Native: return 0;
-        case model.Backend.Python: return 1;
     }
 }
 

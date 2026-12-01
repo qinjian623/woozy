@@ -75,7 +75,7 @@ HirModule accepted(const std::string &body, Backend b = Backend::native,
   return std::move(*r.value);
 }
 void rejected(const std::string &body, std::string_view code) {
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     auto r = sema::check_types(resolve(body, b));
     need(!r.value && !r.success() && has(r, code),
          body + "\n" + diagnostics(r));
@@ -283,7 +283,7 @@ void test_cases(const fs::path &root) {
     auto *expected = json_object_object_get(c, "expected_static");
     bool accept = std::string(json_object_get_string(
                       json_object_object_get(expected, "status"))) == "accept";
-    for (auto b : {Backend::native, Backend::python}) {
+    for (auto b : {Backend::native}) {
       auto r = project(
           root / json_object_get_string(json_object_object_get(c, "manifest")),
           b);
@@ -451,7 +451,7 @@ void recursive_value_tests() {
        "unused growing declaration was treated as infinite layout");
   need(check_backend_capabilities(unused).success(),
        "unused growing declaration rejected by backend capability check");
-  for (auto backend : {Backend::native, Backend::python}) {
+  for (auto backend : {Backend::native}) {
     auto r = sema::check_types(resolve(
         "struct Grow[T] {children Vec[Grow[Vec[T]]];} "
         "func main() i32 {let v=Grow[i32](children: []);return 0;}",
@@ -610,7 +610,7 @@ void folded_constant_move_tests() {
            "E_OWNERSHIP_USE_AFTER_MOVE");
   rejected("func f() bool {const x bool=true;let y=move x;return x;}",
            "E_OWNERSHIP_USE_AFTER_MOVE");
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     facts(accepted("func main() i32 {" + setup +
                    "switch y {case \"ok\":return 0;default:return 1;}}", b));
     facts(accepted("func f() string {const x string=\"ok\";const alias=x;"
@@ -852,7 +852,7 @@ void extra_tests() {
                     pattern.ownership.temporaries.end(),
                     [&](auto t) { return t.producer == scrutinee; }),
        "bound owning enum switch must borrow");
-  for (auto backend : {Backend::native, Backend::python}) {
+  for (auto backend : {Backend::native}) {
     auto width = accepted("func f() {let v Vec[i32]=[1];let index "
                           "u64=18446744073709551615;let x=v[index];}",
                           backend, 32);
@@ -1548,7 +1548,7 @@ HirNodeId return_node(const HirModule &m, SymbolId function) {
 // evaluated once and before the index either way, which the shared verifier
 // re-derives.
 void local_index_borrow_tests() {
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     auto literal = accepted(
         "func f() i32 {let v Vec[i32]=[1,2];let x=v[0];return x;}", b);
     facts(literal);
@@ -1905,7 +1905,7 @@ bool function_has_temporary(const HirModule &m, SymbolId function) {
 // The final owned projection keeps its independent copy; scalar leaves add no
 // temporary. Move/inout parameters and computed roots retain the old path.
 void parameter_field_borrow_tests() {
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     auto owned = accepted(
         "struct I {items Vec[i32];label string;} struct O {inner I;} "
         "func f(o O) i32 {let s=o.inner.label;return 0;}",
@@ -2062,7 +2062,7 @@ void invalid_recomputed(const HirModule &input, const std::string &name,
 }
 void correction_move() {
   const std::string take = "func take(x move Vec[i32]) {} ";
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     for (const auto &operand : {"x", "(((x)))"}) {
       auto m = accepted(
           take + "func f(){var x Vec[i32]=[1];take(move " + operand + ");}", b);
@@ -2165,7 +2165,7 @@ void correction_slice() {
   const std::string setup =
       "func lo(log inout i32) i32 {log=log*10+1;return 0;} func hi(log inout "
       "i32) i32 {log=log*10+2;return 0;} ";
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     auto m =
         accepted(setup + "func f() i32 {var log i32=0;let x Vec[i32]=[1,2];let "
                          "y=x[lo(inout log):hi(inout log)];return log;}",
@@ -2242,7 +2242,7 @@ void correction_slice() {
 void correction_cleanup() {
   const std::string take = "func take(v move Vec[i32]) i32 {return v[0];} ";
   const std::string err = "enum E {Bad;} func bad() throws E {throw E.Bad;} ";
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     for (auto body :
          {"for true {}", "for true {continue;}", "for true {break;}"}) {
       accepted("func f(){defer{" + std::string(body) + "}}", b);
@@ -2302,7 +2302,7 @@ void correction_constraint() {
                               "y Vec[i32]=[2];return r.pair(x,take(move y));} ";
   rejected(trait + conflict, "E_CALL_ARGUMENT");
   rejected(trait + conflict + impl, "E_CALL_ARGUMENT");
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     auto templ = accepted(trait + control, b);
     facts(templ);
     auto concrete = accepted(trait + control + impl, b);
@@ -2392,7 +2392,7 @@ void trait_static_calls() {
   // parameter remains the ordinary source argument error.
   rejected(move_entry, "E_CALL_ARGUMENT");
   rejected(inout_entry, "E_CALL_ARGUMENT");
-  for (auto b : {Backend::native, Backend::python}) {
+  for (auto b : {Backend::native}) {
     auto empty = accepted(zero, b);
     facts(empty);
     auto empty_id = find(empty, NodeKind::constraint_call);
@@ -2779,7 +2779,7 @@ int main(int argc, char **argv) {
     extra_tests();
     computed_owning_switch_tests();
     iterator_hir_tests(argv[1]);
-    for (auto b : {Backend::native, Backend::python}) {
+    for (auto b : {Backend::native}) {
       // This signature-only regression intentionally has no owned locals.
       auto signature = project(
           fs::path(argv[1]) /

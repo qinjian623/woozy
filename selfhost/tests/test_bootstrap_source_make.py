@@ -31,9 +31,6 @@ with tempfile.TemporaryDirectory(dir=REPO) as tmp:
     (root / 'selfhost/lang.toml').write_text('manifest')
     (root / 'stdlib').mkdir()
     (root / 'stdlib/main.wz').write_text('stdlib')
-    (root / 'runtime/python').mkdir(parents=True)
-    for name in boot.PYTHON_RUNTIME:
-        (root / 'runtime/python' / name).write_text(name)
     runtime = root / 'runtime-archives'
     runtime.mkdir()
     for name in boot.RUNTIME_ARCHIVES:

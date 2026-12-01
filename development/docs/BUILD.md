@@ -2,7 +2,7 @@
 
 契约版本 compiler-dev/1。构建前端需要 C++20 编译器、CMake >= 3.20、Ninja、pkg-config、toml++、json-c 和 GMPXX >= 6.3.0 的开发文件；本机环境为 toml++ 3.4.0、json-c 0.19、GMP/GMPXX 6.3.0。前端库和检查命令不链接 LLVM 或 CPython，检查时也不启动后端进程，覆盖源码快照、诊断、输入/取消、词法语法、项目和名称解析，以及标量类型检查与 HIR 验证。
 
-开发测试如果找到 Python，会运行 80 个语法分类和 20 个独立模块项目；测试解释器可用 LANG_TEST_PYTHON 指定。找不到 Python 时，这些测试会明确记为未运行，C++ 单元测试仍照常执行。Python 标量代码生成与显式运行测试已实现；原生标量后端已接入正式 CLI，启用方式见下文。
+开发测试如果找到 Python，会运行 80 个语法分类和 20 个独立模块项目；测试解释器可用 LANG_TEST_PYTHON 指定。找不到 Python 时，这些测试会明确记为未运行，C++ 单元测试仍照常执行。下文说明如何启用原生代码生成。
 
 ```sh
 cmake --preset frontend-debug
@@ -12,7 +12,7 @@ build/frontend-debug/woozyc --help
 build/frontend-debug/woozyc --version
 ```
 
-帮助和版本选项返回 0；无参数、未知命令或多余的帮助/版本参数返回 2。check --syntax-only [--format json] FILE 检查单个文件；check --project MANIFEST [--backend native|python] [--format json] 读取项目并检查已支持的标量类型。退出码约定：检查成功返回 0，源码错误或未支持操作返回 1，输入文件/配置/参数错误返回 2，内部错误返回 3。build 已支持 Python/64 和 Linux x86_64 原生标量程序；未开启 LANG_ENABLE_LLVM 时，原生 build 会明确拒绝。C++ 版的 `woozyc lsp` 和 `woozyc fmt` 也可用于不带 LLVM 的构建，见 [编辑器配置](EDITOR.md)。`capabilities` 仍返回 `E_CAPABILITY_UNAVAILABLE`。
+帮助和版本选项返回 0；无参数、未知命令或多余的帮助/版本参数返回 2。check --syntax-only [--format json] FILE 检查单个文件；check --project MANIFEST [--backend native] [--format json] 读取项目并检查已支持的标量类型。退出码约定：检查成功返回 0，源码错误或未支持操作返回 1，输入文件/配置/参数错误返回 2，内部错误返回 3。C++ 种子编译器能构建 Linux x86_64 原生程序；未开启 LANG_ENABLE_LLVM 时，原生 build 会明确拒绝。C++ 版的 `woozyc lsp` 和 `woozyc fmt` 也可用于不带 LLVM 的构建，见 [编辑器配置](EDITOR.md)。`capabilities` 仍返回 `E_CAPABILITY_UNAVAILABLE`。
 
 ```sh
 build/frontend-debug/woozyc check --syntax-only examples/core.wz
@@ -58,9 +58,9 @@ python3 tools/install_toolchain.py \
 python3.12 tests/tooling/installed_bundle_test.py "$HOME/.local/opt/woozy-current/woozyc"
 ```
 
-安装器把编译器、标准库、Native/hosted 运行库、Python 运行库、四个 LLVM 工具和 Clang 自带头文件放在同一目录。安装目标须尚不存在。搬动时移动整个目录，可以用指向其中 `woozyc` 的符号链接将命令加入 PATH。
+安装器把编译器、标准库、Native/hosted 运行库、四个 LLVM 工具和 Clang 自带头文件放在同一目录。安装目标须尚不存在。搬动时移动整个目录，可以用指向其中 `woozyc` 的符号链接将命令加入 PATH。
 
-如果 LLVM 提示缺少系统未提供的动态库，可用 `--compat-lib /path/to/libxml2.so.2` 等参数按所需文件名复制兼容库，可重复传入该选项。安装目录中的 LLVM 启动脚本会自行查找这些库，无需在 shell 配置中设置 `LD_LIBRARY_PATH`。目标机器仍需兼容已有二进制所用的 Linux x86_64 系统 ABI 和其他系统库。普通原生分包构建使用 Ninja，Woozy 版的 `--source-make` 由自身安排分包编译。hosted 构建需要宿主 C 开发环境，执行 Python 输出需 Python 3.12，TLS 附加库单独构建。
+如果 LLVM 提示缺少系统未提供的动态库，可用 `--compat-lib /path/to/libxml2.so.2` 等参数按所需文件名复制兼容库，可重复传入该选项。安装目录中的 LLVM 启动脚本会自行查找这些库，无需在 shell 配置中设置 `LD_LIBRARY_PATH`。目标机器仍需兼容已有二进制所用的 Linux x86_64 系统 ABI 和其他系统库。普通原生分包构建使用 Ninja，Woozy 版的 `--source-make` 由自身安排分包编译。hosted 构建需要宿主 C 开发环境。TLS 附加库单独构建。
 
 在 Apple Silicon 上用同一条安装命令，将 `--compiler` 指向原生 Wz 编译器，将 `--runtime-dir` 指向含 `liblang_darwin_core.a` 的目录，将 `--llvm-bin` 指向 macOS arm64 的 LLVM 22.1.8。链接程序还需要 macOS SDK。先用 [Mac 自举说明](SELFHOST_BOOTSTRAP.md#macos-arm64) 构建原生编译器。打包工具在 Mac 上生成 `woozy-macos-arm64.tar.gz` 和对应的 SHA-256 文件。
 
@@ -76,13 +76,13 @@ tar -xzf woozy-linux-x86_64.tar.gz
 ./woozy/woozyc --version
 ```
 
-制作发行包时，用 Python 3.11 或以上版本运行 `tools/build_release.py`。编译器、运行库和 LLVM 参数与安装器相同。将 `--prefix` 换成 `--out-dir`，两个文件会一并写入新目录。用可重复的 `--notice FILE` 放入 LLVM 及随包复制的兼容库的许可证文件。需要的库取决于 LLVM 的来源，例如上述 Arch libxml2 还依赖 ICU。验证时用无工具链环境变量的 Linux x86_64 环境解包并构建原生和 Python 示例。
+制作发行包时，用 Python 3.11 或以上版本运行 `tools/build_release.py`。编译器、运行库和 LLVM 参数与安装器相同。将 `--prefix` 换成 `--out-dir`，两个文件会一并写入新目录。用可重复的 `--notice FILE` 放入 LLVM 及随包复制的兼容库的许可证文件。需要的库取决于 LLVM 的来源，例如上述 Arch libxml2 还依赖 ICU。验证时用无工具链环境变量的 Linux x86_64 环境解包并构建原生示例。
 
-GitHub Actions 的 [日常检查](../../.github/workflows/ci.yml) 在 PR 和 `main` 更新时运行。Linux 构建前端和 Python 后端并执行对应回归，Apple Silicon 构建 Darwin 运行库并执行系统、网络、IPC、信号和异步等测试。
+GitHub Actions 的 [日常检查](../../.github/workflows/ci.yml) 在 PR 和 `main` 更新时运行。Linux 构建编译器并执行对应回归，Apple Silicon 构建 Darwin 运行库并执行系统、网络、IPC、信号和异步等测试。
 
 [发布工作流](../../.github/workflows/release.yml) 在版本标签推送或手动运行时构建 Linux x86_64 和 macOS arm64 两个包。Ubuntu 24.04 从源码构建 C++ 种子和 Woozy 编译器，并用后者按源码包生成 Mac 编译器的 Mach-O 对象，保留 LLVM 逐步校验。Mac 任务校验对象归档，在 Apple Silicon 上用本机 Xcode SDK 和 Darwin 运行库链接。两个平台都按 [工具链锁文件](../../contracts/toolchain.lock.json) 校验下载的 LLVM。
 
-两个包都要解包校验 SHA-256、版本和源码提交，再用解包后的编译器运行示例、标准库、Python、编辑器和本机网络用例；Linux 在禁网容器中执行，源码调试分别用 GDB 和 LLDB 验证。
+两个包都要解包校验 SHA-256、版本和源码提交，再用解包后的编译器运行示例、标准库、编辑器和本机网络用例；Linux 在禁网容器中执行，源码调试分别用 GDB 和 LLDB 验证。
 
 在 Actions 中手动运行时只生成附件，可从该次运行的 **Artifacts** 下载产物。推送 `v0.1.0` 这类版本标签时，两个包都通过上述验证后才会一起发布到同一个 GitHub Release；带后缀的标签（例如 `v0.1.0-rc.1`）会发布为预发行版。
 
@@ -108,26 +108,13 @@ build/llvm-clang22/lang_llvm_probe
 ```sh
 woozyc build --project tests/fixtures/core/lang.toml --backend native --out-dir build/core/native
 ./build/core/native/program
-woozyc build --project tests/fixtures/core/lang.toml --backend python --out-dir build/core/python
-/path/to/python3.12 -s build/core/python/program.py
 ```
 
-numeric 使用同样命令，将 core 替换为 numeric。native 输出 program 和 program.o；Python 输出 program.py 和 langrt.py。两项目预期无标准输出、程序退出 0。core 验证循环和函数调用；numeric 验证整数回绕、最小整数除 -1、余数和负数截断。这两个项目已经实际通过 native O0/O2 以及 Python 3.12.15 的执行检查。
+numeric 使用同样命令，将 core 替换为 numeric。native 输出 program 和 program.o。两项目预期无标准输出、程序退出 0。core 验证循环和函数调用；numeric 验证整数回绕、最小整数除 -1、余数和负数截断。这两个项目已经实际通过 native O0/O2 的执行检查。
 
 各阶段记录在外层 checks/。T00 的 C++20、LLVM 22.1.8 探针和 Clang/LLD 运行检查已通过；T02 的 Debug/Release 语法分类为 80/80。后续阶段各自记录检查结果，不拿工具链探针代替语言程序运行。
 
-T04 的类型表与标量 HIR 验证组件位于 lang_hir，包含 74 项损坏检查。lang_sema 基于真实项目和名称解析结果生成 HIR，支持基本整数、bool、Unit、函数值、无捕获匿名函数、控制流、调用和数值/bool 整体 inout；sema.scalar 执行 180 个静态项目检查，sema.cli 检查真实 CLI。具体范围、未支持操作和实际验证见 [CHECKER.md](../tests/sema/CHECKER.md)。两个标量后端已生成并运行程序；完整严格浮点算术仍未实现，普通参数重新赋值规则等待用户选择。T07 的泛型、聚合类型与 trait 静态接口及当前限制见 [GENERICS.md](GENERICS.md)；静态 HIR 通过不代表新增后端执行已经通过。
-
-## Python 标量程序
-
-```sh
-woozyc build --project tests/fixtures/core/lang.toml --backend python --out-dir build/core/python
-/path/to/python3.12 -s build/core/python/program.py
-```
-
-build 会检查源程序并写出 program.py 和 langrt.py，但不执行 Python，运行需要单独执行。生成器与前端不链接 CPython 或 LLVM。Python 首个执行 profile 为 64 位，32 位项目会在生成阶段明确拒绝。本机安装的解释器只用于运行测试，可通过 -DLANG_PYTHON312=/path/to/python3.12 指定；找不到解释器时，python.projects/python.cli 会明确记为 not_run，C++ API 测试仍照常运行。
-
-正式集成后，GNU Debug/Release 和 Clang22 ASan/UBSan 均为 21/21 通过，不启用 LLVM 的前端构建为 18/18 通过；17 个必须执行的项目、15 项补充检查和 5 项 Panic 分类对照均已实际通过。完整检查清单和限制见 [PYTHON_SCALARS.md](PYTHON_SCALARS.md)。
+T04 的类型表与标量 HIR 验证组件位于 lang_hir，包含 74 项损坏检查。lang_sema 基于真实项目和名称解析结果生成 HIR，支持基本整数、bool、Unit、函数值、无捕获匿名函数、控制流、调用和数值/bool 整体 inout；sema.scalar 执行 180 个静态项目检查，sema.cli 检查真实 CLI。具体范围、未支持操作和实际验证见 [CHECKER.md](../tests/sema/CHECKER.md)。原生后端已生成并运行程序。T07 的泛型、聚合类型与 trait 静态接口及当前限制见 [GENERICS.md](GENERICS.md)；静态 HIR 通过不代表新增后端执行已经通过。
 
 ## 原生标量程序
 

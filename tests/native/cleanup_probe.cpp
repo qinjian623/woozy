@@ -345,6 +345,8 @@ int main(int argc, char **argv) {
         entry = s.id;
     backend::native::Options options;
     options.optimization = unsigned(std::stoul(argv[3]));
+    // generated.o is compared byte-for-byte with the CLI executable object.
+    options.standalone_executable = true;
     auto emitted = backend::native::emit(*cfg.value, entry, options);
     if (!emitted.success())
       for (auto &d : emitted.diagnostics)

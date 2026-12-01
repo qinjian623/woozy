@@ -68,11 +68,6 @@ def check(args, root):
     build = (args.cli, "build", "--project", manifest)
     assert "E_DRIVER_ARGUMENT" in run(args.cli, "check", "--project", manifest, "-g", status=2)
     assert "E_DRIVER_ARGUMENT" in run(*build, "--backend", "python", "--out-dir", root / "python", "-g", status=2)
-    python_manifest = project / "python.toml"
-    python_manifest.write_text(manifest.read_text().replace('backend="native"', 'backend="python"'))
-    assert "E_DRIVER_ARGUMENT" in run(
-        args.cli, "build", "--project", python_manifest, "--out-dir", root / "python", "-g", status=2,
-    )
 
     modes = [(), ("--package-objects",)]
     if args.selfhost:

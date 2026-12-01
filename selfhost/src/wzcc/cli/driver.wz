@@ -71,8 +71,8 @@ func help_text() string {
         "       woozyc lsp [--stdio]\n" +
         "       woozyc test --project MANIFEST [--format json]\n" +
         "       woozyc lock --project MANIFEST [--check] [--format json]\n" +
-        "       woozyc check --project MANIFEST [--std-binding BUNDLE] [--backend native|python] [--format json]\n" +
-        "       woozyc build --project MANIFEST --out-dir DIR [--std-binding BUNDLE] [--backend native|python] [--format json]\n" +
+        "       woozyc check --project MANIFEST [--backend native] [--format json]\n" +
+        "       woozyc build --project MANIFEST --out-dir DIR [--backend native] [--format json]\n" +
         "       Native build also accepts -g (DWARF), --opt 0|2, --target TRIPLE and --package-objects\n" +
         "       Source Make: build --project MANIFEST --out-dir DIR --source-make [--cache-dir DIR] [--jobs N] [--opt 0|2] [-g]\n" +
         "       macOS arm64 objects: add --objects-only --target " + nativeemit.DARWIN_ARM64_TRIPLE;

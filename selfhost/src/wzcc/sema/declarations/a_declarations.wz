@@ -13,7 +13,7 @@ func a_sorted_insert(entries Vec[usize],value usize) {
     let ignored=semacore.a_insert(entries,value);
 }
 func a_backend_native(backend model.Backend) bool {
-    switch backend {case model.Backend.Native:return true;case model.Backend.Python:return false;}
+    switch backend {case model.Backend.Native:return true;}
 }
 func self_parameter(state inout semacore.Checker,r model.NodeRef) usize throws semacore.Error {
     for parameter in state.m.resolved.self_parameters {
@@ -230,9 +230,7 @@ func a_binding_backend_error(state inout semacore.Checker,module_index usize) th
         }
         case option.Option.None: {}
     }
-    var backend="native";
-    if !a_backend_native(state.m.config.backend) {backend="python";}
-    if semacore.a_contains_string(allowed,backend) {return;}
+    if semacore.a_contains_string(allowed,"native") {return;}
     for owner in state.m.resolved.project.modules {
         for imported in owner.imports {
             if imported.target==module.id {

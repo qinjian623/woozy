@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from string_cases import (STRING_FIXTURES, STRING_FIXTURE_PATHS, command,
                            rejection_checks, runtime_checks, sha, succeeded)
 

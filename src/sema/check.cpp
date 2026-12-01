@@ -4871,8 +4871,6 @@ class Checker {
       if (auto c = std::get_if<ConstraintCall>(&n.data))
         if (auto e = type(c->signature).throws_type)
           out.errors.insert(e->value);
-      if (auto fr = std::get_if<ForeignRead>(&n.data))
-        out.errors.insert(m.foreign_bindings.at(fr->binding.value).read_error.value);
       if (std::holds_alternative<Await>(n.data)) {
         const auto &task = type(m.nodes.at(n.children[0].value).type);
         if (task.kind != TypeKind::Task)
@@ -5626,21 +5624,14 @@ class Checker {
   }
   void declarations() {
     const auto &project = *m.resolved->project;
-    const bool has_read_error = std::any_of(project.foreign_bindings.begin(), project.foreign_bindings.end(),
-      [](const auto &d) { auto t = std::get_if<modules::BindingType>(&d.detail);
-        return t && t->kind == "runtime_error" && d.identity == "lang.py.Error"; });
-    if (!project.foreign_bindings.empty() && !has_read_error)
-      for (const auto &owner : project.modules)
-        for (const auto &im : owner.imports)
-          if (project.module(im.target).binding)
-            unavailable({owner.id, im.file, im.node},
-              "foreign reads require the declared lang.py.Error type (toolchain std binding)");
-    m.foreign_bindings = hir::detail::binding_records(project, m.types);
+    // Python schema-v1 modules can no longer be loaded. Reject any Project
+    // that still carries one instead of entering the removed foreign checker.
+    m.foreign_bindings.clear();
     std::vector<Ref> top;
-    for (const auto &mod : m.resolved->project->modules) {
+    for (const auto &mod : project.modules) {
       if (mod.c_binding) {
         if (m.config.backend != Backend::native)
-          for (const auto &owner : m.resolved->project->modules)
+          for (const auto &owner : project.modules)
             for (const auto &im : owner.imports)
               if (im.target == mod.id)
                 unavailable({owner.id, im.file, im.node},
@@ -5648,13 +5639,11 @@ class Checker {
         continue;
       }
       if (mod.binding) {
-        const auto &backends = m.resolved->project->bindings.at(mod.binding->bundle).allowed_backends;
-        const std::string backend = m.config.backend == Backend::python ? "python" : "native";
-        if (std::find(backends.begin(), backends.end(), backend) == backends.end())
-          for (const auto &owner : m.resolved->project->modules)
-            for (const auto &im : owner.imports)
-              if (im.target == mod.id)
-                unavailable({owner.id, im.file, im.node}, "external module is unavailable for this backend");
+        for (const auto &owner : project.modules)
+          for (const auto &im : owner.imports)
+            if (im.target == mod.id)
+              unavailable({owner.id, im.file, im.node},
+                          "Python binding modules are no longer supported");
         continue;
       }
       for (size_t f = 0; f < mod.files.size(); ++f)
@@ -6060,8 +6049,6 @@ class Checker {
         own_error = type(c->signature).throws_type;
       if (auto c = std::get_if<ConstraintCall>(&n.data))
         own_error = type(c->signature).throws_type;
-      if (auto r = std::get_if<ForeignRead>(&n.data))
-        own_error = m.foreign_bindings.at(r->binding.value).read_error;
       if (std::holds_alternative<Await>(n.data)) {
         const auto &task = type(m.nodes.at(n.children[0].value).type);
         if (task.kind != TypeKind::Task)
@@ -6811,6 +6798,17 @@ template <class T> PhaseResult<T> internal(std::string message) {
   r.diagnostics.push_back(std::move(d));
   return r;
 }
+template <class T> PhaseResult<T> unsupported(std::string message) {
+  PhaseResult<T> r;
+  r.failure = FailureKind::unsupported;
+  Diagnostic d;
+  d.code = "E_CAPABILITY_UNAVAILABLE";
+  d.phase = "type";
+  d.severity = "error";
+  d.message = std::move(message);
+  r.diagnostics.push_back(std::move(d));
+  return r;
+}
 } // namespace
 PhaseResult<HirModule>
 check_types(std::shared_ptr<const modules::ResolvedProject> resolved,
@@ -6821,10 +6819,15 @@ check_types(std::shared_ptr<const modules::ResolvedProject> resolved,
       return internal<HirModule>(
           "checker requires an owning successfully resolved project");
     const auto &p = *resolved->project;
-    if (p.backend != "native" && p.backend != "python")
+    if (p.backend == "python")
+      return unsupported<HirModule>(
+          "Python backend has been removed; only native is supported");
+    if (p.backend != "native")
       return internal<HirModule>("invalid project backend");
-    Config c{p.backend == "native" ? Backend::native : Backend::python,
-             p.word_bits};
+    Config c{Backend::native, p.word_bits};
+    if (config && config->backend == Backend::python)
+      return unsupported<HirModule>(
+          "Python backend has been removed; only native is supported");
     if (config && *config != c)
       return internal<HirModule>("CheckConfig does not match Project target");
     if (c.word_bits != 32 && c.word_bits != 64)

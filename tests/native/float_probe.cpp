@@ -140,6 +140,8 @@ int main(int argc, char **argv) {
       }
     backend::native::Options options;
     options.optimization = unsigned(std::stoul(argv[3]));
+    // generated.o is compared byte-for-byte with the CLI executable object.
+    options.standalone_executable = true;
     auto emitted = backend::native::emit(*lower.value, entry, options);
     need(emitted.success(), "emit");
     write(out / "generated.o", std::string(emitted.value->object.begin(),

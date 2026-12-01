@@ -42,11 +42,10 @@ pkg_check_modules(GMPXX REQUIRED IMPORTED_TARGET gmpxx>=6.3.0)
 target_link_libraries(lang_hir PUBLIC PkgConfig::GMPXX)
 add_library(lang_sema STATIC src/sema/check.cpp src/sema/front_cache.cpp)
 target_link_libraries(lang_sema PUBLIC lang_hir PRIVATE PkgConfig::GMPXX)
-add_subdirectory(src/backend/python)
 add_library(lang_editor STATIC src/driver/lsp.cpp)
 target_link_libraries(lang_editor PUBLIC lang_frontend PRIVATE json-c::json-c)
 add_executable(woozyc src/driver/main.cpp)
-target_link_libraries(woozyc PRIVATE lang_sema lang_backend_python lang_driver_process lang_editor json-c::json-c)
+target_link_libraries(woozyc PRIVATE lang_sema lang_driver_process lang_editor json-c::json-c)
 if(LANG_ENABLE_LLVM)
   include(cmake/LLVM.cmake)
   add_subdirectory(src/backend/native "${CMAKE_BINARY_DIR}/native")
@@ -61,6 +60,10 @@ if(BUILD_TESTING)
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/editor_cli_test.py
       --cli $<TARGET_FILE:woozyc>)
     set_tests_properties(tooling.editor_cli PROPERTIES TIMEOUT 60)
+    add_test(NAME tooling.native_only_cli COMMAND ${LANG_TEST_PYTHON} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/native_only_test.py
+      --cli $<TARGET_FILE:woozyc>)
+    set_tests_properties(tooling.native_only_cli PROPERTIES TIMEOUT 60)
     add_test(NAME tooling.release_archive COMMAND ${LANG_TEST_PYTHON} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/release_archive_test.py)
     add_test(NAME tooling.release_installer COMMAND ${LANG_TEST_PYTHON} -B
@@ -124,15 +127,9 @@ if(BUILD_TESTING)
     endif()
     add_subdirectory(tests/selfhost)
   endif()
-  add_subdirectory(tests/python)
-  function(lang_add_stdlib_fixture suite project_dir python_backend)
+  function(lang_add_stdlib_fixture suite project_dir)
     set(stdlib_manifest "${CMAKE_CURRENT_SOURCE_DIR}/tests/${project_dir}/lang.toml")
     set(stdlib_runner "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py")
-    if(python_backend AND LANG_PYTHON312)
-      add_test(NAME stdlib.${suite}.python COMMAND "${LANG_PYTHON312}" -B
-        "${stdlib_runner}" $<TARGET_FILE:woozyc> "${stdlib_manifest}" python)
-      set_tests_properties(stdlib.${suite}.python PROPERTIES TIMEOUT 240)
-    endif()
     if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON)
       foreach(mode IN ITEMS native-o0 native-o2)
         add_test(NAME stdlib.${suite}.${mode} COMMAND "${LANG_TEST_PYTHON}" -B
@@ -143,17 +140,17 @@ if(BUILD_TESTING)
     endif()
   endfunction()
   foreach(suite IN ITEMS algo containers csv sort text text_helpers regex regex_extended strconv unicode_case vec_sort_helpers)
-    lang_add_stdlib_fixture(${suite} stdlib_${suite} TRUE)
+    lang_add_stdlib_fixture(${suite} stdlib_${suite})
   endforeach()
-  lang_add_stdlib_fixture(csv_io stdlib_csv_io FALSE)
+  lang_add_stdlib_fixture(csv_io stdlib_csv_io)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    lang_add_stdlib_fixture(csv_io_failure stdlib_csv_io/linux_failure FALSE)
+    lang_add_stdlib_fixture(csv_io_failure stdlib_csv_io/linux_failure)
   endif()
-  lang_add_stdlib_fixture(fs_atomic stdlib_fs_atomic FALSE)
-  lang_add_stdlib_fixture(http_stream_codec stdlib_http_stream_codec FALSE)
-  lang_add_stdlib_fixture(json stdlib_json_helpers/pure TRUE)
-  lang_add_stdlib_fixture(json_io stdlib_json_helpers/native FALSE)
-  lang_add_stdlib_fixture(unicode_time_linear stdlib_unicode_time_linear FALSE)
+  lang_add_stdlib_fixture(fs_atomic stdlib_fs_atomic)
+  lang_add_stdlib_fixture(http_stream_codec stdlib_http_stream_codec)
+  lang_add_stdlib_fixture(json stdlib_json_helpers/pure)
+  lang_add_stdlib_fixture(json_io stdlib_json_helpers/native)
+  lang_add_stdlib_fixture(unicode_time_linear stdlib_unicode_time_linear)
   if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON)
     add_test(NAME stdlib.fs_helpers.native
       COMMAND "${LANG_TEST_PYTHON}" -B
@@ -202,13 +199,6 @@ if(BUILD_TESTING)
   endfunction()
   lang_add_stdlib_panic_fixture(deque_overflow stdlib_containers/oversized_reserve allocation-size-overflow)
   lang_add_stdlib_panic_fixture(map.contains_reentry stdlib_containers/panic-map-contains-reentry vec-index)
-  if(LANG_PYTHON312)
-    add_test(NAME stdlib.map.contains_reentry.python COMMAND "${LANG_PYTHON312}" -B
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py"
-      $<TARGET_FILE:woozyc> "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_containers/panic-map-contains-reentry/lang.toml"
-      python --expect-panic "LANG_PANIC: Vec index out of bounds")
-    set_tests_properties(stdlib.map.contains_reentry.python PROPERTIES TIMEOUT 240)
-  endif()
   lang_add_stdlib_panic_fixture(heap.compare_alias_push stdlib_containers/panic-reentrant-push active-iteration)
   lang_add_stdlib_panic_fixture(sort.compare_alias_push stdlib_sort/fixtures/panic-compare-alias-push active-iteration)
   lang_add_stdlib_panic_fixture(sort.key_alias_push stdlib_sort/fixtures/panic-key-alias-push active-iteration)
@@ -228,11 +218,6 @@ if(BUILD_TESTING)
     string(REPLACE "/" "." suite "${path}")
     set(manifest "${CMAKE_CURRENT_SOURCE_DIR}/tests/${path}/lang.toml")
     set(runner "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py")
-    if(LANG_PYTHON312)
-      add_test(NAME ${suite}.python COMMAND "${LANG_PYTHON312}" -B
-        "${runner}" $<TARGET_FILE:woozyc> "${manifest}" python
-        --expect-panic "Vec length changes during iteration")
-    endif()
     if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON AND NOT path STREQUAL "stdlib_containers/panic-reentrant-push")
       foreach(mode IN ITEMS native-o0 native-o2)
         add_test(NAME ${suite}.${mode} COMMAND "${LANG_TEST_PYTHON}" -B
@@ -279,7 +264,7 @@ if(BUILD_TESTING)
   add_test(NAME hir.scalar COMMAND lang_hir_test)
   # First source Weak frontend stage. Real .wz fixtures also lower verified HIR
   # to NativeIR to reject forged operation metadata. Runtime emission is owned
-  # by the native/python backends.
+  # by the native backend.
   add_executable(lang_reference_frontend_test
     tests/reference_frontend/reference_frontend_test.cpp
     src/ir/lower.cpp src/ir/verify.cpp)

@@ -55,8 +55,7 @@ enum class SystemOperation : uint16_t {
   fs_readlinkat = 220, fs_symlinkat = 221,
   async_scope_begin = 222, async_scope_add, async_scope_activate,
   async_scope_wait, async_task_status,
-  // Private byte-range append owned by std/io. It stays outside the
-  // value_system_operations family, so the Python/64 profile rejects it.
+  // Private byte-range append owned by std/io.
   io_vec_append_bytes = 227,
   // Package-private code-point cursor slicing for std/unicode.graphemes.
   // 216-227 are reserved for independent pending operations; the explicit
@@ -96,8 +95,7 @@ enum class SystemOperation : uint16_t {
   heap_try_clone_reserved_trivial = 249,
   text_find_byte = 250,
   // Private cursor-range bulk copy owned by std/text. Unlike
-  // text_append_utf8_range, both bounds are cursor positions, so the Native
-  // byte offsets and Python scalar offsets stay behind the backend protocol.
+  // text_append_utf8_range, both bounds use opaque cursor positions.
   text_append_cursor_range = 251
 };
 struct SystemOperationSpec {
@@ -432,9 +430,7 @@ inline constexpr std::array<SystemOperationSpec, 4> ffi_system_operations{{
   {SystemOperation::ffi_buffer_len_mut, "__woozy_ffi_buffer_len_mut", "usize",
    {"BufferMut[A]"}, 1, "std/ffi", 1},
 }};
-// Source-level borrowed Slice operations. They are intentionally separate from
-// value_system_operations: the Python backend must reject std/slice explicitly
-// rather than silently copying a Vec.
+// Source-level borrowed Slice operations.
 inline constexpr std::array<SystemOperationSpec, 4> slice_system_operations{{
   {SystemOperation::slice_view, "__woozy_slice_view", "Slice[A]",
    {"Vec[A]", "usize", "usize"}, 3, "std/slice", 1},

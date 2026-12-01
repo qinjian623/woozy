@@ -76,8 +76,8 @@ def cases(base: Path) -> list[dict]:
     write(d/'src/汉.wz','package main; // Unicode filename\n')
     write(d/'src/ignored.WZ','not source');write(d/'src/.wz','not source')
     (d/'src/directory.wz').mkdir()
-    d,c=add('backend_python_word32')
-    manifest_text=(d/'lang.toml').read_text().replace('backend="native"\nword_bits=64','backend="python"\nword_bits=32')
+    d,c=add('backend_native_word32')
+    manifest_text=(d/'lang.toml').read_text().replace('word_bits=64','word_bits=32')
     write(d/'lang.toml',manifest_text)
     add('unicode_import_diagnostic','\ufeffpackage main;\r\n// 汉😀\r\nimport "missing";\r\n',ok=False,state='recovered',codes=['E_IMPORT_NOT_FOUND'])
     d,c=add('package_mismatch',ok=False,codes=['E_PACKAGE_MISMATCH'])
@@ -116,18 +116,6 @@ def cases(base: Path) -> list[dict]:
     add('self_cycle','package main; import "app";\n',ok=False,state='recovered',codes=['E_IMPORT_CYCLE'])
     add('std_source','package main; import "std/option";\n')
     add('std_missing_module','package main; import "std/not_provided_here";\n',ok=False,state='recovered',codes=['E_IMPORT_NOT_FOUND'])
-    example=ROOT/'contracts/python_bindings.example.json'
-    add('std_binding','package main; import "std/py";\n',std='-',binding=example)
-    add('std_explicit_conflict','package main; import "std/py";\n',binding=example,ok=False,state='recovered',codes=['E_MODULE_CONFLICT'])
-    add('std_binding_missing_module','package main; import "std/not_provided_here";\n',std='-',binding=example,ok=False,state='recovered',codes=['E_BINDING_INVALID'])
-    d,c=add('python_exports','package main; import "torch/nn"; import "numpy"; import "torch/optim";\n',dep('torch','python',str(example),'host_package="torch"\n')+dep('numpy','python',str(example),'host_package="numpy"\n'))
-    add('python_host_missing','package main; import "torch/nn";\n',dep('torch','python',str(example),'host_package="no_such_host"\n'),ok=False,state='recovered',codes=['E_BINDING_INVALID'])
-    # Two function candidates in declaration order, independent of name sorting.
-    d,c=add('python_overloads','package main; import "py";\n',dep('py','python','binding.json','host_package="host"\n'))
-    binding={'schema_version':1,'contract':'compiler-dev/1','review_status':'draft_requires_conformance','allowed_backends':['python'],'package_requirements':[{'package':'host','version_policy':'test'}],'modules':[{'logical_path':'py','host_module':'host','provider':'python_package'}],'types':[],'values':[{'module':'py','name':'z','type':'i64','host_attribute':['z']}],'callables':[],'conformance_required':['check']}
-    for suffix,typ in [('wide','i64'),('narrow','i32')]:
-        binding['callables'].append({'id':'host.run.'+suffix,'module':'py','name':'run','call_kind':'function','owner_type':None,'host_attribute':['run'],'parameters':[{'name':'x','type':typ,'kind':'positional_or_keyword','optional':False,'mode':'ordinary','escapes':'no'}],'return_type':'Unit','error_type':None,'ownership':{'return':'unit','storage':'no_tensor_storage'},'effects':[],'receiver_escapes':'not_applicable'})
-    write(d/'binding.json',json.dumps(binding,ensure_ascii=False,indent=2)+'\n')
     # A valid non-hosted ABI bundle, with two modules to check first use order.
     def c_bundle(prefix):
         return {'schema_version':2,'contract':'compiler-dev/1','abi':'c','target':'x86_64-linux-gnu','requires_hosted':False,'modules':[{'logical_path':prefix+'/'+x,'provider':'native_library','library':'module'+x.upper()} for x in ('a','b')],'types':[{'id':prefix+'.Handle','module':prefix+'/a','name':'Handle','kind':'opaque','c_name':'handle_t'}],'callables':[{'id':prefix+'.'+x,'module':prefix+'/'+x,'name':'read_'+x,'symbol':prefix+'_read_'+x,'parameters':[],'result':{'type':'i32','ownership':'value'}} for x in ('a','b')]}
@@ -212,18 +200,11 @@ def validate(case: dict, document: dict) -> None:
         if case['name']=='imports_multiple_errors':
             require(len(document['diagnostics'])>=4 and project['modules'][0]['imports'][-1]['target']!=0, 'imports stopped after an earlier error')
         if case['name']=='dependency_symlink_dotdot': require(project['modules'][1]['package_name']=='correct', 'symlink/.. order changed')
-        if case['name']=='python_exports':
-            require(len(project['bindings'])==1 and len(project['foreign_bindings'])==26, 'Python bundle/declaration counts changed')
-            digest=project['bindings'][0]['sha256']
-            require(all(digest in x['stable_identity'] for x in project['foreign_bindings']), 'Python persistent identities lost the bundle digest')
-        if case['name']=='python_overloads':
-            export=next(x for x in project['modules'][1]['foreign_exports'] if x['name']=='run')
-            require(export['candidates']==[1,2], 'callable candidate order changed')
         if case['name']=='native_exports_first_use':
             require(project['c_libraries']==['first','moduleB','moduleA','last'], 'library first-use order changed')
             require(len(project['c_bindings'])==2 and [x['id'] for x in project['c_types']]==[1,2], 'C bundle IDs were not rebased')
             require(len(project['c_library_dirs'])==2, 'canonical library directory aliases were not deduplicated')
-        if case['name']=='backend_python_word32': require(project['backend']=='python' and project['word_bits']==32, 'nondefault project fields were lost')
+        if case['name']=='backend_native_word32': require(project['backend']=='native' and project['word_bits']==32, 'nondefault project fields were lost')
     for index,snapshot in enumerate(document['sources'],1):
         require(snapshot['id']==index and snapshot['file_id']==index and snapshot['revision_id']==index, 'source ID or revision order changed')
 

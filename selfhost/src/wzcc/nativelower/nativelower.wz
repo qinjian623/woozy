@@ -34,7 +34,6 @@ pub func lower(input hirverify.VerifiedHirModule) nativeverify.VerifyResult {
         var is_native = false;
         switch config.backend {
             case model.Backend.Native: is_native = true;
-            default: {}
         }
         if !is_native || config.word_bits != 64 {
             var diagnostics = vec.empty[model.Diagnostic]();

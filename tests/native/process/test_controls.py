@@ -49,10 +49,8 @@ class FakeCaller:
 def route_fake(argv, env):
     parts = [str(part) for part in argv]
     if "python" in parts:
-        document = {"status": "error", "diagnostics": [
-            {"code": "E_CAPABILITY_UNAVAILABLE"}]}
         return process_result(
-            1, json.dumps(document).encode("utf-8"))
+            2, b"", b"E_DRIVER_ARGUMENT: --backend must be native\n")
     if any(part.endswith("/misuse-o0/program") or
            part.endswith("/misuse-o2/program") for part in parts):
         return process_result(
@@ -190,14 +188,6 @@ def main():
         check("json:Infinity rejected", False, "Infinity accepted")
     except ValueError:
         check("json:Infinity rejected", True)
-    document = {"status": "error", "diagnostics": [
-        {"code": "E_CAPABILITY_UNAVAILABLE"}]}
-    check("json:complete error accepted",
-          RUNNER.python_rejection(document) == [])
-    check("json:wrong status rejected",
-          RUNNER.python_rejection({"status": "ok", "diagnostics": []}) != [])
-    check("json:missing code rejected",
-          RUNNER.python_rejection({"status": "error", "diagnostics": []}) != [])
 
     with tempfile.TemporaryDirectory() as temporary:
         trace = Path(temporary) / "exec.log"

@@ -1114,7 +1114,7 @@ Fixture make_fixture() {
   instance.type_args = type_args;
   instance.renamed = {{SymbolId{0}, SymbolId{100}},
                       {SymbolId{1}, SymbolId{101}}};
-  instance.target = Config{Backend::python, 64};
+  instance.target = Config{Backend::native, 64};
   m.instances.push_back(instance);
   m.ownership.uses.push_back(
       ValueUse{HirNodeId{2}, 0, UseKind::borrow, SymbolId{0}, ids.i32,

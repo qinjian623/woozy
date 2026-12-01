@@ -57,8 +57,6 @@ PARENTS = {
         "selfhost/tests/nativeverify/obligationstest/run.py",
     "selfhost/tests/phase-timing/lang.toml":
         "selfhost/tests/phase-timing/run.py",
-    "selfhost/tests/pythonemit/lang.toml":
-        "selfhost/tests/pythonemit/run.py",
     "tests/incremental/fixtures/06-package-set-errors/variants/"
     "remove-package-stale/new/lang.toml":
         "tests/incremental/fixtures/run_reference.py",
@@ -177,9 +175,6 @@ def _stage_one(root: pathlib.Path, relative: str, work: pathlib.Path) -> dict:
         source_gate = _gate(module, source_root, "EXPECTED_SOURCE116")
         method = "inline copy lines from phase-timing/run.py main()"
         project = component
-    elif runner.endswith("pythonemit/run.py"):
-        project = module.copy_pure_project(work)
-        method = "pythonemit.copy_pure_project"
     elif runner.endswith("run_reference.py"):
         fixture = root / "tests/incremental/fixtures/06-package-set-errors"
         mutation_path = (fixture / "variants/remove-package-stale/mutation.json")
@@ -326,6 +321,10 @@ def corpus_list(work: pathlib.Path) -> pathlib.Path:
             if relative in seen:
                 fail(f"duplicate corpus manifest: {relative}")
             seen.add(relative)
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+            if (relative.startswith(("tests/python/", "tests/python_bindings/"))
+                    or document.get("build", {}).get("backend") == "python"):
+                continue
             if relative in STAGED_MANIFESTS:
                 continue
             if relative in FRAGMENTS:

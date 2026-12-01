@@ -37,8 +37,7 @@ func b_test_failure(error semacore.Error) BTestResult {
 }
 
 func b_runtime_config(resolved model.ResolvedProject) model.CheckConfig {
-    var backend = model.Backend.Native;
-    if resolved.project.backend == "python" { backend = model.Backend.Python; }
+    let backend = model.Backend.Native;
     return model.CheckConfig(backend: backend,
         word_bits: resolved.project.word_bits);
 }

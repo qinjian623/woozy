@@ -185,18 +185,21 @@ def coverage(text: str) -> None:
         "CleanupKind": (ids(r" action=(\d+):"), set(range(5))),
         "OwnerKind": (ids(r" action=\d+:(\d+):"), set(range(5))),
         "ParamMode": (ids(r" p=(\d+):"), set(range(3))),
-        "Backend": (ids(r"backend=(\d+)"), set(range(2))),
         "ConstantData": (ids(r" const=\d+:(\d+)"), set(range(7))),
     }
     for name, (found, wanted) in expected.items():
         if not wanted.issubset(found):
             fail(f"dump misses {name} ordinals: {sorted(wanted - found)}")
+    if ids(r"\bbackend=(\d+)") != {0}:
+        fail("dump must contain only the Native backend ordinal")
+    if ids(r"\bword_bits=(\d+)") != {32, 64}:
+        fail("dump must include both Native word widths")
     for marker in ("bool:", "int:", "float:", "string:"):
         if marker not in text:
             fail(f"dump misses pattern literal marker {marker}")
     print(f"PASS: coverage: all TypeKind/NodeData ids plus Unary/Binary/"
-          f"Logical/Callee/Use/Exit/Cleanup/Owner/ParamMode/Backend/"
-          f"ConstantData ordinals and pattern literals present")
+          f"Logical/Callee/Use/Exit/Cleanup/Owner/ParamMode/"
+          f"ConstantData ordinals, Native/32 and Native/64, and pattern literals present")
 
 
 def main(argv: list[str] | None = None) -> int:

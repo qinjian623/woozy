@@ -1,6 +1,6 @@
 # 系统接口：std/os
 
-`std/os` 提供有类型的系统接口，函数名称和参数顺序接近 C，失败时抛出 `os.Error`。用于 Linux x86_64 和 macOS arm64 的 Native 程序。Python 后端不支持这个模块。`getrandom` 在 macOS 上只接受 `flags = 0`，`std/random` 使用这一设置。
+`std/os` 提供有类型的系统接口，函数名称和参数顺序接近 C，失败时抛出 `os.Error`。用于 Linux x86_64 和 macOS arm64 的 Native 程序。`getrandom` 在 macOS 上只接受 `flags = 0`，`std/random` 使用这一设置。
 
 ## 输出 Hello World
 

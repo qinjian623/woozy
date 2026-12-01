@@ -71,7 +71,6 @@ std::string module_key(const FrontCache &cache, const HirModule &module, ModuleI
       for (auto node : file->node(file->root).children)
         if (file->node(node).kind == AstKind::Impl)
           dependencies.push_back(other.identity + interface_text(other));
-  for (const auto &binding : project.bindings) dependencies.push_back(binding.sha256);
   for (const auto &binding : project.c_bindings) dependencies.push_back(binding.sha256);
   std::sort(dependencies.begin(), dependencies.end());
   dependencies.erase(std::unique(dependencies.begin(), dependencies.end()), dependencies.end());

@@ -1,8 +1,8 @@
 # Woozy 标准库
 
-标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set` 和 `std/json` 在 Native 和 Python 后端都可以使用。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
+标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
 
-`std/algo`、`std/deque`、`std/heap`、`std/fmt`、`std/regex` 和 `std/csv` 有 Linux Native 和 Python 用例。`std/csv_io` 和 `std/json_io` 提供 Linux Native 文件读写接口。
+`std/algo`、`std/deque`、`std/heap`、`std/fmt`、`std/regex` 和 `std/csv` 有 Linux Native 用例。`std/csv_io` 和 `std/json_io` 提供 Linux Native 文件读写接口。
 
 下面先给出一个完整程序，后面的模块说明不再重复它的导入和 `main`。
 
@@ -233,7 +233,7 @@ func main() throws os.Error {
 
 ## std/regex
 
-正则表达式在 Native 和 Python 后端使用同一实现。可先编译一个模式，再搜索多段文本。
+可先编译一个模式，再搜索多段文本。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -274,7 +274,7 @@ let folded = unicode.casefold("Straße");      // "strasse"
 let bounds = unicode.boundaries("🇨🇳e\u{301}"); // [0, 2, 4]
 ```
 
-正规化和 casefold 都需要主动调用；字符串比较不会自动执行它们。它们保留嵌入的 NUL。Native 和 Python 均支持这些接口，使用相同版本的数据。
+正规化和 casefold 都需要主动调用；字符串比较不会自动执行它们。它们保留嵌入的 NUL。这些接口使用相同版本的 Unicode 数据。
 
 `upper` 和 `lower` 保留嵌入的 NUL，使用统一的默认规则，不读取系统语言设置。 [大小写数据来源](../stdlib/unicode/CASE_PROVENANCE.md)
 
@@ -322,7 +322,7 @@ Vec 赋值共享同一个容器；`push`、`pop`、`resize` 和 `clear` 会改�
 
 ## std/algo
 
-按输入顺序处理 `Vec[T]`。Native 和 Python 后端都支持。
+按输入顺序处理 `Vec[T]`。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -342,7 +342,7 @@ Vec 赋值共享同一个容器；`push`、`pop`、`resize` 和 `clear` 会改�
 
 ## std/slice
 
-`Slice[T]` 是已有 Vec 的视图，Native 和 Python 后端都支持。视图保留底层 Vec，使它在原变量离开作用域后仍然存活；复制 Slice 也共享这些元素。
+`Slice[T]` 是已有 Vec 的视图。视图保留底层 Vec，使它在原变量离开作用域后仍然存活；复制 Slice 也共享这些元素。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -357,7 +357,7 @@ Slice 可索引、修改已有元素和遍历；修改会被原 Vec 及其他视
 
 ## std/box
 
-`Box[T]` 是保存一个可修改值的共享单元，Native 和 Python 后端都支持。字段不公开，公开操作只有：
+`Box[T]` 是保存一个可修改值的共享单元。字段不公开，公开操作只有：
 
 | 接口 | 说明 |
 | --- | --- |

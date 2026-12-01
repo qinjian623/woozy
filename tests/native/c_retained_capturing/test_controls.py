@@ -578,21 +578,9 @@ def fake_corpus():
 
 def test_proposal():
     rows = rc.proposal_rows(fake_corpus())
-    check("proposal_20_rows", len(rows) == 20, str(len(rows)))
+    check("proposal_18_rows", len(rows) == 18, str(len(rows)))
     check("proposal_all_disabled", all(not row["enabled"] for row in rows))
     by_manifest = {row["manifest"]: row for row in rows}
-    python = by_manifest[
-        "tests/native/c_retained_capturing/negative/python_unsupported/lang.toml"
-    ]
-    static_python = by_manifest[
-        "tests/native/c_retained_capturing/negative/"
-        "python_static_unsupported/lang.toml"
-    ]
-    for name, row in (("python", python), ("static_python", static_python)):
-        check(name + "_backend_python", row["backend"] == "python")
-        check(name + "_operation_check", row["operation"] == "check")
-        check(name + "_operations_check", row["operations"] == ["check"])
-        check(name + "_correction", bool(row.get("correction")))
     native = by_manifest[
         "tests/native/c_retained_capturing/negative/throws/lang.toml"
     ]

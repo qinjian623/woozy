@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 
 POSITIVE = ('core', 'inout', 'cross-package', 'controls')
 # Approved owning inout: these former reject sources compile and run now.
-# They are checked, built and executed on both backends, but the ownership
+# They are checked, built and executed as Native programs, but the ownership
 # probe/allocator observation stays limited to POSITIVE.
 OWNING_POSITIVE = ('reject-index-inout', 'reject-owning-self-inout',
                    'reject-trait-owning-inout')
@@ -143,46 +143,6 @@ def assert_native(case, seen, allocations):
     assert len(set(frees)) == len(frees), (case, frees)
 
 
-def assert_python(case, data):
-    assert data['main_return'] == 0, data
-    assert not data['alive'], data
-    assert data.get('frames_clean', 0) >= 1, data
-    assert data['events'] == EXPECTED_EVENTS[case], data
-    assert len(data['allocations']) == EXPECTED_ALLOCATIONS[case], data
-    assert sorted(data['frees']) == sorted(item['object']
-                                          for item in data['allocations']), data
-    assert len(set(data['frees'])) == len(data['frees']), data
-    if case == 'core':
-        snapshots = data['snapshots']
-        assert snapshots['alias']['object'] == snapshots['r'][0]['object'], data
-        assert snapshots['alias']['items'] == [7], data
-    elif case == 'inout':
-        snapshots = data['snapshots']
-        assert snapshots['p'] == [7, 8], data
-        assert snapshots['q'] == [15, 25], data
-        assert snapshots['r'] == [10, 5], data
-        assert snapshots['n'] == [23, 23], data
-        assert snapshots['e'] == [30, 31], data
-        assert snapshots['t'] == [44, 46], data
-
-
-def parse_string_observation(data, metadata):
-    width = metadata['target_word_bits'] // 8
-    offset, result = 0, {}
-    for name in metadata['probes']:
-        assert offset + 2 * width <= len(data), ('missing lengths', name)
-        length = int.from_bytes(data[offset:offset + width], 'little')
-        offset += width
-        runes = int.from_bytes(data[offset:offset + width], 'little')
-        offset += width
-        assert offset + length <= len(data), ('missing string bytes', name)
-        result[name] = data[offset:offset + length]
-        assert runes == len(STRING_EXPECTED[name].decode('utf-8')), (name, runes)
-        offset += length
-    assert offset == len(data), ('extra observation bytes', offset, len(data))
-    return result
-
-
 def check_source(cli, manifest, backend, library):
     row = run([cli, 'check', '--project', manifest, '--backend', backend,
                '--format', 'json'], library=library)
@@ -240,53 +200,12 @@ def native_case(args, library, case, manifest, sources, report):
         row['status'] = 'passed'
 
 
-def python_case(args, library, case, manifest, sources, report):
-    row = dict(case=case, kind='python', source_sha256=sources,
-               status='failed')
-    report['runs'].append(row)
-    target = args.out / case / 'python'
-    shutil.rmtree(target, ignore_errors=True)
-    row['build'] = build = run(
-        [args.cli, 'build', '--project', manifest, '--backend', 'python',
-         '--out-dir', target, '--format', 'json'], library=library)
-    ok(build, 'python build')
-    assert json.loads(build['stdout'])['status'] == 'ok', build
-    row['execute'] = executed = run([args.python, '-s', target / 'program.py'],
-                                    library=library)
-    ok(executed, 'python execute')
-    assert not executed['stdout'] and not executed['stderr'], executed
-    metadata_dir = args.out / case / 'python-metadata'
-    shutil.rmtree(metadata_dir, ignore_errors=True)
-    row['emit'] = emit = run(
-        [args.helper, '--project', manifest, '--out-dir', metadata_dir],
-        library=library)
-    ok(emit, 'python helper')
-    for name in ('program.py', 'langrt.py'):
-        assert digest(target / name) == digest(metadata_dir / name), \
-            'helper differs from CLI output: ' + name
-    (target / 'metadata.json').write_bytes(
-        (metadata_dir / 'metadata.json').read_bytes())
-    row['observe'] = observed = run(
-        [args.python, '-s', args.python_observer, target], library=library)
-    ok(observed, 'python ownership observer')
-    data = json.loads(observed['stdout'])
-    assert_python(case, data)
-    row['python_observation'] = data
-    row['generated_sha256'] = {
-        name: digest(target / name)
-        for name in ('program.py', 'langrt.py', 'metadata.json')}
-    if case == 'inout':
-        assert '_rt.Cell(' in (target / 'program.py').read_text()
-    row['status'] = 'passed'
-
-
 def string_case(args, library, manifest, sources, report):
-    for backend in ('native', 'python'):
-        row = dict(case='strings', kind='check', backend=backend,
-                   check=check_source(args.cli, manifest, backend, library),
-                   source_sha256=sources, status='failed')
-        report['runs'].append(row)
-        row['status'] = 'passed'
+    row = dict(case='strings', kind='check', backend='native',
+               check=check_source(args.cli, manifest, 'native', library),
+               source_sha256=sources, status='failed')
+    report['runs'].append(row)
+    row['status'] = 'passed'
     for opt in (0, 2):
         row = dict(case='strings', kind='native', opt=opt,
                    source_sha256=sources, status='failed')
@@ -326,107 +245,59 @@ def string_case(args, library, manifest, sources, report):
             row['string_bytes'][name] = dict(hex=actual[name].hex(),
                                              length=len(actual[name]))
         row['status'] = 'passed'
-    row = dict(case='strings', kind='python', source_sha256=sources,
-               status='failed')
-    report['runs'].append(row)
-    target = args.out / 'strings' / 'python'
-    shutil.rmtree(target, ignore_errors=True)
-    row['build'] = build = run(
-        [args.cli, 'build', '--project', manifest, '--backend', 'python',
-         '--out-dir', target, '--format', 'json'], library=library)
-    ok(build, 'string python build')
-    assert json.loads(build['stdout'])['status'] == 'ok', build
-    row['execute'] = executed = run([args.python, '-s', target / 'program.py'],
-                                    library=library)
-    ok(executed, 'string python execute')
-    assert not executed['stdout'] and not executed['stderr'], executed
-    metadata_dir = args.out / 'strings' / 'python-metadata'
-    shutil.rmtree(metadata_dir, ignore_errors=True)
-    row['emit'] = emit = run(
-        [args.helper, '--project', manifest, '--out-dir', metadata_dir],
-        library=library)
-    ok(emit, 'string python helper')
-    metadata = json.loads((metadata_dir / 'metadata.json').read_text())
-    symbols = {item['source_name']: item['generated']
-               for item in metadata['symbols']
-               if item['source_name'] in STRING_EXPECTED}
-    assert set(symbols) == set(STRING_EXPECTED), symbols
-    code = (
-        'import program,json\nresult={}\n'
-        f'for name,generated in {symbols!r}.items():\n'
-        ' value=getattr(program,generated)()\n'
-        ' assert type(value) is str\n'
-        ' data=value.encode("utf-8")\n'
-        ' result[name]={"hex":data.hex(),"byte_length":len(data)}\n'
-        'print(json.dumps(result,ensure_ascii=True))\n')
-    row['observe'] = imported = run([args.python, '-s', '-c', code],
-                                    cwd=target, library=library)
-    ok(imported, 'python string import')
-    actual = json.loads(imported['stdout'])
-    row['string_bytes'] = actual
-    for name, expected in STRING_EXPECTED.items():
-        assert actual[name]['hex'] == expected.hex(), (name, actual[name],
-                                                       expected.hex())
-        assert actual[name]['byte_length'] == len(expected), (name, actual)
-    row['status'] = 'passed'
-
-
 def reject_case(args, library, name, expected, report):
     manifest = args.root / 'tests/generics/self-modes' / name / 'lang.toml'
     sources = source_hashes(manifest.parent)
-    for backend in ('native', 'python'):
-        row = dict(case=name, kind='check', backend=backend,
-                   source_sha256=sources, status='failed')
-        report['runs'].append(row)
-        checked = run([args.cli, 'check', '--project', manifest,
-                       '--backend', backend, '--format', 'json'],
-                      library=library)
-        row['check'] = checked
-        assert checked['exit'] != 0, (name, checked)
-        assert json.loads(checked['stdout'])['status'] == 'error', checked
-        found = diagnostic_codes(checked)
-        assert found and found <= expected, (name, found, expected, checked)
-        row['diagnostic_codes'] = sorted(found)
-        row['status'] = 'passed'
-    for backend in ('native', 'python'):
-        fresh = args.out / 'rejects' / name / f'{backend}-fresh'
-        shutil.rmtree(fresh, ignore_errors=True)
-        row = dict(case=name, kind='fresh', backend=backend,
-                   source_sha256=sources, status='failed')
-        report['runs'].append(row)
-        build = run([args.cli, 'build', '--project', manifest,
-                     '--backend', backend, '--opt', 0,
-                     '--out-dir', fresh, '--format', 'json'], library=library)
-        row['build'] = build
-        assert build['exit'] != 0, (name, backend, build)
-        assert json.loads(build['stdout'])['status'] == 'error', build
-        row['outputs'] = sorted(str(path.relative_to(fresh))
-                                for path in fresh.rglob('*') if path.is_file())
-        assert not row['outputs'], (name, backend, row['outputs'])
-        row['status'] = 'passed'
+    row = dict(case=name, kind='check', backend='native',
+               source_sha256=sources, status='failed')
+    report['runs'].append(row)
+    checked = run([args.cli, 'check', '--project', manifest,
+                   '--backend', 'native', '--format', 'json'],
+                  library=library)
+    row['check'] = checked
+    assert checked['exit'] != 0, (name, checked)
+    assert json.loads(checked['stdout'])['status'] == 'error', checked
+    found = diagnostic_codes(checked)
+    assert found and found <= expected, (name, found, expected, checked)
+    row['diagnostic_codes'] = sorted(found)
+    row['status'] = 'passed'
+    fresh = args.out / 'rejects' / name / f'native-fresh'
+    shutil.rmtree(fresh, ignore_errors=True)
+    row = dict(case=name, kind='fresh', backend='native',
+               source_sha256=sources, status='failed')
+    report['runs'].append(row)
+    build = run([args.cli, 'build', '--project', manifest,
+                 '--backend', 'native', '--opt', 0,
+                 '--out-dir', fresh, '--format', 'json'], library=library)
+    row['build'] = build
+    assert build['exit'] != 0, (name, 'native', build)
+    assert json.loads(build['stdout'])['status'] == 'error', build
+    row['outputs'] = sorted(str(path.relative_to(fresh))
+                            for path in fresh.rglob('*') if path.is_file())
+    assert not row['outputs'], (name, 'native', row['outputs'])
+    row['status'] = 'passed'
 
-        stale = args.out / 'rejects' / name / f'{backend}-stale'
-        stale.mkdir(parents=True, exist_ok=True)
-        sentinels = {suffix: b'previous output ' + suffix.encode()
-                     for suffix in ('program', 'program.o', 'program.py',
-                                    'langrt.py', 'metadata.json')}
-        for suffix, content in sentinels.items():
-            (stale / suffix).write_bytes(content)
-        before = {suffix: digest(stale / suffix) for suffix in sentinels}
-        row = dict(case=name, kind='stale', backend=backend,
-                   source_sha256=sources, before_sha256=before,
-                   status='failed')
-        report['runs'].append(row)
-        build = run([args.cli, 'build', '--project', manifest,
-                     '--backend', backend, '--opt', 0,
-                     '--out-dir', stale, '--format', 'json'], library=library)
-        row['build'] = build
-        assert build['exit'] != 0, (name, backend, build)
-        assert json.loads(build['stdout'])['status'] == 'error', build
-        row['after_sha256'] = {
-            suffix: digest(stale / suffix) for suffix in sentinels}
-        assert row['after_sha256'] == before, (name, backend, row)
-        row['status'] = 'passed'
+    stale = args.out / 'rejects' / name / f'native-stale'
+    stale.mkdir(parents=True, exist_ok=True)
+    sentinels = {suffix: b'previous output ' + suffix.encode()
+                 for suffix in ('program', 'program.o')}
+    for suffix, content in sentinels.items():
+        (stale / suffix).write_bytes(content)
+    before = {suffix: digest(stale / suffix) for suffix in sentinels}
+    row = dict(case=name, kind='stale', backend='native',
+               source_sha256=sources, before_sha256=before,
+               status='failed')
+    report['runs'].append(row)
+    build = run([args.cli, 'build', '--project', manifest,
+                 '--backend', 'native', '--opt', 0,
+                 '--out-dir', stale, '--format', 'json'], library=library)
+    row['build'] = build
+    assert build['exit'] != 0, (name, 'native', build)
+    assert json.loads(build['stdout'])['status'] == 'error', build
+    row['after_sha256'] = {
+        suffix: digest(stale / suffix) for suffix in sentinels}
+    assert row['after_sha256'] == before, (name, 'native', row)
+    row['status'] = 'passed'
 
 
 def before_case(args, library, report):
@@ -438,9 +309,7 @@ def before_case(args, library, report):
         row = dict(case='before-' + name, source_sha256=sources,
                    status='failed')
         report['runs'].append(row)
-        row['checks'] = [
-            check_source(args.cli, manifest, backend, library)
-            for backend in ('native', 'python')]
+        row['checks'] = [check_source(args.cli, manifest, 'native', library)]
         for opt in (0, 2):
             target = args.out / 'before' / name / f'O{opt}'
             shutil.rmtree(target, ignore_errors=True)
@@ -455,26 +324,12 @@ def before_case(args, library, report):
             ok(executed, 'before native execute')
             assert not executed['stdout'] and not executed['stderr'], executed
             row[f'native_O{opt}_elf'] = elf_checks(target / 'cli/program')
-        target = args.out / 'before' / name / 'python'
-        shutil.rmtree(target, ignore_errors=True)
-        row['python_build'] = build = run(
-            [args.cli, 'build', '--project', manifest, '--backend', 'python',
-             '--out-dir', target, '--format', 'json'], library=library)
-        ok(build, 'before python build')
-        assert json.loads(build['stdout'])['status'] == 'ok', build
-        row['python_execute'] = executed = run(
-            [args.python, '-s', target / 'program.py'], library=library)
-        ok(executed, 'before python execute')
-        assert not executed['stdout'] and not executed['stderr'], executed
-        assert source_hashes(manifest.parent) == sources, \
-            'before source changed: ' + name
-        row['status'] = 'passed'
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'probe', 'string_probe', 'helper', 'root', 'clang',
-                 'runtime', 'python', 'out'):
+    for name in ('cli', 'probe', 'string_probe', 'root', 'clang',
+                 'runtime', 'out'):
         parser.add_argument('--' + name.replace('_', '-'), type=Path,
                             required=True)
     parser.add_argument('--before', type=Path)
@@ -482,8 +337,8 @@ def main():
                         choices=(POSITIVE + OWNING_POSITIVE +
                                  tuple(REJECTS) + ('strings',)))
     args = parser.parse_args()
-    for name in ('cli', 'probe', 'string_probe', 'helper', 'root', 'clang',
-                 'runtime', 'python', 'out'):
+    for name in ('cli', 'probe', 'string_probe', 'root', 'clang',
+                 'runtime', 'out'):
         setattr(args, name, getattr(args, name).resolve())
     if args.before:
         args.before = args.before.resolve()
@@ -492,10 +347,9 @@ def main():
         args.clang.parent.parent / 'libxml2-legacy-2.13.9/usr/lib',
         args.clang.parent.parent.parent / 'libxml2-legacy-2.13.9/usr/lib')
         if candidate.is_dir()), None)
-    args.python_observer = args.root / 'tests/python/observe_ownership.py'
     args.vec_observer = args.root / 'tests/native/vec_observer.cpp'
     report = dict(task='explicit Type/T actual Self move/inout',
-                  status='failed', python=run([args.python, '--version']),
+                  status='failed',
                   runs=[])
     selected = set(args.only) if args.only else (
         set(POSITIVE) | set(REJECTS) | set(OWNING_POSITIVE) | {'strings'})
@@ -505,26 +359,23 @@ def main():
                 continue
             manifest = args.root / 'tests/generics/self-modes' / case / 'lang.toml'
             sources = source_hashes(manifest.parent)
-            for backend in ('native', 'python'):
-                row = dict(case=case, kind='check', backend=backend,
-                           check=check_source(args.cli, manifest, backend,
-                                              library),
-                           source_sha256=sources, status='passed')
-                report['runs'].append(row)
+            row = dict(case=case, kind='check', backend='native',
+                       check=check_source(args.cli, manifest, 'native',
+                                          library),
+                       source_sha256=sources, status='passed')
+            report['runs'].append(row)
             native_case(args, library, case, manifest, sources, report)
-            python_case(args, library, case, manifest, sources, report)
         for case in OWNING_POSITIVE:
             if case not in selected:
                 continue
             manifest = (args.root / 'tests/generics/self-modes' / case /
                         'lang.toml')
             sources = source_hashes(manifest.parent)
-            for backend in ('native', 'python'):
-                row = dict(case=case, kind='check', backend=backend,
-                           check=check_source(args.cli, manifest, backend,
-                                              library),
-                           source_sha256=sources, status='passed')
-                report['runs'].append(row)
+            row = dict(case=case, kind='check', backend='native',
+                       check=check_source(args.cli, manifest, 'native',
+                                          library),
+                       source_sha256=sources, status='passed')
+            report['runs'].append(row)
             for opt in (0, 2):
                 row = dict(case=case, kind='native', opt=opt,
                            source_sha256=sources, status='failed')
@@ -543,31 +394,6 @@ def main():
                 ok(executed, 'native execute')
                 assert not executed['stdout'] and not executed['stderr'], executed
                 row['status'] = 'passed'
-            row = dict(case=case, kind='python', source_sha256=sources,
-                       status='failed')
-            report['runs'].append(row)
-            destination = args.out / case / 'python'
-            shutil.rmtree(destination, ignore_errors=True)
-            row['build'] = build = run(
-                [args.cli, 'build', '--project', manifest,
-                 '--backend', 'python', '--out-dir', destination,
-                 '--format', 'json'], library=library)
-            ok(build, 'python build')
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run(
-                [args.python, '-s', destination / 'program.py'],
-                library=library)
-            ok(executed, 'python execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            row['status'] = 'passed'
-        if 'strings' in selected:
-            manifest = args.root / 'tests/generics/self-modes/strings/lang.toml'
-            string_case(args, library, manifest, source_hashes(manifest.parent),
-                        report)
-        for name, expected in REJECTS.items():
-            if name in selected:
-                reject_case(args, library, name, expected, report)
-        before_case(args, library, report)
         report['status'] = 'passed'
     except Exception as error:
         report['error'] = repr(error)

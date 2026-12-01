@@ -495,41 +495,50 @@ func test_prelude_order(t inout Test) {
         "prelude: operations after builtins");
 }
 
+func add_c_export(project inout model.Project, module_index usize,
+                  name string, kind string, span model.Span) {
+    let module_name = project.modules[module_index].logical_path;
+    let unit = model.CTypeRef(kind: model.CTypeKind.Scalar, scalar: "Unit",
+        writable: false, args: [], named: 0);
+    var export_kind = model.ForeignExportKind.Type;
+    var c_type = option.Option[u32].None;
+    var c_callable = option.Option[u32].None;
+    switch kind {
+        case "type":
+            let id = u32(vec.len(project.c_types) + 1);
+            vec.push(project.c_types,
+                model.CTypeDecl(id: id, bundle: 0, source: span, identity: name,
+                    module: module_name, name: name, c_name: name,
+                    kind: model.CDeclKind.Opaque, fields: [], size: 0, align: 0,
+                    release_symbol: "", retain_symbol: "", result: unit,
+                    parameters: [], registration: option.Option[model.CRegistrationDecl].None));
+            c_type = option.Option[u32].Some(id);
+        case "function":
+            let id = u32(vec.len(project.c_callables) + 1);
+            vec.push(project.c_callables,
+                model.CCallableDecl(id: id, bundle: 0, source: span,
+                    identity: name, module: module_name, name: name, symbol: name,
+                    parameters: [],
+                    result: model.CReturnDecl(type_ref: unit, ownership: "unit",
+                        release_symbol: "", retain_symbol: "", source: span),
+                    stable_identity: name, registers: option.Option[model.CRegistrationCall].None));
+            export_kind = model.ForeignExportKind.Function;
+            c_callable = option.Option[u32].Some(id);
+        default:
+            return;
+    }
+    vec.push(project.modules[module_index].foreign_exports,
+        model.ForeignExport(name: name, identity: name, kind: export_kind, bundle: 0,
+            declaration: option.Option[usize].None, candidates: [],
+            c_type: c_type, c_callable: c_callable, c_type_ref: option.Option[model.CTypeRef].None));
+}
+
 func test_foreign_exports(t inout Test) {
-    var project = build([[
-        "package p;"]]);
+    var project = build([["package p;"]]);
     let file = project.files[project.modules[0].files[0]];
     let span = file.nodes[file.root].span;
-    vec.push(project.foreign_bindings,
-        model.ForeignDeclaration(id: 0, bundle: 0, source: span,
-            json_pointer: "", identity: "HostType", module: "host",
-            name: "HostType", host_attribute: [],
-            detail: model.ForeignDetail.Value(
-                value: model.BindingValue(type_name: "i32")),
-            stable_identity: "host:type:HostType"));
-    vec.push(project.foreign_bindings,
-        model.ForeignDeclaration(id: 1, bundle: 0, source: span,
-            json_pointer: "", identity: "host_call", module: "host",
-            name: "host_call", host_attribute: [],
-            detail: model.ForeignDetail.Value(
-                value: model.BindingValue(type_name: "i32")),
-            stable_identity: "host:value:host_call"));
-    vec.push(project.modules[0].foreign_exports,
-        model.ForeignExport(name: "HostType", identity: "HostType",
-            kind: model.ForeignExportKind.Type, bundle: 0,
-            declaration: option.Option[usize].Some(0),
-            candidates: vec.empty[usize](),
-            c_type: option.Option[u32].None,
-            c_callable: option.Option[u32].None,
-            c_type_ref: option.Option[model.CTypeRef].None));
-    vec.push(project.modules[0].foreign_exports,
-        model.ForeignExport(name: "host_call", identity: "host_call",
-            kind: model.ForeignExportKind.Function, bundle: 0,
-            declaration: option.Option[usize].None,
-            candidates: [1],
-            c_type: option.Option[u32].None,
-            c_callable: option.Option[u32].None,
-            c_type_ref: option.Option[model.CTypeRef].None));
+    add_c_export(inout project, 0, "HostType", "type", span);
+    add_c_export(inout project, 0, "host_call", "function", span);
     let result = resolve.resolve_project(project);
     check(inout t, result.has_value && is_complete(result.state),
         "foreign: valid exports");
@@ -676,34 +685,10 @@ func fixture_build(case_dir string) model.Project throws os.Error {
         let fields = text.split(entry, " ");
         if vec.len(fields) >= 5 && fields[0] == "foreign" {
             let module_index = fixture_number(fields[1]);
-            let name = fields[2];
-            let kind_number = fixture_number(fields[3]);
             let file_index = fixture_number(fields[4]);
             let parse_index = result.modules[module_index].files[file_index];
             let span = fixture_span(result.files[parse_index]);
-            let declaration_index = vec.len(result.foreign_bindings);
-            vec.push(result.foreign_bindings,
-                model.ForeignDeclaration(id: declaration_index, bundle: 0,
-                    source: span, json_pointer: "", identity: name,
-                    module: "host", name: name, host_attribute: [],
-                    detail: model.ForeignDetail.Value(
-                        value: model.BindingValue(type_name: "i32")),
-                    stable_identity: name));
-            var export_kind = model.ForeignExportKind.Value;
-            if kind_number == 0 {
-                export_kind = model.ForeignExportKind.Type;
-            } else if kind_number == 2 {
-                export_kind = model.ForeignExportKind.Function;
-            }
-            vec.push(result.modules[module_index].foreign_exports,
-                model.ForeignExport(name: name, identity: name,
-                    kind: export_kind, bundle: 0,
-                    declaration: option.Option[usize].Some(
-                        declaration_index),
-                    candidates: vec.empty[usize](),
-                    c_type: option.Option[u32].None,
-                    c_callable: option.Option[u32].None,
-                    c_type_ref: option.Option[model.CTypeRef].None));
+            add_c_export(inout result, module_index, fields[2], fields[3], span);
         }
     }
     return result;

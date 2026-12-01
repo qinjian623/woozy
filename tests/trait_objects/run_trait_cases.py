@@ -69,7 +69,6 @@ def main():
     parser.add_argument("--cli", required=True)
     parser.add_argument("--root", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--python")
     parser.add_argument("--native", action="store_true")
     args = parser.parse_args()
 
@@ -88,43 +87,38 @@ def main():
         work = out / case["id"]
         work.mkdir()
         codes_by_backend = {}
-        for backend in ("python", "native"):
-            checked = run([cli, "check", "--project", str(manifest),
-                           "--backend", backend, "--format", "json"])
-            codes_by_backend[backend] = sorted(diagnostics(checked))
-            if case["expected"] == "accept":
-                if checked.returncode != 0:
-                    row["status"] = "failed"
-                    row["detail"] = f"{backend} check failed"
-                    row["diagnostic_codes"] = codes_by_backend[backend]
-                    failed = True
-                    break
-            else:
-                expected = set(case["diagnostic_codes"])
-                if checked.returncode != 1 or not expected.issubset(
-                        set(codes_by_backend[backend])):
-                    row["status"] = "failed"
-                    row["detail"] = f"{backend} rejection code mismatch"
-                    row["diagnostic_codes"] = codes_by_backend[backend]
-                    failed = True
-                    break
+        backend = "native"
+        checked = run([cli, "check", "--project", str(manifest),
+                       "--backend", backend, "--format", "json"])
+        codes_by_backend[backend] = sorted(diagnostics(checked))
+        if case["expected"] == "accept":
+            if checked.returncode != 0:
+                row["status"] = "failed"
+                row["detail"] = "native check failed"
+                row["diagnostic_codes"] = codes_by_backend[backend]
+                failed = True
+        else:
+            expected = set(case["diagnostic_codes"])
+            if checked.returncode != 1 or not expected.issubset(
+                    set(codes_by_backend[backend])):
+                row["status"] = "failed"
+                row["detail"] = "native rejection code mismatch"
+                row["diagnostic_codes"] = codes_by_backend[backend]
+                failed = True
         if row.get("status") == "failed":
             rows.append(row)
             continue
         row["diagnostic_codes"] = codes_by_backend
 
         if case["expected"] == "reject":
-            # A rejected project must leave no output on either built backend.
-            rejected = [("python", [])]
-            if args.native:
-                rejected.append(("native", ["--opt", "0"]))
+            # A rejected project must leave no Native output.
+            rejected = [("native", ["--opt", "0"])]
             for backend, extra in rejected:
                 rejected_dir = work / ("rejected-" + backend)
                 built = run([cli, "build", "--project", str(manifest),
                              "--backend", backend, "--out-dir",
                              str(rejected_dir), "--format", "json"] + extra)
-                produced = (rejected_dir / "program.py").exists() or (
-                    rejected_dir / "program").exists()
+                produced = (rejected_dir / "program").exists()
                 if built.returncode == 0 or produced:
                     row["status"] = "failed"
                     row["detail"] = (f"rejected project produced {backend} output")
@@ -173,35 +167,7 @@ def main():
             rows.append(row)
             continue
 
-        if args.python:
-            python_dir = work / "python-ok"
-            built = run([cli, "build", "--project", str(manifest),
-                         "--backend", "python", "--out-dir", str(python_dir),
-                         "--format", "json"])
-            if built.returncode != 0:
-                row["status"] = "failed"
-                row["detail"] = "python build failed"
-                row["diagnostic_codes"] = sorted(diagnostics(built))
-                failed = True
-            else:
-                observer = case.get("python_observer")
-                if observer:
-                    executed = run([args.python, "-s",
-                                    str(root / "tests/trait_objects" / observer),
-                                    str(python_dir)], cwd=str(python_dir))
-                else:
-                    executed = run([args.python, "-s",
-                                    str(python_dir / "program.py")],
-                                   cwd=str(python_dir))
-                expectations.append(("python", executed.returncode))
-                if executed.returncode != case.get("main_return", 0):
-                    row["status"] = "failed"
-                    row["detail"] = f"python returned {executed.returncode}"
-                    failed = True
-                else:
-                    row["status"] = "passed"
-        else:
-            row["status"] = "passed"
+        row["status"] = "passed"
         row["runtime_returns"] = dict(expectations)
         rows.append(row)
 
@@ -209,7 +175,6 @@ def main():
         "schema": "compiler-dev/trait-objects-results/1",
         "status": "failed" if failed else "passed",
         "native": bool(args.native),
-        "python": bool(args.python),
         "cases": rows,
     }
     (out / "results.json").write_text(json.dumps(document, indent=2) + "\n")

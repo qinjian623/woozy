@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS_ROOT = ROOT
 SCHEMA = "woozy-selfhost-corpus/1"
 RESULT_SCHEMA = "woozy-selfhost-corpus-result/1"
-COMMANDS = {"syntax", "check", "build_native", "build_python"}
+COMMANDS = {"syntax", "check", "build_native"}
 RUNNER_STATUSES = {
     "public_cli", "component", "adaptation_required", "unmapped"
 }
@@ -60,11 +60,12 @@ HARNESS_EXCLUSIONS = {
     "selfhost/corpus.json",
     "tests/selfhost/corpus_test.py",
 }
+PYTHON_BACKEND_SCOPE_PREFIXES = ("tests/python/", "tests/python_bindings/")
+PYTHON_BACKEND_SCOPE_PATHS = {"contracts/python_bindings.example.json"}
 TOOLCHAIN_ROOT = Path(os.environ.get("WOOZY_TOOLCHAIN_ROOT")
                       or ROOT.parent / "toolchains")
 DEFAULT_LLVM = TOOLCHAIN_ROOT / "llvm-22.1.8"
 DEFAULT_STRACE = TOOLCHAIN_ROOT / "strace-7.2/usr/bin/strace"
-DEFAULT_PYTHON = TOOLCHAIN_ROOT / "t10-python-cpu/venv/bin/python"
 DEFAULT_LIBXML = TOOLCHAIN_ROOT / "libxml2-legacy-2.13.9/usr/lib"
 
 
@@ -112,6 +113,9 @@ def _relative(path, root):
 
 def _is_frozen_corpus_path(path):
     if path in HARNESS_EXCLUSIONS:
+        return False
+    if path in PYTHON_BACKEND_SCOPE_PATHS or path.startswith(
+            PYTHON_BACKEND_SCOPE_PREFIXES):
         return False
     if path.startswith((".work-tmp/", "build/", "reports/")) or "/.build/" in path:
         return False
@@ -420,7 +424,7 @@ def expected_status(expected):
 
 def _case_executes(case):
     expected = case.get("expected")
-    if not (case.get("operation") in ("build_native", "build_python")
+    if not (case.get("operation") == "build_native"
             and isinstance(expected, dict)):
         return False
     status = expected_status(expected)
@@ -959,18 +963,12 @@ def build_command(case, compiler, root, directory, variant,
         return [str(compiler), "build", "--project", str(manifest),
                 "--backend", "native", "--opt", str(variant["opt"]),
                 "--out-dir", str(out_dir), "--format", "json"]
-    if operation == "build_python":
-        return [str(compiler), "build", "--project", str(manifest),
-                "--backend", "python", "--out-dir", str(out_dir),
-                "--format", "json"]
     raise CorpusError(f"{case['id']}: unsupported operation {operation}")
 
 
 def required_artifacts(case):
     if case["operation"] == "build_native":
         return ["program"]
-    if case["operation"] == "build_python":
-        return ["program.py", "langrt.py"]
     return []
 
 
@@ -1192,26 +1190,21 @@ def _compiler_allowed(compiler, tools, extra):
         str(path.resolve()) for path in extra}
 
 
-def _execute_artifact(case, directory, python, cwd, env, timeout, strace,
+def _execute_artifact(case, directory, cwd, env, timeout, strace,
                       index=0):
     if case["operation"] == "build_native":
         artifact = directory / "out" / "program"
         argv = [str(artifact)]
-    elif case["operation"] == "build_python":
-        artifact = directory / "out" / "program.py"
-        argv = [str(python), artifact.name]
     else:
         return None
     if not artifact.is_file():
         return None
-    execution_env = dict(env)
-    execution_env["PYTHONDONTWRITEBYTECODE"] = "1"
     execution_dir = directory / "executions" / str(index)
     execution_dir.mkdir(parents=True, exist_ok=False)
     trace_path = execution_dir / "execute.exec.log"
     traced = [str(strace), "--seccomp-bpf", "-f", "-qq", "-s", "16384",
               "-e", "trace=execve,execveat", "-o", str(trace_path), *argv]
-    process = _run_process_impl(traced, cwd, execution_env, timeout)
+    process = _run_process_impl(traced, cwd, env, timeout)
     exit_code, stdout, stderr = (
         process["exit"], process["stdout"], process["stderr"])
     timed_out = process["timed_out"]
@@ -1356,7 +1349,7 @@ def run_one(case, compiler, role, out_root, context, variant, is_reference):
             and trace["status"] == "ok"):
         for index in range(repetitions):
             execution = _execute_artifact(
-                case, directory, context["python"], directory / "out",
+                case, directory, directory / "out",
                 context["env"], execution_timeout_value, context["strace"],
                 index)
             if execution is None:
@@ -1678,7 +1671,7 @@ def _inventory_errors(root, inventory):
         operation = case.get("operation")
         if operation not in COMMANDS and case.get("enabled"):
             errors.append(f"{case_id}: enabled case has unsupported operation")
-        if operation in ("check", "build_native", "build_python") and not case.get(
+        if operation in ("check", "build_native") and not case.get(
                 "manifest"):
             errors.append(f"{case_id}: project case has no manifest")
         if operation == "syntax" and not (
@@ -1689,7 +1682,7 @@ def _inventory_errors(root, inventory):
             _generated_file_bytes(case)
         except CorpusError as error:
             errors.append(str(error))
-        if case.get("enabled") and operation in ("build_native", "build_python"):
+        if case.get("enabled") and operation == "build_native":
             expected = case.get("expected") or {}
             if expected_status(expected) == "ok" and not (
                     recorded_run_expectation(case)):
@@ -1789,7 +1782,7 @@ def coverage_report(inventory, untracked_files=None, dirty_files=None):
     for case in cases.values():
         if _case_classification_errors(case):
             invalid_cases.append(case["id"])
-        if case.get("operation") not in ("build_native", "build_python"):
+        if case.get("operation") != "build_native":
             continue
         expected = case.get("expected") or {}
         if expected_status(expected) == "ok" and not (
@@ -1946,12 +1939,6 @@ def preflight(args):
         path = (toolchain / "bin" / name).resolve(strict=True)
         tools[name] = path
     strace = args.strace.resolve(strict=True)
-    python = args.python.resolve(strict=True)
-    python_version = _version([python, "--version"], "python")
-    if args.require_python_version not in python_version:
-        raise CorpusError(
-            f"python version {python_version!r} lacks "
-            f"{args.require_python_version}")
     clang_version = _version([tools["clang"], "--version"], "clang")
     if args.require_llvm_version not in clang_version:
         raise CorpusError(
@@ -1982,13 +1969,11 @@ def preflight(args):
         "candidates": candidates,
         "tools": tools,
         "strace": strace,
-        "python": python,
         "reference_extra": reference_extra,
         "env": environment,
         "timeout": args.timeout,
         "roots": roots,
         "versions": {
-            "python": python_version,
             "clang": clang_version,
             "strace": strace_version,
         },
@@ -2068,7 +2053,6 @@ def run(args):
             "tools": {name: str(path)
                       for name, path in context["tools"].items()},
             "strace": str(context["strace"]),
-            "python": str(context["python"]),
             "versions": context["versions"],
             "hashes": context["hashes"],
             "reference_helper": context["reference_helper"],
@@ -2217,8 +2201,6 @@ def main(argv=None):
     run_parser.add_argument("--out", type=Path, required=True)
     run_parser.add_argument("--scope", choices=("all", "harness-selfcheck"),
                             default="all")
-    run_parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON)
-    run_parser.add_argument("--require-python-version", default="3.12.15")
     run_parser.add_argument("--strace", type=Path, default=DEFAULT_STRACE)
     run_parser.add_argument("--llvm", type=Path, default=DEFAULT_LLVM)
     run_parser.add_argument("--require-llvm-version", default="22.1.8")

@@ -2,11 +2,8 @@
 //
 // The driver is ordinary Wz source.  It loads an explicit project and an
 // explicit stdlib source root, then runs the production front end, HIR
-// verification, Native lowering/verification and the public Native or Python
-// emitter.  It never imports the C++ front end, the old native helper, or a
-// test-only emitter body.  Native normal artifacts come from
-// nativebuild.build exactly as the CLI uses it; Python normal artifacts are the
-// public pythonemit.Output code/runtime pair.
+// verification, Native lowering/verification and the public Native
+// emitter. Normal artifacts come from nativebuild.build, as in the CLI.
 //
 // The metadata is built from the verified HIR's own types and the emitted
 // Output.  LLVM symbol spelling is recorded only for the exact scalar
@@ -22,7 +19,6 @@ import "app/wzcc/nativebuild" as nativebuild;
 import "app/wzcc/nativeemit" as nativeemit;
 import "app/wzcc/nativelower" as nativelower;
 import "app/wzcc/project" as project;
-import "app/wzcc/pythonemit" as pythonemit;
 import "app/wzcc/resolve" as resolve;
 import "app/wzcc/resources" as resources;
 import "app/wzcc/sema" as sema;
@@ -51,7 +47,6 @@ struct Arguments {
     stdlib string;
     resources string;
     out string;
-    backend string;
     opt u32;
 }
 
@@ -101,8 +96,8 @@ func require_value(args Vec[string], name string) string throws os.Error {
 }
 func parse_arguments(args Vec[string]) Arguments throws os.Error {
     let backend = require_value(args, "--backend");
-    if backend != "native" && backend != "python" {
-        io.eprintln("E_DRIVER_ARGUMENT: --backend must be native or python");
+    if backend != "native" {
+        io.eprintln("E_DRIVER_ARGUMENT: --backend must be native");
         throw os.Error.System(22, 0);
     }
     var opt u32 = 0;
@@ -123,8 +118,7 @@ func parse_arguments(args Vec[string]) Arguments throws os.Error {
     return Arguments(project: require_value(args, "--project"),
         stdlib: require_value(args, "--stdlib"),
         resources: require_value(args, "--resources"),
-        out: require_value(args, "--out"),
-        backend: backend, opt: opt);
+        out: require_value(args, "--out"), opt: opt);
 }
 func is_directory(name string) bool throws os.Error {
     try { return fs.is_dir(os.stat(name)); }
@@ -266,48 +260,6 @@ func native_functions(module hir.HirModule, ir string) Vec[json.Value] {
     }
     return values;
 }
-func python_generated(output pythonemit.Output, symbol usize) option.Option[string] {
-    for name in output.symbols {
-        if name.symbol == symbol { return option.Option[string].Some(name.name); }
-    }
-    return option.Option[string].None;
-}
-func python_symbols(module hir.HirModule, output pythonemit.Output) Vec[json.Value] {
-    let values = vec.empty[json.Value]();
-    for name in output.symbols {
-        if name.symbol >= vec.len(module.resolved.symbols) { continue; }
-        let source = module.resolved.symbols[name.symbol];
-        vec.push(values, j_object([
-            member("symbol", j_u(name.symbol)),
-            member("generated", j_string(name.name)),
-            member("source_name", j_string(source.name)),
-        ]));
-    }
-    return values;
-}
-func python_functions(module hir.HirModule, output pythonemit.Output) Vec[json.Value] {
-    let values = vec.empty[json.Value]();
-    for function in module.functions {
-        if !function_in_entry(module, function) { continue; }
-        let generated = python_generated(output, function.symbol);
-        if !option.is_some(generated) { continue; }
-        let info = signature_info(module, function);
-        var generated_name = "";
-        switch generated { case option.Option.Some(value): generated_name = value; case option.Option.None: {} }
-        var status = "not_covered";
-        if info.covered { status = "covered"; }
-        vec.push(values, j_object([
-            member("source_name",
-                j_string(module.resolved.symbols[function.symbol].name)),
-            member("symbol", j_u(function.symbol)),
-            member("generated", j_string(generated_name)),
-            member("result", j_string(info.result)),
-            member("parameters", parameter_values(info.parameters)),
-            member("status", j_string(status)),
-        ]));
-    }
-    return values;
-}
 func joined_llvm(sections Vec[string]) string {
     var value = "";
     for section in sections { value += section; }
@@ -377,49 +329,6 @@ func run_native(args Arguments, original model.Project,
     ])));
     return 0;
 }
-func run_python(args Arguments, verified hirverify.VerifiedHirModule,
-                module hir.HirModule, entry usize) i32 throws os.Error {
-    let runtime = fs.read_text(args.resources + "/runtime/python/unicode18.py") +
-        "\n" + fs.read_text(args.resources + "/runtime/python/langrt.py");
-    let emitted = pythonemit.emit(verified, entry,
-        pythonemit.Options(entrypoint: true), runtime);
-    if !option.is_some(emitted.value) {
-        return fail_diagnostics(emitted.state, emitted.diagnostics);
-    }
-    var output = pythonemit.Output(code: "", runtime: "", source_map: [],
-        symbols: []);
-    switch emitted.value {
-        case option.Option.Some(value): output = value;
-        case option.Option.None: return 3;
-    }
-    let normal = args.out + "/normal";
-    fs.create_dir_all(normal, 0o755);
-    write_text(normal + "/program.py", output.code);
-    write_text(normal + "/langrt.py", output.runtime);
-    let metadata = j_object([
-        member("schema", j_string("selfhost-float-observer/1")),
-        member("version", j_u(1)),
-        member("contract", j_string("compiler-dev/1")),
-        member("backend", j_string("python")),
-        member("word_bits", j_u32(module.config.word_bits)),
-        member("entry_symbol", j_u(entry)),
-        member("normal_code_sha256", j_string(digest.sha256(text.bytes(output.code)))),
-        member("normal_runtime_sha256", j_string(digest.sha256(text.bytes(output.runtime)))),
-        member("symbols", j_array(python_symbols(module, output))),
-        member("functions", j_array(python_functions(module, output))),
-    ]);
-    let serialized = serialize(metadata) + "\n";
-    write_text(args.out + "/float-metadata.json", serialized);
-    write_text(normal + "/metadata.json", serialized);
-    io.println(serialize(j_object([
-        member("status", j_string("ok")),
-        member("backend", j_string("python")),
-        member("normal_code_sha256", j_string(digest.sha256(text.bytes(output.code)))),
-        member("normal_runtime_sha256", j_string(digest.sha256(text.bytes(output.runtime)))),
-        member("symbols", j_u(vec.len(output.symbols))),
-    ])));
-    return 0;
-}
 func run_verified(args Arguments, original model.Project,
                   verified hirverify.VerifiedHirModule) i32 throws os.Error {
     var module = hir.empty_module(
@@ -444,10 +353,7 @@ func run_verified(args Arguments, original model.Project,
                 "executable build requires main in the entry module");
         }
     }
-    if args.backend == "native" {
-        return run_native(args, original, verified, module, entry_value);
-    }
-    return run_python(args, verified, module, entry_value);
+    return run_native(args, original, verified, module, entry_value);
 }
 func run(args Arguments) i32 throws os.Error {
     if !is_directory(args.stdlib) {
@@ -473,8 +379,7 @@ func run(args Arguments) i32 throws os.Error {
     if !loaded.has_value {
         return fail_diagnostics(loaded.state, loaded.diagnostics);
     }
-    var original = loaded.value;
-    original.backend = args.backend;
+    let original = loaded.value;
     let resolved = resolve.resolve_project(original);
     if !resolved.has_value {
         return fail_diagnostics(resolved.state, resolved.diagnostics);

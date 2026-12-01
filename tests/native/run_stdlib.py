@@ -270,13 +270,12 @@ def check_command(row, label, failures, *, exit_code=0, stdout=None,
 
 def expected_modes():
     return [(case, backend, opt) for case in CASES
-            for backend, opt in [('native', 0), ('native', 2)] + (
-                [('python', None)] if case == 'stdlib-pure' else [])]
+            for backend, opt in [('native', 0), ('native', 2)]]
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'root', 'out', 'clang', 'lld', 'runtime', 'python'):
+    for name in ('cli', 'root', 'out', 'clang', 'lld', 'runtime'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--role', choices=('reference', 'candidate'),
                         required=True)
@@ -354,7 +353,7 @@ def main():
               [args.root / 'tests/native' / case / 'src/main.wz'
                for case in CASES] + \
               [args.root / 'tests/native/stdlib-writer-error/mock_write.cpp',
-               args.root / 'stdlib', cli, helper, args.runtime, args.python,
+               args.root / 'stdlib', cli, helper, args.runtime,
                strace, readelf] + \
               list(tools.values()) + list(args.watch)
     watched = [path for path in watched if path is not None]
@@ -389,8 +388,7 @@ def main():
     _write_json(args.out / 'hashes-before.json', before)
     try:
         for case in CASES:
-            for backend, opt in [('native', 0), ('native', 2)] + (
-                    [('python', None)] if case == 'stdlib-pure' else []):
+            for backend, opt in [('native', 0), ('native', 2)]:
                 directory = args.out / 'cases' / f'{case}-{backend}-{opt}'
                 build = args.out / 'builds' / f'{case}-{backend}-{opt}'
                 record = {
@@ -496,8 +494,7 @@ def main():
                             ok = False
                         executed = recorder.command(
                             f'{case}-{backend}-{opt}-run',
-                            [program] if backend == 'native' else
-                            [args.python, '-B', '-s', build / 'program.py'],
+                            [program],
                             timeout=args.timeout, stdin=stdin_path)
                         record['steps'].append(dict(_public(executed), name='run'))
                         ok = check_command(

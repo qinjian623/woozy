@@ -155,39 +155,6 @@ def check_tasks():
     return by_id
 
 
-def check_bindings():
-    binding = read_json("contracts/python_bindings.example.json")
-    modules = {m["logical_path"] for m in binding["modules"]}
-    require(len(modules) == len(binding["modules"]), "duplicate module")
-    types = {t["id"] for t in binding["types"]}
-    require(len(types) == len(binding["types"]), "duplicate type")
-    builtin = {"i64", "f64", "bool", "string", "Unit"}
-    known = types | builtin
-    ids = set()
-    for item in binding["types"] + binding["values"]:
-        require(item["module"] in modules, "unknown export module")
-    for item in binding["values"]:
-        require(item["type"] in known, "unknown exported value type")
-    for call in binding["callables"]:
-        require(call["id"] not in ids, "duplicate callable")
-        ids.add(call["id"])
-        require(call["module"] in modules, "unknown callable module")
-        require(call["return_type"] in known, "unknown return type")
-        require(call["error_type"] is None or call["error_type"] in types, "unknown error type")
-        owner = call["owner_type"]
-        require(owner is None or owner in types, "unknown receiver type")
-        require((call["call_kind"] in {"method", "callable"}) == (owner is not None), "receiver/kind mismatch")
-        require((owner is None) == (call["receiver_escapes"] == "not_applicable"), "receiver escape mismatch")
-        names = [p["name"] for p in call["parameters"]]
-        require(len(names) == len(set(names)), "duplicate parameter")
-        for param in call["parameters"]:
-            require(param["type"] in known, "unknown parameter type")
-        require((call["return_type"] == "Unit") == (call["ownership"]["return"] == "unit"), "Unit ownership mismatch")
-    require(len(ids) == 15, "unexpected minimal callable count")
-    return {"modules": len(modules), "types": len(types), "callables": len(ids),
-            "runtime_conformance": "not_run"}
-
-
 def check_baseline():
     manifest = read_json("contracts/baseline.manifest.json")
     for file in manifest["files"]:
@@ -227,7 +194,6 @@ def validate():
         json.loads(path.read_text(encoding="utf-8"))
         parsed += 1
     pairs = [("diagnostic.schema.json", "diagnostic.example.json"),
-             ("python-bindings.schema.json", "python_bindings.example.json"),
              ("test-cases.schema.json", "test-cases.json")]
     for schema_name, data_name in pairs:
         schema = read_json("contracts/"+schema_name)
@@ -257,10 +223,10 @@ def validate():
             "json_files":parsed,"schema_instance_pairs":len(pairs),
             "schema_engine":"standard_library_subset_for_keywords_used_in_this_package",
             "markdown_files":check_markdown(),"tasks":len(by_id),
-            "baseline_files_unchanged":check_baseline(),"bindings":check_bindings(),
+            "baseline_files_unchanged":check_baseline(),
             "syntax":check_syntax_cases(),
             "not_executed":["C++ compiler build","type/effect/ownership checking",
-                            "LLVM code generation","Python transpilation","PyTorch training",
+                            "LLVM code generation",
                             "binding runtime conformance","target platform execution"]}
 
 
@@ -282,7 +248,7 @@ def main():
         print(f"PASS: {report['tasks']} tasks; {report['schema_instance_pairs']} schema instances; "
               f"{report['markdown_files']} Markdown files; {report['syntax']['matched']} syntax classifications.")
         print(report['syntax']['self_test_output'])
-        print("Scope: document/package checks only; compiler/runtime/PyTorch execution NOT performed.")
+        print("Scope: document/package checks only; compiler/runtime execution NOT performed.")
     return 0
 
 

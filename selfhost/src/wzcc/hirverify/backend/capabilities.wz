@@ -29,14 +29,13 @@ struct CapabilityState {
 
 func capability_flags(config model.CheckConfig) CapabilityFlags {
     let native = hircore.backend_is(config.backend, model.Backend.Native);
-    let python = hircore.backend_is(config.backend, model.Backend.Python);
     let word64 = config.word_bits == 64;
     return CapabilityFlags(
-        ownership_values: (native || python) && word64,
-        foreign_values: python && word64,
+        ownership_values: native && word64,
+        foreign_values: false,
         runtime_handle_values: native && word64,
-        slice_values: (native || python) && word64,
-        weak_values: (native || python) && word64,
+        slice_values: native && word64,
+        weak_values: native && word64,
         c_values: native && word64);
 }
 
@@ -361,11 +360,11 @@ func capability_unavailable(feature string, span model.Span)
 }
 
 // Categories mirror the C++ capability gate: 0 is the
-// value_system_operations family that Python can lower, 1/2 are the
-// separately gated std/slice and std/weak families, and 3 is every remaining
-// operation (std/os, runtime handles, network, process, ffi, async, ...),
-// which requires Native/64.  The generated OperationSpec.owner field is the
-// typed identity; this is not a source-name check.
+// value_system_operations family, 1/2 are the separately gated std/slice and
+// std/weak families, and 3 is every remaining operation (std/os, runtime
+// handles, network, process, ffi, async, ...), which requires Native/64.  The
+// generated OperationSpec.owner field is the typed identity; this is not a
+// source-name check.
 func system_op_category(operation u32) u32 {
     let spec = hircalls.system_spec(operation);
     if !spec.has {
@@ -440,78 +439,6 @@ pub func check_backend_capabilities_verified(input hir.HirModule) model.UnitResu
                                 node.source.span);
                         }
                     }
-                }
-            }
-            if hircore.node_is(node_kind, hir.NodeKind.ForeignRead) ||
-               (hircore.node_is(node_kind, hir.NodeKind.Call) && call_kind_of(node) == 2) {
-                if !flags.foreign_values {
-                    return capability_unavailable(
-                        "foreign reads/calls/access require the Python/64 profile",
-                        node.source.span);
-                }
-                var binding_id usize = 0;
-                if hircore.node_is(node_kind, hir.NodeKind.ForeignRead) {
-                    switch node.data {
-                        case hir.NodeData.ForeignRead(value):
-                            binding_id = value.binding;
-                        default: {}
-                    }
-                } else {
-                    switch node.data {
-                        case hir.NodeData.Call(value):
-                            binding_id = hircore.option_usize(value.binding);
-                        default: {}
-                    }
-                }
-                if binding_id >= vec.len(input.foreign_bindings) {
-                    return capability_unavailable(
-                        "foreign binding index is invalid", node.source.span);
-                }
-                let declaration = input.resolved.project.foreign_bindings[
-                    binding_id];
-                switch declaration.detail {
-                    case model.ForeignDetail.Callable(callable): {
-                        var error_ok = false;
-                        switch callable.error_type {
-                            case option.Option.Some(name):
-                                error_ok = name == "lang.py.Error";
-                            case option.Option.None: {}
-                        }
-                        if !error_ok {
-                            return capability_unavailable(
-                                "Python foreign callable requires declared lang.py.Error",
-                                node.source.span);
-                        }
-                        for parameter in callable.parameters {
-                            if parameter.mode != "ordinary" {
-                                return capability_unavailable(
-                                    "Python foreign callable supports ordinary parameters only",
-                                    node.source.span);
-                            }
-                        }
-                    }
-                    case model.ForeignDetail.Property(property): {
-                        if property.error_type != "lang.py.Error" {
-                            return capability_unavailable(
-                                "Python foreign property requires lang.py.Error",
-                                node.source.span);
-                        }
-                    }
-                    case model.ForeignDetail.Indexer(indexer): {
-                        if indexer.error_type != "lang.py.Error" {
-                            return capability_unavailable(
-                                "Python foreign indexer requires lang.py.Error",
-                                node.source.span);
-                        }
-                    }
-                    case model.ForeignDetail.Slice(slice): {
-                        if slice.error_type != "lang.py.Error" {
-                            return capability_unavailable(
-                                "Python foreign slice requires lang.py.Error",
-                                node.source.span);
-                        }
-                    }
-                    default: {}
                 }
             }
             if hircore.node_is(node_kind, hir.NodeKind.StructInit) ||

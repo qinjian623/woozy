@@ -291,23 +291,6 @@ def panic_problems(stderr_text):
     return []
 
 
-def python_rejection(document):
-    if not isinstance(document, dict):
-        return ["Python rejection is not a JSON object"]
-    problems = []
-    if document.get("status") != "error":
-        problems.append("Python rejection status is not error")
-    diagnostics = document.get("diagnostics")
-    if not isinstance(diagnostics, list):
-        problems.append("Python rejection has no diagnostics list")
-        diagnostics = []
-    codes = [item.get("code") for item in diagnostics
-             if isinstance(item, dict)]
-    if "E_CAPABILITY_UNAVAILABLE" not in codes:
-        problems.append("Python rejection lacks E_CAPABILITY_UNAVAILABLE")
-    return problems
-
-
 def scan_artifacts(directory):
     directory = Path(directory)
     result = {}
@@ -831,18 +814,13 @@ def main():
              "--backend", "python", "--out-dir", rejected_dir,
              "--format", "json"],
             label="python-rejected", phase="python_rejected", ctx=ctx,
-            expected=1, trace_success={cli}, artifacts_dir=rejected_dir,
+            expected=2, trace_success={cli}, artifacts_dir=rejected_dir,
             env=base_env, env_overrides=resource_env)
         report["python_rejected"] = public_row(rejected)
-        text = bytes.fromhex(rejected["stdout_hex"]).decode("utf-8")
-        document = json.loads(text, parse_constant=_reject_json_constant)
-        problems = python_rejection(document)
-        update_record(rejected, "python_rejection", {
-            "document": document, "problems": problems})
-        if problems:
-            raise EvidenceError("python-rejected: " + "; ".join(problems))
-        if (rejected_dir / "program.py").exists():
-            raise EvidenceError("python-rejected: program.py was published")
+        if "E_DRIVER_ARGUMENT" not in rejected["stderr_text"]:
+            raise EvidenceError("python-rejected: missing E_DRIVER_ARGUMENT")
+        if rejected_dir.exists():
+            raise EvidenceError("python-rejected: output directory was created")
         report["status"] = "passed"
     except Exception as error:
         report["failures"].append(f"{type(error).__name__}: {error}")

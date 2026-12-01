@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Explicit numeric conversions: real build/run and independent expectations.
 
-Covers, for the same sources and both backends:
+Covers, for the same sources on the Native backend:
   * the executable value tables in `tests/numeric/values`,
     `tests/numeric/float-conversions` and `tests/numeric/float-narrowing`
     (integer truncation, integer/float conversion, f64->f32
@@ -14,12 +14,11 @@ Covers, for the same sources and both backends:
     signatures and compared with an exact `Fraction` oracle
     (`tests/native/float_expected.py`), never with the implementation;
   * the frozen inputs that used to be rejected only for f64->f32 narrowing,
-    now checked, built and run in both backends;
+    now checked, built and run on Native;
   * static failures (source errors and unsupported bool/non-numeric pairs)
-    in both backends, including fresh "no output" and stale "unchanged bytes"
-    checks;
+    on Native, including fresh "no output" and stale "unchanged bytes" checks;
   * dynamic failures: check accepts, real execution Panics with exit 101 and
-    the backend marker;
+    the Native marker;
   * static ELF properties: no PT_INTERP, no DT_NEEDED and no libm/trunc symbol.
 """
 import argparse
@@ -108,38 +107,30 @@ def values_matrix(args, report, tmp):
     report['values'] = rows
 
     def run_project(label, root, frontend32):
-        for backend in ('native', 'python'):
-            row = dict(project=label, backend=backend, word_bits=64)
-            row['check'] = r = command([args.cli, 'check', '--project',
-                                        root / 'lang.toml', '--backend', backend,
-                                        '--format', 'json'])
-            ok(r, f'{label} check {backend}')
-            assert diagnostics(r)['status'] == 'ok', r
-            rows.append(row)
-            for opt in (0, 2) if backend == 'native' else (0,):
-                out = tmp / label / backend / f'O{opt}'
-                build = [args.cli, 'build', '--project', root / 'lang.toml',
-                         '--backend', backend, '--out-dir', out, '--format',
-                         'json']
-                if backend == 'native':
-                    build += ['--opt', str(opt)]
-                row[f'build{opt if backend == "native" else ""}'] = r = command(build)
-                ok(r, f'{label} build')
-                if backend == 'native':
-                    program = out / 'program'
-                    row[f'execute{opt}'] = r = command([program])
-                else:
-                    program = out / 'program.py'
-                    row['execute'] = r = command([args.python, program], cwd=out)
-                ok(r, f'{label} run')
-                row[f'artifacts{opt if backend == "native" else ""}'] = {
-                    str(p.relative_to(out)): sha(p) for p in sorted(out.rglob('*'))
-                    if p.is_file()}
-                if backend == 'native':
-                    row[f'elf{opt}'] = elf_checks(program)
+        row = dict(project=label, backend='native', word_bits=64)
+        row['check'] = r = command([args.cli, 'check', '--project',
+                                    root / 'lang.toml', '--backend', 'native',
+                                    '--format', 'json'])
+        ok(r, f'{label} check native')
+        assert diagnostics(r)['status'] == 'ok', r
+        rows.append(row)
+        for opt in (0, 2):
+            out = tmp / label / 'native' / f'O{opt}'
+            build = [args.cli, 'build', '--project', root / 'lang.toml',
+                     '--backend', 'native', '--out-dir', out, '--format',
+                     'json', '--opt', str(opt)]
+            row[f'build{opt}'] = r = command(build)
+            ok(r, f'{label} build')
+            program = out / 'program'
+            row[f'execute{opt}'] = r = command([program])
+            ok(r, f'{label} run')
+            row[f'artifacts{opt}'] = {
+                str(p.relative_to(out)): sha(p) for p in sorted(out.rglob('*'))
+                if p.is_file()}
+            row[f'elf{opt}'] = elf_checks(program)
         if frontend32:
             # The frontend must accept isize/usize conversions for a 32-bit
-            # target too; neither backend lowers python/32 or native/32, so
+            # target too; the Native backend does not lower native/32, so
             # this is check only.
             row = dict(project=label, backend='native', word_bits=32,
                        frontend_only=True)
@@ -548,52 +539,6 @@ def probe_matrix_for(args, report, tmp, key, manifest, requests,
             rows['totals']['passed' if matched else 'failed'] += 1
             assert matched, observation
         assert offset == len(data), 'extra probe observation bytes'
-    python_probe(args, report, tmp, key, manifest, requests)
-    rows['status'] = 'passed'
-
-
-def python_probe(args, report, tmp, key, manifest, requests):
-    rows = dict(status='not_run', reason='--helper not given', values=[],
-                totals=dict(passed=0, failed=0))
-    report[key]['python'] = rows
-    if not args.helper:
-        return
-    generated = tmp / 'probes' / 'python' / key
-    result = command([args.helper, '--project',
-                      args.root / manifest, '--out-dir', generated])
-    ok(result, 'python probe emit')
-    spec = generated / 'requests.json'
-    spec.write_text(json.dumps(requests) + '\n')
-    observed = command([args.python,
-                        args.root / 'tests/numeric/observe_conversions.py',
-                        generated, spec])
-    ok(observed, 'python probe observe')
-    rows['execute'] = observed
-    for request, row in zip(requests, json.loads(observed['stdout'])):
-        assert row['outcome'] == 'return', row
-        actual = row['result']
-        expected = request['expected']
-        result_type = request['result']
-        width = int(result_type[1:])
-        if result_type in ('f32', 'f64'):
-            if expected == 'nan':
-                matched = actual['class'] == 'nan'
-            else:
-                matched = actual['bits'] == f'{expected:0{width // 4}x}'
-        else:
-            matched = actual['value'] == expected
-        observation = dict(function=request['name'], result=result_type,
-                           arguments=[f'{a:0{w // 4}x}' for a, w in
-                                      zip(request['arguments'],
-                                          request['arg_widths'])],
-                           expected='nan' if expected == 'nan' else
-                           f'{expected:0{width // 4}x}'
-                           if result_type in ('f32', 'f64') else str(expected),
-                           actual=actual, expected_source=request['source'],
-                           status='passed' if matched else 'failed')
-        rows['values'].append(observation)
-        rows['totals']['passed' if matched else 'failed'] += 1
-        assert matched, observation
     rows['status'] = 'passed'
 
 
@@ -629,12 +574,11 @@ def accepted_matrix(args, report, tmp):
         project(root, 'package app;\n' + case['source'] + '\n')
         row = dict(id=case['id'], reason=case['reason'], checks=[], runs=[])
         rows.append(row)
-        for backend in ('native', 'python'):
-            r = command([args.cli, 'check', '--project', root / 'lang.toml',
-                         '--backend', backend, '--format', 'json'])
-            ok(r, f'accepted case {case["id"]} check {backend}')
-            assert diagnostics(r)['status'] == 'ok', r
-            row['checks'].append(dict(backend=backend, command=r))
+        r = command([args.cli, 'check', '--project', root / 'lang.toml',
+                     '--backend', 'native', '--format', 'json'])
+        ok(r, f'accepted case {case["id"]} check native')
+        assert diagnostics(r)['status'] == 'ok', r
+        row['checks'].append(dict(backend='native', command=r))
         for opt in (0, 2):
             out = tmp / 'accepted' / case['id'] / 'native' / f'O{opt}'
             build = command([args.cli, 'build', '--project',
@@ -646,15 +590,6 @@ def accepted_matrix(args, report, tmp):
             ok(ran, f'accepted case {case["id"]} native run O{opt}')
             row['runs'].append(dict(backend='native', opt=opt, build=build,
                                     execute=ran))
-        out = tmp / 'accepted' / case['id'] / 'python' / 'O0'
-        build = command([args.cli, 'build', '--project', root / 'lang.toml',
-                         '--backend', 'python', '--out-dir', out,
-                         '--format', 'json'])
-        ok(build, f'accepted case {case["id"]} python build')
-        ran = command([args.python, out / 'program.py'], cwd=out)
-        ok(ran, f'accepted case {case["id"]} python run')
-        row['runs'].append(dict(backend='python', opt=0, build=build,
-                                execute=ran))
     return rows
 
 
@@ -667,13 +602,12 @@ def static_matrix(args, report, tmp):
         row = dict(id=case['id'], code=case['code'], reason=case['reason'],
                    checks=[], build=[])
         rows.append(row)
-        for backend in ('native', 'python'):
-            r = command([args.cli, 'check', '--project', root / 'lang.toml',
-                         '--backend', backend, '--format', 'json'])
-            codes = {d['code'] for d in diagnostics(r).get('diagnostics', [])}
-            row['checks'].append(dict(backend=backend, command=r, codes=sorted(codes)))
-            assert r['exit'] == 1 and codes == {case['code']}, (case['id'], backend, r)
-        for backend in ('native', 'python'):
+        r = command([args.cli, 'check', '--project', root / 'lang.toml',
+                     '--backend', 'native', '--format', 'json'])
+        codes = {d['code'] for d in diagnostics(r).get('diagnostics', [])}
+        row['checks'].append(dict(backend='native', command=r, codes=sorted(codes)))
+        assert r['exit'] == 1 and codes == {case['code']}, (case['id'], r)
+        for backend in ('native',):
             fresh = tmp / 'static' / case['id'] / backend / 'fresh'
             stale = tmp / 'static' / case['id'] / backend / 'stale'
             stale.mkdir(parents=True, exist_ok=True)
@@ -684,8 +618,7 @@ def static_matrix(args, report, tmp):
                 build = [args.cli, 'build', '--project', root / 'lang.toml',
                          '--backend', backend, '--out-dir', out,
                          '--format', 'json']
-                if backend == 'native':
-                    build += ['--opt', '0']
+                build += ['--opt', '0']
                 r = command(build)
                 entry = dict(backend=backend, label=label, command=r)
                 row['build'].append(entry)
@@ -707,11 +640,10 @@ def panic_matrix(args, report, tmp):
         project(root, 'package app;\n' + case['source'] + '\n')
         row = dict(id=case['id'], reason=case['reason'], checks=[], runs=[])
         rows.append(row)
-        for backend in ('native', 'python'):
-            r = command([args.cli, 'check', '--project', root / 'lang.toml',
-                         '--backend', backend, '--format', 'json'])
-            row['checks'].append(dict(backend=backend, command=r))
-            ok(r, f'panic case {case["id"]} check {backend}')
+        r = command([args.cli, 'check', '--project', root / 'lang.toml',
+                     '--backend', 'native', '--format', 'json'])
+        row['checks'].append(dict(backend='native', command=r))
+        ok(r, f'panic case {case["id"]} check native')
         for opt in (0, 2):
             out = tmp / 'panic' / case['id'] / 'native' / f'O{opt}'
             r = command([args.cli, 'build', '--project', root / 'lang.toml',
@@ -724,26 +656,14 @@ def panic_matrix(args, report, tmp):
             assert ran['exit'] == 101 and ran['stdout'] == '', ran
             assert ran['stderr'].startswith(
                 'LANG_NATIVE_PANIC:v1:' + case['native'] + ':'), ran
-        out = tmp / 'panic' / case['id'] / 'python' / 'O0'
-        r = command([args.cli, 'build', '--project', root / 'lang.toml',
-                     '--backend', 'python', '--out-dir', out, '--format',
-                     'json'])
-        ok(r, 'panic build python')
-        ran = command([args.python, out / 'program.py'], cwd=out)
-        row['runs'].append(dict(backend='python', opt=0, build=r, execute=ran))
-        assert ran['exit'] == 101 and ran['stdout'] == '', ran
-        assert ran['stderr'].startswith('LANG_PANIC: '), ran
-        assert case['python'] in ran['stderr'], ran
     return rows
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'root', 'python', 'out', 'probe', 'clang', 'runtime',
-                 'helper'):
+    for name in ('cli', 'root', 'out', 'probe', 'clang', 'runtime'):
         parser.add_argument('--' + name, type=Path,
-                            required=name not in ('probe', 'clang', 'runtime',
-                                                  'helper'))
+                            required=name not in ('probe', 'clang', 'runtime'))
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -753,9 +673,7 @@ def main():
                   implementation_sha256={f: sha(args.root / f) for f in (
                       'src/sema/check.cpp', 'src/hir/hir.cpp',
                       'src/ir/verify.cpp', 'src/backend/native/emit.cpp',
-                      'src/backend/python/emitter.cpp',
-                      'runtime/python/langrt.py', 'include/lang/hir/hir.hpp',
-                      'include/lang/backend/python.hpp')},
+                      'include/lang/hir/hir.hpp')},
                   input_sha256={str(p.relative_to(args.root)): sha(p) for p in
                                 sorted((args.root / 'tests/numeric').rglob('*'))
                                 if p.is_file()},

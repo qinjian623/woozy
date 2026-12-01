@@ -95,36 +95,23 @@ def assert_native(case, merged, allocations):
         assert second_free < merged.index(('obs', 7, 1234567)), merged
 
 
-def assert_python(case, data):
-    assert data['main_return'] == 0, data
-    assert not data['alive'], data
-    assert data.get('frames_clean', 0) >= 1, data
-    if case in EXPECTED_EVENTS:
-        assert data['events'] == EXPECTED_EVENTS[case], data
-    if case in EXPECTED_ALLOCATIONS:
-        objects = [item['object'] for item in data['allocations']]
-        assert len(objects) == EXPECTED_ALLOCATIONS[case], data
-        assert sorted(data['frees']) == sorted(objects), data
-
-
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('cli', 'probe', 'helper', 'root', 'clang', 'runtime',
-                 'python', 'out'):
+    for name in ('cli', 'probe', 'root', 'clang', 'runtime',
+                 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
-    for name in ('cli', 'probe', 'helper', 'root', 'clang', 'runtime',
-                 'python', 'out'):
+    for name in ('cli', 'probe', 'root', 'clang', 'runtime',
+                 'out'):
         setattr(args, name, getattr(args, name).resolve())
     args.out.mkdir(parents=True, exist_ok=True)
     library = next((candidate for candidate in (
         args.clang.parent.parent / 'libxml2-legacy-2.13.9/usr/lib',
         args.clang.parent.parent.parent / 'libxml2-legacy-2.13.9/usr/lib')
         if candidate.is_dir()), None)
-    observer = args.root / 'tests/python/observe_ownership.py'
     vec_observer = args.root / 'tests/native/vec_observer.cpp'
     report = dict(task='indexed function-value calls', status='failed',
-                  python=run([args.python, '--version']), runs=[],
+                  runs=[],
                   rejections=[], panics=[])
     try:
         for case in POSITIVE:
@@ -132,16 +119,15 @@ def main():
             sources = {str(path.relative_to(manifest.parent)): digest(path)
                        for path in sorted(manifest.parent.rglob('*'))
                        if path.is_file()}
-            for backend in ('native', 'python'):
-                check = run([args.cli, 'check', '--project', manifest,
-                             '--backend', backend, '--format', 'json'],
-                            library=library)
-                row = dict(case=case, backend=backend, check=check,
-                           source_sha256=sources, status='failed')
-                report['runs'].append(row)
-                check_ok(check, 'check ' + backend)
-                assert json.loads(check['stdout'])['status'] == 'ok', check
-                row['status'] = 'passed'
+            check = run([args.cli, 'check', '--project', manifest,
+                         '--backend', 'native', '--format', 'json'],
+                        library=library)
+            row = dict(case=case, backend='native', check=check,
+                       source_sha256=sources, status='failed')
+            report['runs'].append(row)
+            check_ok(check, 'check ' + 'native')
+            assert json.loads(check['stdout'])['status'] == 'ok', check
+            row['status'] = 'passed'
 
             for opt in (0, 2):
                 row = dict(case=case, opt=opt, source_sha256=sources,
@@ -180,47 +166,12 @@ def main():
                 row['object_sha256'] = digest(native / 'cli/program.o')
                 row['status'] = 'passed'
 
-            python = args.out / case / 'python'
-            build = run([args.cli, 'build', '--project', manifest,
-                         '--backend', 'python', '--out-dir', python,
-                         '--format', 'json'], library=library)
-            row = dict(case=case, python=True, source_sha256=sources,
-                       build=build, status='failed')
-            report['runs'].append(row)
-            check_ok(build, 'python build')
-            assert json.loads(build['stdout'])['status'] == 'ok', build
-            row['execute'] = executed = run([args.python, '-s',
-                                             python / 'program.py'],
-                                            library=library)
-            check_ok(executed, 'python execute')
-            assert not executed['stdout'] and not executed['stderr'], executed
-            metadata = args.out / case / 'python-metadata'
-            emit = run([args.helper, '--project', manifest,
-                        '--out-dir', metadata], library=library)
-            row['emit'] = emit
-            check_ok(emit, 'python helper')
-            assert digest(python / 'program.py') == digest(metadata / 'program.py'), \
-                'helper differs from CLI output'
-            assert digest(python / 'langrt.py') == digest(metadata / 'langrt.py'), \
-                'helper runtime differs from CLI output'
-            observe = run([args.python, '-s', observer, metadata],
-                          library=library)
-            row['observe'] = observe
-            check_ok(observe, 'python observer')
-            data = json.loads(observe['stdout'])
-            row['python_observation'] = data
-            assert_python(case, data)
-            row['program_sha256'] = digest(python / 'program.py')
-            row['runtime_sha256'] = digest(python / 'langrt.py')
-            row['status'] = 'passed'
-
         manifest = args.root / f'tests/generics/indexed-calls/{PANIC}/lang.toml'
-        for backend in ('native', 'python'):
-            check = run([args.cli, 'check', '--project', manifest,
-                         '--backend', backend, '--format', 'json'],
-                        library=library)
-            check_ok(check, 'panic check ' + backend)
-            assert json.loads(check['stdout'])['status'] == 'ok', check
+        check = run([args.cli, 'check', '--project', manifest,
+                     '--backend', 'native', '--format', 'json'],
+                    library=library)
+        check_ok(check, 'panic check ' + 'native')
+        assert json.loads(check['stdout'])['status'] == 'ok', check
         for opt in (0, 2):
             row = dict(case=PANIC, opt=opt, status='failed')
             report['panics'].append(row)
@@ -237,63 +188,47 @@ def main():
             assert executed['stderr'].startswith('LANG_NATIVE_PANIC:v1:vec-index:'), \
                 executed
             row['status'] = 'passed'
-        python = args.out / PANIC / 'python'
-        build = run([args.cli, 'build', '--project', manifest,
-                     '--backend', 'python', '--out-dir', python,
-                     '--format', 'json'], library=library)
-        row = dict(case=PANIC, python=True, build=build, status='failed')
-        report['panics'].append(row)
-        check_ok(build, 'panic python build')
-        row['execute'] = executed = run([args.python, '-s',
-                                         python / 'program.py'],
-                                        library=library)
-        assert executed['exit'] == 101 and not executed['stdout'], executed
-        assert executed['stderr'].startswith('LANG_PANIC:'), executed
-        row['status'] = 'passed'
-
         for name, expected in REJECTS.items():
             manifest = args.root / f'tests/generics/indexed-calls/{name}/lang.toml'
-            for backend in ('native', 'python'):
-                check = run([args.cli, 'check', '--project', manifest,
-                             '--backend', backend, '--format', 'json'],
-                            library=library)
-                response = json.loads(check['stdout'])
-                codes = {item['code'] for item in response['diagnostics']}
-                assert check['exit'] == 1 and not check['stderr'], check
-                assert response['status'] == 'error' and codes == expected, check
-                assert 'E_IR_INVALID' not in codes, check
-                fresh = args.out / 'rejected' / name / backend / 'fresh'
-                fresh.parent.mkdir(parents=True, exist_ok=True)
-                shutil.rmtree(fresh, ignore_errors=True)
-                assert not fresh.exists(), fresh
-                argv = [args.cli, 'build', '--project', manifest,
-                        '--backend', backend, '--out-dir', fresh,
-                        '--format', 'json']
-                if backend == 'native':
-                    argv += ['--opt', '2']
-                fresh_result = run(argv, library=library)
-                assert fresh_result['exit'] == 1 and not fresh_result['stderr'], fresh_result
-                assert {d['code'] for d in json.loads(fresh_result['stdout'])['diagnostics']} == expected, fresh_result
-                assert not fresh.exists(), fresh
-                stale = args.out / 'rejected' / name / backend / 'stale'
-                shutil.rmtree(stale, ignore_errors=True)
-                stale.mkdir(parents=True, exist_ok=True)
-                for filename in ('program', 'program.o', 'program.py', 'langrt.py',
-                                 'unrelated'):
-                    (stale / filename).write_text('preserve-' + filename)
-                before = {path.name: digest(path) for path in stale.iterdir()}
-                stale_argv = list(argv)
-                stale_argv[stale_argv.index('--out-dir') + 1] = stale
-                stale_result = run(stale_argv, library=library)
-                assert stale_result['exit'] == 1 and not stale_result['stderr'], stale_result
-                assert {d['code'] for d in json.loads(stale_result['stdout'])['diagnostics']} == expected, stale_result
-                assert before == {path.name: digest(path) for path in stale.iterdir()}, \
-                    stale
-                report['rejections'].append(dict(
-                    case=name, backend=backend, check=check,
-                    fresh=fresh_result, stale=stale_result,
-                    fresh_absent=True, stale_preserved=True,
-                    status='passed'))
+            check = run([args.cli, 'check', '--project', manifest,
+                         '--backend', 'native', '--format', 'json'],
+                        library=library)
+            response = json.loads(check['stdout'])
+            codes = {item['code'] for item in response['diagnostics']}
+            assert check['exit'] == 1 and not check['stderr'], check
+            assert response['status'] == 'error' and codes == expected, check
+            assert 'E_IR_INVALID' not in codes, check
+            fresh = args.out / 'rejected' / name / 'native' / 'fresh'
+            fresh.parent.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(fresh, ignore_errors=True)
+            assert not fresh.exists(), fresh
+            argv = [args.cli, 'build', '--project', manifest,
+                    '--backend', 'native', '--out-dir', fresh,
+                    '--format', 'json']
+            if 'native' == 'native':
+                argv += ['--opt', '2']
+            fresh_result = run(argv, library=library)
+            assert fresh_result['exit'] == 1 and not fresh_result['stderr'], fresh_result
+            assert {d['code'] for d in json.loads(fresh_result['stdout'])['diagnostics']} == expected, fresh_result
+            assert not fresh.exists(), fresh
+            stale = args.out / 'rejected' / name / 'native' / 'stale'
+            shutil.rmtree(stale, ignore_errors=True)
+            stale.mkdir(parents=True, exist_ok=True)
+            for filename in ('program', 'program.o', 'unrelated'):
+                (stale / filename).write_text('preserve-' + filename)
+            before = {path.name: digest(path) for path in stale.iterdir()}
+            stale_argv = list(argv)
+            stale_argv[stale_argv.index('--out-dir') + 1] = stale
+            stale_result = run(stale_argv, library=library)
+            assert stale_result['exit'] == 1 and not stale_result['stderr'], stale_result
+            assert {d['code'] for d in json.loads(stale_result['stdout'])['diagnostics']} == expected, stale_result
+            assert before == {path.name: digest(path) for path in stale.iterdir()}, \
+                stale
+            report['rejections'].append(dict(
+                case=name, backend='native', check=check,
+                fresh=fresh_result, stale=stale_result,
+                fresh_absent=True, stale_preserved=True,
+                status='passed'))
         report['status'] = 'passed'
     finally:
         (args.out / 'report.json').write_text(
@@ -301,8 +236,7 @@ def main():
     print(json.dumps(dict(task=report['task'], status=report['status'],
                           runs=len(report['runs']),
                           panics=len(report['panics']),
-                          rejections=len(report['rejections']),
-                          python=report['python'])))
+                          rejections=len(report['rejections']))))
     return 0 if report['status'] == 'passed' else 1
 
 

@@ -4,7 +4,6 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 
@@ -12,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("mode", choices=("native-o0", "native-o2", "python"))
+    parser.add_argument("mode", choices=("native-o0", "native-o2"))
     parser.add_argument("--libxml")
     parser.add_argument("--panic", help="expected Native Panic reason")
     parser.add_argument("--expect-panic")
@@ -22,18 +21,13 @@ def main():
         env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
             str(Path(args.libxml).resolve()), env.get("LD_LIBRARY_PATH"),
         )))
-    native = args.mode.startswith("native")
-    if args.panic and not native:
-        parser.error("--panic requires a Native mode")
-    backend = "native" if native else "python"
     with tempfile.TemporaryDirectory(prefix="woozy-stdlib-") as temporary:
         out = Path(temporary) / "result"
         command = [args.compiler.resolve(), "build", "--project", args.manifest.resolve(),
-                   "--backend", backend, "--out-dir", out]
-        if native:
-            command.extend(("--opt", args.mode[-1]))
+                   "--backend", "native", "--out-dir", out]
+        command.extend(("--opt", args.mode[-1]))
         subprocess.run(command, cwd=temporary, env=env, check=True, timeout=180)
-        run = [out / "program"] if native else [sys.executable, "-B", out / "program.py"]
+        run = [out / "program"]
         if args.panic:
             result = subprocess.run(run, cwd=out, env=env, text=True,
                                     capture_output=True, timeout=10)

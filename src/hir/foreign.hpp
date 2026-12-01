@@ -28,44 +28,6 @@ inline TypeId binding_type(const modules::Project &p, TypeContext &ctx,
   } else throw std::invalid_argument("unknown foreign declaration type: " + name);
   return ctx.intern(t);
 }
-inline std::vector<ForeignBinding> binding_records(const modules::Project &p,
-                                                    TypeContext &ctx) {
-  std::vector<ForeignBinding> out;
-  if (p.foreign_bindings.empty()) return out;
-  auto error = binding_type(p, ctx, "lang.py.Error");
-  for (const auto &d : p.foreign_bindings) {
-    if (d.id.value != out.size())
-      throw std::invalid_argument("foreign declaration index/identity mismatch");
-    ForeignBinding b{d.id, TypeId{0}, {}, {}, error};
-    if (std::holds_alternative<modules::BindingType>(d.detail))
-      b.type = binding_type(p, ctx, d.identity);
-    else if (auto v = std::get_if<modules::BindingValue>(&d.detail))
-      b.type = binding_type(p, ctx, v->type);
-    else if (auto prop = std::get_if<modules::BindingProperty>(&d.detail))
-      b.type = binding_type(p, ctx, prop->type);
-    else if (auto index = std::get_if<modules::BindingIndexer>(&d.detail))
-      b.type = binding_type(p, ctx, index->result_type);
-    else if (auto slice = std::get_if<modules::BindingSlice>(&d.detail))
-      b.type = binding_type(p, ctx, slice->result_type);
-    else {
-      const auto &c = std::get<modules::BindingCallable>(d.detail);
-      Type sig; sig.kind = TypeKind::Function;
-      sig.result = binding_type(p, ctx, c.return_type);
-      if (c.error_type) sig.throws_type = binding_type(p, ctx, *c.error_type);
-      for (const auto &param : c.parameters) {
-        auto mode = param.mode == "ordinary" ? ParamMode::ordinary :
-                    param.mode == "move" ? ParamMode::move : ParamMode::inout;
-        sig.parameters.push_back({mode, binding_type(p, ctx, param.type)});
-      }
-      b.signature = ctx.intern(sig);
-      if (c.owner_type) b.owner = binding_type(p, ctx, *c.owner_type);
-      Type target; target.kind = TypeKind::ForeignCallable; target.binding = d.id;
-      b.type = ctx.intern(target);
-    }
-    out.push_back(b);
-  }
-  return out;
-}
 // Labels are in source order; omitted indices are in declaration order.
 // A null result means this candidate cannot bind this argument list.
 struct BoundArguments {
