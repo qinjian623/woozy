@@ -174,7 +174,33 @@ pub func ldexp(value0 f64, value1 i32) f64 {
         let fraction = bits & 0x000fffffffffffff;
         if fraction == 0 { return value0; }
     }
-    return __woozy_math_ldexp(value0, value1);
+    // The remaining cases use real multiplications so hosted rounding,
+    // denormal handling, and floating-point exceptions still apply.
+    // This scaling sequence follows musl's scalbn.c (runtime/native/math/COPYRIGHT).
+    var value = value0;
+    var power = value1;
+    if power > 1023 {
+        let large = __woozy_math_f64_from_bits(u64(2046) << 52);
+        value *= large;
+        power -= 1023;
+        if power > 1023 {
+            value *= large;
+            power -= 1023;
+            if power > 1023 { power = 1023; }
+        }
+    } else if power < -1022 {
+        // Leave a final exponent below -53 to avoid rounding a subnormal twice.
+        let small = __woozy_math_f64_from_bits(u64(1 + 53) << 52);
+        value *= small;
+        power += 1022 - 53;
+        if power < -1022 {
+            value *= small;
+            power += 1022 - 53;
+            if power < -1022 { power = -1022; }
+        }
+    }
+    let factor = __woozy_math_f64_from_bits(u64(1023 + power) << 52);
+    return value * factor;
 }
 pub func frexp(value0 f64) Fraction {
     var bits = __woozy_num_f64_bits(value0);

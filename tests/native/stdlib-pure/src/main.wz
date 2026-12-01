@@ -93,6 +93,10 @@ func main() i32 throws strconv.Error {
        math.signbit(math.ldexp(0.0, -2147483648)) ||
        math.ldexp(infinity, -2147483648) != infinity ||
        math.ldexp(-infinity, 2147483647) != -infinity { return 42; }
+    if math.ldexp(-subnormal, 1074) != -1.0 ||
+       math.ldexp(-1.5, -1074) != -(subnormal + subnormal) {
+        return 43;
+    }
     let far = math.ldexp(1.0, 900);
     let minimum_normal = strconv.parse_f64("2.2250738585072014e-308");
     if math.fmod(-far, -3.0) != -1.0 ||
