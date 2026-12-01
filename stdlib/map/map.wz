@@ -137,10 +137,13 @@ pub func get[K hash.Hash,V](values Map[K,V], key K) option.Option[V] {
     let buckets = values.buckets[0];
     let index = bucket_index(key, vec.len(buckets));
     let bucket = buckets[index];
-    switch find_index(bucket, key) {
-        case option.Option.Some(position): return option.Option[V].Some(bucket[position].value);
-        case option.Option.None: return option.Option[V].None;
+    for var position usize = 0; position < vec.len(bucket); position += 1 {
+        if K.equals(bucket[position].key, key) {
+            // Equality can re-enter the map and replace the matched slot.
+            return option.Option[V].Some(bucket[position].value);
+        }
     }
+    return option.Option[V].None;
 }
 
 // contains follows get's captured table, hash and bucket selection.
