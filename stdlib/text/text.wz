@@ -673,18 +673,34 @@ func pad_fill(fill u32) string throws PaddingError {
     }
 }
 func replace_empty(value string, replacement string) string {
-    if len(replacement) == 0 { return value; }
-    let data = bytes(value);
-    let data_bytes = vec.len(data);
-    let replacement_bytes = bytes(replacement);
+    let inserted_size = byte_len(replacement);
+    if inserted_size == 0 { return value; }
+    let length = len(value);
+    if length == 0 {
+        return compact_cursor_slice(replacement,0,cursor_end(replacement));
+    }
+    let data_bytes = byte_len(value);
     let out = vec.empty[u8]();
-    vec.reserve(out,data_bytes+vec.len(replacement_bytes));
-    append_bytes(out,replacement_bytes);
-    var offset usize = 0;
-    for offset < data_bytes {
-        let next = utf8_next(data,offset);
-        append_span(out,data,offset,next);
-        append_bytes(out,replacement_bytes);
+    // Reserve the completed size if the byte count is representable.
+    // Allocation still uses the ordinary Vec checks.
+    if length < (~usize(0)-data_bytes)/inserted_size {
+        vec.reserve(out,data_bytes+(length+1)*inserted_size);
+    }
+    __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
+    if length == data_bytes {
+        for var index usize = 0; index < length; index += 1 {
+            vec.push(out,u8(value[index]));
+            __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
+        }
+        return text_from_buffer(out);
+    }
+    let end = __woozy_text_cursor_at(value,length);
+    var offset u64 = 0;
+    for offset < end {
+        let read = __woozy_text_cursor_read(value,offset);
+        let next = offset + (read & CURSOR_STEP_MASK);
+        __woozy_text_append_cursor_range(out,value,offset,next);
+        __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
         offset = next;
     }
     return text_from_buffer(out);
@@ -724,11 +740,6 @@ func ascii_shift(value string, source_first u8, source_last u8,
 func append_bytes(out Vec[u8], source Vec[u8]) {
     vec.extend(out,source);
 }
-func append_span(out Vec[u8], data Vec[u8], start usize, end usize) {
-    for var index usize = start; index < end; index += 1 {
-        vec.push(out,data[index]);
-    }
-}
 func append_text(out Vec[u8], value string) {
     let size = byte_len(value);
     if size != 0 { __woozy_text_append_utf8_range(out,value,0,size); }
@@ -740,13 +751,6 @@ func text_from_buffer(data Vec[u8]) string {
     } catch problem Error {
         return "";
     }
-}
-func utf8_next(data Vec[u8], offset usize) usize {
-    let first = data[offset];
-    if first < 0x80 { return offset+1; }
-    if first < 0xe0 { return offset+2; }
-    if first < 0xf0 { return offset+3; }
-    return offset+4;
 }
 func utf8_decode(data Vec[u8], offset usize) u32 {
     let first = u32(data[offset]);

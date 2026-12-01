@@ -1011,6 +1011,12 @@ func check_find_replace_paths() i32 {
     // The replacement is a view of heap-owned text, with an embedded NUL.
     let expanded = text.repeat("中\0😀", 2);
     let insertion = expanded[1:4];
+    let ascii_view = ("!a\0bqrst?")[1:4];
+    if text.replace(ascii_view,"",insertion) !=
+        insertion+"a"+insertion+"\0"+insertion+"b"+insertion { return 1511; }
+    let mixed_view = ("!é\0中abc?")[1:4];
+    if text.replace(mixed_view,"","😀") != "😀é😀\0😀中😀" { return 1512; }
+    if text.replace("","",insertion) != insertion { return 1513; }
     if text.replace("a\0b\0", "\0", insertion) != "a\0😀中b\0😀中" {
         return 1510;
     }
