@@ -384,7 +384,12 @@ pub func replace(value string, old string, replacement string) string {
     let length = len(old);
     if length == 0 { return replace_empty(value,replacement); }
     let value_length = len(value);
-    if length > value_length { return value; }
+    if length >= value_length {
+        if length == value_length && value == old {
+            return compact_cursor_slice(replacement, 0, cursor_end(replacement));
+        }
+        return value;
+    }
     let needle = old[0];
     let first = __woozy_text_find_rune(value,0,needle);
     if first == value_length { return value; }
