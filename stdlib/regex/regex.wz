@@ -812,13 +812,7 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
             if text.len(literal) != 0 {
                 var maximum = ~usize(0);
                 if bounded { maximum = limit; }
-                let pieces = text.split_n(value, literal, maximum);
-                // Keep a piece from holding the rest of the input's storage.
-                for var index usize = 0; index < vec.len(pieces); index += 1 {
-                    let piece = pieces[index];
-                    pieces[index] = text.compact_cursor_slice(piece, 0, text.cursor_end(piece));
-                }
-                return pieces;
+                return text.split_n_compact(value, literal, maximum);
             }
         }
         case option.Option.None: {}

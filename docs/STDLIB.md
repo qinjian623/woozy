@@ -209,6 +209,7 @@ func main() throws os.Error {
 | `count(value string, needle string) usize` | 统计不重叠的匹配。空子串匹配所有码点边界，返回长度加一 |
 | `split(value string, separator string) Vec[string]` | 拆分；空分隔符按每个码点拆 |
 | `split_n(value string, separator string, limit usize) Vec[string]` | 最多返回 `limit` 段，最后一段保留剩余内容。限制为 0 时返回空 Vec，为 1 时返回包含原文的 Vec。空分隔符按码点拆 |
+| `split_n_compact(value string, separator string, limit usize) Vec[string]` | 拆分规则同 `split_n`，各段不会保留原字符串的堆内存 |
 | `split_lines(value string) Vec[string]` | 识别 LF、CRLF 和 CR，保留空行，结尾的换行符不额外产生一行。空串返回空 Vec |
 | `join(values Vec[string], separator string) string` | 用分隔符连接 |
 | `replace(value string, old string, replacement string) string` | 替换 |

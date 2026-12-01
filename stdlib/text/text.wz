@@ -505,12 +505,27 @@ pub func count(value string, needle string) usize {
 }
 
 pub func split_n(value string, separator string, limit usize) Vec[string] {
+    return split_pieces(value, separator, limit, false);
+}
+
+// Like split_n, with each piece detached from the input's heap storage.
+pub func split_n_compact(value string, separator string, limit usize) Vec[string] {
+    return split_pieces(value, separator, limit, true);
+}
+
+func split_piece(value string, start u64, end u64, compact bool) string {
+    if compact { return __woozy_text_cursor_compact(value, start, end); }
+    return __woozy_text_cursor_slice(value, start, end);
+}
+
+func split_pieces(value string, separator string, limit usize, compact bool) Vec[string] {
     let out = vec.empty[string]();
     if limit == 0 { return out; }
     let length = len(value);
     let separator_length = len(separator);
     if limit == 1 || separator_length > length {
-        vec.push(out,value);
+        if compact { vec.push(out, compact_cursor_slice(value, 0, cursor_end(value))); }
+        else { vec.push(out,value); }
         return out;
     }
     let end = __woozy_text_cursor_at(value,length);
@@ -519,10 +534,10 @@ pub func split_n(value string, separator string, limit usize) Vec[string] {
         for var pieces usize = 0; offset < end && pieces+1 < limit; pieces += 1 {
             let read = __woozy_text_cursor_read(value,offset);
             let next = offset + (read & CURSOR_STEP_MASK);
-            vec.push(out,__woozy_text_cursor_slice(value,offset,next));
+            vec.push(out,split_piece(value, offset, next, compact));
             offset = next;
         }
-        if offset < end { vec.push(out,__woozy_text_cursor_slice(value,offset,end)); }
+        if offset < end { vec.push(out,split_piece(value, offset, end, compact)); }
         return out;
     }
     // A matched separator occupies the same cursor distance in either string.
@@ -533,7 +548,7 @@ pub func split_n(value string, separator string, limit usize) Vec[string] {
         for var pieces usize = 1; pieces < limit; pieces += 1 {
             let matched = next_scalar(value,rune,start,end);
             if matched == 0 { break; }
-            vec.push(out,__woozy_text_cursor_slice(value,start,matched-width));
+            vec.push(out,split_piece(value, start, matched-width, compact));
             start = matched;
         }
     } else {
@@ -541,12 +556,12 @@ pub func split_n(value string, separator string, limit usize) Vec[string] {
         var cursor = SearchCursor(offset:0,index:0);
         for var pieces usize = 1; pieces < limit; pieces += 1 {
             if scan_matches(value,table,inout cursor,1,0) == 0 { break; }
-            vec.push(out,__woozy_text_cursor_slice(value,start,cursor.offset-width));
+            vec.push(out,split_piece(value, start, cursor.offset-width, compact));
             start = cursor.offset;
         }
     }
-    if start == 0 { vec.push(out,value); }
-    else { vec.push(out,__woozy_text_cursor_slice(value,start,end)); }
+    if start == 0 && !compact { vec.push(out,value); }
+    else { vec.push(out,split_piece(value, start, end, compact)); }
     return out;
 }
 
