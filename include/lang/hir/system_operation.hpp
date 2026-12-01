@@ -97,7 +97,8 @@ enum class SystemOperation : uint16_t {
   // Private cursor-range bulk copy owned by std/text. Unlike
   // text_append_utf8_range, both bounds use opaque cursor positions.
   text_append_cursor_range = 251,
-  text_join_ranges = 252
+  text_join_ranges = 252,
+  map_swap_take = 253
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -204,7 +205,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 81> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 82> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -242,6 +243,7 @@ inline constexpr std::array<SystemOperationSpec, 81> value_system_operations{{
   {SystemOperation::vec_extend_trivial, "__woozy_vec_extend_trivial", "bool", {"Vec[A]", "Vec[A]"}, 2, "std/vec", 1},
   {SystemOperation::heap_try_clone_reserved_trivial, "__woozy_heap_try_clone_reserved_trivial", "Option[Vec[A]]", {"Vec[A]"}, 1, "std/heap", 1},
   {SystemOperation::vec_rotate_right_one, "__woozy_vec_rotate_right_one", "bool", {"Vec[A]", "usize", "usize"}, 3, "std/vec", 1},
+  {SystemOperation::map_swap_take, "__woozy_map_swap_take", "A", {"Vec[A]", "usize"}, 2, "std/map", 1},
   {SystemOperation::map_probe_requires_copy, "__woozy_map_probe_requires_copy", "bool", {"Vec[A]"}, 1, "std/map", 1},
   {SystemOperation::num_parse_i64, "__woozy_num_parse_i64", "Result[i64,i32]", {"string"}, 1, "std/strconv"},
   {SystemOperation::num_format_i64, "__woozy_num_format_i64", "string", {"i64"}, 1, "std/strconv"},

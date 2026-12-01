@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 253))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 254))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -39,7 +39,7 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245, 247, 248, 250, 251, 252})
+                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
@@ -276,6 +276,9 @@ def validate_registry_entries() -> None:
     expected_header[252] = (
         '{SystemOperation::text_join_ranges, "__woozy_text_join_ranges", '
         '"string", {"string", "Vec[u64]", "string"}, 3, "std/text"},')
+    expected_header[253] = (
+        '{SystemOperation::map_swap_take, "__woozy_map_swap_take", '
+        '"A", {"Vec[A]", "usize"}, 2, "std/map", 1},')
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
               'result: "Result[std/os.FileInfo,i32]", parameters: ["Vec[u8]"], '
@@ -393,6 +396,9 @@ def validate_registry_entries() -> None:
         'OperationSpec(operation: 252, name: "__woozy_text_join_ranges", '
         'result: "string", parameters: ["string", "Vec[u64]", "string"], '
         'owner: "std/text", type_arity: 0)')
+    expected_system[253] = (
+        'OperationSpec(operation: 253, name: "__woozy_map_swap_take", '
+        'result: "A", parameters: ["Vec[A]", "usize"], owner: "std/map", type_arity: 1)')
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:
             fail(f"oracle: C++ registry entry for op.{operation} changed")

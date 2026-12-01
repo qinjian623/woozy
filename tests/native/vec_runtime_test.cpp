@@ -662,6 +662,25 @@ static int test_single_allocation_storage() {
   return 0;
 }
 
+static void test_swap_take() {
+  auto *v = lang_vec_new_v1(3, sizeof(int), copy, drop);
+  for (int value : {11, 22, 33}) lang_vec_init_v1(v, &value);
+  drops.clear();
+  int removed = 0;
+  lang_vec_swap_take_v1(v, 0, &removed, 0, 0, 0);
+  if (removed != 11 || !drops.empty() || v->length != 2 ||
+      v->initialized != 2 || *static_cast<int *>(lang_vec_at_v1(v, 0)) != 33)
+    std::abort();
+  drop(&removed);
+  lang_vec_swap_take_v1(v, 1, &removed, 0, 0, 0);
+  if (removed != 22 || drops != std::vector<int>{11} ||
+      v->length != 1 || v->initialized != 1)
+    std::abort();
+  drop(&removed);
+  lang_vec_release_v1(v);
+  if (drops != std::vector<int>{11,22,33}) std::abort();
+}
+
 int main(int argc, char **argv) {
   std::string mode = argc > 1 ? argv[1] : "normal";
   if (mode == "null-observe") {
@@ -686,6 +705,19 @@ int main(int argc, char **argv) {
         observed_indices[1] != 0)
       return 12;
     return 0;
+  }
+  if (mode == "swap-take-empty" || mode == "swap-take-partial-pin" ||
+      mode == "swap-take-valid-pin") {
+    const bool empty = mode == "swap-take-empty";
+    auto *v = lang_vec_new_v1(empty ? 0 : 2, sizeof(int), nullptr, nullptr);
+    int value = 1;
+    if (!empty) {
+      lang_vec_init_v1(v, &value);
+      if (mode == "swap-take-valid-pin") lang_vec_init_v1(v, &value);
+    }
+    lang_vec_begin_v1(v);
+    lang_vec_swap_take_v1(v, 0, &value, 42, 7, 14);
+    return 9;
   }
   if (mode == "rotate-bounds") {
     auto *v = lang_vec_new_v1(2, sizeof(int), copy, drop);
@@ -787,6 +819,7 @@ int main(int argc, char **argv) {
   test_rotate_right_one();
   test_rotate_left_one();
   test_trivial_extend();
+  test_swap_take();
 
   std::puts("reverse-index-and-prefix-ok");
   return 0;

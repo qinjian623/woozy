@@ -9,6 +9,7 @@
 #include "alloc.hpp"
 #include "gc.hpp"
 #include "gc_program.hpp"
+#include "gc_runtime.hpp"
 #include "gc_world.hpp"
 #include "vec.hpp"
 #include "weak.hpp"
@@ -1063,6 +1064,94 @@ int mode_rotate_multichunk_gc() {
   return 0;
 }
 
+// Verify the old and new initialized prefixes at the real critical boundaries.
+struct SwapTakePublication {
+  LangVec *outer;
+  LangVec *selected;
+  LangVec *tail;
+  LangVec *out;
+  decltype(hooks_v1.enter_critical) enter;
+  decltype(hooks_v1.leave_critical) leave;
+  unsigned entries = 0;
+  unsigned exits = 0;
+};
+
+SwapTakePublication *g_swap_take = nullptr;
+
+int mode_swap_take_gc() {
+  CHECK(lang_gc_program_init_v1() == LANG_GC_PROGRAM_OK);
+  const uint64_t base = gc_test_alloc_live();
+  auto self_cycle = [] {
+    auto *vec = lang_vec_new_v1(1, sizeof(LangVec *), snapshot_copy, snapshot_drop);
+    lang_vec_retain_v1(vec);
+    lang_vec_init_v1(vec, &vec);
+    CHECK(lang_gc_program_register_v1(vec, &kVecSelfOps));
+    return vec;
+  };
+  auto *selected = self_cycle();
+  auto *tail = self_cycle();
+  auto *outer = lang_vec_new_v1(2, sizeof(LangVec *), snapshot_copy, snapshot_drop);
+  lang_vec_init_v1(outer, &selected);
+  lang_vec_init_v1(outer, &tail);
+  CHECK(lang_gc_program_register_v1(outer, &kVecSelfOps));
+  auto *selected_weak = lang_weak_downgrade_v1(selected, &selected->weak_control);
+  auto *tail_weak = lang_weak_downgrade_v1(tail, &tail->weak_control);
+  CHECK(selected_weak && tail_weak);
+  CHECK(registry_live() == 3);
+
+  SwapTakePublication publication{outer, selected, tail, nullptr,
+                                  hooks_v1.enter_critical, hooks_v1.leave_critical};
+  CHECK(publication.enter && publication.leave);
+  g_swap_take = &publication;
+  hooks_v1.enter_critical = []() noexcept {
+    auto &p = *g_swap_take;
+    const int32_t entered = p.enter();
+    CHECK(entered == 1 && !lang_gc_world_can_collect_v1());
+    CHECK(p.outer->initialized == 2 && p.outer->length == 2);
+    CHECK(slot_value(p.outer, 0) == p.selected && slot_value(p.outer, 1) == p.tail);
+    ++p.entries;
+    return entered;
+  };
+  hooks_v1.leave_critical = [](int32_t entered) noexcept {
+    auto &p = *g_swap_take;
+    CHECK(entered == 1 && !lang_gc_world_can_collect_v1());
+    CHECK(p.outer->initialized == 1 && p.outer->length == 1);
+    CHECK(slot_value(p.outer, 0) == p.tail && p.out == p.selected);
+    ++p.exits;
+    p.leave(entered);
+  };
+  lang_vec_swap_take_v1(outer, 0, &publication.out, 0, 0, 0);
+  hooks_v1.enter_critical = publication.enter;
+  hooks_v1.leave_critical = publication.leave;
+  g_swap_take = nullptr;
+  CHECK(publication.entries == 1 && publication.exits == 1);
+  CHECK(selected->refs == 2 && tail->refs == 2);
+  CHECK(g_snapshot_copies == 0 && g_snapshot_drops == 0);
+
+  // Only the returned strong owner keeps the selected cycle alive now. The
+  // moved tail remains reachable through the shortened outer Vec.
+  LangGcStats stats{};
+  CHECK(lang_gc_runtime_collect_v1(2000000000LL, &stats) == 0);
+  CHECK(stats.traced_edges == 3 && stats.collected == 0 && registry_live() == 3);
+  CHECK(lang_weak_alive_v1(selected_weak) && lang_weak_alive_v1(tail_weak));
+  lang_vec_release_v1(publication.out);
+  CHECK(lang_gc_runtime_collect_v1(2000000000LL, &stats) == 0);
+  CHECK(stats.collected == 1 && registry_live() == 2);
+  CHECK(!lang_weak_alive_v1(selected_weak) && lang_weak_alive_v1(tail_weak));
+
+  lang_vec_release_v1(outer);
+  CHECK(g_snapshot_drops == 1);
+  CHECK(lang_gc_runtime_collect_v1(2000000000LL, &stats) == 0);
+  CHECK(stats.collected == 1 && registry_live() == 0);
+  CHECK(!lang_weak_alive_v1(tail_weak));
+  lang_weak_release_v1(selected_weak);
+  lang_weak_release_v1(tail_weak);
+  CHECK(gc_test_alloc_live() == base);
+  CHECK(lang_gc_program_finish_v1() == LANG_GC_PROGRAM_OK);
+  std::puts("VEC_GRAPH_SWAP_TAKE_GC_OK");
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // 10. Default disabled path: no gettid, no registry, owning Vec still correct.
 
@@ -1132,6 +1221,8 @@ int main(int argc, char **argv) {
     return mode_self_set_pre_copied();
   if (std::strcmp(argv[1], "rotate-multichunk-gc") == 0)
     return mode_rotate_multichunk_gc();
+  if (std::strcmp(argv[1], "swap-take-gc") == 0)
+    return mode_swap_take_gc();
   if (std::strcmp(argv[1], "disabled-fast") == 0)
     return mode_disabled_fast();
   std::fprintf(stderr, "unknown mode: %s\n", argv[1]);

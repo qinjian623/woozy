@@ -833,6 +833,28 @@ extern "C" bool lang_vec_pop_v1(LangVec *v, void *out) noexcept {
   }
   return true;
 }
+extern "C" void lang_vec_swap_take_v1(LangVec *v, uint64_t index,
+                                       void *out, uint64_t snapshot,
+                                       uint64_t begin, uint64_t end) noexcept {
+  if (index >= v->length || v->initialized != v->length)
+    lang_native_panic_v1(4, snapshot, begin, end);
+  if (__atomic_load_n(&v->iterations, __ATOMIC_ACQUIRE))
+    lang_native_panic_v1(8, snapshot, begin, end);
+  const uint64_t last = v->length - 1;
+  void *selected = element(v, index);
+  copy_bytes(out, selected, v->stride);
+  auto publish = [&] {
+    if (index != last) copy_bytes(selected, element(v, last), v->stride);
+    v->initialized = last;
+    v->length = last;
+  };
+  if (has_owner_ops(v)) {
+    lang::native::gc_program::CriticalGuard guard;
+    publish();
+  } else {
+    publish();
+  }
+}
 extern "C" void lang_vec_resize_v1(LangVec *v, uint64_t length,
                                     const void *fill) noexcept {
   const uint64_t old_length = v->length;

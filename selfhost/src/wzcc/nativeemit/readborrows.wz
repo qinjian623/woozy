@@ -13,6 +13,7 @@ import "std/vec" as vec;
 struct ReadVecOps {
     length u32;
     pop u32;
+    map_swap_take u32;
     type_query u32;
     text_len u32;
     text_byte_len u32;
@@ -305,7 +306,7 @@ func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
                     // This query only inspects the statically resolved type.
                     if id == ops.type_query { return true; }
                     if id == ops.length { return read_vec_receiver(body, index, i, state); }
-                    return id == ops.pop &&
+                    return (id == ops.pop || id == ops.map_swap_take) &&
                         read_leaf_vec_receiver(body, index, i, inout state);
                 case option.Option.None: return false;
             }
@@ -361,7 +362,8 @@ func read_safe_exit(body ir.Function, index ReadIndex, term ir.Terminator,
                            !read_op(i.op, ir.Op.Copy) && !read_op(i.op, ir.Op.Call) &&
                            !(read_op(i.op, ir.Op.SystemCall) &&
                              (read_system_is(i.system, ops.text_bytes) ||
-                              read_system_is(i.system, ops.pop))) {
+                              read_system_is(i.system, ops.pop) ||
+                              read_system_is(i.system, ops.map_swap_take))) {
                             return false;
                         }
                     }
@@ -719,11 +721,12 @@ func projected_vec_read_plan(body ir.Function, comparisons map.Map[usize, bool],
 
 func vec_read_borrow_plans(state inout emitcore.Emitter)
     Vec[option.Option[emitcore.VecReadBorrowPlan]] throws emitcore.Error {
-    var ops = ReadVecOps(length: 0, pop: 0, type_query: 0, text_len: 0,
+    var ops = ReadVecOps(length: 0, pop: 0, map_swap_take: 0, type_query: 0, text_len: 0,
         text_byte_len: 0, text_cursor_at: 0, text_cursor_read: 0, text_bytes: 0);
     for spec in system.operations() {
         if spec.name == "__woozy_vec_len" { ops.length = spec.operation; }
         if spec.name == "__woozy_vec_pop" { ops.pop = spec.operation; }
+        if spec.name == "__woozy_map_swap_take" { ops.map_swap_take = spec.operation; }
         if spec.name == "__woozy_map_probe_requires_copy" { ops.type_query = spec.operation; }
         if spec.name == "__woozy_text_len" { ops.text_len = spec.operation; }
         if spec.name == "__woozy_text_byte_len" { ops.text_byte_len = spec.operation; }
@@ -731,7 +734,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter)
         if spec.name == "__woozy_text_cursor_read" { ops.text_cursor_read = spec.operation; }
         if spec.name == "__woozy_text_bytes" { ops.text_bytes = spec.operation; }
     }
-    if ops.length == 0 || ops.pop == 0 || ops.type_query == 0 ||
+    if ops.length == 0 || ops.pop == 0 || ops.map_swap_take == 0 || ops.type_query == 0 ||
        ops.text_len == 0 || ops.text_byte_len == 0 || ops.text_cursor_at == 0 ||
        ops.text_cursor_read == 0 || ops.text_bytes == 0 { return []; }
     let functions = state.input.functions;

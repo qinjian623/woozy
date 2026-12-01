@@ -376,6 +376,24 @@
               {args[0], element_storage(t, copy)});
       break;
     }
+    case SystemOperation::map_swap_take: {
+      const auto t = element();
+      auto *layout = lower_type(t);
+      if (type_owns_c_resource(t, true)) {
+        guard(builder.getTrue(), 10, i.source);
+        return llvm::UndefValue::get(layout);
+      }
+      const auto bytes = module.getDataLayout().getTypeAllocSize(layout);
+      auto *out = storage(bytes.getFixedValue() == 0 ? builder.getInt8Ty() : layout);
+      start_lifetime(out);
+      runtime("lang_vec_swap_take_v1", builder.getVoidTy(),
+              {args[0], args[1], out, builder.getInt64(i.source.snapshot.value),
+               builder.getInt64(i.source.begin_byte),
+               builder.getInt64(i.source.end_byte)});
+      auto *moved = builder.CreateLoad(layout, out);
+      end_lifetime(out);
+      return moved;
+    }
     case SystemOperation::vec_pop: {
       auto t = element();
       auto *layout = lower_type(t);

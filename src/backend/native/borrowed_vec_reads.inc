@@ -393,7 +393,8 @@
               i.system == hir::SystemOperation::text_cursor_read ||
               i.system == hir::SystemOperation::text_bytes)
             break;
-          if (i.system == hir::SystemOperation::vec_pop) {
+          if (i.system == hir::SystemOperation::vec_pop ||
+              i.system == hir::SystemOperation::map_swap_take) {
             if (!leaf_vec_receiver(i)) return std::nullopt;
             break;
           }
@@ -428,7 +429,8 @@
               definition->op != Op::call &&
               !(definition->op == Op::system_call &&
                 (definition->system == hir::SystemOperation::text_bytes ||
-                 definition->system == hir::SystemOperation::vec_pop)))
+                 definition->system == hir::SystemOperation::vec_pop ||
+                 definition->system == hir::SystemOperation::map_swap_take)))
             return std::nullopt;
         }
         break;

@@ -173,6 +173,13 @@ pub func remove[K hash.Hash,V](values Map[K,V], key K) option.Option[V] {
     let bucket = buckets[index];
     switch find_index(bucket, key) {
         case option.Option.Some(position): {
+            // An external retain or release can observe the order of the old
+            // replacement, pop and count update, so keep that path for such entries.
+            if !__woozy_map_probe_requires_copy[Vec[Vec[Entry[K,V]]]](values.buckets) {
+                let removed = __woozy_map_swap_take[Entry[K,V]](bucket, position);
+                values.size[0] = values.size[0] - 1;
+                return option.Option[V].Some(removed.value);
+            }
             let removed = bucket[position].value;
             let last = vec.len(bucket) - 1;
             if position != last {

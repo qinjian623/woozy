@@ -5,6 +5,7 @@ import "app/wzcc/nativeemit/core" as emitcore;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
 import "std/option" as option;
+import "std/strconv" as strconv;
 import "std/text" as text;
 import "std/vec" as vec;
 
@@ -1137,6 +1138,27 @@ func e_value_system_call(instruction nativeir.Instruction,
                 }
                 let rotated = emitcore.runtime("lang_vec_rotate_right_one_v1", "i1", args, inout state);
                 return option.Option[emitcore.Value].Some(rotated);
+            }
+            if operation == 253 {
+                let element = instruction.type_id;
+                let layout = emitcore.lower_type(element, inout state);
+                if emitvalues.map_probe_requires_copy(element, inout state) {
+                    emitcore.guard(emitvalues.e_true(), 10, instruction.source, inout state);
+                    return option.Option[emitcore.Value].Some(emitcore.Value(type_name: layout, reference: "undef"));
+                }
+                var scratch = layout;
+                if emitcore.b_empty_size_id(element, inout state) { scratch = "i8"; }
+                let out = emitcore.storage(scratch, inout state);
+                emitcore.start_lifetime(out, inout state);
+                let source = instruction.source;
+                let snapshot = emitcore.Value(type_name: "i64", reference: strconv.format_u64(source.snapshot));
+                let begin = emitcore.Value(type_name: "i64", reference: strconv.format_u64(source.begin_byte));
+                let end = emitcore.Value(type_name: "i64", reference: strconv.format_u64(source.end_byte));
+                emitcore.runtime("lang_vec_swap_take_v1", "void",
+                    [args[0], args[1], out, snapshot, begin, end], inout state);
+                let moved = emitvalues.e_load(layout, out, inout state);
+                emitcore.end_lifetime(out, inout state);
+                return option.Option[emitcore.Value].Some(moved);
             }
             if operation >= 34 && operation <= 42 {
                 let declared = emitcore.type_of(state, instruction.type_id);

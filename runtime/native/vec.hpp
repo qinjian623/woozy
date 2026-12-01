@@ -73,6 +73,12 @@ void lang_vec_reserve_v1(LangVec *, uint64_t minimum) noexcept;
 // Pop moves one owner out and never drops it.
 void lang_vec_push_v1(LangVec *, const void *value) noexcept;
 bool lang_vec_pop_v1(LangVec *, void *out) noexcept;
+// Move the selected owner into fresh, independent storage and fill its slot
+// with the last owner without calling copy/drop. The Vec must be fully
+// initialized. Invalid indices Panic before the active-iteration check.
+// Callers must prove that moving the element skips no external callbacks.
+void lang_vec_swap_take_v1(LangVec *, uint64_t index, void *out,
+                           uint64_t snapshot, uint64_t begin, uint64_t end) noexcept;
 // Resize and slice perform logical copies: the element copy callback runs
 // before the new edge is published, and no callback runs inside the short
 // graph-critical publication window.

@@ -1,7 +1,9 @@
 package app;
 import "fixture/lib" as fixture;
 import "std/ffi" as ffi;
+import "std/hash" as hash;
 import "std/map" as map;
+import "std/option" as option;
 import "std/vec" as vec;
 
 func callback(value i32, context u64) i32 {
@@ -120,6 +122,60 @@ func check_resource_container_operations() i32 {
     return 0;
 }
 
+struct CollisionKey { id i32; }
+
+impl hash.Hash for CollisionKey {
+    func hash(value Self) u64 { return 0; }
+    func equals(left Self, right Self) bool { return left.id == right.id; }
+}
+
+func check_resource_swap_removal() i32 {
+    let first = ResourcePayload(resource: fixture.cf_resource_new(1001));
+    let middle = ResourcePayload(resource: fixture.cf_resource_new(1002));
+    let last = ResourcePayload(resource: fixture.cf_resource_new(1003));
+    let key_first = CollisionKey(id: 1);
+    let key_middle = CollisionKey(id: 2);
+    let key_last = CollisionKey(id: 3);
+    let lookup = map.new[CollisionKey,ResourcePayload]();
+    map.insert(lookup, key_first, first);
+    map.insert(lookup, key_middle, middle);
+    map.insert(lookup, key_last, last);
+
+    // The scan visits two entries in one bucket. The old copy/replace/pop
+    // path adds four more retain/release pairs to the two projection pairs.
+    var retains = fixture.cf_resource_retain_calls();
+    var releases = fixture.cf_resource_release_calls();
+    let removed = map.remove(lookup, key_middle);
+    if fixture.cf_resource_retain_calls() - retains != 6 ||
+       fixture.cf_resource_release_calls() - releases != 6 { return 82; }
+    switch removed {
+        case option.Option.Some(payload): {
+            if fixture.cf_resource_value(payload.resource) != 1002 { return 83; }
+        }
+        case option.Option.None: return 83;
+    }
+    if map.len(lookup) != 2 || map.contains(lookup, key_middle) ||
+       !map.contains(lookup, key_first) { return 84; }
+    switch map.get(lookup, key_last) {
+        case option.Option.Some(payload): {
+            if fixture.cf_resource_value(payload.resource) != 1003 { return 85; }
+        }
+        case option.Option.None: return 85;
+    }
+
+    let values Vec[ResourcePayload] = [first, middle, last];
+    retains = fixture.cf_resource_retain_calls();
+    releases = fixture.cf_resource_release_calls();
+    let taken = vec.swap_remove(values, 0);
+    // The old pop/extract-and-replace path makes five C calls of each kind.
+    if fixture.cf_resource_retain_calls() - retains != 5 ||
+       fixture.cf_resource_release_calls() - releases != 5 { return 86; }
+    if vec.len(values) != 2 || fixture.cf_resource_value(taken.resource) != 1001 ||
+       fixture.cf_resource_value(values[0].resource) != 1003 ||
+       fixture.cf_resource_value(values[1].resource) != 1002 { return 87; }
+    return 0;
+}
+
 func main() i32 {
     if fixture.cf_i8(-5) != -4 { return 1; }
     if fixture.cf_i16(-1000) != -1002 { return 2; }
@@ -210,6 +266,8 @@ func main() i32 {
     if fixture.cf_resource_live() != 0 { return 50; }
     let resource_ops = check_resource_container_operations();
     if resource_ops != 0 { return resource_ops; }
+    let swap_removal = check_resource_swap_removal();
+    if swap_removal != 0 { return swap_removal; }
     let parameter_field = check_parameter_field_resource();
     if parameter_field != 0 { return parameter_field; }
     if fixture.cf_resource_live() != 0 { return 79; }
