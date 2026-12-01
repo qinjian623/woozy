@@ -121,6 +121,7 @@ func match_rune(table Vec[SearchStep], matched usize, rune u32) usize {
 func scan_matches(value string, table Vec[SearchStep],
     cursor inout SearchCursor, limit usize, initial usize) usize {
     let length = len(value);
+    let ascii = byte_len(value) == length;
     let pattern_length = vec.len(table);
     let first = table[0].rune;
     var index = cursor.index;
@@ -129,10 +130,16 @@ func scan_matches(value string, table Vec[SearchStep],
     var total usize = 0;
     var end = cursor;
     for index < length {
-        let read = __woozy_text_cursor_read(value,offset);
-        offset += read & CURSOR_STEP_MASK;
+        var rune u32 = 0;
+        if ascii {
+            rune = value[index];
+            offset += 1;
+        } else {
+            let read = __woozy_text_cursor_read(value,offset);
+            offset += read & CURSOR_STEP_MASK;
+            rune = u32(read >> 32);
+        }
         index += 1;
-        let rune = u32(read >> 32);
         let step = table[matched];
         if step.rune == rune {
             matched += 1;
