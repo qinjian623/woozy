@@ -78,6 +78,12 @@ func main() i32 throws strconv.Error {
     if !math.signbit(math.trunc(-subnormal)) || math.signbit(math.trunc(subnormal)) ||
        math.trunc(-0.0) != 0.0 || !math.signbit(math.trunc(-0.0)) ||
        !math.signbit(math.trunc(-boundary_value)) { return 33; }
+    if math.ldexp(-1.5, -1022) != -3.337610787760802e-308 ||
+       math.ldexp(-1.0, -1074) != -subnormal ||
+       !math.signbit(math.ldexp(-1.0, -1075)) ||
+       !math.isinf(math.ldexp(1.0, 1024)) ||
+       math.ldexp(1.0, -2147483648) != 0.0 ||
+       !math.isinf(math.ldexp(1.0, 2147483647)) { return 38; }
     let two52 = math.ldexp(1.0, 52);
     if math.trunc(two52 - 0.5) != two52 - 1.0 ||
        math.trunc(-(two52 - 0.5)) != -(two52 - 1.0) ||
