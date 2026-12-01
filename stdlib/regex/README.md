@@ -222,6 +222,7 @@ start is kept until it dies or matches. `find` and `find_from` use
 `std/text.find_from` when the compiled pattern matches the source text
 literally. Nonempty literal separators also use `std/text` for splitting,
 and literal `replace_all` uses `std/text.replace`.
+For an empty literal, `find_all` builds the code-point boundaries directly.
 
 With the ordinary runner, split and replace convert the input to UTF-8
 bytes plus code-point-to-byte offsets once and reuse the runner across

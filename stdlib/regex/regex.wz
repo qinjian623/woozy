@@ -767,6 +767,21 @@ pub func is_match(compiled Pattern, value string) bool {
 // An empty match at the end is included once and then stops.  Ordinary
 // matching ignores capture tag states without copying tags.
 pub func find_all(compiled Pattern, value string) Vec[Match] {
+    switch compiled.literal {
+        case option.Option.Some(literal): {
+            if text.len(literal) == 0 {
+                let count = text.len(value) + 1;
+                let out = [Match(start:0, end:0)];
+                if count == 1 { return out; }
+                vec.reserve(out, count);
+                for var position usize = 1; position < count; position += 1 {
+                    vec.push(out, Match(start:position, end:position));
+                }
+                return out;
+            }
+        }
+        case option.Option.None: {}
+    }
     let out = vec.empty[Match]();
     let runner = runner_for(compiled, value);
     let scratch = make_scratch();

@@ -698,6 +698,8 @@ func check_find_all() bool throws regex.Error {
         [0, 0, 1, 1, 2, 2]) { return false; }
     if !same_usizes(flatten_matches(regex.find_all(regex.compile(""), "")),
         [0, 0]) { return false; }
+    if !same_usizes(flatten_matches(regex.find_all(regex.compile(""), "中😀")),
+        [0, 0, 1, 1, 2, 2]) { return false; }
     if !same_usizes(flatten_matches(regex.find_all(regex.compile("a*"), "ba")),
         [0, 0, 1, 2, 2, 2]) { return false; }
     if !same_usizes(flatten_matches(regex.find_all(regex.compile("^"), "abc")),
