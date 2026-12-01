@@ -771,8 +771,9 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
         case option.Option.Some(literal): {
             if text.len(literal) == 0 {
                 let count = text.len(value) + 1;
+                if count == 1 { return [Match(start:0, end:0)]; }
+                if count == 2 { return [Match(start:0, end:0), Match(start:1, end:1)]; }
                 let out = [Match(start:0, end:0)];
-                if count == 1 { return out; }
                 vec.reserve(out, count);
                 for var position usize = 1; position < count; position += 1 {
                     vec.push(out, Match(start:position, end:position));
@@ -976,20 +977,15 @@ func reset_capture_runner(runner CaptureRunner) {
 }
 
 func copy_tags(tags Vec[usize]) Vec[usize] {
-    let out = vec.make[usize](vec.len(tags), NO_STATE);
-    for var index usize = 0; index < vec.len(tags); index += 1 {
-        out[index] = tags[index];
-    }
-    return out;
+    return tags[:];
 }
 
 // add_capture_thread adds one tagged thread and its epsilon closure.  Tags are
 // treated as immutable handles: a tag state clones before writing, so split
 // branches can share the old vector safely.  The seen map deduplicates both
 // epsilon states and consuming states; the first thread in priority order wins.
-func add_capture_thread(runner CaptureRunner, seed usize, start usize,
-    position usize, tags Vec[usize]) {
-    let stack = vec.empty[CaptureFrame]();
+func add_capture_thread(runner CaptureRunner, stack Vec[CaptureFrame],
+    seed usize, start usize, position usize, tags Vec[usize]) {
     vec.push(stack, CaptureFrame(state:seed, tags:tags));
     let count = vec.len(runner.input);
     for vec.len(stack) != 0 {
@@ -1073,8 +1069,11 @@ func search_captures(runner CaptureRunner, from usize,
     var best_end usize = 0;
     var best_tags = vec.empty[usize]();
     var position usize = from;
+    // Tags are immutable outside the clone made on a tag write.
     let initial_tags = vec.make[usize](groups * 2, NO_STATE);
-    add_capture_thread(runner, runner.compiled.start, position, position,
+    let stack = vec.empty[CaptureFrame]();
+    let seeds = vec.empty[CaptureThread]();
+    add_capture_thread(runner, stack, runner.compiled.start, position, position,
         initial_tags);
     for true {
         for var index usize = 0; index < vec.len(runner.active); index += 1 {
@@ -1084,7 +1083,7 @@ func search_captures(runner CaptureRunner, from usize,
                 if start < best_start || (start == best_start && position > best_end) {
                     best_start = start;
                     best_end = position;
-                    best_tags = copy_tags(thread.tags);
+                    best_tags = thread.tags;
                 }
             }
         }
@@ -1098,9 +1097,6 @@ func search_captures(runner CaptureRunner, from usize,
             break;
         }
         let rune = runner.input[position];
-        let seed_states = vec.empty[usize]();
-        let seed_starts = vec.empty[usize]();
-        let seed_tags = vec.empty[Vec[usize]]();
         for thread in runner.active {
             if best_start != NO_STATE && thread.start > best_start {
                 continue;
@@ -1115,20 +1111,19 @@ func search_captures(runner CaptureRunner, from usize,
                 matched = class_matches(runner.compiled, inst, rune);
             }
             if matched {
-                vec.push(seed_states, inst.next);
-                vec.push(seed_starts, thread.start);
-                vec.push(seed_tags, thread.tags);
+                vec.push(seeds, CaptureThread(state:inst.next,
+                    start:thread.start, tags:thread.tags));
             }
         }
         reset_capture_runner(runner);
-        for var index usize = 0; index < vec.len(seed_states); index += 1 {
-            add_capture_thread(runner, seed_states[index], seed_starts[index],
-                position + 1, seed_tags[index]);
+        for seed in seeds {
+            add_capture_thread(runner, stack, seed.state, seed.start,
+                position + 1, seed.tags);
         }
+        vec.clear(seeds);
         if best_start == NO_STATE {
-            let next_tags = vec.make[usize](groups * 2, NO_STATE);
-            add_capture_thread(runner, runner.compiled.start, position + 1,
-                position + 1, next_tags);
+            add_capture_thread(runner, stack, runner.compiled.start, position + 1,
+                position + 1, initial_tags);
         }
         position += 1;
     }
