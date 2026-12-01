@@ -1415,7 +1415,8 @@ func test_map_refill_during_lookup() i32 {
         remove_on_match: false, replacement: []);
     map.insert(values, entry, [19]);
     // The callback empties and refills the same bucket while get holds it.
-    let query = ReentrantMapKey(id: 10, target: target, calls: [0], hash_calls: [],
+    let calls Vec[i32] = [0];
+    let query = ReentrantMapKey(id: 10, target: target, calls: calls, hash_calls: [],
         remove_on_match: true, replacement: [20]);
     switch map.get(values, query) {
         case option.Option.Some(found): {
@@ -1423,7 +1424,17 @@ func test_map_refill_during_lookup() i32 {
         }
         case option.Option.None: return 436;
     }
-    if map.len(values) != 1 { return 437; }
+    if map.len(values) != 1 || calls[0] != 1 { return 437; }
+    // Overwrite must use that same bucket after the reentrant replacement.
+    switch map.insert(values, query, [21]) {
+        case option.Option.Some(previous): { if previous[0] != 20 { return 470; } }
+        case option.Option.None: return 471;
+    }
+    if map.len(values) != 1 || calls[0] != 2 { return 472; }
+    switch map.get(values, entry) {
+        case option.Option.Some(found): { if found[0] != 21 { return 473; } }
+        case option.Option.None: return 474;
+    }
     return 0;
 }
 

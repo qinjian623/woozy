@@ -108,7 +108,7 @@ pub func insert[K hash.Hash,V](values Map[K,V], key K, value V) option.Option[V]
     let buckets = values.buckets[0];
     let capacity = vec.len(buckets);
     let index = bucket_index(key, capacity);
-    let bucket = ensure_bucket[K,V](buckets, index);
+    var bucket = buckets[index];
     switch find_index(bucket, key) {
         case option.Option.Some(position): {
             let previous = bucket[position].value;
@@ -116,6 +116,11 @@ pub func insert[K hash.Hash,V](values Map[K,V], key K, value V) option.Option[V]
             return option.Option[V].Some(previous);
         }
         case option.Option.None: {
+            // An untouched bucket is empty, so the search called no equality
+            // callback. Only replace that sentinel when inserting a new key.
+            if vec.capacity(bucket) == 0 {
+                bucket = ensure_bucket[K,V](buckets, index);
+            }
             vec.push(bucket, Entry[K,V](key: key, value: value));
             values.size[0] = values.size[0] + 1;
             if values.size[0] > capacity - capacity / 4 {
