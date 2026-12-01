@@ -449,7 +449,7 @@ func e_math_name(operation u32) string {
         case 108: return "lang_math_ceil_v1";
         case 109: return "lang_math_trunc_v1";
         case 110: return "lang_math_round_v1";
-        case 111: return "lang_math_sqrt_v1";
+        case 111: return "llvm.sqrt.f64";
         case 112: return "lang_math_sin_v1";
         case 113: return "lang_math_cos_v1";
         case 114: return "lang_math_tan_v1";

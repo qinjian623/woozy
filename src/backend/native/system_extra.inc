@@ -88,6 +88,11 @@
       // A bitcast preserves every payload bit, including signaling NaNs.
       return builder.CreateBitCast(args[0], builder.getDoubleTy());
     }
+    if (operation == SystemOperation::math_sqrt) {
+      auto *sqrt = llvm::Intrinsic::getOrInsertDeclaration(
+          &module, llvm::Intrinsic::sqrt, {builder.getDoubleTy()});
+      return builder.CreateCall(sqrt, {args[0]});
+    }
     if (operation >= SystemOperation::math_fabs && operation <= SystemOperation::math_signbit) {
       const auto *spec = hir::system_operation_spec(operation);
       const auto name = "lang_"+std::string(spec->name.substr(8))+"_v1";
