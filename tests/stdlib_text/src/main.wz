@@ -1008,6 +1008,12 @@ func check_find_replace_paths() i32 {
     let mixed = text.repeat("é\0中😀", 18);
     let view = ("x"+mixed+"针y")[1:text.len(mixed)+2];
     if text.replace(view,"针","!") != mixed+"!" { return 1501; }
+    // The replacement is a view of heap-owned text, with an embedded NUL.
+    let expanded = text.repeat("中\0😀", 2);
+    let insertion = expanded[1:4];
+    if text.replace("a\0b\0", "\0", insertion) != "a\0😀中b\0😀中" {
+        return 1510;
+    }
     if text.replace(view,"Ω","!") != view || text.replace(view,"ΩΩ","!") != view {
         return 1502;
     }

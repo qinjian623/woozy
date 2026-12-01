@@ -303,16 +303,18 @@ func replace_scalar(value string, old string, replacement string, needle u32,
 
     let width = __woozy_text_cursor_at(old,1);
     let out = vec.empty[u8]();
-    let inserted = bytes(replacement);
+    let inserted_size = byte_len(replacement);
     // Equal-width and expanding replacements cannot shorten the result.
-    if vec.len(inserted) >= byte_len(old) { vec.reserve(out,byte_len(value)); }
+    if inserted_size >= byte_len(old) { vec.reserve(out,byte_len(value)); }
     var start u64 = 0;
     for matched != 0 {
         let stop = matched-width;
         if start < stop {
             __woozy_text_append_cursor_range(out,value,start,stop);
         }
-        append_bytes(out,inserted);
+        if inserted_size != 0 {
+            __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
+        }
         start = matched;
         matched = next_scalar(value,needle,start,end);
     }
