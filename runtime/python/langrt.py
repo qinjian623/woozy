@@ -1845,6 +1845,21 @@ def value_call(operation, args, element=None, tags=None, weak_box=False):
             destination.reserve(length)
             destination.items.extend(appended)
             return None
+        if operation == 'text_append_cursor_range':
+            destination, text, start, end = args
+            # Python cursor positions count code points, not encoded bytes.
+            if not 0 <= start <= end <= len(text):
+                raise Panic('Vec slice out of bounds')
+            if start == end:
+                return None
+            if destination.iterations:
+                raise Panic('Vec length changes during iteration')
+            appended = list(text[start:end].encode('utf-8'))
+            length = len(destination.items) + len(appended)
+            _allocation_size(length, destination.element.stride)
+            destination.reserve(length)
+            destination.items.extend(appended)
+            return None
         if operation == 'vec_empty': return Vec.create(element, [])
         if operation == 'vec_make':
             result = Vec.create(element, [])

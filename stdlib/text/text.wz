@@ -294,6 +294,10 @@ func next_scalar(value string, needle u32, start u64, end u64) u64 {
     return 0;
 }
 
+// A single scalar replacement walks cursor positions, so the same code runs
+// where cursor units are bytes (Native) or scalars (Python). Copying each
+// retained range straight into the output buffer avoids materializing a
+// temporary slice descriptor per match.
 func replace_scalar(value string, old string, replacement string, needle u32,
                     first usize) string {
     let end = __woozy_text_cursor_at(value,len(value));
@@ -308,15 +312,13 @@ func replace_scalar(value string, old string, replacement string, needle u32,
     for matched != 0 {
         let stop = matched-width;
         if start < stop {
-            append_text(out,__woozy_text_cursor_slice(value,start,stop));
+            __woozy_text_append_cursor_range(out,value,start,stop);
         }
         append_bytes(out,inserted);
         start = matched;
         matched = next_scalar(value,needle,start,end);
     }
-    if start < end {
-        append_text(out,__woozy_text_cursor_slice(value,start,end));
-    }
+    if start < end { __woozy_text_append_cursor_range(out,value,start,end); }
     return text_from_buffer(out);
 }
 

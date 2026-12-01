@@ -222,6 +222,10 @@
       runtime("lang_text_append_utf8_range_v1", builder.getVoidTy(),
               {args[0], pointer(1), args[2], args[3]});
       return llvm::ConstantInt::get(builder.getInt8Ty(), 0);
+    case SystemOperation::text_append_cursor_range:
+      runtime("lang_text_append_cursor_range_v1", builder.getVoidTy(),
+              {args[0], pointer(1), args[2], args[3]});
+      return llvm::ConstantInt::get(builder.getInt8Ty(), 0);
     case SystemOperation::text_compact: {
       auto *out = storage(lower_type(i.type));
       start_lifetime(out);

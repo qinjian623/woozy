@@ -298,6 +298,17 @@ extern "C" void lang_text_cursor_slice_v1(LangText *out, const LangText *text,
   const auto length = cursor_span_length(*text, start, end);
   output(out, cursor_view(*text, start, end, length), text);
 }
+extern "C" void lang_text_append_cursor_range_v1(LangVec *destination,
+                                                  const LangText *text,
+                                                  uint64_t start,
+                                                  uint64_t end) noexcept {
+  if (!destination || !text) panic(10);
+  // Validate the cursor bounds before handing byte offsets to the shared
+  // append implementation; on this backend cursor positions are byte offsets
+  // at scalar boundaries.
+  cursor_span_length(*text, start, end);
+  lang_text_append_utf8_range_v1(destination, text, start, end);
+}
 extern "C" void lang_text_cursor_compact_v1(LangText *out, const LangText *text,
                                              uint64_t start, uint64_t end) noexcept {
   if (!out || !text) panic(10);
