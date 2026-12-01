@@ -3526,6 +3526,8 @@ public:
           project, used_c_callables, used_c_resources, used_c_callbacks);
     }
     // In a closed executable the main wrapper is the only way to start GC.
+    if (gc_free_vec_pop)
+      gc_free_vec_pop->setInitializer(builder.getInt1(gc_controller_unneeded()));
     if (gc_controller_unneeded())
       for (auto *load : gc_poll_loads) {
         load->replaceAllUsesWith(builder.getInt64(1));

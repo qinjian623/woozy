@@ -1,5 +1,7 @@
 package app;
 import "retained_static/lib" as retained;
+import "std/option" as option;
+import "std/vec" as vec;
 
 // A real registrable graph: the outer Vec owns Vec[i32] elements.  The
 // callback reads both levels, so a no-graph startup optimization cannot skip
@@ -9,8 +11,15 @@ func graph_cb(value i32, context u64) i32 {
         [value, value + 1],
         [value + 2, value + 3]
     ];
-    return outer[0][0] + outer[0][1] + outer[1][0] + outer[1][1] +
-        i32(context);
+    // The activated collector must still see a complete prefix when pop
+    // transfers the tail's ownership in a C callback.
+    switch vec.pop(outer) {
+        case option.Option.Some(tail): {
+            if vec.len(outer) != 1 { return -1; }
+            return outer[0][0] + outer[0][1] + tail[0] + tail[1] + i32(context);
+        }
+        case option.Option.None: return -2;
+    }
 }
 
 // The outer callback is already active when it calls a second C callback.

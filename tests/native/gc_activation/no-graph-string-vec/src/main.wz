@@ -1,5 +1,8 @@
 package app;
 
+import "std/option" as option;
+import "std/vec" as vec;
+
 struct Scalar {
     left i64;
     right f64;
@@ -17,6 +20,13 @@ func main() i32 {
     }
     if scalars[0].left != 1 || scalars[0].right != 2.5 {
         return 3;
+    }
+    let strings Vec[string] = [text, text + "de"];
+    switch vec.pop(strings) {
+        case option.Option.Some(value): {
+            if value != "abcde" || vec.len(strings) != 1 { return 4; }
+        }
+        case option.Option.None: return 5;
     }
     return 0;
 }

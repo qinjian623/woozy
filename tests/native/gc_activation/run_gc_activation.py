@@ -28,11 +28,14 @@ CASES = {
     "graph-self-cycle": (True, 1, 0),
     "graph-thread-cycle": (True, 0, 1),
 }
+POP_CASES = {"no-graph-string-vec", "graph-self-cycle", "graph-acyclic-vec",
+             "graph-acyclic-nominal", "graph-enum-cycle-pressure",
+             "no-graph-debug", "no-graph-hosted"}
 NO_GRAPH_TIMEZONE = "tests/native/timezone/project.toml"
 NO_GRAPH_THREAD = "tests/native/concurrency/docs-thread/lang.toml"
-POLL_RELOCATIONS = re.compile(
+RUNTIME_RELOCATIONS = re.compile(
     r"\bR_X86_64_\w+\s+[0-9a-fA-F]+\s+"
-    r"(lang_gc_(?:safepoint_word|runtime_poll|program_init)_v1)(?=\s|$)"
+    r"(lang_gc_(?:safepoint_word|runtime_poll|program_init)_v1|lang_vec_pop_v1)(?=\s|$)"
 )
 
 
@@ -75,15 +78,17 @@ def main() -> int:
     report["contract_selftest"] = contract_selftest()
 
     def inspect_object(path: Path, expect_polls: bool, expect_init: bool,
-                       row: dict, opt: int):
+                       row: dict, opt: int, expect_runtime_pop: bool):
         relocations = run([args.readelf, "-rW", path], env=env)
         ok(relocations, f"{path} readelf")
-        symbols = set(POLL_RELOCATIONS.findall(relocations["stdout"]))
-        row["runs"].append({"kind": "poll_relocations", "opt": opt,
+        symbols = set(RUNTIME_RELOCATIONS.findall(relocations["stdout"]))
+        row["runs"].append({"kind": "runtime_relocations", "opt": opt,
                             "object": str(path), "symbols": sorted(symbols)})
         expected = {"lang_gc_safepoint_word_v1", "lang_gc_runtime_poll_v1"} if expect_polls else set()
         if expect_init:
             expected.add("lang_gc_program_init_v1")
+        if expect_runtime_pop:
+            expected.add("lang_vec_pop_v1")
         assert symbols == expected, (path, sorted(symbols), sorted(expected))
 
     def inspect(manifest: Path, label: str, graph: bool,
@@ -109,8 +114,9 @@ def main() -> int:
             ok(execute, f"{label} O{opt} execute")
             assert not execute["stdout"] and not execute["stderr"], execute
             active = graph and (opt == 0 or not acyclic)
+            runtime_pop = label in POP_CASES and (opt == 0 or active or retain_polls)
             inspect_object(out / "cli" / "program.o",
-                           opt == 0 or active or retain_polls, active, row, opt)
+                           opt == 0 or active or retain_polls, active, row, opt, runtime_pop)
             ir = out / "ir"
             ir.mkdir()
             emit = run([args.helper, "--project", manifest, "--opt", opt,
@@ -121,7 +127,7 @@ def main() -> int:
             row["runs"].append({"kind": "emit", "opt": opt, "result": emit})
             ok(emit, f"{label} O{opt} emit")
             assert json.loads(emit["stdout"])["status"] == "passed", emit
-            inspect_object(ir / "program.o", True, graph, row, opt)
+            inspect_object(ir / "program.o", True, graph, row, opt, label in POP_CASES)
             llvm = (ir / "before.ll").read_text(encoding="utf-8")
             try:
                 poll = check_gc_poll_contract(llvm)

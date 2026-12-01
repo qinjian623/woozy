@@ -1,0 +1,14 @@
+package app;
+import "std/option" as option;
+import "std/slice" as slice;
+import "std/vec" as vec;
+
+func main() i32 {
+    let empty = vec.empty[Vec[i32]]();
+    let pinned = slice.view(empty, 0, 0);
+    if option.is_some(vec.pop(empty)) || slice.len(pinned) != 0 { return 1; }
+    let values Vec[Vec[i32]] = [[123]];
+    let active = slice.view(values, 0, 1);
+    if option.is_some(vec.pop(values)) { return 2; }
+    return i32(slice.len(active));
+}

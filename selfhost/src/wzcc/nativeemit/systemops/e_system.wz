@@ -683,14 +683,11 @@ func e_extra_system_call(instruction nativeir.Instruction,
 
 // ---- trivial Vec pop fast path ---------------------------------------------
 
-// A plain value layout is a non-owning scalar, or a nominal struct/enum whose
-// fields are recursively plain values.  lower_type spells structs as LLVM
-// literal structs in field order and enums as { i32, payload... }, exactly the
-// field sequence the C++ backend uses.  Empty nominal structs are excluded by
-// the caller because their published stride is one byte while LLVM allocation
-// size is zero.  C records, function values, Vec/Slice/String and every other
-// owning or target-specific layout stay on the runtime ABI path.
-func e_vec_pop_value_layout(type_id usize, state inout emitcore.Emitter) bool throws emitcore.Error {
+// Native value layouts use scalar fields, pointers, or structs/enums built
+// from those fields. With owning moves enabled, the Wz-specific layouts
+// below have the same ABI alignment bound. C ABI layouts stay on the runtime
+// path, and a zero-sized root has a stride rather than a typed slot.
+func e_vec_pop_value_layout(type_id usize, owners bool, state inout emitcore.Emitter) bool throws emitcore.Error {
     let value = emitcore.type_of(state, type_id);
     switch value.kind {
         case model.TypeKind.Unit: return true;
@@ -700,11 +697,23 @@ func e_vec_pop_value_layout(type_id usize, state inout emitcore.Emitter) bool th
         case model.TypeKind.Isize: return true;
         case model.TypeKind.Usize: return true;
         case model.TypeKind.Float: return true;
+        case model.TypeKind.Vec: return owners;
+        case model.TypeKind.String: return owners;
+        case model.TypeKind.Function: return owners;
+        case model.TypeKind.Weak: return owners;
+        case model.TypeKind.TraitObject: return owners;
+        case model.TypeKind.ThreadHandle: return owners;
+        case model.TypeKind.MutexHandle: return owners;
+        case model.TypeKind.CondvarHandle: return owners;
+        case model.TypeKind.AtomicI64Handle: return owners;
+        case model.TypeKind.IpcHandle: return owners;
+        case model.TypeKind.Task: return owners;
+        case model.TypeKind.Slice: return owners;
         case model.TypeKind.NominalStruct: {
             let fields = emitcore.aggregate_fields(type_id, option.Option[usize].None,
                 inout state);
             for field in fields {
-                if !e_vec_pop_value_layout(field.type_id, inout state) {
+                if !e_vec_pop_value_layout(field.type_id, owners, inout state) {
                     return false;
                 }
             }
@@ -716,7 +725,7 @@ func e_vec_pop_value_layout(type_id usize, state inout emitcore.Emitter) bool th
                 let fields = emitcore.aggregate_fields(type_id,
                     option.Option[usize].Some(variant.symbol), inout state);
                 for field in fields {
-                    if !e_vec_pop_value_layout(field.type_id, inout state) {
+                    if !e_vec_pop_value_layout(field.type_id, owners, inout state) {
                         return false;
                     }
                 }
@@ -738,12 +747,12 @@ func e_vec_pop_value_layout(type_id usize, state inout emitcore.Emitter) bool th
 // and nested plain aggregates inherit that bound, so the moved slot fits the
 // 16-byte Vec payload guarantee.  The Option result is built through the same
 // lower_type and insertvalue path as every other enum, so its padding and
-// payload slot introduce no extra layout assumption.  Owning elements,
-// zero-sized roots and C layouts keep the runtime ABI call.
+// payload slot introduce no extra layout assumption.  Owning moves additionally
+// require the final whole-program GC proof in e_vec_pop.
 func e_vec_pop_inline(element usize, state inout emitcore.Emitter) bool throws emitcore.Error {
     if emitvalues.owning(element, inout state) { return false; }
     if emitcore.b_empty_size_id(element, inout state) { return false; }
-    return e_vec_pop_value_layout(element, inout state);
+    return e_vec_pop_value_layout(element, false, inout state);
 }
 
 // The inline push stores one whole element slot with a typed store, so it needs
@@ -775,6 +784,96 @@ func e_vec_iterations_acquire(vec emitcore.Value, state inout emitcore.Emitter) 
     let suffix = emitcore.vec_memory(true, inout state);
     return emitcore.result("i64", "load atomic i64, ptr " + address.reference +
         " acquire, align 8" + suffix, inout state);
+}
+
+func e_vec_pop_typed(value emitcore.Value, element usize, result_type usize, span model.Span,
+                    state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let layout = emitcore.lower_type(element, inout state);
+    let length = emitcore.vec_field(value, 1, "i64", inout state);
+    // The empty pop reports None before any pin check.  The
+    // success branch is the option join's own Some block, so
+    // the moved SSA value is the payload directly.
+    let present = emitvalues.c_icmp("ne", "i64", length.reference, "0",
+        inout state);
+    let join = emitvalues.e_stdlib_option_begin(result_type,
+        present, inout state);
+    let iterations = e_vec_iterations_acquire(value,
+        inout state);
+    let pinned = emitvalues.c_icmp("ne", "i64", iterations.reference,
+        "0", inout state);
+    emitcore.guard(pinned, 8, span, inout state);
+    let last = emitvalues.c_binop("sub", "i64", length.reference, "1",
+        inout state);
+    let data = emitcore.vec_field(value, 5, "ptr", inout state);
+    let address = emitcore.result("ptr", "getelementptr " + layout +
+        ", ptr " + data.reference + ", i64 " +
+        last.reference, inout state);
+    let moved = emitvalues.c_load_tagged(layout, address, inout state);
+    // Publish the shorter prefix before the moved bytes
+    // leave the Vec; pop never shrinks storage.
+    let length_field = emitvalues.c_gep(emitcore.VEC_TYPE, value, 1, inout state);
+    let length_suffix = emitcore.vec_memory(true, inout state);
+    emitcore.append("store i64 " + last.reference + ", ptr " +
+        length_field.reference + length_suffix, inout state);
+    let initialized = emitcore.vec_field(value, 2, "i64", inout state);
+    let clamp = emitvalues.c_icmp("ugt", "i64", initialized.reference,
+        last.reference, inout state);
+    let kept = emitcore.result("i64", "select i1 " + clamp.reference +
+        ", i64 " + last.reference + ", i64 " +
+        initialized.reference, inout state);
+    let initialized_field = emitvalues.c_gep(emitcore.VEC_TYPE, value, 2,
+        inout state);
+    let initialized_suffix = emitcore.vec_memory(true, inout state);
+    emitcore.append("store i64 " + kept.reference + ", ptr " +
+        initialized_field.reference + initialized_suffix,
+        inout state);
+    return emitvalues.e_stdlib_finish(join, moved, inout state);
+}
+
+func e_vec_pop_runtime(value emitcore.Value, element usize, result_type usize,
+                      state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let layout = emitcore.lower_type(element, inout state);
+    let out = emitcore.element_storage(element, emitvalues.e_zero(layout), inout state);
+    let present = emitcore.runtime("lang_vec_pop_v1", "i1", [value, out], inout state);
+    let join = emitvalues.e_stdlib_option_begin(result_type, present,
+        inout state);
+    let payload = emitvalues.e_load(layout, out, inout state);
+    return emitvalues.e_stdlib_finish(join, payload, inout state);
+}
+
+func e_vec_pop(value emitcore.Value, element usize, result_type usize, span model.Span,
+               state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    if e_vec_pop_inline(element, inout state) {
+        return e_vec_pop_typed(value, element, result_type, span, inout state);
+    }
+    if !state.d.closed_gc_world || !e_vec_pop_value_layout(element, true, inout state) ||
+       emitcore.b_empty_size_id(element, inout state) {
+        return e_vec_pop_runtime(value, element, result_type, inout state);
+    }
+
+    // Set this constant after every potential GC graph registration is emitted.
+    state.d.gc_free_vec_pop = true;
+    let enabled = emitcore.result("i1", "load i1, ptr " +
+        emitcore.global_reference(emitcore.GC_FREE_VEC_POP), inout state);
+    let fn_index = emitcore.current_function(state);
+    let fast = emitcore.new_block(fn_index, "vec.pop.typed", inout state);
+    let fallback = emitcore.new_block(fn_index, "vec.pop.runtime", inout state);
+    let done = emitcore.new_block(fn_index, "vec.pop.done", inout state);
+    emitvalues.c_cond_branch(enabled, fast, fallback, inout state);
+    emitcore.position(fast, inout state);
+    let raw_span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    let typed_value = e_vec_pop_typed(value, element, result_type, raw_span, inout state);
+    let typed_end = emitcore.here(state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(fallback, inout state);
+    let fallback_value = e_vec_pop_runtime(value, element, result_type, inout state);
+    let fallback_end = emitcore.here(state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(done, inout state);
+    let result = emitvalues.c_phi_begin(typed_value.type_name, inout state);
+    emitvalues.c_phi_set(result, [emitvalues.CPhiIncoming(value: typed_value, block: typed_end),
+        emitvalues.CPhiIncoming(value: fallback_value, block: fallback_end)], inout state);
+    return result.value;
 }
 
 // ---- text cursor read fast path --------------------------------------------
@@ -1287,60 +1386,8 @@ func e_value_system_call(instruction nativeir.Instruction,
                         reference: "0"));
                 }
                 if operation == 40 {
-                    if e_vec_pop_inline(element, inout state) {
-                        let layout = emitcore.lower_type(element, inout state);
-                        let length = emitcore.vec_field(args[0], 1, "i64", inout state);
-                        // The empty pop reports None before any pin check.  The
-                        // success branch is the option join's own Some block, so
-                        // the moved SSA value is the payload directly.
-                        let present = emitvalues.c_icmp("ne", "i64", length.reference, "0",
-                            inout state);
-                        let join = emitvalues.e_stdlib_option_begin(instruction.type_id,
-                            present, inout state);
-                        let iterations = e_vec_iterations_acquire(args[0],
-                            inout state);
-                        let pinned = emitvalues.c_icmp("ne", "i64", iterations.reference,
-                            "0", inout state);
-                        emitcore.guard(pinned, 8, instruction.source, inout state);
-                        let last = emitvalues.c_binop("sub", "i64", length.reference, "1",
-                            inout state);
-                        let data = emitcore.vec_field(args[0], 5, "ptr", inout state);
-                        let address = emitcore.result("ptr", "getelementptr " + layout +
-                            ", ptr " + data.reference + ", i64 " +
-                            last.reference, inout state);
-                        let moved = emitvalues.c_load_tagged(layout, address, inout state);
-                        // Publish the shorter prefix before the moved bytes
-                        // leave the Vec; pop never shrinks storage.
-                        let length_field = emitvalues.c_gep(emitcore.VEC_TYPE, args[0], 1, inout state);
-                        let length_suffix = emitcore.vec_memory(true, inout state);
-                        emitcore.append("store i64 " + last.reference + ", ptr " +
-                            length_field.reference + length_suffix, inout state);
-                        let initialized = emitcore.vec_field(args[0], 2, "i64", inout state);
-                        let clamp = emitvalues.c_icmp("ugt", "i64", initialized.reference,
-                            last.reference, inout state);
-                        let kept = emitcore.result("i64", "select i1 " + clamp.reference +
-                            ", i64 " + last.reference + ", i64 " +
-                            initialized.reference, inout state);
-                        let initialized_field = emitvalues.c_gep(emitcore.VEC_TYPE, args[0], 2,
-                            inout state);
-                        let initialized_suffix = emitcore.vec_memory(true, inout state);
-                        emitcore.append("store i64 " + kept.reference + ", ptr " +
-                            initialized_field.reference + initialized_suffix,
-                            inout state);
-                        let joined = emitvalues.e_stdlib_finish(join, moved, inout state);
-                        return option.Option[emitcore.Value].Some(joined);
-                    }
-                    let layout = emitcore.lower_type(element, inout state);
-                    let out = emitcore.element_storage(element, emitvalues.e_zero(layout), inout state);
-                    var actual Vec[emitcore.Value] = [];
-                    vec.push(actual, args[0]);
-                    vec.push(actual, out);
-                    let present = emitcore.runtime("lang_vec_pop_v1", "i1", actual, inout state);
-                    let join = emitvalues.e_stdlib_option_begin(instruction.type_id, present,
-                        inout state);
-                    let payload = emitvalues.e_load(layout, out, inout state);
-                    let joined = emitvalues.e_stdlib_finish(join, payload, inout state);
-                    return option.Option[emitcore.Value].Some(joined);
+                    return option.Option[emitcore.Value].Some(e_vec_pop(args[0], element,
+                        instruction.type_id, instruction.source, inout state));
                 }
                 if operation == 41 {
                     if e_vec_resize_inline(element, inout state) {

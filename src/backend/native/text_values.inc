@@ -432,21 +432,15 @@
       return moved;
     }
     case SystemOperation::vec_pop: {
-      auto t = element();
+      const auto t = element();
       auto *layout = lower_type(t);
       const auto &slot_layout = module.getDataLayout();
       const uint64_t bytes = slot_layout.getTypeAllocSize(layout).getFixedValue();
-      // lang_vec_pop_v1 does exactly this for a trivial element: reject the
-      // empty pop before the pin check, acquire-load iterations and panic when
-      // pinned, move the original last slot's typed bytes, publish the shorter
-      // length and initialized=min(original initialized,last), then report
-      // Some. Inline that path only when one typed load/store covers the slot:
-      // non-owning, non-empty (a zero-sized slot has no loadable bytes), an
-      // allocation size equal to the published stride, and ABI alignment within
-      // the 16-byte Vec payload guarantee. Owning elements and every other
-      // shape keep the runtime ABI call, including its GC/callback handling.
-      if (!owning(t) && bytes != 0 && bytes == stride(t) &&
-          slot_layout.getABITypeAlign(layout).value() <= 16) {
+      const bool owner = owning(t);
+      // A typed load must cover the runtime slot and stay within its alignment.
+      const bool typed = bytes != 0 && bytes == stride(t) &&
+                         slot_layout.getABITypeAlign(layout).value() <= 16;
+      auto inline_pop = [&] {
         auto *length = vec_field(args[0], 1, builder.getInt64Ty());
         // The empty pop reports None before any pin check. The success branch
         // is stdlib_option's own block, so the moved SSA value is the payload;
@@ -463,7 +457,7 @@
               iterations->setAlignment(llvm::Align(8));
               vec_memory(iterations, true);
               guard(builder.CreateICmpNE(iterations, builder.getInt64(0)), 8,
-                    i.source);
+                    owner ? SourceSpan{SourceSnapshotId{0}, 0, 0} : i.source);
               auto *last = builder.CreateSub(length, builder.getInt64(1));
               auto *data = vec_field(args[0], 5, builder.getPtrTy());
               auto *address = builder.CreateGEP(layout, data, last);
@@ -484,14 +478,44 @@
                          true);
               return moved;
             });
-      }
-      const bool empty = bytes == 0;
-      auto *out = storage(empty ? builder.getInt8Ty() : layout);
-      start_lifetime(out);
-      auto *present = runtime("lang_vec_pop_v1", builder.getInt1Ty(), {args[0], out});
-      auto *result = stdlib_option(i.type, present,
-          [&] { return builder.CreateLoad(layout, out); });
-      end_lifetime(out);
+      };
+      if (!owner && typed) return inline_pop();
+
+      auto runtime_pop = [&] {
+        auto *out = storage(bytes == 0 ? builder.getInt8Ty() : layout);
+        start_lifetime(out);
+        auto *present = runtime("lang_vec_pop_v1", builder.getInt1Ty(), {args[0], out});
+        auto *result = stdlib_option(i.type, present,
+            [&] { return builder.CreateLoad(layout, out); });
+        end_lifetime(out);
+        return result;
+      };
+      if (!closed_gc_world || !typed) return runtime_pop();
+
+      // Publishing the shorter owning prefix normally requires a GC critical
+      // section. A later function may register a graph, so set this constant
+      // only after the module's GC analysis is complete.
+      if (!gc_free_vec_pop)
+        gc_free_vec_pop = new llvm::GlobalVariable(module, builder.getInt1Ty(), true,
+            llvm::GlobalValue::PrivateLinkage, builder.getFalse(), "lang.vec.gc_free_pop");
+      auto *function = builder.GetInsertBlock()->getParent();
+      auto *fast = llvm::BasicBlock::Create(context, "vec.pop.typed", function);
+      auto *fallback = llvm::BasicBlock::Create(context, "vec.pop.runtime", function);
+      auto *done = llvm::BasicBlock::Create(context, "vec.pop.done", function);
+      builder.CreateCondBr(builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_pop),
+                           fast, fallback);
+      builder.SetInsertPoint(fast);
+      auto *typed_value = inline_pop();
+      auto *typed_end = builder.GetInsertBlock();
+      builder.CreateBr(done);
+      builder.SetInsertPoint(fallback);
+      auto *runtime_value = runtime_pop();
+      auto *runtime_end = builder.GetInsertBlock();
+      builder.CreateBr(done);
+      builder.SetInsertPoint(done);
+      auto *result = builder.CreatePHI(typed_value->getType(), 2);
+      result->addIncoming(typed_value, typed_end);
+      result->addIncoming(runtime_value, runtime_end);
       return result;
     }
     case SystemOperation::vec_resize: {

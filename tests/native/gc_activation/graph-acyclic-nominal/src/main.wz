@@ -2,6 +2,7 @@ package app;
 
 import "std/option" as option;
 import "std/weak" as weak;
+import "std/vec" as vec;
 
 // Concrete struct and enum ownership only: headers own byte Vecs, packets own
 // headers plus enum payloads, and no type name reaches itself.
@@ -37,13 +38,20 @@ func main() i32 {
                     Part[Header].Header(item: Header(name: "C", value: [7])),
                     Part[Header].Empty])];
         packet_link = weak.downgrade(packets);
-        switch packets[0].parts[1] {
-            case Part.Header(item):
-                if item.value[0] != 7 { return 2; }
-            case Part.Bytes(value):
-                if value[0] != 7 { return 3; }
-            case Part.Empty:
-                return 4;
+        switch vec.pop(packets) {
+            case option.Option.None: return 2;
+            case option.Option.Some(packet): {
+                if vec.len(packets) != 0 || packet.header.name != "B" { return 3; }
+                switch vec.pop(packet.parts) {
+                    case option.Option.Some(Part[Header].Empty): {}
+                    default: return 4;
+                }
+                switch vec.pop(packet.parts) {
+                    case option.Option.Some(Part[Header].Header(item)):
+                        if item.value[0] != 7 { return 7; }
+                    default: return 8;
+                }
+            }
         }
     }
     switch weak.upgrade(header_link) {

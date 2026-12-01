@@ -27,6 +27,7 @@
   bool gc_only_acyclic_vecs = true;
   std::set<uint64_t> gc_acyclic_types;
   std::vector<llvm::LoadInst *> gc_poll_loads;
+  llvm::GlobalVariable *gc_free_vec_pop = nullptr;
 
   bool gc_controller_unneeded() const {
     return closed_gc_world && gc_only_acyclic_vecs;

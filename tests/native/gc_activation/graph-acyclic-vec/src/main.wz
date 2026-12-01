@@ -2,6 +2,7 @@ package app;
 
 import "std/option" as option;
 import "std/weak" as weak;
+import "std/vec" as vec;
 
 func main() i32 {
     var link = weak.empty[Vec[Vec[i32]]]();
@@ -12,6 +13,17 @@ func main() i32 {
         for var i usize = 0; i < 2; i += 1 {
             alias[0][i] = i32(i + 6);
         }
+        let last = weak.downgrade(values[1]);
+        switch vec.pop(alias) {
+            case option.Option.Some(moved): {
+                if vec.len(values) != 1 || moved[0] != 3 { return 4; }
+                if !option.is_some(weak.upgrade(last)) { return 5; }
+                moved[0] = 12;
+                if moved[0] != 12 { return 6; }
+            }
+            case option.Option.None: return 7;
+        }
+        if option.is_some(weak.upgrade(last)) { return 8; }
         switch weak.upgrade(link) {
             case option.Option.Some(live):
                 if live[0][0] != 6 || live[0][1] != 7 { return 1; }

@@ -1,5 +1,13 @@
 package app;
 
+import "std/option" as option;
+import "std/vec" as vec;
+
+// This typed candidate is emitted before main introduces a cyclic type.
+func take(values Vec[Vec[i32]]) option.Option[Vec[i32]] {
+    return vec.pop(values);
+}
+
 struct Node {
     value i32;
     next Vec[Node];
@@ -11,6 +19,13 @@ func main() i32 {
     ring[0].value = 7;
     if ring[0].value != 7 || ring[0].next[0].value != 7 {
         return 1;
+    }
+    let nested Vec[Vec[i32]] = [[12]];
+    switch take(nested) {
+        case option.Option.Some(moved): {
+            if vec.len(nested) != 0 || moved[0] != 12 { return 2; }
+        }
+        case option.Option.None: return 3;
     }
     return 0;
 }
