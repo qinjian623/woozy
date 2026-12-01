@@ -60,6 +60,7 @@ struct Fixture {
 };
 const char *program = R"wz(package app;
 import "std/algo" as algo;
+import "std/csv" as csv;
 import "std/text" as text;
 import "std/vec" as vec;
 import "std/option" as option;
@@ -102,6 +103,7 @@ func main() i32 throws text.Error {
     let bytes = text.bytes(joined);
     let decoded = text.from_bytes(bytes);
     let rune = text.from_rune(0x1f600);
+    let encoded = csv.serialize([[decoded, rune]]);
     let codepoints = text.len(decoded);
     let byte_count = text.byte_len(decoded);
     let chunks = text.split(decoded,"中");
