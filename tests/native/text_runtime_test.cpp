@@ -446,6 +446,31 @@ void append_range() {
          "copied range changed after the text owner was released");
   lang_vec_release_v1(output);
 }
+void join_ranges() {
+  auto source = text({mixed, mixed + sizeof(mixed)});
+  auto separator = text({0xc3, 0xb8});
+  uint64_t offsets[] = {1, 4, 11, 13, 4, 8};
+  LangVec ranges{};
+  ranges.length = ranges.initialized = 6;
+  ranges.stride = sizeof(uint64_t);
+  ranges.data = offsets;
+  panic("vec-slice", [&]{
+    LangText out;
+    offsets[0] = 2;
+    lang_text_join_ranges_v1(&out, &source, &ranges, &separator);
+  });
+  panic("runtime-handle-misuse", [&]{
+    LangText out;
+    ranges.length = ranges.initialized = 3;
+    lang_text_join_ranges_v1(&out, &source, &ranges, &separator);
+  });
+  lang_text_join_ranges_v1(&source, &source, &ranges, &separator);
+  drop(separator);
+  need(source.length == 6, "joined code-point count differs");
+  equal_bytes(source, {0xe4,0xb8,0xad,0xc3,0xb8,0,'Z',0xc3,0xb8,
+                       0xf0,0x9f,0x98,0x80});
+  drop(source);
+}
 void copy_context(void *pointer) {
   lang_handle_retain_v1(static_cast<LangText *>(pointer)->owner);
 }
@@ -479,7 +504,7 @@ void concurrency() {
 }
 } // namespace
 int main() {
-  try { values(); invalid(); range_conversion(); find_byte_range(); append_range(); ownership(); failures(); concurrency(); }
+  try { values(); invalid(); range_conversion(); find_byte_range(); append_range(); join_ranges(); ownership(); failures(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }

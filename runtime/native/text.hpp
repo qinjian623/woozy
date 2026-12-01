@@ -39,6 +39,10 @@ void lang_text_append_cursor_range_v1(LangVec *destination, const LangText *text
 // Same checked range as cursor_slice, with storage independent of a heap input.
 void lang_text_cursor_compact_v1(LangText *out, const LangText *text,
                                 uint64_t start, uint64_t end) noexcept;
+// Compose a new copy of checked cursor ranges, with separator between ranges.
+// Each pair of values in ranges refers to the same immutable source text.
+void lang_text_join_ranges_v1(LangText *out, const LangText *source,
+                              const LangVec *ranges, const LangText *separator) noexcept;
 // Return the first matching byte at or after start, or the Vec length.
 uint64_t lang_text_find_byte_v1(const LangVec *bytes, uint64_t start,
                                uint8_t needle) noexcept;

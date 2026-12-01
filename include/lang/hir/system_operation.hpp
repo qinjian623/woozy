@@ -96,7 +96,8 @@ enum class SystemOperation : uint16_t {
   text_find_byte = 250,
   // Private cursor-range bulk copy owned by std/text. Unlike
   // text_append_utf8_range, both bounds use opaque cursor positions.
-  text_append_cursor_range = 251
+  text_append_cursor_range = 251,
+  text_join_ranges = 252
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -203,7 +204,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 80> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 81> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -225,6 +226,7 @@ inline constexpr std::array<SystemOperationSpec, 80> value_system_operations{{
   {SystemOperation::text_find_byte, "__woozy_text_find_byte", "usize", {"Vec[u8]", "usize", "u8"}, 3, "std/text"},
   {SystemOperation::text_append_utf8_range, "__woozy_text_append_utf8_range", "Unit", {"Vec[u8]", "string", "usize", "usize"}, 4, "std/text"},
   {SystemOperation::text_append_cursor_range, "__woozy_text_append_cursor_range", "Unit", {"Vec[u8]", "string", "u64", "u64"}, 4, "std/text"},
+  {SystemOperation::text_join_ranges, "__woozy_text_join_ranges", "string", {"string", "Vec[u64]", "string"}, 3, "std/text"},
   {SystemOperation::vec_empty, "__woozy_vec_empty", "Vec[A]", {}, 0, "std/vec", 1},
   {SystemOperation::vec_make, "__woozy_vec_make", "Vec[A]", {"usize", "A"}, 2, "std/vec", 1},
   {SystemOperation::vec_len, "__woozy_vec_len", "usize", {"Vec[A]"}, 1, "std/vec", 1},

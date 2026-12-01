@@ -971,7 +971,8 @@ func e_value_system_call(instruction nativeir.Instruction,
                     actual, inout state);
                 return option.Option[emitcore.Value].Some(value);
             }
-            if operation == 228 || operation == 235 || operation == 241 || operation == 245 {
+            if operation == 228 || operation == 235 || operation == 241 ||
+                operation == 245 || operation == 252 {
                 let layout = emitcore.lower_type(instruction.type_id, inout state);
                 let out = emitcore.storage(layout, inout state);
                 emitcore.start_lifetime(out, inout state);
@@ -983,6 +984,12 @@ func e_value_system_call(instruction nativeir.Instruction,
                 var name = "lang_unicode_text_take_v1";
                 if operation == 241 {
                     name = "lang_text_compact_v1";
+                } else if operation == 252 {
+                    name = "lang_text_join_ranges_v1";
+                    let separator_type = emitcore.value_type(state, instruction.inputs[2]);
+                    let separator_address = emitvalues.value_address(separator_type, args[2], inout state);
+                    vec.push(actual, args[1]);
+                    vec.push(actual, separator_address);
                 } else {
                     vec.push(actual, args[1]);
                     vec.push(actual, args[2]);

@@ -382,6 +382,49 @@ extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
   }
   return text->length;
 }
+extern "C" void lang_text_join_ranges_v1(
+    LangText *out, const LangText *source, const LangVec *ranges,
+    const LangText *separator) noexcept {
+  if (!out || !source || !ranges || !separator || ranges->stride != sizeof(uint64_t)
+      || ranges->length != ranges->initialized || (ranges->length & 1)
+      || ranges->copy || ranges->drop || (ranges->length && !ranges->data))
+    panic(10);
+  if (!ranges->length) {
+    output(out, {}, source, separator);
+    return;
+  }
+
+  constexpr auto kMax = ~uint64_t{0};
+  const auto *ends = static_cast<const uint64_t *>(ranges->data);
+  const uint64_t gaps = ranges->length / 2 - 1;
+  if (gaps && separator->bytes > kMax / gaps) panic(6);
+  uint64_t bytes = gaps * separator->bytes;
+  uint64_t points = gaps * separator->length;
+  for (uint64_t i = 0; i < ranges->length; i += 2) {
+    const auto start = ends[i], end = ends[i + 1];
+    const auto length = cursor_span_length(*source, start, end);
+    const auto width = end - start;
+    if (width > kMax - bytes) panic(6);
+    bytes += width;
+    points += length;
+  }
+  auto result = allocate(bytes, points);
+  if (bytes) {
+    auto *dest = const_cast<uint8_t *>(result.data);
+    for (uint64_t i = 0; i < ranges->length; i += 2) {
+      if (i && separator->bytes) {
+        copy(dest, separator->data, separator->bytes);
+        dest += separator->bytes;
+      }
+      const auto start = ends[i], width = ends[i + 1] - start;
+      if (width) {
+        copy(dest, source->data + start, width);
+        dest += width;
+      }
+    }
+  }
+  output(out, result, source, separator);
+}
 extern "C" void lang_unicode_text_take_v1(LangText *out, const LangText *text,
                                            LangVec *cursor, uint64_t count) noexcept {
   if (!out || !text || !cursor) panic(10);

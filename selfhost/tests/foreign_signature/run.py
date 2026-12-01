@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 252))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 253))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -39,7 +39,7 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245, 247, 248, 250, 251})
+                                  242, 243, 244, 245, 247, 248, 250, 251, 252})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
@@ -273,6 +273,9 @@ def validate_registry_entries() -> None:
         251: ('{SystemOperation::text_append_cursor_range, "__woozy_text_append_cursor_range", '
               '"Unit", {"Vec[u8]", "string", "u64", "u64"}, 4, "std/text"},'),
     }
+    expected_header[252] = (
+        '{SystemOperation::text_join_ranges, "__woozy_text_join_ranges", '
+        '"string", {"string", "Vec[u64]", "string"}, 3, "std/text"},')
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
               'result: "Result[std/os.FileInfo,i32]", parameters: ["Vec[u8]"], '
@@ -386,6 +389,10 @@ def validate_registry_entries() -> None:
               'result: "Unit", parameters: ["Vec[u8]", "string", "u64", "u64"], '
               'owner: "std/text", type_arity: 0)'),
     }
+    expected_system[252] = (
+        'OperationSpec(operation: 252, name: "__woozy_text_join_ranges", '
+        'result: "string", parameters: ["string", "Vec[u64]", "string"], '
+        'owner: "std/text", type_arity: 0)')
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:
             fail(f"oracle: C++ registry entry for op.{operation} changed")

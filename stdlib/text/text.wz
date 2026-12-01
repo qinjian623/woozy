@@ -673,6 +673,37 @@ func pad_fill(fill u32) string throws PaddingError {
     }
 }
 func replace_empty(value string, replacement string) string {
+    if byte_len(replacement) == 0 { return value; }
+    let length = len(value);
+    if length == 0 {
+        return compact_cursor_slice(replacement,0,cursor_end(replacement));
+    }
+    let ascii = length == byte_len(value);
+    // from_bytes can already validate ASCII in bulk. Use cursor ranges when
+    // building them saves decoding the repeated UTF-8 bytes in the result.
+    if (ascii && byte_len(replacement) == len(replacement)) ||
+        length > (~usize(0))/2-2 {
+        return replace_empty_buffered(value,replacement);
+    }
+    // An empty range at both ends places an insertion there too.
+    let ranges = vec.make[u64](2*(length+2),0);
+    var offset u64 = 0;
+    for var index usize = 0; index < length; index += 1 {
+        let start = offset;
+        if ascii { offset += 1; }
+        else {
+            let read = __woozy_text_cursor_read(value,offset);
+            offset += read & CURSOR_STEP_MASK;
+        }
+        let edge = 2*(index+1);
+        ranges[edge] = start;
+        ranges[edge+1] = offset;
+    }
+    ranges[2*(length+1)] = offset;
+    ranges[2*(length+1)+1] = offset;
+    return __woozy_text_join_ranges(value,ranges,replacement);
+}
+func replace_empty_buffered(value string, replacement string) string {
     let inserted_size = byte_len(replacement);
     if inserted_size == 0 { return value; }
     let length = len(value);

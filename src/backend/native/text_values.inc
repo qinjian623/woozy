@@ -226,6 +226,15 @@
       runtime("lang_text_append_cursor_range_v1", builder.getVoidTy(),
               {args[0], pointer(1), args[2], args[3]});
       return llvm::ConstantInt::get(builder.getInt8Ty(), 0);
+    case SystemOperation::text_join_ranges: {
+      auto *out = storage(lower_type(i.type));
+      start_lifetime(out);
+      runtime("lang_text_join_ranges_v1", builder.getVoidTy(),
+              {out, pointer(0), args[1], pointer(2)});
+      auto *loaded = builder.CreateLoad(lower_type(i.type), out);
+      end_lifetime(out);
+      return loaded;
+    }
     case SystemOperation::text_compact: {
       auto *out = storage(lower_type(i.type));
       start_lifetime(out);
