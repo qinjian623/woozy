@@ -213,6 +213,21 @@ func main() i32 throws json.Error {
     duplicates_out[1] = json.Member(name: "a", value: json.Value.Number("2"));
     if json.serialize(json.Value.Object(duplicates_out)) != "{\"a\":1,\"a\":2}" { return 63; }
 
+    // A lookup returns its own value even if an alias clears the object.
+    let named = json.parse(`{"é":"before","other":null,"é":"after"}`);
+    switch named {
+        case json.Value.Object(fields): {
+            let saved = json.field(named, "é");
+            vec.clear(fields);
+            switch saved {
+                case option.Option.Some(found):
+                    if json.serialize(found) != `"after"` { return 107; }
+                case option.Option.None: return 108;
+            }
+        }
+        case _: return 109;
+    }
+
     // The byte scanner still reports public code-point offsets. Each offset
     // below is after a multibyte scalar, so a raw byte count would differ.
     if parse_error("\"😀\n\"") != "syntax:2" { return 64; }

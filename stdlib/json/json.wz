@@ -705,7 +705,7 @@ pub func field(value Value, name string) option.Option[Value] {
             var index = vec.len(members);
             for index > 0 {
                 index -= 1;
-                if members[index].name == name {
+                if member_name_matches(inout members[index].name, name) {
                     return option.Option[Value].Some(members[index].value);
                 }
             }
