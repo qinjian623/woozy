@@ -68,6 +68,10 @@ func main() i32 throws strconv.Error {
        unbounded.fraction != infinity || unbounded.exponent != 0 ||
        !math.isnan(invalid.fraction) || !math.signbit(invalid.fraction) ||
        invalid.exponent != 0 { return 30; }
+    let least_normal = math.frexp(strconv.parse_f64("-2.2250738585072014e-308"));
+    let largest = math.frexp(max);
+    if least_normal.fraction != -0.5 || least_normal.exponent != -1021 ||
+       largest.fraction != 0.9999999999999999 || largest.exponent != 1024 { return 37; }
     if math.trunc(2.9) != 2.0 || math.trunc(-2.9) != -2.0 ||
        math.trunc(0.9999999999999999) != 0.0 ||
        !math.signbit(math.trunc(-0.9999999999999999)) { return 32; }

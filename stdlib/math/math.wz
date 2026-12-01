@@ -36,7 +36,26 @@ pub func fmod(value0 f64, value1 f64) f64 { return __woozy_math_fmod(value0, val
 pub func remainder(value0 f64, value1 f64) f64 { return __woozy_math_remainder(value0, value1); }
 pub func fma(value0 f64, value1 f64, value2 f64) f64 { return __woozy_math_fma(value0, value1, value2); }
 pub func ldexp(value0 f64, value1 i32) f64 { return __woozy_math_ldexp(value0, value1); }
-pub func frexp(value0 f64) Fraction { return __woozy_math_frexp(value0); }
+pub func frexp(value0 f64) Fraction {
+    var bits = __woozy_num_f64_bits(value0);
+    var exponent = i32((bits >> 52) & 0x7ff);
+    if exponent == 0x7ff {
+        return Fraction(fraction: value0, exponent: 0);
+    }
+    var scale i32 = 0;
+    if exponent == 0 {
+        if value0 == 0.0 {
+            return Fraction(fraction: value0, exponent: 0);
+        }
+        // Scaling by 2^64 is exact and normalizes every nonzero subnormal.
+        bits = __woozy_num_f64_bits(value0 * 18446744073709551616.0);
+        exponent = i32((bits >> 52) & 0x7ff);
+        scale = 64;
+    }
+    let fraction = __woozy_math_f64_from_bits(
+        (bits & 0x800fffffffffffff) | 0x3fe0000000000000);
+    return Fraction(fraction: fraction, exponent: exponent - 1022 - scale);
+}
 pub func isnan(value0 f64) bool {
     let magnitude = __woozy_num_f64_bits(value0) & 0x7fffffffffffffff;
     return magnitude > 0x7ff0000000000000;
