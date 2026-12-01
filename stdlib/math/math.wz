@@ -29,7 +29,21 @@ pub func copysign(value0 f64, value1 f64) f64 {
         (__woozy_num_f64_bits(value0) & 0x7fffffffffffffff) |
         (__woozy_num_f64_bits(value1) & 0x8000000000000000));
 }
-pub func hypot(value0 f64, value1 f64) f64 { return __woozy_math_hypot(value0, value1); }
+pub func hypot(value0 f64, value1 f64) f64 {
+    const magnitude_mask u64 = 0x7fffffffffffffff;
+    const infinity u64 = 0x7ff0000000000000;
+    let left = __woozy_num_f64_bits(value0) & magnitude_mask;
+    let right = __woozy_num_f64_bits(value1) & magnitude_mask;
+    if left != 0 && right != 0 && left < infinity && right < infinity {
+        return __woozy_math_hypot(value0, value1);
+    }
+    // The smaller nonfinite magnitude gives infinity precedence over NaN.
+    var smaller = left;
+    var larger = right;
+    if right < left { smaller = right; larger = left; }
+    if smaller >= infinity { return __woozy_math_f64_from_bits(smaller); }
+    return __woozy_math_f64_from_bits(larger);
+}
 pub func atan2(value0 f64, value1 f64) f64 { return __woozy_math_atan2(value0, value1); }
 pub func pow(value0 f64, value1 f64) f64 { return __woozy_math_pow(value0, value1); }
 // Reduce in radix 2^chunk. The caller leaves enough high bits in each

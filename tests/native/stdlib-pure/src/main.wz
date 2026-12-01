@@ -52,6 +52,11 @@ func main() i32 throws strconv.Error {
        !math.isnan(negative_nan) || !math.signbit(negative_nan) { return 22; }
     let infinity = strconv.parse_f64("-inf");
     let subnormal = strconv.parse_f64("4.9406564584124654e-324");
+    if math.hypot(-3.0, 4.0) != 5.0 || math.hypot(-0.0, -subnormal) != subnormal ||
+       math.signbit(math.hypot(-0.0, -0.0)) ||
+       math.hypot(negative_nan, infinity) != -infinity ||
+       math.hypot(infinity, negative_nan) != -infinity ||
+       !math.isnan(math.hypot(-0.0, negative_nan)) { return 41; }
     if math.isinf(positive_nan) || math.isfinite(negative_nan) ||
        math.isnan(infinity) || !math.isinf(infinity) || math.isfinite(infinity) ||
        math.isnan(subnormal) || math.isinf(subnormal) || !math.isfinite(subnormal) ||
