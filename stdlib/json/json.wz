@@ -330,9 +330,8 @@ func key_hash[K hash.Hash](key K) u64 {
 }
 
 // A local open-addressed slot keeps the member index and its retained key
-// hash together. Small objects still only pay for the empty table; the wider
-// slots exist only after the index is built. Growth reuses the stored hashes
-// instead of re-hashing resident keys.
+// hash together. The table is allocated only at the member threshold.
+// Growth reuses the stored hashes instead of re-hashing resident keys.
 struct IndexSlot {
     hash u64;
     member usize;
@@ -415,9 +414,8 @@ func parse_object(source Vec[u8], cursor inout usize, depth usize) Value throws 
         cursor += 1;
         return Value.Object(members);
     }
-    var table = vec.empty[IndexSlot]();
+    var index_table = option.Option[Vec[IndexSlot]].None;
     var indexed_count usize = 0;
-    var indexed = false;
     var parsed_members usize = 0;
     for true {
         parsed_members += 1;
@@ -432,29 +430,37 @@ func parse_object(source Vec[u8], cursor inout usize, depth usize) Value throws 
         cursor += 1;
         skip_whitespace(source, inout cursor);
         let member_value = parse_value(source, inout cursor, depth + 1);
-        if !indexed && parsed_members >= OBJECT_INDEX_MEMBER_THRESHOLD {
-            table = vec.make[IndexSlot](32, empty_slot());
+        if parsed_members == OBJECT_INDEX_MEMBER_THRESHOLD {
+            var table = vec.make[IndexSlot](32, empty_slot());
             var count usize = 0;
             for var index usize = 0; index < vec.len(members); index += 1 {
                 index_insert(inout table, inout count, key_hash(members[index].name), index);
             }
+            index_table = option.Option[Vec[IndexSlot]].Some(table);
             indexed_count = count;
-            indexed = true;
         }
         var replaced = false;
-        if indexed {
-            let name_hash = key_hash(name);
-            let found = index_find_or_insert(inout table, members, inout indexed_count, name, name_hash, vec.len(members));
-            if found != INDEX_EMPTY {
-                members[found].value = member_value;
-                replaced = true;
-            }
-        } else {
-            for var index usize = 0; index < vec.len(members); index += 1 {
-                if member_name_matches(inout members[index].name, name) {
-                    members[index].value = member_value;
+        switch index_table {
+            case option.Option.Some(active): {
+                var table = move active;
+                let before = vec.len(table);
+                let name_hash = key_hash(name);
+                let found = index_find_or_insert(inout table, members, inout indexed_count, name, name_hash, vec.len(members));
+                if vec.len(table) != before {
+                    index_table = option.Option[Vec[IndexSlot]].Some(table);
+                }
+                if found != INDEX_EMPTY {
+                    members[found].value = member_value;
                     replaced = true;
-                    break;
+                }
+            }
+            case option.Option.None: {
+                for var index usize = 0; index < vec.len(members); index += 1 {
+                    if member_name_matches(inout members[index].name, name) {
+                        members[index].value = member_value;
+                        replaced = true;
+                        break;
+                    }
                 }
             }
         }

@@ -267,6 +267,13 @@ func main() i32 throws json.Error {
     // after it must still report a source offset.
     let indexed_parts = vec.empty[string]();
     for var index usize = 0; index < 64; index += 1 {
+        if index == 15 {
+            let threshold = "{" + text.join(indexed_parts, ",") + `,"\u006b1":-0.00E+004}`;
+            indexed_parts[1] = `"k1":-0.00E+004`;
+            let expected = "{" + text.join(indexed_parts, ",") + "}";
+            indexed_parts[1] = `"k1":1`;
+            if json.serialize(json.parse(threshold)) != expected { return 110; }
+        }
         vec.push(indexed_parts,
                  "\"k" + strconv.format_u64(u64(index)) + "\":" +
                  strconv.format_u64(u64(index)));
