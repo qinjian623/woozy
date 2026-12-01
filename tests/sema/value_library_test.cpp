@@ -223,6 +223,15 @@ void suite(const fs::path &root) {
   deny(root/"stdlib","package app; func consume(value move string) string { return value; } func main() i32 { var s=\"a\"; s+=consume(move s); return 0; }","E_CALL_ARGUMENT");
   deny(root/"stdlib","package app; struct Box { value string; } func main() i32 { var b=Box(value:\"a\"); b.value+=\"b\"; return 0; }","E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib","package app; func main() i32 { let n=__woozy_text_len(\"a\"); return 0; }","E_CAPABILITY_UNAVAILABLE");
+  deny(root/"stdlib", "package app; func main() i32 { let bytes Vec[u8] = [10]; let n = __woozy_text_find_byte(bytes,0,10); return 0; }",
+       "E_CAPABILITY_UNAVAILABLE");
+  Fixture restricted;
+  restricted.write("stdlib/path/path.wz", "package path; pub func bad() usize { let bytes Vec[u8] = [10]; return __woozy_text_find_byte(bytes,0,10); }");
+  deny(restricted.path/"stdlib", "package app; import \"std/path\" as path; func main() i32 { path.bad(); return 0; }",
+       "E_CAPABILITY_UNAVAILABLE");
+  restricted.write("stdlib/io/io.wz", "package io; pub func bad() usize { return __woozy_text_find_rune(\"a\",0,97); }");
+  deny(restricted.path/"stdlib", "package app; import \"std/io\" as io; func main() i32 { io.bad(); return 0; }",
+       "E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib","package app; func main() i32 { let bits=__woozy_num_f32_bits(f32(1.0)); return 0; }","E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib","package app; func main() i32 { let bits=__woozy_num_f64_bits(1.0); return 0; }","E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib","package app; func main() i32 { let value=__woozy_math_f64_from_bits(u64(0)); return 0; }","E_CAPABILITY_UNAVAILABLE");

@@ -91,6 +91,25 @@ func boundary_lines() i32 throws os.Error {
         case option.Option.None: return 35;
     }
     if option.is_some(io.read_line_bytes(alias)) { return 36; }
+
+    // The second refill is 24 bytes. The previous chunk's LF at offset 31
+    // must not be read, even though the valid tail can fill a SIMD lane.
+    let prefix = text.repeat("a",31);
+    let tail = text.repeat("b",4064) + text.repeat("c",23) + "\r";
+    fs.write_text("partial-tail",prefix+"\n"+tail,0o600);
+    let partial_file = os.open("partial-tail",os.O_RDONLY|os.O_CLOEXEC,0);
+    defer { try { os.close(partial_file); } catch error os.Error {} }
+    let partial = io.reader(partial_file);
+    let partial_alias = partial;
+    switch io.read_line(partial) {
+        case option.Option.Some(line): if line != prefix { return 38; }
+        case option.Option.None: return 39;
+    }
+    switch io.read_line(partial_alias) {
+        case option.Option.Some(line): if line != tail { return 40; }
+        case option.Option.None: return 41;
+    }
+    if option.is_some(io.read_line_bytes(partial)) { return 42; }
     return 0;
 }
 func boundary_writes() i32 throws os.Error {

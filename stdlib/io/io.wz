@@ -83,6 +83,15 @@ pub func read_byte(input Reader) option.Option[u8] throws os.Error {
     input.cursor[0] += 1;
     return option.Option[u8].Some(byte);
 }
+func find_lf(buffer Vec[u8], start usize, limit usize) usize {
+    // The bulk search reads up to Vec length, including stale bytes after a partial refill.
+    if limit >= start && limit - start >= 16 && limit == vec.len(buffer) {
+        return __woozy_text_find_byte(buffer,start,10);
+    }
+    var index = start;
+    for index < limit && buffer[index] != 10 { index += 1; }
+    return index;
+}
 // A line excludes LF and a preceding CR; EOF after data still returns a line.
 pub func read_line_bytes(input Reader) option.Option[Vec[u8]] throws os.Error {
     if input.cursor[0] == input.cursor[1] && !refill(input) {
@@ -90,13 +99,12 @@ pub func read_line_bytes(input Reader) option.Option[Vec[u8]] throws os.Error {
     }
     let start = input.cursor[0];
     let limit = input.cursor[1];
-    for var index = start; index < limit; index += 1 {
-        if input.buffer[index] == 10 {
-            input.cursor[0] = index + 1;
-            var end = index;
-            if end > start && input.buffer[end-1] == 13 { end -= 1; }
-            return option.Option[Vec[u8]].Some(input.buffer[start:end]);
-        }
+    let newline = find_lf(input.buffer,start,limit);
+    if newline < limit {
+        input.cursor[0] = newline + 1;
+        var end = newline;
+        if end > start && input.buffer[end-1] == 13 { end -= 1; }
+        return option.Option[Vec[u8]].Some(input.buffer[start:end]);
     }
 
     let out = input.buffer[start:limit];
@@ -105,8 +113,7 @@ pub func read_line_bytes(input Reader) option.Option[Vec[u8]] throws os.Error {
         for refill(input) {
             let begin = input.cursor[0];
             let end = input.cursor[1];
-            var index = begin;
-            for index < end && input.buffer[index] != 10 { index += 1; }
+            let index = find_lf(input.buffer,begin,end);
             __woozy_io_vec_append_bytes(out,input.buffer,begin,index-begin);
             if index != end {
                 input.cursor[0] = index + 1;

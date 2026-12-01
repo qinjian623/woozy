@@ -11,6 +11,7 @@ pub func allows_module(operation u32, owner string, logical_path string) bool {
     if logical_path == "std/unicode" && (operation == 234 || operation == 235) {
         return true;
     }
+    if operation == 250 && logical_path == "std/io" { return true; }
     if operation == 229 && logical_path == "std/deque" { return true; }
     if logical_path == "std/csv" && (operation == 254 || operation == 248) {
         return true;

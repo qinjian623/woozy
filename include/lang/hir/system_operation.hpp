@@ -494,6 +494,8 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
   if (logical_path == "std/unicode" &&
       (spec.operation == SystemOperation::text_cursor_read ||
        spec.operation == SystemOperation::text_cursor_slice)) return true;
+  if (spec.operation == SystemOperation::text_find_byte &&
+      logical_path == "std/io") return true;
   if (spec.operation == SystemOperation::vec_try_move_trivial &&
       logical_path == "std/deque") return true;
   if (logical_path == "std/csv" &&
