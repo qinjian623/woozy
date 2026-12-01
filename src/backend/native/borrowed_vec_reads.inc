@@ -1,6 +1,7 @@
   struct VecReadBorrowPlan {
     std::set<ValueId> reads;
     std::set<LocalSlotId> bindings;
+    bool preserves_string_elements = true;
   };
   struct LocalVecReadProof {
     VecReadBorrowPlan plan;
@@ -15,6 +16,131 @@
   std::set<LocalSlotId> projected_vec_temporaries;
   std::set<ValueId> projected_vec_copies;
   std::optional<std::set<SymbolId>> string_comparisons;
+
+  struct StringReadArgument {
+    ValueId value;
+    LocalSlotId owner;
+    LocalSlotId temporary;
+    SymbolId callee;
+  };
+  std::map<SymbolId, std::vector<StringReadArgument>> string_read_arguments;
+
+  bool string_vec(TypeId id) {
+    const auto &t = type(id);
+    return t.kind == hir::TypeKind::Vec &&
+           type(t.type_args[0]).kind == hir::TypeKind::String;
+  }
+
+  // These instructions neither release a local owner nor mutate a Vec.
+  bool passive_argument(const ir::Instruction &i) {
+    using ir::Op;
+    switch (i.op) {
+    case Op::load: case Op::borrow: case Op::begin_borrow: case Op::constant:
+      return true;
+    case Op::unary: case Op::binary: case Op::convert: case Op::field_read:
+      return !owning(i.type);
+    default:
+      return false;
+    }
+  }
+
+  std::optional<LocalSlotId> string_read_owner(
+      const ir::Function &f, const std::vector<ir::Instruction> &row, size_t read) {
+    using ir::Op;
+    auto receiver = row[read].inputs[0];
+    while (read != 0) {
+      const auto &i = row[--read];
+      if (!passive_argument(i)) return std::nullopt;
+      if (i.result != receiver) continue;
+      if (i.op == Op::borrow) {
+        receiver = i.inputs[0];
+        continue;
+      }
+      if (i.op != Op::load || !string_vec(i.type)) return std::nullopt;
+      const auto &slot = f.slots[i.slot.value];
+      if (!slot.inout && !slot.owning_parameter &&
+          (slot.parameter ||
+           (slot.owner && slot.owner->kind == hir::OwnerKind::binding)))
+        return i.slot;
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  std::vector<StringReadArgument> find_string_read_arguments(const ir::Function &f) {
+    using ir::Op;
+    using hir::TypeKind;
+    std::vector<StringReadArgument> found;
+    if (f.async) return found;
+    for (const auto &block : f.blocks) {
+      const auto &row = block.instructions;
+      for (size_t p = 0; p + 3 < row.size(); ++p) {
+        const auto &read = row[p];
+        if (read.op != Op::vec_read || type(read.type).kind != TypeKind::String) continue;
+        const auto &store = row[p + 1];
+        const auto &begin = row[p + 2];
+        const auto value = *read.result;
+        if (store.op != Op::store || begin.op != Op::begin_borrow ||
+            store.inputs[0] != value || begin.inputs.size() != 1 ||
+            begin.inputs[0] != value || begin.slot != store.slot)
+          continue;
+        const auto &slot = f.slots[store.slot.value];
+        if (!slot.owner || slot.owner->kind != hir::OwnerKind::temporary) continue;
+        const auto owner = string_read_owner(f, row, p);
+        if (!owner) continue;
+        auto next = p + 3;
+        while (next < row.size() && passive_argument(row[next])) ++next;
+        if (next == row.size()) continue;
+        const auto &call = row[next];
+        if (call.op != Op::call || !call.origin) continue;
+        const auto &signature = type(call.signature);
+        if (signature.throws_type || owning(signature.result) ||
+            std::any_of(signature.parameters.begin(), signature.parameters.end(), [](const auto &p) {
+              return p.mode != hir::ParamMode::ordinary;
+            }) ||
+            std::count(call.inputs.begin() + 1, call.inputs.end(), value) != 1)
+          continue;
+        const auto &origin = call_origin(call.origin, call.source);
+        if (origin.kind == hir::CalleeKind::direct && origin.direct_symbol)
+          found.push_back({value, *owner, store.slot, *origin.direct_symbol});
+      }
+    }
+    return found;
+  }
+
+  void identify_string_read_arguments(const ir::Function &f) {
+    using ir::Op;
+    const auto entries = string_read_arguments.find(f.symbol);
+    if (entries == string_read_arguments.end()) return;
+    std::map<ValueId, size_t> uses;
+    std::map<LocalSlotId, size_t> slot_accesses;
+    for (const auto &block : f.blocks) {
+      for (const auto &i : block.instructions) {
+        for (auto input : i.inputs) ++uses[input];
+        switch (i.op) {
+        case Op::load: case Op::store: case Op::address: case Op::move:
+        case Op::take: case Op::begin_borrow:
+        case Op::iteration_begin: case Op::iteration_end:
+        case Op::iteration_test: case Op::iteration_read: case Op::iteration_next:
+          ++slot_accesses[i.slot];
+          break;
+        default:
+          break;
+        }
+      }
+      for (auto input : block.terminator.inputs) ++uses[input];
+    }
+    for (const auto &item : entries->second) {
+      const auto callee = read_only_plans.find(item.callee);
+      if (callee == read_only_plans.end() || !callee->second.preserves_string_elements ||
+          (borrowed_vec_reads && borrowed_vec_reads->bindings.contains(item.owner)) ||
+          borrowed_pattern_slots.contains(item.owner) ||
+          uses[item.value] != 3 || slot_accesses[item.temporary] != 2)
+        continue;
+      projected_vec_reads.insert(item.value);
+      projected_vec_temporaries.insert(item.temporary);
+    }
+  }
 
   bool string_comparison(SymbolId symbol) {
     if (!string_comparisons.has_value()) {
@@ -370,6 +496,7 @@
           break;
         case Op::vec_set:
           if (!leaf_vec_receiver(i)) return std::nullopt;
+          if (string_vec(define(i.inputs[0])->type)) plan.preserves_string_elements = false;
           break;
         case Op::store:
           if (!local(i.slot) && !snapshot_stores.contains(&i)) return std::nullopt;
@@ -396,6 +523,7 @@
           if (i.system == hir::SystemOperation::vec_pop ||
               i.system == hir::SystemOperation::map_swap_take) {
             if (!leaf_vec_receiver(i)) return std::nullopt;
+            if (string_vec(define(i.inputs[0])->type)) plan.preserves_string_elements = false;
             break;
           }
           if (i.system != hir::SystemOperation::map_probe_requires_copy &&
@@ -459,8 +587,17 @@
       search.push_back(i);
     };
     for (size_t i = 0; i < input.functions.size(); ++i) {
-      by_symbol.emplace(input.functions[i].symbol, i);
-      if (any_owned_vec_read(input.functions[i])) discover(i);
+      const auto &f = input.functions[i];
+      by_symbol.emplace(f.symbol, i);
+      if (any_owned_vec_read(f)) discover(i);
+      auto reads = find_string_read_arguments(f);
+      if (!reads.empty()) string_read_arguments.emplace(f.symbol, std::move(reads));
+    }
+    for (const auto &[_, reads] : string_read_arguments) {
+      for (const auto &item : reads) {
+        const auto target = by_symbol.find(item.callee);
+        if (target != by_symbol.end()) discover(target->second);
+      }
     }
 
     // Only inspect functions reachable from an eligible projection shape.
@@ -486,9 +623,13 @@
     for (size_t cursor = 0; cursor < ready.size(); ++cursor) {
       const auto i = ready[cursor];
       auto &node = graph[i];
+      const auto preserves_strings = node.checked->plan.preserves_string_elements;
       read_only_plans.emplace(input.functions[i].symbol, std::move(node.checked->plan));
-      for (auto caller : node.callers)
+      for (auto caller : node.callers) {
+        if (!preserves_strings)
+          graph[caller].checked->plan.preserves_string_elements = false;
         if (--graph[caller].remaining == 0) ready.push_back(caller);
+      }
     }
   }
 

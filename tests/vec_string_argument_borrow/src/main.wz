@@ -1,0 +1,111 @@
+package app;
+
+import "std/hash" as hash;
+import "std/map" as map;
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func sample_key() string {
+    return "original-" + strconv.format_i64(2026);
+}
+
+func leaf(value string, expected usize) bool {
+    return text.len(value) == expected && value == "original-2026";
+}
+
+func read_key(value string) bool {
+    return leaf(value, 13);
+}
+
+func length_matches(value string) bool {
+    return text.len(value) == 13;
+}
+
+func positive(keys Vec[string]) bool {
+    return length_matches(keys[0]);
+}
+
+func replace(keys Vec[string]) {
+    keys[0] = "replaced";
+}
+
+func replace_through_alias(keys Vec[string], original string) bool {
+    let alias = keys;
+    replace(alias);
+    return read_key(original);
+}
+
+func refused_callee(keys Vec[string]) bool {
+    return replace_through_alias(keys, keys[0]);
+}
+
+func replace_as_argument(keys Vec[string]) usize {
+    replace(keys);
+    return 13;
+}
+
+func refused_argument(keys Vec[string]) bool {
+    return leaf(keys[0], replace_as_argument(keys));
+}
+
+struct ReentrantKey {
+    id i32;
+    source Vec[string];
+    edit bool;
+}
+
+impl hash.Hash for ReentrantKey {
+    func hash(value Self) u64 {
+        if value.edit { replace(value.source); }
+        return u64(value.id);
+    }
+    func equals(left Self, right Self) bool { return left.id == right.id; }
+}
+
+func erase_through_hash(values map.Map[ReentrantKey,i32],
+                        key ReentrantKey, original string) bool {
+    switch map.remove(values, key) {
+        case option.Option.Some(found): return found == 21 && read_key(original);
+        case option.Option.None: return false;
+    }
+}
+
+func refused_hash_reentry(values map.Map[ReentrantKey,i32],
+                           key ReentrantKey, keys Vec[string]) bool {
+    return erase_through_hash(values, key, keys[0]);
+}
+
+func identity(value string) string {
+    return value;
+}
+
+func refused_result(keys Vec[string]) string {
+    return identity(keys[0]);
+}
+
+func main() i32 {
+    let operations Vec[func(Vec[string]) bool] = [positive, refused_callee, refused_argument];
+    let returning Vec[func(Vec[string]) string] = [refused_result];
+    let reentrant Vec[func(map.Map[ReentrantKey,i32], ReentrantKey, Vec[string]) bool] =
+        [refused_hash_reentry];
+    let keys = [sample_key()];
+    if !operations[0](keys) { return 11; }
+    if !operations[1](keys) || keys[0] != "replaced" { return 12; }
+    keys[0] = sample_key();
+    if !operations[2](keys) || keys[0] != "replaced" { return 13; }
+    keys[0] = sample_key();
+    let escaped = returning[0](keys);
+    vec.clear(keys);
+    if !read_key(escaped) { return 14; }
+
+    // The cell is the only owner of this dynamically allocated string.
+    let shared = [sample_key()];
+    let values = map.new[ReentrantKey,i32]();
+    map.insert(values, ReentrantKey(id: 0, source: [], edit: false), 21);
+    let query = ReentrantKey(id: 0, source: shared, edit: true);
+    if !reentrant[0](values, query, shared) { return 15; }
+    if shared[0] != "replaced" || !map.is_empty(values) { return 16; }
+    return 0;
+}

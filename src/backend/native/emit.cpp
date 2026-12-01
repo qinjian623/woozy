@@ -2486,6 +2486,7 @@ class Emitter {
     find_borrowed_vec_patterns(f);
     identify_borrowed_vec_reads(f);
     identify_projected_vec_reads(f);
+    identify_string_read_arguments(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];

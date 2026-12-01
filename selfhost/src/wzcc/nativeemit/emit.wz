@@ -60,14 +60,18 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
         settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&
         !project.hosted && vec.len(project.c_bindings) == 0;
     var comparisons = option.Option[map.Map[usize, bool]].None;
+    var string_reads = option.Option[StringReadProof].None;
     if state.d.closed_gc_world {
         comparisons = option.Option[map.Map[usize, bool]].Some(projected_string_comparisons(state));
-        try { state.vec_read_borrows = vec_read_borrow_plans(inout state); }
-        catch error emitcore.Error { state.vec_read_borrows = []; }
+        try {
+            let plans = vec_read_borrow_plans(inout state);
+            state.vec_read_borrows = plans.vec_reads;
+            string_reads = option.Option[StringReadProof].Some(plans.string_reads);
+        } catch error emitcore.Error { state.vec_read_borrows = []; }
     }
     for index in state.source_order {
         if emitcore.owns_function(state, input.functions[index].symbol) {
-            emit_function(index, comparisons, inout state);
+            emit_function(index, comparisons, string_reads, inout state);
         }
     }
     if emitcore.owns_function(state, entry) { emit_main(entry, inout state); }

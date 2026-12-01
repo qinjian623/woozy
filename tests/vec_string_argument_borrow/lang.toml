@@ -1,0 +1,8 @@
+schema_version = 1
+[package]
+name = "vec_string_argument_borrow"
+source_root = "src"
+entry = "app"
+[build]
+backend = "native"
+word_bits = 64

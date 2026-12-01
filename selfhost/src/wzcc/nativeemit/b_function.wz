@@ -414,7 +414,7 @@ func b_rpo(function nativeir.Function) Vec[usize] {
 // functions.  Entry loop-exit collection is emitted here, so selecting it only
 // from emit_main would be too late.  emit_main still validates and records it.
 func emit_function(native_index usize, comparisons option.Option[map.Map[usize, bool]],
-    state inout emitcore.Emitter) throws emitcore.Error {
+    string_reads option.Option[StringReadProof], state inout emitcore.Emitter) throws emitcore.Error {
     let function = emitcore.b_native_function(state, native_index);
     let source = emitcore.b_source_by_native(state, native_index);
     b_reset_frame(native_index, inout state);
@@ -427,6 +427,15 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
         state.frame.borrowed_pattern_slots = plan.slots;
         switch comparisons {
             case option.Option.Some(proven): projected_vec_read_plan(function, proven, inout state);
+            case option.Option.None: {}
+        }
+        switch string_reads {
+            case option.Option.Some(proof):
+                switch map.get(proof.arguments, native_index) {
+                    case option.Option.Some(candidates):
+                        identify_string_read_arguments(function, candidates, proof.callees, inout state);
+                    case option.Option.None: {}
+                }
             case option.Option.None: {}
         }
     }
