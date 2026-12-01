@@ -54,6 +54,14 @@ func main() i32 throws strconv.Error {
     let subnormal = strconv.parse_f64("4.9406564584124654e-324");
     let last_fraction = 4503599627370495.5;
     let rounded_limit = 4503599627370496.0;
+    let negative_just_under_half = strconv.parse_f64("-0.49999999999999994");
+    if math.round(subnormal) != 0.0 || math.signbit(math.round(subnormal)) ||
+       math.round(-subnormal) != 0.0 || !math.signbit(math.round(-subnormal)) ||
+       math.round(negative_just_under_half) != 0.0 ||
+       !math.signbit(math.round(negative_just_under_half)) ||
+       math.round(0.5) != 1.0 || math.round(2.5) != 3.0 || math.round(-2.5) != -3.0 ||
+       math.round(last_fraction) != rounded_limit || math.round(-last_fraction) != -rounded_limit ||
+       math.round(infinity) != infinity || !math.isnan(math.round(negative_nan)) { return 48; }
     if math.floor(-subnormal) != -1.0 || math.ceil(subnormal) != 1.0 ||
        math.floor(subnormal) != 0.0 || math.signbit(math.floor(subnormal)) ||
        math.ceil(-subnormal) != 0.0 || !math.signbit(math.ceil(-subnormal)) ||

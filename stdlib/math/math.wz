@@ -6,24 +6,29 @@ pub func fabs(value0 f64) f64 {
     return __woozy_math_f64_from_bits(
         __woozy_num_f64_bits(value0) & 0x7fffffffffffffff);
 }
-// A negative direction rounds down, a positive direction rounds up,
-// and zero discards the fractional bits.
-func integral_round(value f64, direction i32) f64 {
+// Modes -1, 0, and 1 round down, toward zero, and up; mode 2 rounds to
+// the nearest integer with ties away from zero.
+func integral_round(value f64, mode i32) f64 {
     const sign_mask u64 = 0x8000000000000000;
     let bits = __woozy_num_f64_bits(value);
     let exponent = (bits >> 52) & 0x7ff;
     if exponent >= 1075 { return value; }
     let sign = bits & sign_mask;
-    let increase = (direction < 0 && sign != 0) || (direction > 0 && sign == 0);
+    let nearest = mode == 2;
+    let increase = (mode == -1 && sign != 0) || (mode == 1 && sign == 0);
     if exponent < 1023 {
         // Compare the exponent and fraction bits to keep this an integer zero test.
-        if increase && (exponent | (bits & 0x000fffffffffffff)) != 0 {
+        if (nearest && exponent == 1022) ||
+           (increase && (exponent | (bits & 0x000fffffffffffff)) != 0) {
             return __woozy_math_f64_from_bits(sign | 0x3ff0000000000000);
         }
         return __woozy_math_f64_from_bits(sign);
     }
     let integer_unit = u64(1) << (1075 - exponent);
     let fraction = integer_unit - 1;
+    if nearest {
+        return __woozy_math_f64_from_bits((bits + (integer_unit >> 1)) & ~fraction);
+    }
     if (bits & fraction) == 0 { return value; }
     var whole = bits & ~fraction;
     if increase { whole += integer_unit; }
@@ -33,7 +38,7 @@ func integral_round(value f64, direction i32) f64 {
 pub func floor(value0 f64) f64 { return integral_round(value0,-1); }
 pub func ceil(value0 f64) f64 { return integral_round(value0,1); }
 pub func trunc(value0 f64) f64 { return integral_round(value0,0); }
-pub func round(value0 f64) f64 { return __woozy_math_round(value0); }
+pub func round(value0 f64) f64 { return integral_round(value0,2); }
 pub func sqrt(value0 f64) f64 { return __woozy_math_sqrt(value0); }
 pub func sin(value0 f64) f64 { return __woozy_math_sin(value0); }
 pub func cos(value0 f64) f64 { return __woozy_math_cos(value0); }
