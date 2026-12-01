@@ -32,6 +32,30 @@ pub func copysign(value0 f64, value1 f64) f64 {
 pub func hypot(value0 f64, value1 f64) f64 { return __woozy_math_hypot(value0, value1); }
 pub func atan2(value0 f64, value1 f64) f64 { return __woozy_math_atan2(value0, value1); }
 pub func pow(value0 f64, value1 f64) f64 { return __woozy_math_pow(value0, value1); }
+// Reduce in radix 2^chunk. The caller leaves enough high bits in each
+// residue (and in the original numerator) for a u64 left shift.
+func scaled_significand_mod(numerator u64, divisor u64, gap i32, chunk i32) u64 {
+    var residue = numerator;
+    var shift = gap;
+    for shift > chunk {
+        residue = (residue << chunk) % divisor;
+        shift -= chunk;
+    }
+    return (residue << u64(shift)) % divisor;
+}
+
+func remainder_magnitude(residue u64, scale i32) u64 {
+    // Every significand used here is below 2^53, so conversion is exact.
+    const hidden_bit u64 = u64(1) << 52;
+    let normalized = __woozy_num_f64_bits(f64(i64(residue)));
+    let exponent = i32(normalized >> 52) + scale - 1075;
+    let fraction = normalized & (hidden_bit - 1);
+    if exponent <= 0 {
+        return (fraction | hidden_bit) >> u64(1 - exponent);
+    }
+    return (u64(exponent) << 52) | fraction;
+}
+
 pub func fmod(value0 f64, value1 f64) f64 {
     const hidden_bit u64 = u64(1) << 52;
     const fraction_mask u64 = hidden_bit - 1;
@@ -55,19 +79,12 @@ pub func fmod(value0 f64, value1 f64) f64 {
     if left_subnormal { left_exponent = 1; } else { residue |= hidden_bit; }
     if right_exponent == 0 { right_exponent = 1; } else { divisor |= hidden_bit; }
 
-    var gap = left_exponent - right_exponent;
+    let gap = left_exponent - right_exponent;
     if gap == 0 && divisor >= hidden_bit {
         // Both significands have 53 bits, so the quotient is one.
         residue -= divisor;
     } else {
-        // After reduction the significand occupies at most 53 bits.
-        // Shift by the number of bits still available in a u64.
-        const reduction_bits i32 = 64 - 53;
-        for gap > reduction_bits {
-            residue = (residue << reduction_bits) % divisor;
-            gap -= reduction_bits;
-        }
-        residue = (residue << u64(gap)) % divisor;
+        residue = scaled_significand_mod(residue, divisor, gap, 64 - 53);
     }
     if residue == 0 {
         // A floating zero multiplication in the old routine can observe a
@@ -76,17 +93,57 @@ pub func fmod(value0 f64, value1 f64) f64 {
         return __woozy_math_f64_from_bits(sign);
     }
 
-    // A residue below 2^53 converts exactly. Its exponent gives the
-    // normalization shift without a bit-at-a-time loop.
-    let normalized = __woozy_num_f64_bits(f64(i64(residue)));
-    let exponent = i32(normalized >> 52) + right_exponent - 1075;
-    let fraction = normalized & fraction_mask;
-    if exponent <= 0 {
-        return __woozy_math_f64_from_bits(sign | ((fraction | hidden_bit) >> u64(1 - exponent)));
-    }
-    return __woozy_math_f64_from_bits(sign | (u64(exponent) << 52) | fraction);
+    return __woozy_math_f64_from_bits(sign | remainder_magnitude(residue, right_exponent));
 }
-pub func remainder(value0 f64, value1 f64) f64 { return __woozy_math_remainder(value0, value1); }
+
+pub func remainder(value0 f64, value1 f64) f64 {
+    const hidden_bit u64 = u64(1) << 52;
+    const fraction_mask u64 = hidden_bit - 1;
+    const sign_mask u64 = u64(1) << 63;
+    let left = __woozy_num_f64_bits(value0);
+    let right = __woozy_num_f64_bits(value1) & ~sign_mask;
+    let magnitude = left & ~sign_mask;
+    let exponent = i32(magnitude >> 52);
+    var scale = i32(right >> 52);
+    // The old routine may multiply or subtract subnormals at the lowest
+    // divisor scales. Keep those FP operations and exceptional inputs.
+    if scale < 2 || scale == 0x7ff || exponent == 0x7ff {
+        return __woozy_math_remainder(value0, value1);
+    }
+    if exponent + 1 < scale { return value0; }
+
+    var sign = left & sign_mask;
+    var divisor = (right & fraction_mask) | hidden_bit;
+    var residue = (magnitude & fraction_mask) | hidden_bit;
+    var odd = false;
+    if exponent < scale {
+        divisor <<= 1;
+        scale -= 1;
+    } else {
+        // Reducing modulo twice the divisor preserves the quotient parity
+        // needed for ties, and reserves 54 bits for each intermediate residue.
+        if exponent > scale {
+            residue = scaled_significand_mod(residue, divisor << 1, exponent - scale, 64 - 54);
+        }
+        if residue >= divisor {
+            odd = true;
+            residue -= divisor;
+        }
+    }
+    if residue == 0 { return __woozy_math_f64_from_bits(sign); }
+    let doubled = residue << 1;
+    let adjust = doubled > divisor || (doubled == divisor && odd);
+    if adjust {
+        residue = divisor - residue;
+        sign ^= sign_mask;
+    }
+    let result = remainder_magnitude(residue, scale);
+    if adjust && result < hidden_bit {
+        // The legacy subtraction can observe a subnormal result under FTZ.
+        return __woozy_math_remainder(value0, value1);
+    }
+    return __woozy_math_f64_from_bits(sign | result);
+}
 pub func fma(value0 f64, value1 f64, value2 f64) f64 { return __woozy_math_fma(value0, value1, value2); }
 pub func ldexp(value0 f64, value1 i32) f64 {
     let bits = __woozy_num_f64_bits(value0);
