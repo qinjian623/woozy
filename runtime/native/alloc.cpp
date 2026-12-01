@@ -148,7 +148,11 @@ static inline void pool_lock_acquire() noexcept {
 }
 
 static inline void pool_lock_release() noexcept {
-  __atomic_fetch_add(&g_lock_serving, 1u, __ATOMIC_RELEASE);
+  // Only the current ticket holder writes `serving`. A release store publishes
+  // the handoff without a read-modify-write on the shared counter; waiters
+  // still compare their ticket against the published monotonic value.
+  const uint32_t serving = __atomic_load_n(&g_lock_serving, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_lock_serving, serving + 1u, __ATOMIC_RELEASE);
 }
 
 struct PoolLockGuard {
