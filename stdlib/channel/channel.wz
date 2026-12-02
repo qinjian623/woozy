@@ -131,7 +131,7 @@ func dequeue[T](state State[T]) option.Option[T] {
     let buffer = state.ring[0];
     let index = state.cursor[0].head;
     let item = buffer[index];
-    state.ring[0][index] = option.Option[T].None;
+    buffer[index] = option.Option[T].None;
     let next = index + 1;
     if next == vec.len(buffer) { state.cursor[0].head = 0; }
     else { state.cursor[0].head = next; }
