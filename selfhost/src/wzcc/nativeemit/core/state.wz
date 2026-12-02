@@ -158,6 +158,7 @@ pub struct CState {
     pub thread_bridges Vec[ThreadBridge];
     pub vec_retain_fast option.Option[Value];
     pub vec_release_fast option.Option[Value];
+    pub single_thread_vec_refs bool;
 }
 
 // D owns these entries; absent Unit promise slots are Options, not -1.
@@ -327,7 +328,8 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
             vec_data_tag: option.Option[string].None),
         c: CState(value_ops: [], thunks: [], environment_types: [], environment_ops: [],
             bound_adapters: [], trait_vtables: [], trait_drop: [], trait_clone: [], thread_bridges: [],
-            vec_retain_fast: option.Option[Value].None, vec_release_fast: option.Option[Value].None),
+            vec_retain_fast: option.Option[Value].None, vec_release_fast: option.Option[Value].None,
+            single_thread_vec_refs: false),
         d: DState(async_symbols: [], promises: [], trace_vecs: [], trace_fields: [], ops_vecs: [],
             ops_fields: [], gc_ops_type: option.Option[string].None, gc_invalidate: option.Option[Value].None,
             gc_program_required: false, gc_free_vec_pop: false, closed_gc_world: false, gc_only_acyclic_vecs: true,

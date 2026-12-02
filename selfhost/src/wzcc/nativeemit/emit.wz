@@ -33,6 +33,19 @@ func emit_assembly(input nativeir.Module, entry usize, options Options)
     return emit_package_assembly(input, entry, core_settings(options),
         option.Option[usize].None, option.Option[interface.Keys].None, [], [], false);
 }
+
+func uses_thread_spawn(input nativeir.Module) bool {
+    const THREAD_SPAWN u32 = 13;
+    for function in input.functions {
+        for block in function.blocks {
+            for instruction in block.instructions {
+                if option.unwrap_or(instruction.system, u32(0)) == THREAD_SPAWN { return true; }
+            }
+        }
+    }
+    return false;
+}
+
 func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore.Settings,
     package_id option.Option[usize], keys option.Option[interface.Keys],
     order Vec[usize], externals Vec[emitcore.ExternalSource], worker_instances bool) Output throws emitcore.Error {
@@ -59,6 +72,9 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
         vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
         settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&
         !project.hosted && vec.len(project.c_bindings) == 0;
+    // A closed executable with no thread spawn has no concurrent Vec owner.
+    state.c.single_thread_vec_refs = state.d.closed_gc_world &&
+        vec.len(project.c_libraries) == 0 && !uses_thread_spawn(input);
     var comparisons = option.Option[map.Map[usize, bool]].None;
     var string_reads = option.Option[StringReadProof].None;
     var push_wrappers = option.Option[map.Map[usize, bool]].None;

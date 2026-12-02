@@ -2,7 +2,16 @@
   std::map<std::pair<uint64_t, uint64_t>, llvm::GlobalVariable *> trait_vtables;
   std::map<uint64_t, llvm::Function *> trait_drop_fns, trait_clone_fns;
   llvm::Function *vec_retain_fast = nullptr, *vec_release_fast = nullptr;
+  bool single_thread_vec_refs = false;
   std::vector<llvm::Value *> active;
+  bool uses_thread_spawn() const {
+    for (const auto &function : input.functions)
+      for (const auto &block : function.blocks)
+        for (const auto &instruction : block.instructions)
+          if (instruction.system == hir::SystemOperation::thread_spawn)
+            return true;
+    return false;
+  }
   llvm::AllocaInst *storage(llvm::Type *type, const char *name = "") {
     auto &entry = builder.GetInsertBlock()->getParent()->getEntryBlock();
     llvm::IRBuilder<> alloc(&entry, entry.begin());
@@ -162,23 +171,38 @@
                                 false));
     auto *fast = llvm::BasicBlock::Create(context, "fast", fn);
     auto *slow = llvm::BasicBlock::Create(context, "runtime", fn);
-    auto *check = llvm::BasicBlock::Create(context, "check", fn);
+    auto *check = single_thread_vec_refs ? fast :
+        llvm::BasicBlock::Create(context, "check", fn);
     auto *update = llvm::BasicBlock::Create(context, "update", fn);
     auto *done = llvm::BasicBlock::Create(context, "done", fn);
-    builder.CreateCondBr(
-        builder.CreateICmpNE(
-            observer_decl, llvm::ConstantPointerNull::get(builder.getPtrTy())),
-        slow, fast);
+    auto *null = llvm::ConstantPointerNull::get(builder.getPtrTy());
+    auto *use_runtime = builder.CreateICmpNE(observer_decl, null);
+    if (single_thread_vec_refs) {
+      constexpr auto name = "lang_vec_single_thread_inline_v1";
+      auto *supported = module.getNamedGlobal(name);
+      if (!supported)
+        supported = new llvm::GlobalVariable(
+            module, builder.getInt8Ty(), true,
+            llvm::GlobalValue::ExternalWeakLinkage, nullptr, name);
+      // Unmarked runtimes and linked observers use the existing atomic entry.
+      use_runtime = builder.CreateOr(use_runtime, builder.CreateICmpEQ(supported, null));
+    }
+    builder.CreateCondBr(use_runtime, slow, fast);
     builder.SetInsertPoint(fast);
     auto *address = builder.CreateStructGEP(vec_type, vec, 0);
     auto *initial = builder.CreateLoad(builder.getInt64Ty(), address);
     initial->setAlignment(llvm::Align(8));
-    initial->setAtomic(llvm::AtomicOrdering::Monotonic);
     vec_memory(initial, true);
-    builder.CreateBr(check);
-    builder.SetInsertPoint(check);
-    auto *refs = builder.CreatePHI(builder.getInt64Ty(), 2);
-    refs->addIncoming(initial, fast);
+    llvm::Value *refs = initial;
+    llvm::PHINode *retry = nullptr;
+    if (!single_thread_vec_refs) {
+      initial->setAtomic(llvm::AtomicOrdering::Monotonic);
+      builder.CreateBr(check);
+      builder.SetInsertPoint(check);
+      retry = builder.CreatePHI(builder.getInt64Ty(), 2);
+      retry->addIncoming(initial, fast);
+      refs = retry;
+    }
     auto *defer =
         retain ? builder.CreateICmpEQ(
                      refs, llvm::ConstantInt::get(builder.getInt64Ty(),
@@ -188,13 +212,18 @@
     builder.SetInsertPoint(update);
     auto *next = retain ? builder.CreateAdd(refs, builder.getInt64(1))
                         : builder.CreateSub(refs, builder.getInt64(1));
-    auto *exchange = builder.CreateAtomicCmpXchg(
-        address, refs, next, llvm::Align(8),
-        retain ? llvm::AtomicOrdering::Monotonic : llvm::AtomicOrdering::Release,
-        llvm::AtomicOrdering::Monotonic);
-    vec_memory(exchange, true);
-    refs->addIncoming(builder.CreateExtractValue(exchange, 0), update);
-    builder.CreateCondBr(builder.CreateExtractValue(exchange, 1), done, check);
+    if (retry) {
+      auto *exchange = builder.CreateAtomicCmpXchg(
+          address, refs, next, llvm::Align(8),
+          retain ? llvm::AtomicOrdering::Monotonic : llvm::AtomicOrdering::Release,
+          llvm::AtomicOrdering::Monotonic);
+      vec_memory(exchange, true);
+      retry->addIncoming(builder.CreateExtractValue(exchange, 0), update);
+      builder.CreateCondBr(builder.CreateExtractValue(exchange, 1), done, check);
+    } else {
+      vec_memory(builder.CreateStore(next, address), true);
+      builder.CreateBr(done);
+    }
     builder.SetInsertPoint(slow);
     builder.CreateCall(runtime_fn, {vec});
     builder.CreateBr(done);

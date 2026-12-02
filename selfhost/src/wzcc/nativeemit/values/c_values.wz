@@ -408,31 +408,47 @@ func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws e
     let entry = emitcore.new_block(function_index, "entry", inout state);
     let fast = emitcore.new_block(function_index, "fast", inout state);
     let runtime_block = emitcore.new_block(function_index, "runtime", inout state);
-    let check = emitcore.new_block(function_index, "check", inout state);
+    let single_thread = state.c.single_thread_vec_refs;
+    var check = fast;
+    if !single_thread { check = emitcore.new_block(function_index, "check", inout state); }
     let update = emitcore.new_block(function_index, "update", inout state);
     let done = emitcore.new_block(function_index, "done", inout state);
 
     emitcore.position(entry, inout state);
     let observer = c_vec_observer_declaration(inout state);
-    let observed = c_icmp("ne", "ptr", observer.reference, "null", inout state);
-    c_cond_branch(observed, runtime_block, fast, inout state);
+    var use_runtime = c_icmp("ne", "ptr", observer.reference, "null", inout state);
+    if single_thread {
+        let support = emitcore.define_global("lang_vec_single_thread_inline_v1",
+            "extern_weak constant i8", inout state);
+        // Unmarked runtimes use the existing atomic entry.
+        let missing = c_icmp("eq", "ptr", support.reference, "null", inout state);
+        use_runtime = c_binop("or", "i1", use_runtime.reference, missing.reference, inout state);
+    }
+    c_cond_branch(use_runtime, runtime_block, fast, inout state);
 
     emitcore.position(fast, inout state);
     let argument = emitcore.parameter(state, function_index, 0);
     let address = c_gep(emitcore.VEC_TYPE, argument, 0, inout state);
     let suffix = emitcore.vec_memory(true, inout state);
-    let initial = emitcore.result("i64", "load atomic i64, ptr " + address.reference +
-        " monotonic, align 8" + suffix, inout state);
-    c_branch(check, inout state);
+    var load = "load i64, ptr " + address.reference;
+    if !single_thread { load = "load atomic i64, ptr " + address.reference + " monotonic"; }
+    let initial = emitcore.result("i64", load + ", align 8" + suffix, inout state);
 
-    emitcore.position(check, inout state);
-    let phi = c_phi_begin("i64", inout state);
+    var refs = initial;
+    var retry = option.Option[CPendingPhi].None;
+    if !single_thread {
+        c_branch(check, inout state);
+        emitcore.position(check, inout state);
+        let phi = c_phi_begin("i64", inout state);
+        refs = phi.value;
+        retry = option.Option[CPendingPhi].Some(phi);
+    }
     var defer_expression = "";
     if retain {
-        defer_expression = c_icmp("eq", "i64", phi.value.reference,
+        defer_expression = c_icmp("eq", "i64", refs.reference,
             "18446744073709551615", inout state).reference;
     } else {
-        defer_expression = c_icmp("ult", "i64", phi.value.reference, "2",
+        defer_expression = c_icmp("ult", "i64", refs.reference, "2",
             inout state).reference;
     }
     c_cond_branch(emitcore.Value(type_name: "i1", reference: defer_expression),
@@ -445,19 +461,30 @@ func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws e
     } else {
         next_expression = "sub";
     }
-    let next = c_binop(next_expression, "i64", phi.value.reference, "1", inout state);
-    var ordering = "monotonic";
-    if !retain {
-        ordering = "release";
+    let next = c_binop(next_expression, "i64", refs.reference, "1", inout state);
+    switch retry {
+        case option.Option.Some(phi): {
+            var ordering = "monotonic";
+            if !retain { ordering = "release"; }
+            let exchange = emitcore.result("{ i64, i1 }", "cmpxchg ptr " + address.reference +
+                ", i64 " + refs.reference + ", i64 " + next.reference + " " +
+                ordering + " monotonic, align 8" + suffix, inout state);
+            let previous = c_extract("i64", exchange, 0, inout state);
+            let succeeded = c_extract("i1", exchange, 1, inout state);
+            c_cond_branch(succeeded, done, check, inout state);
+            let update_end = emitcore.here(state);
+            let incoming Vec[CPhiIncoming] = [
+                CPhiIncoming(value: initial, block: fast),
+                CPhiIncoming(value: previous, block: update_end)
+            ];
+            c_phi_set(phi, incoming, inout state);
+        }
+        case option.Option.None: {
+            emitcore.append("store " + emitcore.typed(next) + ", ptr " + address.reference +
+                ", align 8" + suffix, inout state);
+            c_branch(done, inout state);
+        }
     }
-    let exchange_suffix = emitcore.vec_memory(true, inout state);
-    let exchange = emitcore.result("{ i64, i1 }", "cmpxchg ptr " + address.reference +
-        ", i64 " + phi.value.reference + ", i64 " + next.reference + " " +
-        ordering + " monotonic, align 8" + exchange_suffix, inout state);
-    let previous = c_extract("i64", exchange, 0, inout state);
-    let succeeded = c_extract("i1", exchange, 1, inout state);
-    c_cond_branch(succeeded, done, check, inout state);
-    let update_end = emitcore.here(state);
 
     emitcore.position(runtime_block, inout state);
     var runtime_name = "lang_vec_release_v1";
@@ -468,11 +495,6 @@ func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws e
     c_branch(done, inout state);
 
     emitcore.position(done, inout state);
-    let fast_end = fast;
-    var incoming = vec.empty[CPhiIncoming]();
-    vec.push(incoming, CPhiIncoming(value: initial, block: fast_end));
-    vec.push(incoming, CPhiIncoming(value: previous, block: update_end));
-    c_phi_set(phi, incoming, inout state);
     c_ret_void(inout state);
     emitcore.restore_cursor(saved, inout state);
     return value;

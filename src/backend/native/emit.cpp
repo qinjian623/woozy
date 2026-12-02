@@ -3355,6 +3355,10 @@ public:
         options.optimization == 2 && !options.debug_info && !has_async &&
         options.triple == "x86_64-unknown-linux-gnu" &&
         !project.hosted && project.c_bindings.empty();
+    // This executable has no foreign producer of a thread and no reachable
+    // Woozy thread spawn. A process fork retains a separate address space.
+    single_thread_vec_refs = closed_gc_world && project.c_libraries.empty() &&
+        !uses_thread_spawn();
     for (const auto *f : source_order)
       if (owns(f->symbol)) function(*f);
     if (owns(entry)) {
