@@ -462,6 +462,12 @@ extern "C" LangVec *lang_vec_new_v1(uint64_t length, uint64_t stride,
   observe(1, v, length);
   return v;
 }
+extern "C" LangVec *lang_vec_try_empty_bytes_v1(uint64_t capacity) noexcept {
+  if (capacity > kMaxU64 - kVecHeaderBytes) return nullptr;
+  auto *v = try_inline_vec(0, capacity, 1, capacity, nullptr, nullptr);
+  if (v) observe(1, v, 0);
+  return v;
+}
 extern "C" LangVec *lang_vec_new_reserved_v1(
     uint64_t minimum, uint64_t stride, LangValueOp copy, LangValueOp drop) noexcept {
   if (minimum == 0) return lang_vec_new_v1(0, stride, copy, drop);

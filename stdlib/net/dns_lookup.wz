@@ -1,0 +1,246 @@
+package net;
+
+import "std/option" as option;
+import "std/os" as os;
+import "std/result" as result;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Compiler-private result of the system resolver or Linux configuration.
+pub struct DnsLookupPlan {
+    addresses Vec[Address];
+    names Vec[u8];
+    servers Vec[Address];
+    attempts u32;
+    timeout_ms i32;
+}
+
+struct DnsIo {
+    query Vec[u8];
+    entropy Vec[u8];
+    response option.Option[Vec[u8]];
+    workspace option.Option[DnsWorkspace];
+}
+
+func dns_response_buffer(io inout DnsIo) Vec[u8] throws os.Error {
+    switch io.response {
+        case option.Option.Some(value): return value;
+        case option.Option.None: {
+            let value = os.check(__woozy_net_dns_buffer());
+            io.response = option.Option[Vec[u8]].Some(value);
+            return value;
+        }
+    }
+}
+
+func dns_answer_workspace(io inout DnsIo) DnsWorkspace {
+    switch io.workspace {
+        case option.Option.Some(value): return value;
+        case option.Option.None: {
+            let value = dns_workspace();
+            io.workspace = option.Option[DnsWorkspace].Some(value);
+            return value;
+        }
+    }
+}
+
+func dns_write_u16(query Vec[u8], offset usize, value u16) {
+    query[offset] = u8(value >> 8);
+    query[offset+1] = u8(value & 255);
+}
+
+func dns_make_query(query Vec[u8], id u16, name string, family i32) throws os.Error {
+    let length = text.len(name);
+    if length == 0 || length > DNS_MAX_NAME { throw os.Error.System(22,0); }
+    vec.resize(query,18+length,0);
+    dns_write_u16(query,0,id);
+    dns_write_u16(query,2,0x0100);
+    dns_write_u16(query,4,1);
+    dns_write_u16(query,6,0);
+    dns_write_u16(query,8,0);
+    dns_write_u16(query,10,0);
+    var offset usize = 12;
+    var label_start = offset;
+    offset += 1;
+    for var i usize = 0; i < length; i += 1 {
+        let byte = u8(name[i]);
+        if byte == 46 {
+            let label_size = offset-label_start-1;
+            if label_size == 0 || label_size > 63 { throw os.Error.System(22,0); }
+            query[label_start] = u8(label_size);
+            label_start = offset;
+        } else {
+            if !dns_name_char(byte) { throw os.Error.System(22,0); }
+            query[offset] = byte;
+        }
+        offset += 1;
+    }
+    let label_size = offset-label_start-1;
+    if label_size == 0 || label_size > 63 { throw os.Error.System(22,0); }
+    query[label_start] = u8(label_size);
+    query[offset] = 0;
+    var kind u16 = 28;
+    if family == AF_INET { kind = 1; }
+    dns_write_u16(query,offset+1,kind);
+    dns_write_u16(query,offset+3,1);
+}
+
+func dns_packet_header(response Vec[u8], id u16, name string, family i32,
+                       allow_truncation bool) DnsHeader throws os.Error {
+    try { return dns_check_header(response,id,name,family,allow_truncation); }
+    catch issue DnsError {
+        switch issue { case DnsError.Status(code): throw os.Error.System(i32(-code),0); }
+    }
+}
+
+func dns_packet_answer(response Vec[u8], name string, family i32, header DnsHeader,
+                       work DnsWorkspace) DnsAnswer throws os.Error {
+    try { return dns_parse_answer(response,family,name,header,work); }
+    catch issue DnsError {
+        switch issue { case DnsError.Status(code): throw os.Error.System(i32(-code),0); }
+    }
+}
+
+func dns_address(record DnsAddress, port u16) Address {
+    if record.family == AF_INET { return ipv4_address(record.low,port); }
+    var shift usize = 56;
+    let bytes = vec.make[u8](16,0);
+    for var i usize = 0; i < 8; i += 1 {
+        bytes[i] = u8((record.high >> shift) & 255);
+        bytes[8+i] = u8((record.low >> shift) & 255);
+        if i != 7 { shift -= 8; }
+    }
+    return Address(family:AF_INET6,port:port,flags:0,scope:0,reserved:0,data:bytes);
+}
+
+func dns_resolve_chain(name string, family i32, server Address, deadline i64, port u16,
+                       io inout DnsIo) Vec[Address] throws os.Error {
+    var current = name;
+    let visited = [name];
+    var total_hops usize = 0;
+    for true {
+        let entropy = io.entropy;
+        if os.getrandom(entropy,2,os.GRND_NONBLOCK) != 2 { throw os.Error.System(5,0); }
+        let id = dns_read_u16(entropy,0);
+        let request = io.query;
+        dns_make_query(request,id,current,family);
+        let response = dns_response_buffer(inout io);
+        os.check(__woozy_net_dns_transfer(server,request,response,deadline,0));
+        var header = dns_packet_header(response,id,current,family,true);
+        if header.truncated {
+            os.check(__woozy_net_dns_transfer(server,request,response,deadline,1));
+            header = dns_packet_header(response,id,current,family,false);
+        }
+        let work = dns_answer_workspace(inout io);
+        let answer = dns_packet_answer(response,current,family,header,work);
+        total_hops += answer.hops;
+        if total_hops > DNS_MAX_HOPS { throw os.Error.System(22,0); }
+
+        // A single packet's graph already proves its own path has no loops.
+        // Compare and copy names only when a previous or next packet can
+        // observe them. The workspace is overwritten by the next parse.
+        if vec.len(visited) > 1 || option.is_some(answer.target) {
+            for var step usize = 1; step < answer.chain; step += 1 {
+                let member = dns_name_text(work,dns_result_chain(work,answer,step));
+                for prior in visited {
+                    if prior == member { throw os.Error.System(22,0); }
+                }
+                vec.push(visited,member);
+            }
+        }
+        if answer.addresses != 0 {
+            let addresses = vec.empty[Address]();
+            vec.reserve(addresses,answer.addresses);
+            for var index usize = 0; index < answer.addresses; index += 1 {
+                vec.push(addresses,dns_address(dns_result_address(work,index),port));
+            }
+            return addresses;
+        }
+        switch answer.target {
+            case option.Option.Some(target): current = dns_name_text(work,target);
+            case option.Option.None: throw os.Error.System(2,0);
+        }
+    }
+    throw os.Error.System(22,0);
+}
+
+func dns_error_code(error os.Error) i32 {
+    switch error {
+        case os.Error.Interrupted(code,completed): return code;
+        case os.Error.WouldBlock(code,completed): return code;
+        case os.Error.System(code,completed): return code;
+        case os.Error.NoProgress(completed): return 5;
+    }
+}
+
+func dns_try_family(name string, family i32, server Address, deadline i64, port u16,
+                     io inout DnsIo) result.Result[Vec[Address],i32] {
+    try {
+        return result.Result[Vec[Address],i32].Ok(
+            dns_resolve_chain(name,family,server,deadline,port,inout io));
+    } catch issue os.Error {
+        return result.Result[Vec[Address],i32].Err(dns_error_code(issue));
+    }
+}
+
+func dns_query_families(name string, family i32, server Address, timeout_ms i32,
+                        port u16, io inout DnsIo) Vec[Address] throws os.Error {
+    let stamp = os.clock_gettime(os.CLOCK_MONOTONIC);
+    let deadline = stamp.seconds*1000000000+stamp.nanoseconds+i64(timeout_ms)*1000000;
+    if family != AF_UNSPEC {
+        return dns_resolve_chain(name,family,server,deadline,port,inout io);
+    }
+    let ipv4 = dns_try_family(name,AF_INET,server,deadline,port,inout io);
+    let ipv6 = dns_try_family(name,AF_INET6,server,deadline,port,inout io);
+    switch ipv4 {
+        case result.Result.Ok(addresses): {
+            switch ipv6 {
+                case result.Result.Ok(more): {
+                    for address in more {
+                        if vec.len(addresses) == DNS_MAX_RECORDS { break; }
+                        vec.push(addresses,address);
+                    }
+                }
+                case result.Result.Err(code): {}
+            }
+            return addresses;
+        }
+        case result.Result.Err(code4): {
+            switch ipv6 {
+                case result.Result.Ok(addresses): return addresses;
+                case result.Result.Err(code6): {
+                    if code4 != 2 { return os.check(result.Result[Vec[Address],i32].Err(code4)); }
+                    return os.check(result.Result[Vec[Address],i32].Err(code6));
+                }
+            }
+        }
+    }
+}
+
+func dns_lookup(plan DnsLookupPlan, port u16, family i32) Vec[Address] throws os.Error {
+    var io = DnsIo(query:vec.empty[u8](),entropy:vec.make[u8](2,0),
+                   response:option.Option[Vec[u8]].None,workspace:option.Option[DnsWorkspace].None);
+    let names = plan.names;
+    var offset usize = 0;
+    var last_error i32 = 2;
+    for offset < vec.len(names) {
+        var end = offset;
+        for end < vec.len(names) && names[end] != 0 { end += 1; }
+        if end == vec.len(names) || offset == end { throw os.Error.System(22,0); }
+        var name = "";
+        try { name = text.from_bytes_range(names,offset,end); }
+        catch issue text.Error { throw os.Error.System(22,0); }
+        offset = end+1;
+        for var attempt u32 = 0; attempt < plan.attempts; attempt += 1 {
+            for server in plan.servers {
+                try {
+                    return dns_query_families(name,family,server,plan.timeout_ms,port,inout io);
+                } catch issue os.Error {
+                    last_error = dns_error_code(issue);
+                    if last_error == 2 { break; }
+                }
+            }
+        }
+    }
+    return os.check(result.Result[Vec[Address],i32].Err(last_error));
+}

@@ -194,5 +194,7 @@ pub func getaddrinfo(hostname string, port u16, family i32) Vec[Address] throws 
             } catch error os.Error {}
         }
     }
-    return os.check(__woozy_net_lookup(hostname,port,family));
+    let plan = os.check(__woozy_net_prepare_lookup(hostname,port,family));
+    if plan.attempts == 0 { return plan.addresses; }
+    return dns_lookup(plan,port,family);
 }

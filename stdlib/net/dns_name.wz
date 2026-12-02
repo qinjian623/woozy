@@ -1,0 +1,142 @@
+package net;
+
+import "std/text" as text;
+import "std/vec" as vec;
+
+const DNS_INVALID_NAME usize = 65536;
+const DNS_MAX_NAME usize = 253;
+
+func dns_lower(byte u8) u8 {
+    if byte >= 65 && byte <= 90 { return byte+32; }
+    return byte;
+}
+
+func dns_name_char(byte u8) bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) || byte == 45 || byte == 95;
+}
+
+struct DnsName {
+    pub start usize;
+    pub length usize;
+}
+
+struct DnsDecodedName {
+    pub span DnsName;
+    pub next usize;
+}
+
+struct DnsLabels {
+    position usize;
+    next usize;
+    jumps usize;
+    written usize;
+}
+
+struct DnsLabel {
+    begin usize;
+    end usize;
+    written usize;
+}
+
+func dns_bad_label() DnsLabel {
+    return DnsLabel(begin:DNS_INVALID_NAME,end:0,written:0);
+}
+
+func dns_begin_labels(position usize) DnsLabels {
+    return DnsLabels(position:position,next:position,jumps:0,written:0);
+}
+
+func dns_label(packet Vec[u8], size usize, stream inout DnsLabels) DnsLabel {
+    var position = stream.position;
+    for position < size {
+        let first = packet[position];
+        if (first & 0xc0) == 0xc0 {
+            if position+1 >= size { return dns_bad_label(); }
+            let target = (usize(first & 63) << 8) | usize(packet[position+1]);
+            if target >= position || stream.jumps == 128 { return dns_bad_label(); }
+            if stream.jumps == 0 { stream.next = position+2; }
+            stream.jumps += 1;
+            position = target;
+            continue;
+        }
+        if (first & 0xc0) != 0 { return dns_bad_label(); }
+        if first == 0 {
+            if stream.jumps == 0 { stream.next = position+1; }
+            return DnsLabel(begin:position,end:position,written:stream.written);
+        }
+
+        let begin = position+1;
+        let count = usize(first);
+        let written = stream.written;
+        var padding usize = 0;
+        if written != 0 { padding = 1; }
+        if written+padding+count > DNS_MAX_NAME || count > size-begin { return dns_bad_label(); }
+        let end = begin+count;
+        stream.position = end;
+        stream.written = written+padding+count;
+        return DnsLabel(begin:begin,end:end,written:written);
+    }
+    return dns_bad_label();
+}
+
+func dns_bad_name() DnsDecodedName {
+    return DnsDecodedName(span:DnsName(start:0,length:0),next:DNS_INVALID_NAME);
+}
+
+// Read up to 253 bytes at base in the resolver's reusable dns_workspace.
+func dns_read_name(packet Vec[u8], offset usize, out Vec[u8], base usize) DnsDecodedName {
+    let size = vec.len(packet);
+    let capacity = vec.len(out);
+    if size >= DNS_INVALID_NAME || base > capacity || capacity-base < DNS_MAX_NAME {
+        return dns_bad_name();
+    }
+    var stream = dns_begin_labels(offset);
+    for true {
+        let view = dns_label(packet,size,inout stream);
+        if view.begin == DNS_INVALID_NAME { return dns_bad_name(); }
+        if view.begin == view.end {
+            return DnsDecodedName(span:DnsName(start:base,length:view.written),next:stream.next);
+        }
+        var write_offset = base+view.written;
+        if view.written != 0 {
+            out[write_offset] = 46;
+            write_offset += 1;
+        }
+        for var i = view.begin; i < view.end; i += 1 {
+            let byte = packet[i];
+            if !dns_name_char(byte) { return dns_bad_name(); }
+            out[write_offset] = dns_lower(byte);
+            write_offset += 1;
+        }
+    }
+    return dns_bad_name();
+}
+
+// Query validation is allocation-free and checks the same wire labels.
+func dns_match_name(packet Vec[u8], offset usize, query string) u64 {
+    let size = vec.len(packet);
+    if size >= DNS_INVALID_NAME { return u64(DNS_INVALID_NAME); }
+    let length = text.len(query);
+    var stream = dns_begin_labels(offset);
+    for true {
+        let view = dns_label(packet,size,inout stream);
+        if view.begin == DNS_INVALID_NAME { return u64(DNS_INVALID_NAME); }
+        if view.begin == view.end {
+            if view.written != length { return u64(DNS_INVALID_NAME); }
+            return u64(stream.next) | (u64(stream.jumps) << 32);
+        }
+        if stream.written > length { return u64(DNS_INVALID_NAME); }
+        var query_offset = view.written;
+        if view.written != 0 {
+            if query[query_offset] != 46 { return u64(DNS_INVALID_NAME); }
+            query_offset += 1;
+        }
+        for var i = view.begin; i < view.end; i += 1 {
+            let byte = packet[i];
+            if !dns_name_char(byte) || u32(dns_lower(byte)) != query[query_offset] { return u64(DNS_INVALID_NAME); }
+            query_offset += 1;
+        }
+    }
+    return u64(DNS_INVALID_NAME);
+}

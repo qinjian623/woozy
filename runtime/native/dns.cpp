@@ -17,6 +17,7 @@
 #include "system.hpp"
 
 #include <cstdint>
+#include <cstddef>
 
 #if (defined(__x86_64__) && defined(__linux__)) || \
     (defined(__APPLE__) && defined(__aarch64__))
@@ -889,6 +890,52 @@ int64_t recv_exact(int64_t fd, uint8_t *data, uint64_t length,
 }
 
 LANG_NATIVE_NO_STACK_PROTECTOR
+int64_t dns_udp_exchange(const LangNetAddress *server, const uint8_t *query,
+                         uint64_t query_length, uint8_t *response,
+                         int64_t deadline) noexcept {
+  FdGuard udp{lang_net_socket_v1(
+      server->family, kSockDgram | kSockNonblock | kSockCloexec, 0)};
+  if (udp.fd < 0) return udp.fd;
+
+  int64_t result = connect_socket(udp.fd, server, deadline);
+  if (result < 0) return result;
+  result = send_datagram(udp.fd, query, query_length, deadline);
+  if (result < 0) return result;
+
+  const int64_t length =
+      recv_datagram(udp.fd, response, kMaxDnsMessage, deadline);
+  if (length < 0) return length;
+  return static_cast<uint64_t>(length) <= kMaxDnsMessage ? length : kErrInval;
+}
+
+LANG_NATIVE_NO_STACK_PROTECTOR
+int64_t dns_tcp_exchange(const LangNetAddress *server, const uint8_t *query,
+                         uint64_t query_length, uint8_t *response,
+                         int64_t deadline) noexcept {
+  FdGuard tcp{lang_net_socket_v1(
+      server->family, kSockStream | kSockNonblock | kSockCloexec, 0)};
+  if (tcp.fd < 0) return tcp.fd;
+  int64_t result = connect_socket(tcp.fd, server, deadline);
+  if (result < 0) return result;
+
+  const uint8_t prefix[2] = {
+      static_cast<uint8_t>(query_length >> 8),
+      static_cast<uint8_t>(query_length)};
+  result = send_all(tcp.fd, prefix, sizeof prefix, deadline);
+  if (result < 0) return result;
+  result = send_all(tcp.fd, query, query_length, deadline);
+  if (result < 0) return result;
+
+  uint8_t length_prefix[2];
+  result = recv_exact(tcp.fd, length_prefix, sizeof length_prefix, deadline);
+  if (result < 0) return result;
+  const uint16_t length = read_u16_be(length_prefix);
+  if (length < 12) return kErrInval;
+  result = recv_exact(tcp.fd, response, length, deadline);
+  return result < 0 ? result : length;
+}
+
+LANG_NATIVE_NO_STACK_PROTECTOR
 int64_t dns_exchange(const char *name, int32_t family,
                      const LangNetAddress *server, int64_t deadline,
                      ParsedAnswer *answer) noexcept {
@@ -906,8 +953,7 @@ int64_t dns_exchange(const char *name, int32_t family,
       lang_sys_getrandom_v1(id_bytes, sizeof id_bytes, entropy_flags);
   if (result != static_cast<int64_t>(sizeof id_bytes))
     return result < 0 ? result : kErrIo;
-  const uint16_t id = static_cast<uint16_t>(
-      (static_cast<uint16_t>(id_bytes[0]) << 8) | id_bytes[1]);
+  const uint16_t id = read_u16_be(id_bytes);
 
   uint8_t query[kMaxQueryBytes];
   uint64_t query_length = 0;
@@ -919,53 +965,16 @@ int64_t dns_exchange(const char *name, int32_t family,
   if (response == nullptr) return kErrNoMem;
   BufferGuard response_guard{response};
 
-  {
-    FdGuard udp{lang_net_socket_v1(
-        server->family, kSockDgram | kSockNonblock | kSockCloexec, 0)};
-    if (udp.fd < 0) return udp.fd;
+  int64_t length = dns_udp_exchange(server, query, query_length, response, deadline);
+  if (length < 0) return length;
+  result = parse_response_packet(response, static_cast<uint16_t>(length), id,
+                                 name, family, true, answer);
+  if (result < 0 || !answer->truncated) return result;
 
-    result = connect_socket(udp.fd, server, deadline);
-    if (result < 0) return result;
-    result = send_datagram(udp.fd, query, query_length, deadline);
-    if (result < 0) return result;
-
-    const int64_t response_length =
-        recv_datagram(udp.fd, response, kMaxDnsMessage, deadline);
-    if (response_length < 0) return response_length;
-    if (static_cast<uint64_t>(response_length) > kMaxDnsMessage)
-      return kErrInval;
-
-    result = parse_response_packet(response,
-                                   static_cast<uint16_t>(response_length), id,
-                                   name, family, true, answer);
-    if (result < 0) return result;
-    if (!answer->truncated) return 0;
-  }
-
-  FdGuard tcp{lang_net_socket_v1(
-      server->family, kSockStream | kSockNonblock | kSockCloexec, 0)};
-  if (tcp.fd < 0) return tcp.fd;
-  result = connect_socket(tcp.fd, server, deadline);
-  if (result < 0) return result;
-
-  const uint8_t prefix[2] = {
-      static_cast<uint8_t>(query_length >> 8),
-      static_cast<uint8_t>(query_length)};
-  result = send_all(tcp.fd, prefix, sizeof prefix, deadline);
-  if (result < 0) return result;
-  result = send_all(tcp.fd, query, query_length, deadline);
-  if (result < 0) return result;
-
-  uint8_t length_prefix[2];
-  result = recv_exact(tcp.fd, length_prefix, sizeof length_prefix, deadline);
-  if (result < 0) return result;
-  const uint16_t response_length = read_u16_be(length_prefix);
-  if (response_length < 12) return kErrInval;
-  result = recv_exact(tcp.fd, response, response_length, deadline);
-  if (result < 0) return result;
-
-  result = parse_response_packet(response, response_length, id, name, family,
-                                 false, answer);
+  length = dns_tcp_exchange(server, query, query_length, response, deadline);
+  if (length < 0) return length;
+  result = parse_response_packet(response, static_cast<uint16_t>(length), id,
+                                 name, family, false, answer);
   if (result < 0) return result;
   if (answer->truncated) return kErrInval;
   return 0;
@@ -1458,46 +1467,18 @@ void build_search_candidates(const char *name, bool absolute,
 }
 #endif
 
-} // namespace
-
-extern "C" {
-
-LANG_NATIVE_NO_STACK_PROTECTOR
-int64_t lang_net_dns_query_v1(const LangText *hostname, int32_t family,
-                              const LangNetAddress *server,
-                              int32_t timeout_ms, LangVec **out) noexcept {
-  if (out == nullptr) return kErrFault;
-  if (family != 0 && family != kAfInet && family != kAfInet6)
-    return kErrAfNoSupport;
-  if (timeout_ms <= 0) return kErrInval;
-  if (!valid_server(server)) {
-    if (server != nullptr &&
-        (server->family == kAfInet || server->family == kAfInet6))
-      return kErrInval;
-    return kErrInval;
-  }
-
-  char name[256];
-  uint64_t name_length = 0;
-  bool absolute = false;
-  const int64_t normalized =
-      hostname == nullptr
-          ? kErrInval
-          : normalize_name(reinterpret_cast<const char *>(hostname->data),
-                           hostname->bytes, name, &name_length, &absolute);
-  if (normalized < 0) return normalized;
-
-  CandidateList candidates;
-  candidates.count = 0;
-  const int64_t result = query_name_families(
-      name, family, server, timeout_ms, &candidates);
-  if (result < 0) return result;
-  return build_result(candidates, 0, out);
-}
+struct LookupPending {
+#if defined(__linux__)
+  ResolverConfig config;
+  char names[kMaxSearchDomains + 1][kMaxNameBuffer];
+  uint64_t name_count;
+#endif
+};
 
 LANG_NATIVE_NO_STACK_PROTECTOR
-int64_t lang_net_lookup_v1(const LangText *hostname, uint16_t port,
-                           int32_t family, LangVec **out) noexcept {
+int64_t prepare_lookup(const LangText *hostname, uint16_t port,
+                       int32_t family, LangVec **out,
+                       LookupPending *pending) noexcept {
   if (out == nullptr) return kErrFault;
   if (family != 0 && family != kAfInet && family != kAfInet6)
     return kErrAfNoSupport;
@@ -1539,6 +1520,7 @@ int64_t lang_net_lookup_v1(const LangText *hostname, uint16_t port,
   if (result < 0) return result;
 
 #if defined(__APPLE__)
+  (void)pending;
   // Preserve absolute names when handing search policy to the system resolver.
   if (absolute) {
     name[name_length] = '.';
@@ -1551,43 +1533,84 @@ int64_t lang_net_lookup_v1(const LangText *hostname, uint16_t port,
   if (result < 0) return result;
   if (candidates.count != 0) return build_result(candidates, port, out);
 
-  ResolverConfig config;
-  result = parse_resolv(&config);
+  result = parse_resolv(&pending->config);
   if (result < 0) return result;
+  build_search_candidates(name, absolute, pending->config, pending->names,
+                          &pending->name_count);
+  return pending->name_count == 0 ? kErrInval : 1;
+#endif
+}
+#if defined(__linux__)
+LangNetAddress nameserver(const ResolverConfig &config, uint64_t index) noexcept {
+  const int32_t family = config.server_family[index];
+  const uint64_t length = family == kAfInet ? 4 : 16;
+  return {family, kDnsPort, 0, 0, 0, make_bytes_vec(config.server_bytes[index], length)};
+}
+#endif
 
-  char search_candidates[5][256];
-  uint64_t search_count = 0;
-  build_search_candidates(name, absolute, config, search_candidates,
-                          &search_count);
-  if (search_count == 0) return kErrInval;
+} // namespace
 
+extern "C" {
+
+LANG_NATIVE_NO_STACK_PROTECTOR
+int64_t lang_net_dns_query_v1(const LangText *hostname, int32_t family,
+                              const LangNetAddress *server,
+                              int32_t timeout_ms, LangVec **out) noexcept {
+  if (out == nullptr) return kErrFault;
+  if (family != 0 && family != kAfInet && family != kAfInet6)
+    return kErrAfNoSupport;
+  if (timeout_ms <= 0) return kErrInval;
+  if (!valid_server(server)) {
+    if (server != nullptr &&
+        (server->family == kAfInet || server->family == kAfInet6))
+      return kErrInval;
+    return kErrInval;
+  }
+
+  char name[256];
+  uint64_t name_length = 0;
+  bool absolute = false;
+  const int64_t normalized =
+      hostname == nullptr
+          ? kErrInval
+          : normalize_name(reinterpret_cast<const char *>(hostname->data),
+                           hostname->bytes, name, &name_length, &absolute);
+  if (normalized < 0) return normalized;
+
+  CandidateList candidates;
+  candidates.count = 0;
+  const int64_t result = query_name_families(
+      name, family, server, timeout_ms, &candidates);
+  if (result < 0) return result;
+  return build_result(candidates, 0, out);
+}
+
+LANG_NATIVE_NO_STACK_PROTECTOR
+int64_t lang_net_lookup_v1(const LangText *hostname, uint16_t port,
+                           int32_t family, LangVec **out) noexcept {
+  LookupPending pending;
+  const auto status = prepare_lookup(hostname, port, family, out, &pending);
+#if defined(__APPLE__)
+  return status;
+#else
+  if (status <= 0) return status;
+  const auto &config = pending.config;
   int64_t last_error = kErrNoEnt;
-  for (uint64_t candidate_index = 0; candidate_index < search_count;
+  for (uint64_t candidate_index = 0; candidate_index < pending.name_count;
        ++candidate_index) {
     for (uint32_t attempt = 0; attempt < config.attempts; ++attempt) {
       for (uint64_t server_index = 0; server_index < config.server_count;
            ++server_index) {
-        const uint64_t address_length =
-            config.server_family[server_index] == kAfInet ? 4 : 16;
-        LangVec *server_data =
-            make_bytes_vec(config.server_bytes[server_index], address_length);
-        LangNetAddress server;
-        server.family = config.server_family[server_index];
-        server.port = kDnsPort;
-        server.flags = 0;
-        server.scope = 0;
-        server.reserved = 0;
-        server.data = server_data;
+        auto server = nameserver(config, server_index);
 
         CandidateList answers;
         answers.count = 0;
         const int64_t query_result = query_name_families(
-            search_candidates[candidate_index], family, &server,
+            pending.names[candidate_index], family, &server,
             static_cast<int32_t>(config.timeout_seconds) * 1000, &answers);
-        lang_vec_release_v1(server_data);
+        release_address(&server);
         if (query_result == 0 && answers.count != 0) {
-          candidate_merge(&candidates, answers);
-          return build_result(candidates, port, out);
+          return build_result(answers, port, out);
         }
         if (query_result == kErrNoEnt) {
           last_error = kErrNoEnt;
@@ -1599,6 +1622,83 @@ int64_t lang_net_lookup_v1(const LangText *hostname, uint16_t port,
   }
   return last_error;
 #endif
+}
+
+LANG_NATIVE_NO_STACK_PROTECTOR
+int64_t lang_net_prepare_lookup_v1(const LangText *hostname, uint16_t port,
+                                  int32_t family, LangDnsLookupPlan *out) noexcept {
+  static_assert(sizeof(LangDnsLookupPlan) == 32);
+  static_assert(offsetof(LangDnsLookupPlan, attempts) == 24);
+  static_assert(offsetof(LangDnsLookupPlan, timeout_ms) == 28);
+  if (!out) return kErrFault;
+  LookupPending pending;
+  LangVec *addresses = nullptr;
+  const auto status = prepare_lookup(hostname, port, family, &addresses, &pending);
+  if (status < 0) return status;
+  if (status == 0) {
+    *out = {addresses, lang_vec_new_v1(0, 1, nullptr, nullptr),
+            lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop),
+            0, 0};
+    return 0;
+  }
+#if defined(__linux__)
+  uint64_t bytes = 0;
+  for (uint64_t i = 0; i < pending.name_count; ++i)
+    bytes += text_length(pending.names[i]) + 1;
+  auto *names = lang_vec_try_empty_bytes_v1(bytes);
+  if (!names) return kErrNoMem;
+  auto *cursor = static_cast<char *>(names->data);
+  for (uint64_t i = 0; i < pending.name_count; ++i) {
+    const uint64_t length = text_length(pending.names[i]);
+    copy_string(cursor, pending.names[i], length);
+    cursor += length + 1;
+  }
+  names->length = names->initialized = bytes;
+  const auto &config = pending.config;
+  auto *servers = lang_vec_new_v1(config.server_count, sizeof(LangNetAddress),
+                                  address_copy, address_drop);
+  for (uint64_t i = 0; i < config.server_count; ++i) {
+    const auto address = nameserver(config, i);
+    lang_vec_init_v1(servers, &address);
+  }
+  addresses = lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop);
+  *out = {addresses, names, servers, config.attempts,
+          static_cast<int32_t>(config.timeout_seconds) * 1000};
+  return 0;
+#else
+  return kErrNoSys;
+#endif
+}
+
+int64_t lang_net_dns_buffer_v1(LangVec **out) noexcept {
+  if (!out) return kErrFault;
+  auto *buffer = lang_vec_try_empty_bytes_v1(kMaxDnsMessage);
+  if (!buffer) return kErrNoMem;
+  *out = buffer;
+  return 0;
+}
+
+int64_t lang_net_dns_transfer_v1(const LangNetAddress *server, const LangVec *query,
+                                LangVec *response, int64_t deadline,
+                                int32_t transport) noexcept {
+  if (!valid_server(server) || !query || !response || query == response ||
+      query->stride != 1 || query->copy || query->drop ||
+      query->length < 12 || query->length > kMaxQueryBytes ||
+      query->initialized != query->length || !query->data ||
+      response->stride != 1 || response->copy || response->drop ||
+      response->capacity < kMaxDnsMessage || !response->data ||
+      (transport != 0 && transport != 1))
+    return kErrInval;
+  lang_vec_check_resize_v1(response);
+  response->length = response->initialized = 0;
+  const auto *request_bytes = static_cast<const uint8_t *>(query->data);
+  auto *response_bytes = static_cast<uint8_t *>(response->data);
+  const int64_t length = transport == 0
+      ? dns_udp_exchange(server, request_bytes, query->length, response_bytes, deadline)
+      : dns_tcp_exchange(server, request_bytes, query->length, response_bytes, deadline);
+  if (length > 0)
+    response->length = response->initialized = static_cast<uint64_t>(length);
+  return length;
 }
 
 } // extern "C"

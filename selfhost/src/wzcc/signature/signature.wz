@@ -129,6 +129,12 @@ func standard_fields(base string) Vec[FieldSpec] {
         field(fields, "scope", "u32");
         field(fields, "reserved", "u32");
         field(fields, "data", "Vec[u8]");
+    } else if base == "std/net.DnsLookupPlan" {
+        field(fields, "addresses", "Vec[std/net.Address]");
+        field(fields, "names", "Vec[u8]");
+        field(fields, "servers", "Vec[std/net.Address]");
+        field(fields, "attempts", "u32");
+        field(fields, "timeout_ms", "i32");
     } else if base == "std/net.Accepted" {
         field(fields, "socket", "std/net.Socket");
         field(fields, "address", "std/net.Address");

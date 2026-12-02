@@ -414,9 +414,20 @@ endif()
 add_executable(lang_native_dns_runtime_test dns_runtime_test.cpp)
 target_compile_features(lang_native_dns_runtime_test PRIVATE cxx_std_20)
 target_link_libraries(lang_native_dns_runtime_test PRIVATE lang_native_runtime)
-target_link_options(lang_native_dns_runtime_test PRIVATE -Wl,--wrap=lang_alloc_v1 -Wl,--wrap=lang_free_v1)
+target_link_options(lang_native_dns_runtime_test PRIVATE
+  -Wl,--wrap=lang_alloc_v1 -Wl,--wrap=lang_free_v1 -Wl,--wrap=lang_os_open_v1)
 add_test(NAME native.dns_runtime COMMAND lang_native_dns_runtime_test)
 set_tests_properties(native.dns_runtime PROPERTIES TIMEOUT 60)
+
+if(LANG_TEST_PYTHON AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME native.dns_source COMMAND ${LANG_TEST_PYTHON} -B
+    ${CMAKE_CURRENT_LIST_DIR}/dns_source/run.py
+    --cli $<TARGET_FILE:woozyc> --clang ${LLVM_TOOLS_BINARY_DIR}/clang
+    --lld ${LLVM_TOOLS_BINARY_DIR}/ld.lld
+    --runtime $<TARGET_FILE:lang_native_runtime>
+    --out ${CMAKE_CURRENT_BINARY_DIR}/dns-source-results)
+  set_tests_properties(native.dns_source PROPERTIES TIMEOUT 180)
+endif()
 
 if(LANG_TEST_PYTHON)
   add_test(NAME native.runtime_symbols COMMAND ${LANG_TEST_PYTHON}

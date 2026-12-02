@@ -140,6 +140,9 @@ TypeId build_signature(TypeContext &types, const HirModule *module,
       else if (base == "std/net.Address") fields = {
           {"family", "i32"}, {"port", "u16"}, {"flags", "u16"},
           {"scope", "u32"}, {"reserved", "u32"}, {"data", "Vec[u8]"}};
+      else if (base == "std/net.DnsLookupPlan") fields = {
+          {"addresses", "Vec[std/net.Address]"}, {"names", "Vec[u8]"},
+          {"servers", "Vec[std/net.Address]"}, {"attempts", "u32"}, {"timeout_ms", "i32"}};
       else if (base == "std/net.Accepted") fields = {{"socket", "std/net.Socket"}, {"address", "std/net.Address"}};
       else if (base == "std/net.Received") fields = {{"count", "usize"}, {"address", "std/net.Address"}};
       else if (base == "std/net.Pair") fields = {{"first", "std/net.Socket"}, {"second", "std/net.Socket"}};

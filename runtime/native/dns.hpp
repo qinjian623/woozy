@@ -19,6 +19,17 @@
 // hostnames are ASCII/punycode and the resolver uses `bytes` exclusively.
 // LangText.owner is borrowed and not retained.
 
+// The compiler-private std/net record has this exact field order. A zero
+// attempt count means the host resolver or local handling already completed;
+// otherwise read the NUL-separated normalized queries and ordered servers.
+struct LangDnsLookupPlan {
+  LangVec *addresses;
+  LangVec *names;
+  LangVec *servers;
+  uint32_t attempts;
+  int32_t timeout_ms;
+};
+
 extern "C" {
 
 // Resolve a hostname to a fresh owned Vec[LangNetAddress].
@@ -56,6 +67,17 @@ extern "C" {
 // bounds are finite.
 int64_t lang_net_lookup_v1(const LangText *hostname, uint16_t port,
                            int32_t family, LangVec **out) noexcept;
+
+// Successful output owns its three vectors. Output is unchanged on failure.
+int64_t lang_net_prepare_lookup_v1(const LangText *, uint16_t, int32_t,
+                                  LangDnsLookupPlan *) noexcept;
+// Return an empty reusable byte buffer or -ENOMEM. No packet bytes are
+// published until transfer returns their initialized length.
+int64_t lang_net_dns_buffer_v1(LangVec **) noexcept;
+// Transfer one packet. 0 is UDP and 1 is TCP, under a single absolute
+// monotonic deadline. The response starts empty on each attempt.
+int64_t lang_net_dns_transfer_v1(const LangNetAddress *, const LangVec *,
+                                LangVec *, int64_t, int32_t) noexcept;
 
 // Private deterministic-query helper. It performs one DNS exchange against
 // `server` (an IPv4/IPv6 LangNetAddress with a host-order port, typically port

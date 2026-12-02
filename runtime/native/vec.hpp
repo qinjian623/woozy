@@ -31,6 +31,9 @@ struct LangVec {
   LangWeakControl *weak_control;
 };
 LangVec *lang_vec_new_v1(uint64_t, uint64_t, LangValueOp, LangValueOp) noexcept;
+// A fallible empty Vec[u8] with writable capacity. Only publish the
+// initialized prefix after the private I/O operation has written it.
+LangVec *lang_vec_try_empty_bytes_v1(uint64_t capacity) noexcept;
 // Creates a logically empty Vec with space for at least minimum elements.
 LangVec *lang_vec_new_reserved_v1(uint64_t minimum, uint64_t stride,
                                LangValueOp copy, LangValueOp drop) noexcept;

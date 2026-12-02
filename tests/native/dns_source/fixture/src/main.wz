@@ -1,0 +1,66 @@
+package app;
+
+import "std/net" as net;
+import "std/os" as os;
+import "std/process" as process;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func parse_int(value string) usize {
+    var total usize = 0;
+    for var i usize = 0; i < text.len(value); i += 1 {
+        total = total*10+usize(value[i]-48);
+    }
+    return total;
+}
+
+func decimal(value usize) string {
+    let digits = "0123456789";
+    if value == 0 { return "0"; }
+    var remaining = value;
+    var rendered = "";
+    for remaining > 0 {
+        let digit = remaining % 10;
+        rendered = digits[digit:digit+1]+rendered;
+        remaining /= 10;
+    }
+    return rendered;
+}
+
+func print_code(code i32) throws os.Error {
+    os.write_all_text(os.stdout(),"error "+decimal(usize(code))+"\n");
+}
+
+func run() throws os.Error {
+    let args = process.args();
+    let port = u16(parse_int(args[2]));
+    let family = i32(parse_int(args[3]));
+    try {
+        let addresses = net.getaddrinfo(args[1],port,family);
+        for address in addresses {
+            if address.port != port || address.flags != 0 || address.scope != 0 {
+                print_code(1001);
+                return;
+            }
+            let data = address.data;
+            if (address.family == net.AF_INET && vec.len(data) != 4) ||
+               (address.family == net.AF_INET6 && vec.len(data) != 16) {
+                print_code(1002);
+                return;
+            }
+            os.write_all_text(os.stdout(),net.inet_ntop(address)+"\n");
+        }
+    } catch issue os.Error {
+        switch issue {
+            case os.Error.Interrupted(code,completed): print_code(code);
+            case os.Error.WouldBlock(code,completed): print_code(code);
+            case os.Error.System(code,completed): print_code(code);
+            case os.Error.NoProgress(completed): print_code(1003);
+        }
+    }
+}
+
+func main() i32 {
+    try { run(); } catch issue os.Error { return 2; }
+    return 0;
+}

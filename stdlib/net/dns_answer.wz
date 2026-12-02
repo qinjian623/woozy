@@ -1,0 +1,299 @@
+package net;
+
+import "std/option" as option;
+import "std/os" as os;
+import "std/text" as text;
+import "std/vec" as vec;
+
+enum DnsError { Status(code i64); }
+
+struct DnsAddress {
+    pub family i32;
+    // Network byte order. IPv4 occupies the least significant 32 bits.
+    pub high u64;
+    pub low u64;
+}
+
+struct DnsAnswer {
+    pub addresses usize;
+    pub truncated bool;
+    pub hops usize;
+    pub target option.Option[DnsName];
+    pub chain usize;
+    question DnsName;
+}
+
+struct DnsAlias { owner DnsName; target DnsName; selected DnsName; }
+struct DnsRecord { owner DnsName; address DnsAddress; }
+
+struct DnsWorkspace {
+    names Vec[u8];
+    aliases Vec[DnsAlias];
+    records Vec[DnsRecord];
+}
+
+const DNS_INVALID i64 = -22;
+const DNS_NO_ADDRESS i64 = -2;
+const DNS_HEADER usize = 12;
+const DNS_MAX_ALIASES usize = 16;
+const DNS_MAX_RECORDS usize = 64;
+const DNS_MAX_HOPS usize = 8;
+
+func dns_workspace() DnsWorkspace {
+    return DnsWorkspace(names:vec.make[u8](DNS_MAX_NAME,0),
+                     aliases:vec.empty[DnsAlias](),
+                     records:vec.empty[DnsRecord]());
+}
+
+// The DnsAnswer and its name spans remain valid until the next parse with this
+// dns_workspace. Materialize the values here only if the caller needs to own them.
+func dns_result_address(work DnsWorkspace, index usize) DnsAddress { return work.records[index].address; }
+func dns_result_chain(work DnsWorkspace, answer DnsAnswer, index usize) DnsName {
+    if index == 0 { return answer.question; }
+    return work.aliases[index-1].selected;
+}
+func dns_name_text(work DnsWorkspace, name DnsName) string throws os.Error {
+    try { return text.from_bytes_range(work.names,name.start,name.start+name.length); }
+    catch issue text.Error { throw os.Error.System(22,0); }
+}
+
+func dns_read_u16(packet Vec[u8], offset usize) u16 {
+    return (u16(packet[offset]) << 8) | u16(packet[offset+1]);
+}
+
+func dns_read_dotted(packet Vec[u8], offset usize, names Vec[u8], base usize) DnsDecodedName throws DnsError {
+    let minimum = base+DNS_MAX_NAME;
+    if vec.len(names) < minimum {
+        // Append enough writable capacity for this name; retain earlier spans.
+        vec.resize(names,minimum,0);
+    }
+    let decoded = dns_read_name(packet,offset,names,base);
+    if decoded.next == DNS_INVALID_NAME { throw DnsError.Status(DNS_INVALID); }
+    return decoded;
+}
+
+func dns_same_name(names Vec[u8], a DnsName, b DnsName) bool {
+    if a.length != b.length { return false; }
+    if a.start == b.start { return true; }
+    for var i usize = 0; i < a.length; i += 1 {
+        if names[a.start+i] != names[b.start+i] { return false; }
+    }
+    return true;
+}
+
+func dns_response_status(flags u16) i64 {
+    switch flags & 15 {
+        case 0: return 0;
+        case 1: return DNS_INVALID;
+        case 2: return -5;
+        case 3: return DNS_NO_ADDRESS;
+        case 4: return -38;
+        case 5: return -13;
+        case _: return -71;
+    }
+}
+
+func dns_alias_index(names Vec[u8], aliases Vec[DnsAlias], count usize, owner DnsName) usize {
+    for var index usize = 0; index < count; index += 1 {
+        if dns_same_name(names,aliases[index].owner,owner) { return index; }
+    }
+    return count;
+}
+
+func dns_address_record(packet Vec[u8], start usize, count usize) DnsAddress {
+    var index = start;
+    var high u64 = 0;
+    var family i32 = 2;
+    if count == 16 {
+        family = 10;
+        for index < start+8 {
+            high = (high << 8) | u64(packet[index]);
+            index += 1;
+        }
+    }
+    var low u64 = 0;
+    for index < start+count {
+        low = (low << 8) | u64(packet[index]);
+        index += 1;
+    }
+    return DnsAddress(family:family,high:high,low:low);
+}
+
+func dns_check_aliases(names Vec[u8], aliases Vec[DnsAlias], alias_count usize,
+                   records Vec[DnsRecord], record_count usize) throws DnsError {
+    for var i usize = 0; i < alias_count; i += 1 {
+        let edge = aliases[i];
+        for var j usize = 0; j < record_count; j += 1 {
+            if dns_same_name(names,records[j].owner,edge.owner) { throw DnsError.Status(DNS_INVALID); }
+        }
+        // Each distinct owner has exactly one outgoing edge.
+        var current = edge.target;
+        var followed usize = 1;
+        for true {
+            let index = dns_alias_index(names,aliases,alias_count,current);
+            if index == alias_count { break; }
+            if followed >= alias_count { throw DnsError.Status(DNS_INVALID); }
+            current = aliases[index].target;
+            followed += 1;
+        }
+    }
+}
+
+func dns_add_distinct(records Vec[DnsRecord], count usize, value DnsRecord) usize {
+    for var i usize = 0; i < count; i += 1 {
+        let existing = records[i].address;
+        if existing.family == value.address.family && existing.high == value.address.high &&
+           existing.low == value.address.low { return count; }
+    }
+    records[count] = value;
+    return count+1;
+}
+
+func dns_select_response(work DnsWorkspace, alias_count usize, record_count usize, question DnsName,
+                     family i32) DnsAnswer throws DnsError {
+    let names = work.names;
+    let aliases = work.aliases;
+    let records = work.records;
+    var current = question;
+    var hops usize = 0;
+    for true {
+        if hops != 0 {
+            // Every hop passed through a distinct alias. Its position in
+            // the path is auxiliary to the input edge and cannot affect lookup.
+            var entry = aliases[hops-1];
+            entry.selected = current;
+            aliases[hops-1] = entry;
+        }
+        var address_count usize = 0;
+        for var i usize = 0; i < record_count; i += 1 {
+            let record = records[i];
+            if record.address.family == family && dns_same_name(names,record.owner,current) {
+                // count never exceeds i. Once any result is selected this
+                // scan is the final use of the original records.
+                address_count = dns_add_distinct(records,address_count,record);
+            }
+        }
+        if address_count != 0 {
+            return DnsAnswer(addresses:address_count,truncated:false,hops:hops,
+                          target:option.Option[DnsName].None,chain:hops+1,question:question);
+        }
+        let edge = dns_alias_index(names,aliases,alias_count,current);
+        if edge == alias_count {
+            if dns_same_name(names,current,question) { throw DnsError.Status(DNS_NO_ADDRESS); }
+            return DnsAnswer(addresses:0,truncated:false,hops:hops,
+                          target:option.Option[DnsName].Some(current),chain:hops+1,question:question);
+        }
+        if hops >= DNS_MAX_HOPS { throw DnsError.Status(DNS_INVALID); }
+        current = aliases[edge].target;
+        hops += 1;
+    }
+    throw DnsError.Status(DNS_INVALID);
+}
+
+struct DnsHeader {
+    pub truncated bool;
+    count usize;
+    question_end usize;
+    can_reuse_question bool;
+}
+
+func dns_check_header(packet Vec[u8], query_id u16, name string, family i32,
+                      allow_truncation bool) DnsHeader throws DnsError {
+    let size = vec.len(packet);
+    if size < DNS_HEADER || size >= DNS_INVALID_NAME || dns_read_u16(packet,0) != query_id {
+        throw DnsError.Status(DNS_INVALID);
+    }
+    let flags = dns_read_u16(packet,2);
+    if (flags & 0x8000) == 0 || ((flags >> 11) & 15) != 0 || dns_read_u16(packet,4) != 1 {
+        throw DnsError.Status(DNS_INVALID);
+    }
+    let count = usize(dns_read_u16(packet,6));
+    let matched = dns_match_name(packet,DNS_HEADER,name);
+    let question_end = usize(matched & 0xffffffff);
+    let can_reuse_question = (matched >> 32) < 128;
+    if question_end == DNS_INVALID_NAME || size-question_end < 4 {
+        throw DnsError.Status(DNS_INVALID);
+    }
+    var expected_type u16 = 28;
+    if family == 2 { expected_type = 1; }
+    if dns_read_u16(packet,question_end) != expected_type || dns_read_u16(packet,question_end+2) != 1 {
+        throw DnsError.Status(DNS_INVALID);
+    }
+    if (flags & 0x0200) != 0 {
+        if !allow_truncation { throw DnsError.Status(DNS_INVALID); }
+        return DnsHeader(truncated:true,count:0,question_end:question_end,can_reuse_question:can_reuse_question);
+    }
+    let status = dns_response_status(flags);
+    if status != 0 { throw DnsError.Status(status); }
+    return DnsHeader(truncated:false,count:count,question_end:question_end,can_reuse_question:can_reuse_question);
+}
+
+func dns_parse_answer(packet Vec[u8], family i32, name string, header DnsHeader,
+                      work DnsWorkspace) DnsAnswer throws DnsError {
+    let size = vec.len(packet);
+    let names = work.names;
+    // dns_check_header matched every normalized byte to this same query.
+    let question = DnsName(start:0,length:text.len(name));
+    for var i usize = 0; i < question.length; i += 1 {
+        names[i] = u8(name[i]);
+    }
+    let question_end = header.question_end;
+    let count = header.count;
+
+    let aliases = work.aliases;
+    let records = work.records;
+    var base = question.length;
+    var alias_count usize = 0;
+    var record_count usize = 0;
+    var offset = question_end+4;
+    for var item usize = 0; item < count; item += 1 {
+        var owner = DnsDecodedName(span:question,next:offset+2);
+        var owner_end = base;
+        if !header.can_reuse_question || size-offset < 2 ||
+           dns_read_u16(packet,offset) != (0xc000 | u16(DNS_HEADER)) {
+            owner = dns_read_dotted(packet,offset,names,base);
+            owner_end = base+owner.span.length;
+        }
+        let record_header = owner.next;
+        if size-record_header < 10 { throw DnsError.Status(DNS_INVALID); }
+        let kind = dns_read_u16(packet,record_header);
+        let record_class = dns_read_u16(packet,record_header+2);
+        let width = usize(dns_read_u16(packet,record_header+8));
+        let start = record_header+10;
+        if width > size-start { throw DnsError.Status(DNS_INVALID); }
+        let end = start+width;
+
+        if record_class == 1 {
+            if kind == 5 {
+                let target = dns_read_dotted(packet,start,names,owner_end);
+                if target.next != end || target.span.length == 0 ||
+                   dns_same_name(names,owner.span,target.span) { throw DnsError.Status(DNS_INVALID); }
+                let old = dns_alias_index(names,aliases,alias_count,owner.span);
+                if old != alias_count {
+                    if !dns_same_name(names,aliases[old].target,target.span) { throw DnsError.Status(DNS_INVALID); }
+                } else {
+                    if alias_count == DNS_MAX_ALIASES { throw DnsError.Status(DNS_INVALID); }
+                    let edge = DnsAlias(owner:owner.span,target:target.span,selected:DnsName(start:0,length:0));
+                    if vec.len(aliases) == alias_count { vec.push(aliases,edge); }
+                    else { aliases[alias_count] = edge; }
+                    alias_count += 1;
+                    base = owner_end+target.span.length;
+                }
+            } else if kind == 1 || kind == 28 {
+                var address_width usize = 16;
+                if kind == 1 { address_width = 4; }
+                if width != address_width { throw DnsError.Status(DNS_INVALID); }
+                if record_count < DNS_MAX_RECORDS {
+                    let record = DnsRecord(owner:owner.span,address:dns_address_record(packet,start,width));
+                    if vec.len(records) == record_count { vec.push(records,record); }
+                    else { records[record_count] = record; }
+                    record_count += 1;
+                    base = owner_end;
+                }
+            }
+        }
+        offset = end;
+    }
+    dns_check_aliases(names,aliases,alias_count,records,record_count);
+    return dns_select_response(work,alias_count,record_count,question,family);
+}

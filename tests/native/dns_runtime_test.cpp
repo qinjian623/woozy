@@ -51,8 +51,13 @@ extern "C" void __real_lang_free_v1(void *pointer) noexcept;
 
 uint64_t allocation_count = 0;
 uint64_t free_count = 0;
+bool fail_next_allocation = false;
 
 extern "C" void *__wrap_lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
+  if (fail_next_allocation) {
+    fail_next_allocation = false;
+    return nullptr;
+  }
   void *pointer = __real_lang_alloc_v1(size, align);
   if (pointer != nullptr) ++allocation_count;
   return pointer;
@@ -61,6 +66,39 @@ extern "C" void *__wrap_lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
 extern "C" void __wrap_lang_free_v1(void *pointer) noexcept {
   if (pointer != nullptr) ++free_count;
   __real_lang_free_v1(pointer);
+}
+
+extern "C" int64_t __real_lang_os_open_v1(
+    const char *, uint64_t, int32_t, uint32_t) noexcept;
+static bool fixture_config = false;
+static const char *fixture_hosts = "192.0.2.3 HoSts.Test\n";
+static const char *fixture_resolv =
+    "nameserver 192.0.2.8\n"
+    "nameserver 2001:db8::5\n"
+    "search first.test second.test\n"
+    "options ndots:2 timeout:3 attempts:4\n";
+
+extern "C" int64_t __wrap_lang_os_open_v1(const char *data, uint64_t length,
+                                         int32_t flags, uint32_t mode) noexcept {
+  const char *contents;
+  if (fixture_config && length == 10 && std::memcmp(data, "/etc/hosts", 10) == 0)
+    contents = fixture_hosts;
+  else if (fixture_config && length == 16 &&
+           std::memcmp(data, "/etc/resolv.conf", 16) == 0)
+    contents = fixture_resolv;
+  else
+    return __real_lang_os_open_v1(data, length, flags, mode);
+  if (!contents) return -EACCES;
+  int pipe_fds[2];
+  if (pipe(pipe_fds) < 0) return -errno;
+  const auto size = std::strlen(contents);
+  if (write(pipe_fds[1], contents, size) != static_cast<ssize_t>(size)) {
+    close(pipe_fds[1]);
+    close(pipe_fds[0]);
+    return -EIO;
+  }
+  close(pipe_fds[1]);
+  return pipe_fds[0];
 }
 
 namespace {
@@ -1042,6 +1080,88 @@ void test_dns_ipv6_server(bool ipv6_available) {
                     &aaaa, 1, 0, 1000);
 }
 
+void test_dns_source_boundaries() {
+  const auto localhost = make_text("localhost");
+  LangDnsLookupPlan plan{};
+  CHECK_RESULT(lang_net_prepare_lookup_v1(&localhost, 5353, 999, &plan),
+               -EAFNOSUPPORT);
+  CHECK_TRUE(plan.addresses == nullptr && plan.names == nullptr &&
+             plan.servers == nullptr);
+  CHECK_RESULT(lang_net_prepare_lookup_v1(&localhost, 5353, AF_INET, &plan), 0);
+  CHECK_RESULT(plan.attempts, 0);
+  CHECK_RESULT(plan.timeout_ms, 0);
+  CHECK_RESULT(plan.names->length, 0);
+  CHECK_RESULT(plan.servers->length, 0);
+  CHECK_RESULT(plan.addresses->length, 1);
+  const auto *address = static_cast<const LangNetAddress *>(plan.addresses->data);
+  CHECK_RESULT(address->family, AF_INET);
+  CHECK_RESULT(address->port, 5353);
+  release_vec(plan.addresses);
+  release_vec(plan.names);
+  release_vec(plan.servers);
+
+  LangVec sentinel{};
+  LangVec *response = &sentinel;
+  fail_next_allocation = true;
+  CHECK_RESULT(lang_net_dns_buffer_v1(&response), -ENOMEM);
+  CHECK_TRUE(response == &sentinel);
+  CHECK_RESULT(lang_net_dns_buffer_v1(&response), 0);
+  CHECK_RESULT(response->length, 0);
+  CHECK_RESULT(response->initialized, 0);
+  CHECK_TRUE(response->capacity >= 65535 && response->data != nullptr);
+  CHECK_RESULT(lang_net_dns_transfer_v1(nullptr, nullptr, response, 0, 0), -EINVAL);
+  release_vec(response);
+}
+
+void test_prepared_config() {
+  fixture_config = true;
+  auto release_plan = [](LangDnsLookupPlan &plan) {
+    release_vec(plan.addresses);
+    release_vec(plan.names);
+    release_vec(plan.servers);
+    plan = {};
+  };
+  const auto relative = make_text("A.B");
+  const auto absolute = make_text("A.B.");
+  const auto hosts_match = make_text("Hosts.Test");
+  LangDnsLookupPlan plan{};
+  CHECK_RESULT(lang_net_prepare_lookup_v1(&relative, 991, 0, &plan), 0);
+  CHECK_RESULT(plan.attempts, 4);
+  CHECK_RESULT(plan.timeout_ms, 3000);
+  CHECK_RESULT(plan.addresses->length, 0);
+  const char candidates[] = "a.b.first.test\0a.b.second.test\0a.b";
+  CHECK_RESULT(plan.names->length, sizeof candidates);
+  CHECK_TRUE(std::memcmp(plan.names->data, candidates, sizeof candidates) == 0);
+  CHECK_RESULT(plan.servers->length, 2);
+  const auto *server = static_cast<LangNetAddress *>(plan.servers->data);
+  CHECK_RESULT(server[0].family, AF_INET);
+  CHECK_RESULT(server[1].family, AF_INET6);
+  CHECK_RESULT(server[0].port, 53);
+  CHECK_RESULT(server[1].port, 53);
+  CHECK_RESULT(static_cast<const uint8_t *>(server[0].data->data)[3], 8);
+  CHECK_RESULT(static_cast<const uint8_t *>(server[1].data->data)[15], 5);
+  release_plan(plan);
+  CHECK_RESULT(lang_net_prepare_lookup_v1(&absolute, 991, 0, &plan), 0);
+  CHECK_RESULT(plan.names->length, 4);
+  CHECK_TRUE(std::memcmp(plan.names->data, "a.b", 4) == 0);
+  release_plan(plan);
+
+  const auto saved = fixture_resolv;
+  fixture_resolv = nullptr;
+  CHECK_RESULT(lang_net_prepare_lookup_v1(&hosts_match, 991, 0, &plan), 0);
+  CHECK_RESULT(plan.attempts, 0);
+  CHECK_RESULT(plan.addresses->length, 1);
+  const auto *local = static_cast<LangNetAddress *>(plan.addresses->data);
+  CHECK_RESULT(local->port, 991);
+  CHECK_RESULT(static_cast<const uint8_t *>(local->data->data)[3], 3);
+  release_plan(plan);
+  CHECK_RESULT(lang_net_prepare_lookup_v1(&relative, 991, 0, &plan), -EACCES);
+  CHECK_TRUE(plan.addresses == nullptr && plan.names == nullptr &&
+             plan.servers == nullptr);
+  fixture_resolv = saved;
+  fixture_config = false;
+}
+
 void test_bad_server() {
   uint8_t mutable_bytes[4] = {127, 0, 0, 1};
   LangVec vector = borrowed_vec(mutable_bytes, 4);
@@ -1121,6 +1241,8 @@ int main() {
   test_dns_corrections();
   test_dns_ipv6_server(ipv6_available);
   test_bad_server();
+  test_dns_source_boundaries();
+  test_prepared_config();
   test_result_callbacks();
 
   CHECK_RESULT(allocation_count, free_count);

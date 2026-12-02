@@ -103,7 +103,11 @@ enum class SystemOperation : uint16_t {
   text_append_doubled_ascii = 255,
   vec_new_reserved = 256,
   text_append_unmarked_ascii = 257,
-  vec_empty_reserved_exact = 258
+  vec_empty_reserved_exact = 258,
+  // 259 is reserved for the private hash byte-reading operation.
+  net_prepare_lookup = 260,
+  net_dns_buffer = 261,
+  net_dns_transfer = 262
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -355,7 +359,7 @@ inline constexpr std::array<SystemOperationSpec, 43> os_system_operations{{
   {SystemOperation::fs_readlinkat, "__woozy_os_readlinkat_bytes", "i64", {"i32", "Vec[u8]", "Vec[u8]"}, 3},
   {SystemOperation::fs_symlinkat, "__woozy_os_symlinkat_bytes", "Result[Unit,i32]", {"i32", "Vec[u8]", "Vec[u8]"}, 3},
 }};
-inline constexpr std::array<SystemOperationSpec, 21> network_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 24> network_system_operations{{
   {SystemOperation::net_socket, "__woozy_net_socket", "Result[i32,i32]", {"i32", "i32", "i32"}, 3, "std/net"},
   {SystemOperation::net_bind, "__woozy_net_bind", "Result[Unit,i32]", {"i32", "std/net.Address"}, 2, "std/net"},
   {SystemOperation::net_connect, "__woozy_net_connect", "Result[Unit,i32]", {"i32", "std/net.Address"}, 2, "std/net"},
@@ -377,6 +381,9 @@ inline constexpr std::array<SystemOperationSpec, 21> network_system_operations{{
   {SystemOperation::net_inet_pton, "__woozy_net_inet_pton", "Result[std/net.Address,i32]", {"i32", "string"}, 2, "std/net"},
   {SystemOperation::net_inet_ntop, "__woozy_net_inet_ntop", "Result[string,i32]", {"std/net.Address"}, 1, "std/net"},
   {SystemOperation::net_lookup, "__woozy_net_lookup", "Result[Vec[std/net.Address],i32]", {"string", "u16", "i32"}, 3, "std/net"},
+  {SystemOperation::net_prepare_lookup, "__woozy_net_prepare_lookup", "Result[std/net.DnsLookupPlan,i32]", {"string", "u16", "i32"}, 3, "std/net"},
+  {SystemOperation::net_dns_buffer, "__woozy_net_dns_buffer", "Result[Vec[u8],i32]", {}, 0, "std/net"},
+  {SystemOperation::net_dns_transfer, "__woozy_net_dns_transfer", "Result[usize,i32]", {"std/net.Address", "Vec[u8]", "Vec[u8]", "i64", "i32"}, 5, "std/net"},
 }};
 inline constexpr std::array<SystemOperationSpec, 50> process_system_operations{{
   {SystemOperation::process_args, "__woozy_process_args", "Result[Vec[string],i32]", {}, 0, "std/process"},

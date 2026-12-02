@@ -25,6 +25,12 @@
     case SystemOperation::net_inet_pton: name = "lang_net_inet_pton_v1"; output = true; break;
     case SystemOperation::net_inet_ntop: name = "lang_net_format_address_v1"; output = true; break;
     case SystemOperation::net_lookup: name = "lang_net_lookup_v1"; output = true; break;
+    case SystemOperation::net_prepare_lookup:
+      name = "lang_net_prepare_lookup_v1"; output = true; break;
+    case SystemOperation::net_dns_buffer:
+      name = "lang_net_dns_buffer_v1"; output = true; break;
+    case SystemOperation::net_dns_transfer:
+      name = "lang_net_dns_transfer_v1"; break;
     default: return nullptr;
     }
     const auto signature = type(i.signature);
@@ -32,7 +38,8 @@
     for (size_t a = 0; a < args.size(); ++a) {
       const auto parameter = signature.parameters[a].type;
       if (type(parameter).kind == hir::TypeKind::String) {
-        if (*i.system == SystemOperation::net_lookup)
+        if (*i.system == SystemOperation::net_lookup ||
+            *i.system == SystemOperation::net_prepare_lookup)
           actual.push_back(element_storage(parameter,args[a]));
         else {
           actual.push_back(builder.CreateExtractValue(args[a],{0}));
