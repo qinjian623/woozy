@@ -32,6 +32,24 @@ func dates() bool {
         if time.format_rfc3339(epoch) != "1970-01-01T00:00:00Z" || time.weekday(epoch) != 4 { return false; }
         let earlier = time.from_timestamp(os.Timespec(seconds:-1,nanoseconds:123000000));
         if time.format_rfc3339(earlier) != "1969-12-31T23:59:59.123Z" { return false; }
+        let first = time.DateTime(year:0,month:2,day:29,hour:0,minute:0,second:0,nanoseconds:1);
+        let last = time.DateTime(year:9999,month:12,day:31,hour:23,minute:59,second:59,nanoseconds:0);
+        if time.format_rfc3339(first) != "0000-02-29T00:00:00.000000001Z" ||
+           time.format_rfc3339(last) != "9999-12-31T23:59:59Z" { return false; }
+        var beyond = last;
+        beyond.year = 10000;
+        var range_error = false;
+        try { let ignored = time.format_rfc3339(beyond); }
+        catch error time.Error {
+            switch error { case time.Error.OutOfRange: range_error=true; default: return false; }
+        }
+        beyond.hour = 24;
+        var date_error = false;
+        try { let ignored = time.format_rfc3339(beyond); }
+        catch error time.Error {
+            switch error { case time.Error.InvalidDate: date_error=true; default: return false; }
+        }
+        if !range_error || !date_error { return false; }
         if time.parse_rfc3339("1970-01-01T08:00:00+08:00").seconds != 0 { return false; }
         let minimum = os.Timespec(seconds:-9223372036854775808,nanoseconds:999999999);
         let maximum = os.Timespec(seconds:9223372036854775807,nanoseconds:0);

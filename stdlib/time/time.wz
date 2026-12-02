@@ -61,12 +61,15 @@ pub func days_in_month(year i64, month i64) i64 {
     if month >= 1 && month <= 12 { return 31; }
     return 0;
 }
-func civil_days(value DateTime) i64 throws Error {
+func validate_date(value DateTime) throws Error {
     if value.year < -1000000000000 || value.year > 1000000000000 { throw Error.OutOfRange; }
     if value.month < 1 || value.month > 12 || value.day < 1 ||
        value.day > days_in_month(value.year,value.month) || value.hour < 0 || value.hour > 23 ||
        value.minute < 0 || value.minute > 59 || value.second < 0 || value.second > 59 ||
        value.nanoseconds < 0 || value.nanoseconds >= 1000000000 { throw Error.InvalidDate; }
+}
+func civil_days(value DateTime) i64 throws Error {
+    validate_date(value);
     var year = value.year;
     if value.month <= 2 { year -= 1; }
     let era = floor_div(year,400);
@@ -116,7 +119,7 @@ func write_decimal(out Vec[u8], end usize, width usize, value i64) {
     }
 }
 pub func format_rfc3339(value DateTime) string throws Error {
-    let checked = civil_days(value);
+    validate_date(value);
     if value.year < 0 || value.year > 9999 { throw Error.OutOfRange; }
     var fraction = value.nanoseconds;
     var width usize = 0;
@@ -127,26 +130,28 @@ pub func format_rfc3339(value DateTime) string throws Error {
             width -= 1;
         }
     }
+    let year = u32(value.year);
+    let days = u32(value.day);
+    let months = u32(value.month);
+    let hours = u32(value.hour);
+    let minutes = u32(value.minute);
+    let seconds = u32(value.second);
+    // The fixed part has 19 ASCII bytes. Reserve the complete maximum
+    // representation including the optional decimal point and nine digits.
+    let out Vec[u8] = [
+        u8(year/1000)+48, u8(year/100%10)+48, u8(year/10%10)+48, u8(year%10)+48, 45,
+        u8(months/10)+48, u8(months%10)+48, 45, u8(days/10)+48, u8(days%10)+48, 84,
+        u8(hours/10)+48, u8(hours%10)+48, 58, u8(minutes/10)+48, u8(minutes%10)+48, 58,
+        u8(seconds/10)+48, u8(seconds%10)+48, 90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ];
     var end usize = 19;
-    if width != 0 { end += 1+width; }
-    let out = vec.make[u8](end+1,0);
-    write_decimal(out,4,4,value.year);
-    out[4] = 45;
-    write_decimal(out,7,2,value.month);
-    out[7] = 45;
-    write_decimal(out,10,2,value.day);
-    out[10] = 84;
-    write_decimal(out,13,2,value.hour);
-    out[13] = 58;
-    write_decimal(out,16,2,value.minute);
-    out[16] = 58;
-    write_decimal(out,19,2,value.second);
     if width != 0 {
         out[19] = 46;
+        end += 1+width;
         write_decimal(out,end,width,fraction);
+        out[end] = 90;
     }
-    out[end] = 90;
-    try { return text.from_bytes(out); }
+    try { return text.from_bytes_range(out,0,end+1); }
     catch error text.Error { throw Error.InvalidDate; }
 }
 pub func parse_rfc3339(value string) os.Timespec throws Error {
