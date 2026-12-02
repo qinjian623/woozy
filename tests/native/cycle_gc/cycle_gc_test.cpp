@@ -956,7 +956,7 @@ static bool test_registry_index() noexcept {
   // Keep this mirror in sync with the private index in runtime/native/gc.cpp.
   // It is used only to construct deterministic collisions in the real table;
   // the assertions below still rely on exact pointer identity and statuses.
-  constexpr uint64_t kTestRegistryBuckets = 2048;
+  constexpr uint64_t kTestRegistryBuckets = 16384;
   auto test_hash = [](uintptr_t pointer) noexcept {
     uint64_t value = pointer;
     value ^= value >> 33;
@@ -1085,6 +1085,35 @@ static bool test_concurrent_registration_then_collect() noexcept {
   REQUIRE(graph_finish());
   REQUIRE(collect_and_verify());
   REQUIRE(cleanup_graph());
+  return true;
+}
+
+static bool test_cross_thread_unregister() noexcept {
+  constexpr unsigned rounds = 1024;
+  RegistryOnly object{1};
+  std::atomic<unsigned> phase{0};
+  bool unregistered = true;
+  std::thread reader([&] {
+    for (unsigned i = 0; i < rounds; ++i) {
+      while (phase.load(std::memory_order_acquire) != 2 * i + 1)
+        std::this_thread::yield();
+      if (lang_gc_unregister_v1(&object) != LANG_GC_OK)
+        unregistered = false;
+      phase.store(2 * i + 2, std::memory_order_release);
+    }
+  });
+
+  bool registered = true;
+  for (unsigned i = 0; i < rounds; ++i) {
+    if (lang_gc_register_v1(&object, &g_registry_only_ops) != LANG_GC_OK)
+      registered = false;
+    phase.store(2 * i + 1, std::memory_order_release);
+    while (phase.load(std::memory_order_acquire) != 2 * i + 2)
+      std::this_thread::yield();
+  }
+  reader.join();
+  REQUIRE(registered && unregistered);
+  REQUIRE(lang_gc_registry_live_v1() == 0);
   return true;
 }
 
@@ -1361,6 +1390,7 @@ int main() {
       {"registry-index", test_registry_index},
 #ifndef LANG_GC_FREESTANDING
       {"concurrent-registry", test_concurrent_registration_then_collect},
+      {"cross-thread-unregister", test_cross_thread_unregister},
       {"statuses-fork", test_statuses_and_fork_hooks},
       {"fork-registry", test_fork_with_registry_entries},
       {"refcount-panics", test_refcount_panics},
