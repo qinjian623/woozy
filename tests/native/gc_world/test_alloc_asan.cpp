@@ -1,6 +1,8 @@
 // ASAN/UBSAN host-test allocation shim. It satisfies the runtime's
 // lang_alloc_v1/lang_free_v1 contract with libc heap storage so AddressSanitizer
 // can see every registry node and LeakSanitizer can prove there is no residue.
+#include "../../../runtime/native/alloc.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,9 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   g_total.fetch_add(1, std::memory_order_relaxed);
   return ptr;
 }
+
+// The host heap never allocates Woozy pool slots.
+bool lang_alloc_fits_pool_slot(const void *, uint64_t) noexcept { return false; }
 
 extern "C" void lang_free_v1(void *ptr) noexcept {
   if (ptr) {

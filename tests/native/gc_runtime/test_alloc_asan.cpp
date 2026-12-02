@@ -1,6 +1,8 @@
 // ASAN/UBSAN allocation shim: every runtime allocation is visible to
 // LeakSanitizer so registry entries, Weak controls, queue nodes, and graph
 // payloads can all be checked for leaks.
+#include "../../../runtime/native/alloc.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,9 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   g_total.fetch_add(1, std::memory_order_relaxed);
   return ptr;
 }
+
+// The host heap never allocates Woozy pool slots.
+bool lang_alloc_fits_pool_slot(const void *, uint64_t) noexcept { return false; }
 
 extern "C" void lang_free_v1(void *ptr) noexcept {
   if (ptr) {

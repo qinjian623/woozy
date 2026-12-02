@@ -453,6 +453,16 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   return reinterpret_cast<void *>(user_ptr);
 }
 
+bool lang_alloc_fits_pool_slot(const void *ptr, uint64_t bytes) noexcept {
+  if (bytes > kMaxSmallPayload) return false;
+  const auto *header = static_cast<const AllocHeader *>(ptr) - 1;
+  const uintptr_t owner = header->owner;
+  if (!(owner & 1)) return false;
+  const auto *page =
+      reinterpret_cast<const PoolPage *>(owner & ~uintptr_t{1});
+  return bytes <= kSmallClassSizes[page->class_index] - sizeof(AllocHeader);
+}
+
 extern "C" void lang_free_v1(void *ptr) noexcept {
   if (!ptr) return;
   auto *hdr = reinterpret_cast<AllocHeader *>(ptr) - 1;

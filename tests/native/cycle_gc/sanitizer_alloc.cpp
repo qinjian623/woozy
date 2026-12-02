@@ -3,6 +3,8 @@
 // visible to ASAN so use-after-free in the GC callbacks and test graph is
 // reported instead of hiding inside raw mmap mappings.
 
+#include "../../../runtime/native/alloc.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -24,5 +26,8 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   return std::aligned_alloc(static_cast<size_t>(align),
                             static_cast<size_t>(allocation_size));
 }
+
+// The host heap never allocates Woozy pool slots.
+bool lang_alloc_fits_pool_slot(const void *, uint64_t) noexcept { return false; }
 
 extern "C" void lang_free_v1(void *pointer) noexcept { std::free(pointer); }

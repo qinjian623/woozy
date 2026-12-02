@@ -412,6 +412,52 @@ void test_repeated_geometric_growth_and_aliases() {
   CHECK(!g_double_free && !g_unknown_free);
 }
 
+void test_pool_slot_growth_preserves_logical_capacity() {
+  for (bool owning : {false, true}) {
+    reset_tracking();
+    g_drops.clear();
+    g_copy_calls = 0;
+    LangVec *vec = lang_vec_new_v1(0, sizeof(int),
+                                  owning ? int_copy : nullptr,
+                                  owning ? int_drop : nullptr);
+    const int first = 10;
+    lang_vec_push_v1(vec, &first);
+    void *payload = vec->data;
+    CHECK(vec->capacity == 1);
+    CHECK(g_allocation_calls == 2);
+    CHECK(allocation_size(payload) == sizeof(int));
+
+    // Four ints fit in the first size class. The logical capacity still
+    // doubles and no new initialized elements are published by reserve.
+    g_fail_at = g_allocation_calls + 1;
+    lang_vec_reserve_v1(vec, 2);
+    CHECK(vec->capacity == 2 && vec->length == 1 && vec->initialized == 1);
+    for (int i = 2; i <= 4; ++i) {
+      const int value = i * 10;
+      lang_vec_push_v1(vec, &value);
+      CHECK(vec->capacity == (i == 2 ? 2 : 4));
+      CHECK(vec->length == static_cast<uint64_t>(i));
+      CHECK(vec->initialized == vec->length && vec->data == payload);
+    }
+    g_fail_at = 0;
+    CHECK(g_allocation_calls == 2 && free_count(payload) == 0);
+
+    const int fifth = 50;
+    lang_vec_push_v1(vec, &fifth);
+    CHECK(vec->capacity == 8 && vec->length == 5 && vec->initialized == 5);
+    CHECK(g_allocation_calls == 3 && free_count(payload) == 1);
+    CHECK(vec->data != payload);
+    for (uint64_t i = 0; i < 5; ++i)
+      CHECK(*static_cast<int *>(lang_vec_at_v1(vec, i)) ==
+            static_cast<int>(i + 1) * 10);
+    CHECK(g_copy_calls == 0 && g_drops.empty());
+
+    lang_vec_release_v1(vec);
+    CHECK(live_allocations() == 0 && !g_double_free && !g_unknown_free);
+    if (owning) CHECK(g_drops == std::vector<int>{50, 40, 30, 20, 10});
+  }
+}
+
 void test_reserve_noop_growth_and_single_free() {
   reset_tracking();
   g_drops.clear();
@@ -1019,6 +1065,7 @@ extern "C" void lang_vec_observe_v1(uint32_t event, const void *, uint64_t detai
 int main() {
   test_layout_and_new_capacity();
   test_repeated_geometric_growth_and_aliases();
+  test_pool_slot_growth_preserves_logical_capacity();
   test_reserve_noop_growth_and_single_free();
   test_partial_prefix_reserve();
   test_pop_clear_resize();

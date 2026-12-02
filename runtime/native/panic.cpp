@@ -317,6 +317,14 @@ class StageBuffer {
 // Publish storage only after allocation and copying succeed.
 bool try_replace_storage(LangVec *v, uint64_t capacity,
                          uint64_t bytes) noexcept {
+  const bool old_separate = separate_payload(v);
+  // Only a separately allocated payload has its own allocation header. Its
+  // unused pooled bytes can hold the new logical capacity without moving data.
+  // The initialized prefix and its GC edges stay exactly where they were.
+  if (old_separate && lang_alloc_fits_pool_slot(v->data, bytes)) {
+    v->capacity = capacity;
+    return true;
+  }
   void *data = lang_alloc_v1(bytes, 16);
   if (!data) return false;
   if (v->initialized) {
@@ -329,7 +337,6 @@ bool try_replace_storage(LangVec *v, uint64_t capacity,
   // park between the payload swap and its publication. The inline allocation
   // belongs to the descriptor and stays until final release. Trivial numeric
   // Vecs keep the cheap path with no critical region or gettid.
-  const bool old_separate = separate_payload(v);
   void *old_data = v->data;
   if (has_owner_ops(v)) {
     lang::native::gc_program::CriticalGuard guard;
