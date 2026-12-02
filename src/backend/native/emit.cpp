@@ -1236,6 +1236,28 @@ class Emitter {
     return !size.isScalable() && size.getFixedValue() != 0 &&
            stride(element) == size.getFixedValue();
   }
+  llvm::Value *slice_element(TypeId receiver_type, llvm::Value *slice,
+                             llvm::Value *index, llvm::Value *storage = nullptr) {
+    const auto element = type(receiver_type).type_args[0];
+    if (!closed_gc_world || !direct_vec_element(element, true))
+      return runtime("lang_slice_at_v1", builder.getPtrTy(),
+                     {storage ? storage : value_address(receiver_type, slice), index});
+    if (storage) slice = builder.CreateLoad(lower_type(receiver_type), storage);
+    auto *owner = builder.CreateExtractValue(slice, {0});
+    auto *start = builder.CreateExtractValue(slice, {1});
+    auto *length = builder.CreateExtractValue(slice, {2});
+    auto *blank = builder.CreateIsNull(owner);
+    const SourceSpan runtime_span{SourceSnapshotId{0}, 0, 0};
+    // Match the runtime's blank descriptor, relative index and absolute bound checks.
+    guard(builder.CreateAnd(blank, builder.CreateICmpNE(
+              builder.CreateOr(start, length), builder.getInt64(0))), 10, runtime_span);
+    guard(builder.CreateOr(blank, builder.CreateICmpUGE(index, length)), 4, runtime_span);
+    auto *absolute = builder.CreateAdd(start, index);
+    guard(builder.CreateICmpULT(absolute, start), 9, runtime_span);
+    emit_vec_check(owner, absolute, runtime_span);
+    auto *data = vec_field(owner, 5, builder.getPtrTy());
+    return builder.CreateGEP(lower_type(element), data, absolute);
+  }
   llvm::Value *checked_vec_load(llvm::Value *vec, TypeId element,
                                llvm::Value *index) {
     llvm::Value *address;
@@ -1991,8 +2013,8 @@ class Emitter {
         v = builder.CreateTrunc(builder.CreateLShr(packed, builder.getInt64(32)),
                                 builder.getInt32Ty());
       } else if (type(collection_type).kind == hir::TypeKind::Slice) {
-        auto *address = runtime("lang_slice_at_v1", builder.getPtrTy(),
-                                {slots.at(i.slot.value), index});
+        auto *address = slice_element(collection_type, nullptr, index,
+                                      slots.at(i.slot.value));
         v = copy_value(i.type, builder.CreateLoad(lower_type(i.type), address));
       } else {
         auto *vec = builder.CreateLoad(builder.getPtrTy(), slots.at(i.slot.value));
@@ -2108,9 +2130,7 @@ class Emitter {
       }
       auto element_type = type(receiver_type).type_args[0];
       if (type(receiver_type).kind == hir::TypeKind::Slice) {
-        auto *slice_address = value_address(receiver_type, args[0]);
-        auto *address = runtime("lang_slice_at_v1", builder.getPtrTy(),
-                                {slice_address, index});
+        auto *address = slice_element(receiver_type, args[0], index);
         auto *loaded = builder.CreateLoad(lower_type(element_type), address);
         v = owning(element_type) ? copy_value(i.type, loaded) : loaded;
       } else if (projected_vec_reads.contains(*i.result)) {
@@ -2132,8 +2152,7 @@ class Emitter {
       auto *index = checked_index(args[1], value_types.at(i.inputs[1]), i.source, 4);
       auto receiver = value_types.at(i.inputs[0]);
       if (type(receiver).kind == hir::TypeKind::Slice) {
-        auto *slice_address = value_address(receiver, args[0]);
-        v = runtime("lang_slice_at_v1", builder.getPtrTy(), {slice_address, index});
+        v = slice_element(receiver, args[0], index);
       } else if (reusable_vec_check(i)) {
         auto element = type(receiver).type_args[0];
         auto *data = vec_field(args[0], 5, builder.getPtrTy());
@@ -2146,10 +2165,8 @@ class Emitter {
       auto receiver_type = value_types.at(i.inputs[0]);
       auto element_type = type(receiver_type).type_args[0];
       if (type(receiver_type).kind == hir::TypeKind::Slice) {
-        auto *slice_address = value_address(receiver_type, args[0]);
         if (!owning(element_type)) {
-          auto *target = runtime("lang_slice_at_v1", builder.getPtrTy(),
-                                 {slice_address, index});
+          auto *target = slice_element(receiver_type, args[0], index);
           builder.CreateStore(args[2], target);
         } else {
           // Translate the relative index to the owner's absolute slot. The

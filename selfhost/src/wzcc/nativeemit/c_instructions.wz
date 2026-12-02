@@ -217,6 +217,44 @@ func c_direct_vec_element(type_id usize, state inout emitcore.Emitter) bool thro
     return !emitvalues.owning(type_id, inout state) && !emitcore.b_empty_size_id(type_id, inout state);
 }
 
+func c_inline_slice_element(element usize, state inout emitcore.Emitter) bool throws emitcore.Error {
+    return state.d.closed_gc_world && !emitcore.b_empty_size_id(element, inout state);
+}
+
+func c_checked_slice_element(slice emitcore.Value, index emitcore.Value, element usize,
+                             state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let owner = emitvalues.c_extract("ptr", slice, 0, inout state);
+    let start = emitvalues.c_extract("i64", slice, 1, inout state);
+    let length = emitvalues.c_extract("i64", slice, 2, inout state);
+    let blank = emitvalues.c_icmp("eq", "ptr", owner.reference, "null", inout state);
+    let range = emitvalues.c_binop("or", "i64", start.reference, length.reference, inout state);
+    let nonzero = emitvalues.c_icmp("ne", "i64", range.reference, "0", inout state);
+    let malformed = emitvalues.c_binop("and", "i1", blank.reference, nonzero.reference, inout state);
+    let span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    // Keep the same Panic order and spans as lang_slice_at_v1.
+    emitcore.guard(malformed, 10, span, inout state);
+    let outside = emitvalues.c_icmp("uge", "i64", index.reference, length.reference, inout state);
+    let invalid = emitvalues.c_binop("or", "i1", blank.reference, outside.reference, inout state);
+    emitcore.guard(invalid, 4, span, inout state);
+    let absolute = emitvalues.c_binop("add", "i64", start.reference, index.reference, inout state);
+    let overflow = emitvalues.c_icmp("ult", "i64", absolute.reference, start.reference, inout state);
+    emitcore.guard(overflow, 9, span, inout state);
+    c_emit_vec_check(owner, absolute, span, inout state);
+    let data = emitcore.vec_field(owner, 5, "ptr", inout state);
+    let layout = emitcore.lower_type(element, inout state);
+    return emitcore.result("ptr", "getelementptr " + layout +
+        ", ptr " + data.reference + ", i64 " + absolute.reference, inout state);
+}
+
+func c_slice_element(receiver usize, slice emitcore.Value, index emitcore.Value,
+                     element usize, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    if c_inline_slice_element(element, inout state) {
+        return c_checked_slice_element(slice, index, element, inout state);
+    }
+    let address = emitvalues.value_address(receiver, slice, inout state);
+    return emitcore.runtime("lang_slice_at_v1", "ptr", [address, index], inout state);
+}
+
 func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
                      state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let index_type = emitcore.value_type(state, instruction.inputs[1]);
@@ -236,9 +274,7 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
     let element_type = receiver.type_args[0];
     switch receiver.kind {
         case model.TypeKind.Slice: {
-            let slice_address = emitvalues.value_address(receiver_type, args[0], inout state);
-            let address = emitcore.runtime("lang_slice_at_v1", "ptr",
-                [slice_address, index], inout state);
+            let address = c_slice_element(receiver_type, args[0], index, element_type, inout state);
             let element_layout = emitcore.lower_type(element_type, inout state);
             let loaded = emitvalues.c_load(element_layout, address, inout state);
             if emitvalues.owning(element_type, inout state) {
@@ -290,10 +326,8 @@ func c_emit_vec_set(instruction nativeir.Instruction, args Vec[emitcore.Value],
     let element_type = receiver.type_args[0];
     switch receiver.kind {
         case model.TypeKind.Slice: {
-            let slice_address = emitvalues.value_address(receiver_type, args[0], inout state);
             if !emitvalues.owning(element_type, inout state) {
-                let target = emitcore.runtime("lang_slice_at_v1", "ptr",
-                    [slice_address, index], inout state);
+                let target = c_slice_element(receiver_type, args[0], index, element_type, inout state);
                 emitvalues.c_store(args[2], target, inout state);
                 return;
             }
@@ -454,8 +488,14 @@ func c_emit_iteration_read(instruction nativeir.Instruction, args Vec[emitcore.V
                 inout state);
         }
         case model.TypeKind.Slice: {
-            let address = emitcore.runtime("lang_slice_at_v1", "ptr",
-                [entry.address, index], inout state);
+            var address = emitvalues.e_zero("ptr");
+            if c_inline_slice_element(instruction.type_id, inout state) {
+                let collection_layout = emitcore.lower_type(collection_type, inout state);
+                let collection = emitvalues.c_load(collection_layout, entry.address, inout state);
+                address = c_checked_slice_element(collection, index, instruction.type_id, inout state);
+            } else {
+                address = emitcore.runtime("lang_slice_at_v1", "ptr", [entry.address, index], inout state);
+            }
             let element_layout = emitcore.lower_type(instruction.type_id, inout state);
             let loaded = emitvalues.c_load(element_layout, address, inout state);
             return emitvalues.copy_value(instruction.type_id, loaded, inout state);
@@ -679,11 +719,9 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             let receiver = emitcore.type_of(state, receiver_type);
             switch receiver.kind {
                 case model.TypeKind.Slice: {
-                    let address = emitvalues.value_address(receiver_type, emitvalues.c_argument(args, 0),
-                        inout state);
-                    let element = emitcore.runtime("lang_slice_at_v1", "ptr",
-                        [address, index], inout state);
-                    return option.Option[emitcore.Value].Some(element);
+                    let address = c_slice_element(receiver_type, emitvalues.c_argument(args, 0),
+                        index, receiver.type_args[0], inout state);
+                    return option.Option[emitcore.Value].Some(address);
                 }
                 default: {
                     // The preceding check fixed the bounds and Panic point.
