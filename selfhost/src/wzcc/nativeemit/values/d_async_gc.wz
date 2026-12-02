@@ -730,6 +730,82 @@ pub func gc_trace_value(type_id usize, address emitcore.Value, visitor emitcore.
     }
 }
 
+struct DExternalVecShape {
+    tagged bool;
+    active_tag u32;
+}
+
+// A regular Vec descriptor containing only scalar values never registers.
+// Inline single-field structs contain the same descriptor at offset zero.
+func d_gc_external_vec_leaf(type_id usize, state inout emitcore.Emitter) bool throws emitcore.Error {
+    var current = type_id;
+    for {
+        let value = emitcore.type_of(state, current);
+        if d_kind_is(value.kind, model.TypeKind.Vec) {
+            if vec.len(value.type_args) != 1 { return false; }
+            let element = emitcore.type_of(state, value.type_args[0]);
+            return d_kind_is(element.kind, model.TypeKind.SignedInt) ||
+                d_kind_is(element.kind, model.TypeKind.UnsignedInt) ||
+                d_kind_is(element.kind, model.TypeKind.Float) ||
+                d_kind_is(element.kind, model.TypeKind.Bool);
+        }
+        if !d_kind_is(value.kind, model.TypeKind.NominalStruct) { return false; }
+        let fields = emitcore.aggregate_fields(current, option.Option[usize].None, inout state);
+        if vec.len(fields) != 1 { return false; }
+        current = fields[0].type_id;
+    }
+}
+
+// The proof is deliberately narrower than a general layout query.
+//
+// Untagged: the leaf is a Vec descriptor (lowered to one pointer), possibly
+// through inline one-field structs, so its allocation size is exactly one
+// word.  Tagged: the enum has exactly one nonempty variant with one such
+// field and every other variant is empty.  The existing lowering emits
+// `{ i32, <payload slots> }`; the tag is element 0 at offset zero, every
+// empty variant contributes a zero-sized `{}` slot, and the sole nonempty
+// slot is one pointer (size and alignment one word).  Its offset is therefore
+// one word and the enum size is two words, matching the trace's tag load at
+// Element 0 and payload GEP at enum_payload_slot().  Any shape outside this
+// proof falls back to the normal prefix trace; no layout is guessed.
+func d_gc_external_vec_shape(element usize, state inout emitcore.Emitter)
+    option.Option[DExternalVecShape] throws emitcore.Error {
+    if !state.c.single_thread_vec_refs { return option.Option[DExternalVecShape].None; }
+    let value = emitcore.type_of(state, element);
+    if d_kind_is(value.kind, model.TypeKind.NominalEnum) {
+        // Force the same enum payload slots the generated trace will use.
+        let ignored = emitcore.lower_type(element, inout state);
+        let declaration = emitcore.aggregate_declaration(state, element);
+        var active = option.Option[DExternalVecShape].None;
+        for var tag usize = 0; tag < vec.len(declaration.variants); tag += 1 {
+            let fields = emitcore.aggregate_fields(element,
+                option.Option[usize].Some(declaration.variants[tag].symbol), inout state);
+            if vec.len(fields) == 0 { continue; }
+            switch active {
+                case option.Option.Some(_): return option.Option[DExternalVecShape].None;
+                case option.Option.None: {}
+            }
+            if vec.len(fields) != 1 ||
+               !d_gc_external_vec_leaf(fields[0].type_id, inout state) {
+                return option.Option[DExternalVecShape].None;
+            }
+            // This is the only nonempty payload slot.  Earlier slots can only
+            // be empty variants (otherwise `active` would already be set),
+            // and later nonempty variants are rejected below by the same check.
+            let slot = emitcore.enum_payload_slot(element, tag, state);
+            if slot == 0 { return option.Option[DExternalVecShape].None; }
+            active = option.Option[DExternalVecShape].Some(
+                DExternalVecShape(tagged: true, active_tag: u32(tag)));
+        }
+        return active;
+    }
+    if d_gc_external_vec_leaf(element, inout state) {
+        return option.Option[DExternalVecShape].Some(
+            DExternalVecShape(tagged: false, active_tag: 0));
+    }
+    return option.Option[DExternalVecShape].None;
+}
+
 func d_gc_trace_for_vec(element usize, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     for cached in state.d.trace_vecs {
         if cached.type_id == element { return cached.function; }
@@ -754,7 +830,28 @@ func d_gc_trace_for_vec(element usize, state inout emitcore.Emitter) emitcore.Va
     let data = d_load("ptr", data_address, inout state);
     let stride_address = d_gep(emitcore.VEC_TYPE, object, 3, inout state);
     let stride = d_load("i64", stride_address, inout state);
-    emitcore.terminate("br label " + check.reference, inout state);
+    switch d_gc_external_vec_shape(element, inout state) {
+        case option.Option.Some(shape): {
+            var args = vec.empty[emitcore.Value]();
+            vec.push(args, object);
+            vec.push(args, visitor);
+            vec.push(args, visit_context);
+            if shape.tagged {
+                vec.push(args, emitcore.Value(type_name: "i1", reference: "true"));
+            } else {
+                vec.push(args, emitcore.Value(type_name: "i1", reference: "false"));
+            }
+            vec.push(args, emitcore.Value(type_name: "i32",
+                reference: emitcore.number(usize(shape.active_tag))));
+            let accepted = emitcore.runtime("lang_gc_count_external_vec_v1", "i1",
+                args, inout state);
+            emitcore.terminate("br " + emitcore.typed(accepted) + ", label " +
+                done.reference + ", label " + check.reference, inout state);
+        }
+        case option.Option.None: {
+            emitcore.terminate("br label " + check.reference, inout state);
+        }
+    }
     emitcore.position(check, inout state);
     let index_value = emitcore.fresh_value("i64", inout state);
     let phi = emitcore.reserve_prefix(inout state);

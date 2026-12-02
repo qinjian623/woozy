@@ -9,6 +9,11 @@ enum Label {
     Key(value string);
 }
 
+enum ScalarSlot {
+    Empty;
+    Present(value Vec[i32]);
+}
+
 struct Node {
     marker i32;
     children Vec[Node];
@@ -62,5 +67,25 @@ func main() i32 {
         case option.Option.None: {}
     }
     if tracked[0].children[0].marker != 44 { return 9; }
+
+    // The two same-shaped vectors remain shared across collections. Each
+    // occurrence is still a separate trace edge even when its leaf Vec is
+    // not in the collector's registry.
+    let shared Vec[i32] = [14];
+    let plain = [shared, shared];
+    let tagged = [ScalarSlot.Empty, ScalarSlot.Present(shared)];
+    for var index i32 = 0; index < 256; index += 1 {
+        if make_ring(index)[0].marker != index { return 10; }
+    }
+    plain[0][0] = 39;
+    if plain[1][0] != 39 { return 11; }
+    switch tagged[0] {
+        case ScalarSlot.Empty: {}
+        case ScalarSlot.Present(wrong): return 12;
+    }
+    switch tagged[1] {
+        case ScalarSlot.Empty: return 13;
+        case ScalarSlot.Present(value): if value[0] != 39 { return 14; }
+    }
     return 0;
 }

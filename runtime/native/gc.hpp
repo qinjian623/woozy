@@ -49,6 +49,14 @@ typedef struct LangGcStats {
   uint64_t registry_live_after;
 } LangGcStats;
 
+// Optional generated trace operation. The compiler must prove the initialized
+// slots contain exactly one pointer to an unregistered Vec, either directly
+// or under one i32 enum tag. Any other visitor or unsupported shape returns
+// false and the generated trace must enumerate the original edges instead.
+bool lang_gc_count_external_vec_v1(void *object, LangGcVisitor visitor,
+                                    void *context, bool tagged,
+                                    uint32_t active_tag) noexcept;
+
 LangGcStatus lang_gc_register_v1(void *object, const LangGcOps *ops) noexcept;
 LangGcStatus lang_gc_unregister_v1(void *object) noexcept;
 uint64_t lang_gc_registry_live_v1() noexcept;

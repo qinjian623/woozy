@@ -369,6 +369,53 @@
       return;
     }
   }
+  // A regular Vec descriptor containing only scalar values never registers.
+  // Inline single-field wrappers contain the same descriptor at offset zero.
+  bool gc_external_vec_leaf(TypeId id) {
+    for (;;) {
+      const auto &t = type(id);
+      if (t.kind == hir::TypeKind::Vec && t.type_args.size() == 1) {
+        const auto kind = type(t.type_args[0]).kind;
+        return kind == hir::TypeKind::SignedInt ||
+               kind == hir::TypeKind::UnsignedInt ||
+               kind == hir::TypeKind::Float ||
+               kind == hir::TypeKind::Bool;
+      }
+      if (t.kind != hir::TypeKind::NominalStruct) return false;
+      auto fields = aggregates.fields(id);
+      if (fields.size() != 1) return false;
+      id = fields[0].type;
+    }
+  }
+  struct GcExternalVecShape {
+    bool tagged;
+    uint32_t active_tag;
+  };
+  std::optional<GcExternalVecShape> gc_external_vec_shape(TypeId element) {
+    if (!single_thread_vec_refs) return std::nullopt;
+    const auto &layout = module.getDataLayout();
+    const auto bytes = layout.getTypeAllocSize(lower_type(element)).getFixedValue();
+    const auto word = layout.getPointerSize();
+    if (bytes == word && gc_external_vec_leaf(element))
+      return GcExternalVecShape{false, 0};
+    if (bytes != 2 * word || type(element).kind != hir::TypeKind::NominalEnum)
+      return std::nullopt;
+    const auto &variants = aggregates.declaration(element).variants;
+    std::optional<GcExternalVecShape> active;
+    auto *structure = llvm::cast<llvm::StructType>(lower_type(element));
+    for (size_t tag = 0; tag < variants.size(); ++tag) {
+      auto fields = aggregates.fields(element, variants[tag].symbol);
+      if (fields.empty()) continue;
+      if (active || fields.size() != 1 || !gc_external_vec_leaf(fields[0].type))
+        return std::nullopt;
+      const auto slot = enum_payload_slot(element, tag);
+      if (layout.getStructLayout(structure)->getElementOffset(slot) != word)
+        return std::nullopt;
+      active = GcExternalVecShape{true, static_cast<uint32_t>(tag)};
+    }
+    return active;
+  }
+
   llvm::Function *gc_trace_for_vec(TypeId element) {
     const std::string key = "v" + std::to_string(element.value);
     if (auto found = gc_trace_functions.find(key);
@@ -394,7 +441,14 @@
         builder.getPtrTy(), builder.CreateStructGEP(vec_type, object, 5));
     auto *stride = builder.CreateLoad(
         builder.getInt64Ty(), builder.CreateStructGEP(vec_type, object, 3));
-    builder.CreateBr(check);
+    if (auto shape = gc_external_vec_shape(element)) {
+      auto accepted = runtime("lang_gc_count_external_vec_v1", builder.getInt1Ty(),
+          {object, visitor, visit_context, builder.getInt1(shape->tagged),
+           builder.getInt32(shape->active_tag)});
+      builder.CreateCondBr(accepted, done, check);
+    } else {
+      builder.CreateBr(check);
+    }
     builder.SetInsertPoint(check);
     auto *index = builder.CreatePHI(builder.getInt64Ty(), 2);
     index->addIncoming(builder.getInt64(0), entry);

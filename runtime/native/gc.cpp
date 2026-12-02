@@ -1,11 +1,15 @@
 #include "gc.hpp"
 #include "alloc.hpp"
+#include "vec.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
 #if (defined(__x86_64__) && defined(__linux__)) || \
     (defined(__aarch64__) && defined(__APPLE__))
+
+extern "C" void lang_vec_observe_v1(uint32_t, const void *, uint64_t)
+    __attribute__((weak));
 
 extern "C" [[noreturn]] void lang_native_panic_v1(uint32_t cause,
                                                    uint64_t snapshot,
@@ -215,6 +219,27 @@ static void count_visitor(void *target, void *context) noexcept {
   state->has_snapshot_edges = true;
 }
 
+template <bool tagged>
+static uint64_t count_external_vec_edges(const LangVec &vec,
+                                         uint32_t active_tag) noexcept {
+  constexpr uint64_t width = tagged ? 2 * sizeof(void*) : sizeof(void*);
+  constexpr uint64_t pointer_offset = tagged ? sizeof(void*) : 0;
+  uint64_t edges = 0;
+  const auto *data = static_cast<const uint8_t *>(vec.data);
+  for (uint64_t i = 0; i < vec.initialized; ++i) {
+    const uint8_t *element = data + i * width;
+    if constexpr (tagged) {
+      uint32_t tag;
+      __builtin_memcpy(&tag, element, sizeof(tag));
+      if (tag != active_tag) continue;
+    }
+    uintptr_t target;
+    __builtin_memcpy(&target, element + pointer_offset, sizeof(target));
+    edges += target != 0;
+  }
+  return edges;
+}
+
 struct MarkContext {
   Node *nodes;
   uint64_t count;
@@ -310,6 +335,23 @@ static void zero_stats(LangGcStats *out) noexcept {
 }
 
 } // namespace
+
+// The generated trace may submit a precise count of references it can prove
+// never target a registered object. This is only a supported visitor event
+// during the incoming-edge scan. Other visitors still see the normal trace.
+extern "C" bool lang_gc_count_external_vec_v1(
+    void *object, LangGcVisitor visitor, void *context,
+    bool tagged, uint32_t active_tag) noexcept {
+  if (visitor != count_visitor || lang_vec_observe_v1) return false;
+  const auto &vec = *static_cast<const LangVec *>(object);
+  auto &counting = *static_cast<CountContext *>(context);
+  const uint64_t width = (tagged ? 2 : 1) * sizeof(void*);
+  if (vec.stride != width || vec.initialized > kMaxU64 - counting.edges)
+    return false;
+  counting.edges += tagged ? count_external_vec_edges<true>(vec, active_tag)
+                           : count_external_vec_edges<false>(vec, active_tag);
+  return true;
+}
 
 extern "C" LangGcStatus lang_gc_register_v1(void *object,
                                             const LangGcOps *ops) noexcept {
