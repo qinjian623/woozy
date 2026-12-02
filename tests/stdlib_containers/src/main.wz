@@ -1438,6 +1438,36 @@ func test_map_refill_during_lookup() i32 {
     return 0;
 }
 
+func create_map_overwrite_value(values map.Map[u64,Vec[i32]]) Weak[Vec[i32]] {
+    let old Vec[i32] = [19];
+    map.insert(values, 5, old);
+    return weak.downgrade(old);
+}
+
+func check_map_overwrite_result(values map.Map[u64,Vec[i32]], watched Weak[Vec[i32]]) bool {
+    switch map.insert(values, 5, [27]) {
+        case option.Option.Some(old): {
+            if old[0] != 19 { return false; }
+            old[0] = 42;
+            switch weak.upgrade(watched) {
+                case option.Option.Some(current): return current[0] == 42;
+                case option.Option.None: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func test_map_overwrite_result_lifetime() i32 {
+    let values = map.new[u64,Vec[i32]]();
+    let watched = create_map_overwrite_value(values);
+    if !check_map_overwrite_result(values, watched) { return 488; }
+    switch weak.upgrade(watched) {
+        case option.Option.Some(stale): return 489;
+        case option.Option.None: return 0;
+    }
+}
+
 func main() i32 {
     var failure = test_empty();
     if failure != 0 { return failure; }
@@ -1507,5 +1537,7 @@ func main() i32 {
     if failure != 0 { return failure; }
     failure = test_map_match_position_after_removal();
     if failure != 0 { return failure; }
-    return test_map_refill_during_lookup();
+    failure = test_map_refill_during_lookup();
+    if failure != 0 { return failure; }
+    return test_map_overwrite_result_lifetime();
 }

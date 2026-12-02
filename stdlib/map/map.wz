@@ -111,9 +111,15 @@ pub func insert[K hash.Hash,V](values Map[K,V], key K, value V) option.Option[V]
     var bucket = buckets[index];
     switch find_index(bucket, key) {
         case option.Option.Some(position): {
-            let previous = bucket[position].value;
+            // Foreign retain/release callbacks can observe the ordinary copy.
+            if __woozy_map_probe_requires_copy[Vec[Vec[Entry[K,V]]]](values.buckets) {
+                let previous = bucket[position].value;
+                bucket[position].value = value;
+                return option.Option[V].Some(previous);
+            }
+            let previous = option.Option[V].Some(bucket[position].value);
             bucket[position].value = value;
-            return option.Option[V].Some(previous);
+            return move previous;
         }
         case option.Option.None: {
             // An untouched bucket is empty, so the search called no equality
