@@ -17,8 +17,15 @@ static unsigned observed_indices[16] = {};
 static unsigned observed_index_count = 0;
 static bool track_observed_indices = false;
 static uint64_t copies = 0;
-extern "C" void lang_vec_observe_v1(uint32_t event, const void *, uint64_t detail) {
+static LangVec *retain_on_release = nullptr;
+extern "C" void lang_vec_observe_v1(uint32_t event, const void *vec, uint64_t detail) {
   if (event == 1) ++observed_create;
+  if (event == 3 && retain_on_release && vec == retain_on_release) {
+    if (detail != 0) std::abort();
+    auto *saved = retain_on_release;
+    retain_on_release = nullptr;
+    lang_vec_retain_v1(saved);
+  }
   if (event == 4) {
     ++observed_element_drop;
     if (track_observed_indices && observed_index_count < 16)
@@ -89,6 +96,22 @@ static int test_nullable_callbacks() {
   lang_vec_release_v1(partial);
   if (!drops.empty()) return 26;
   return 0;
+}
+
+static void test_release_observer_retains_last_owner() {
+  auto *v = lang_vec_new_v1(1, sizeof(int), copy, drop);
+  const int value = 17;
+  lang_vec_init_v1(v, &value);
+  const auto before_final_free = observed_final_free;
+  drops.clear();
+  retain_on_release = v;
+  lang_vec_release_v1(v);
+  if (retain_on_release || observed_final_free != before_final_free || !drops.empty())
+    std::abort();
+  if (*static_cast<const int *>(lang_vec_at_v1(v, 0)) != value) std::abort();
+  lang_vec_release_v1(v);
+  if (observed_final_free != before_final_free + 1 || drops != std::vector<int>{value})
+    std::abort();
 }
 
 static void test_trivial_range_move() {
@@ -815,6 +838,7 @@ int main(int argc, char **argv) {
   if (nullable) return nullable;
   int single = test_single_allocation_storage();
   if (single) return single;
+  test_release_observer_retains_last_owner();
   test_trivial_range_move();
   test_rotate_right_one();
   test_rotate_left_one();

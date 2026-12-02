@@ -492,24 +492,9 @@ extern "C" void lang_vec_retain_v1(LangVec *v) noexcept {
   }
   observe(2, v, refs + 1);
 }
-extern "C" void lang_vec_release_v1(LangVec *v) noexcept {
-  // Release each owner; acquire prior releases before the final cleanup.
-  uint64_t refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);
-  if (lang_vec_observe_v1) {
-    if (!refs) vec_panic(7);
-    lang_vec_observe_v1(3, v, refs - 1);
-    // The observer may have retained the live object.
-    refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);
-  }
-  for (;;) {
-    if (!refs) vec_panic(7);
-    const uint64_t next = refs - 1;
-    if (__atomic_compare_exchange_n(&v->refs, &refs, next, false,
-                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-      if (next) return;
-      break;
-    }
-  }
+namespace {
+// Only the thread that changed the strong count to zero may clean up.
+[[gnu::noinline]] void finalize_released_vec(LangVec *v) noexcept {
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   if (__atomic_load_n(&v->iterations, __ATOMIC_RELAXED)) vec_panic(8);
   // Ordinary final strong release: remove a registered object before any
@@ -553,6 +538,38 @@ extern "C" void lang_vec_release_v1(LangVec *v) noexcept {
   if (old_separate) lang_free_v1(old_data);
   lang_free_v1(v);
 }
+
+void release_vec_ref(LangVec *v, uint64_t refs) noexcept {
+  // Release each owner; the final thread acquires prior releases before cleanup.
+  for (;;) {
+    if (!refs) vec_panic(7);
+    const uint64_t next = refs - 1;
+    if (__atomic_compare_exchange_n(&v->refs, &refs, next, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+      if (next) return;
+      break;
+    }
+  }
+  finalize_released_vec(v);
+}
+
+[[gnu::noinline]] void release_observed_vec(LangVec *v) noexcept {
+  const uint64_t refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);
+  if (!refs) vec_panic(7);
+  lang_vec_observe_v1(3, v, refs - 1);
+  // The observer may have retained the live object.
+  release_vec_ref(v, __atomic_load_n(&v->refs, __ATOMIC_RELAXED));
+}
+}  // namespace
+
+extern "C" void lang_vec_release_v1(LangVec *v) noexcept {
+  if (lang_vec_observe_v1) {
+    release_observed_vec(v);
+    return;
+  }
+  release_vec_ref(v, __atomic_load_n(&v->refs, __ATOMIC_RELAXED));
+}
+
 extern "C" void lang_vec_init_v1(LangVec *v, const void *value) noexcept {
   if (v->initialized >= v->length) vec_panic(4);
   // Copy bytes before publishing the new initialized prefix. A Vec trace must
