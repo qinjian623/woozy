@@ -41,6 +41,10 @@ LangVec *lang_vec_new_reserved_v1(uint64_t minimum, uint64_t stride,
 // unowned elements in compiler-proven programs that do not activate GC.
 LangVec *lang_vec_new_exact_reserved_unmanaged_v1(uint64_t minimum,
                                                   uint64_t stride) noexcept;
+// Construct a fully initialized Vec of unmanaged elements with the usual
+// empty-to-length capacity, using fresh storage for the fill.
+LangVec *lang_vec_new_filled_unmanaged_v1(
+    uint64_t length, uint64_t stride, const void *fill) noexcept;
 void lang_vec_retain_v1(LangVec *) noexcept;
 void lang_vec_release_v1(LangVec *) noexcept;
 void lang_vec_init_v1(LangVec *, const void *) noexcept;

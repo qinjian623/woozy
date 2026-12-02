@@ -493,6 +493,20 @@
     case SystemOperation::vec_make:
     case SystemOperation::vec_new_reserved: {
       auto t = element();
+      // A filled unmanaged Vec can allocate its descriptor and payload under
+      // one pool lock and then reuse the established trivial fill. Owned or
+      // graph-carrying elements keep the original constructor/registration
+      // sequence. The runtime still guards the test observer and falls back
+      // to the canonical empty Vec plus resize for its event order.
+      if (*i.system == SystemOperation::vec_make &&
+          !owning(t) && !has_strong_edge(t)) {
+        auto *value = runtime("lang_vec_new_filled_unmanaged_v1",
+                              builder.getPtrTy(),
+                              {args[0], builder.getInt64(stride(t)),
+                               element_storage(t, args[1])});
+        gc_register_vec(value, t);
+        return value;
+      }
       auto callback = [&](bool copy) -> llvm::Value * {
         return owning(t) ? static_cast<llvm::Value *>(value_op(t, copy))
                          : llvm::ConstantPointerNull::get(builder.getPtrTy());

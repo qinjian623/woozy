@@ -4,6 +4,7 @@
 // production runtime sources remain freestanding.
 #include "../../runtime/native/vec.hpp"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cerrno>
@@ -236,7 +237,9 @@ enum ActionKind {
   act_overflow_reserve,
   act_overflow_new_reserved,
   act_pin_new_reserved,
-  act_extend
+  act_extend,
+  act_overflow_filled,
+  act_oom_filled
 };
 
 struct ChildAction {
@@ -292,6 +295,14 @@ void child_perform(void *raw) {
     break;
   case act_extend:
     (void)lang_vec_extend_trivial_v1(action->vec, action->vec);
+    break;
+  case act_overflow_filled:
+    lang_vec_new_filled_unmanaged_v1(UINT64_MAX, sizeof(uint64_t),
+                                     action->fill);
+    break;
+  case act_oom_filled:
+    g_fail_at = g_allocation_calls + 1;
+    lang_vec_new_filled_unmanaged_v1(4, sizeof(int), action->fill);
     break;
   }
 }
@@ -1096,6 +1107,55 @@ void test_resize_grow_trivial_alias_edges() {
   CHECK(live_allocations() == 0);
 }
 
+uint64_t expected_empty_capacity(uint64_t minimum) {
+  if (!minimum) return 0;
+  if (minimum <= 1) return 1;
+  if (minimum > (uint64_t{1} << 63)) return minimum;
+  return uint64_t{1} << std::bit_width(minimum - 1);
+}
+
+void test_filled_unmanaged_fallback() {
+  constexpr uint64_t lengths[] = {0, 1, 2, 8, 64, 1024, 2048};
+  constexpr uint64_t strides[] = {1, 2, 3, 4, 8, 16, 24, 32, 64};
+  unsigned char fill[64];
+  for (uint64_t byte = 0; byte < sizeof(fill); ++byte)
+    fill[byte] = static_cast<unsigned char>(0x31 + byte * 7);
+  for (uint64_t length : lengths) {
+    for (uint64_t stride : strides) {
+      reset_tracking();
+      reset_observer();
+      auto *v = lang_vec_new_filled_unmanaged_v1(length, stride, fill);
+      CHECK(v != nullptr);
+      CHECK(v->refs == 1);
+      CHECK(v->length == length);
+      CHECK(v->initialized == length);
+      CHECK(v->stride == stride);
+      CHECK(v->iterations == 0);
+      CHECK(v->capacity == expected_empty_capacity(length));
+      CHECK(v->copy == nullptr && v->drop == nullptr);
+      CHECK(v->weak_control == nullptr);
+      // The test observer forces the canonical descriptor-first path. It sees
+      // the original empty object, and each grow takes one payload allocation.
+      CHECK(g_observed_new_vecs == 1);
+      CHECK(g_observed_new_capacity == 0);
+      CHECK(g_allocation_calls == (length ? 2 : 1));
+      if (length) {
+        CHECK(v->data != nullptr);
+        CHECK(v->data !=
+              reinterpret_cast<unsigned char *>(v) + kVecHeaderBytes);
+        const auto *bytes = static_cast<const unsigned char *>(v->data);
+        for (uint64_t index = 0; index < length; ++index)
+          CHECK(std::memcmp(bytes + index * stride, fill, stride) == 0);
+      } else {
+        CHECK(v->data == nullptr);
+      }
+      lang_vec_release_v1(v);
+      CHECK(live_allocations() == 0);
+      CHECK(!g_double_free && !g_unknown_free);
+    }
+  }
+}
+
 void test_terminal_panics() {
   {
     ChildAction action{};
@@ -1114,6 +1174,18 @@ void test_terminal_panics() {
     CHECK(expect_panic(action, "allocation-size-overflow"));
     action.kind = act_pin_new_reserved;
     CHECK(expect_panic(action, "active-iteration"));
+  }
+  {
+    ChildAction action{};
+    action.kind = act_overflow_filled;
+    CHECK(expect_panic(action, "allocation-size-overflow"));
+  }
+  {
+    int fill = 0;
+    ChildAction action{};
+    action.kind = act_oom_filled;
+    action.fill = &fill;
+    CHECK(expect_panic(action, "allocation-failed"));
   }
 
   CHECK(expect_iteration_panic_without_mutation(act_reserve,
@@ -1172,6 +1244,7 @@ int main() {
   test_resize_grow_trivial_fill();
   test_resize_grow_trivial_alias_edges();
   test_resize_fill_crosses_inline_prefix();
+  test_filled_unmanaged_fallback();
   test_terminal_panics();
   if (g_failures) {
     std::fprintf(stderr, "vec-growth: failed (%d checks)\n", g_failures);

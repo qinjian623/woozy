@@ -290,7 +290,8 @@ pub func sections(state Emitter) Vec[string] throws Error {
         if map.contains(definitions, item.name) { continue; }
         var result_type = item.signature.result;
         if item.name == "lang_vec_new_v1" || item.name == "lang_vec_new_reserved_v1" ||
-           item.name == "lang_vec_new_exact_reserved_unmanaged_v1" {
+           item.name == "lang_vec_new_exact_reserved_unmanaged_v1" ||
+           item.name == "lang_vec_new_filled_unmanaged_v1" {
             // The runtime returns a live LangVec, aligned to 16, with an 80-byte descriptor.
             result_type = "align 16 dereferenceable(80) " + result_type;
         }

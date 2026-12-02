@@ -256,6 +256,25 @@ void copy_bytes(void *destination, const void *source, uint64_t count) noexcept 
   }
 }
 
+// Requires a nonempty destination and one live, nonoverlapping source element.
+void fill_non_overlapping(void *destination, const void *source,
+                          uint64_t count, uint64_t stride) noexcept {
+  switch (stride) {
+  case 1: return fill_words<uint8_t>(destination, source, count);
+  case 2: return fill_words<uint16_t>(destination, source, count);
+  case 4: return fill_words<uint32_t>(destination, source, count);
+  case 8: return fill_words<uint64_t>(destination, source, count);
+  default:
+    auto *first = static_cast<unsigned char *>(destination);
+    copy_bytes(first, source, stride);
+    for (uint64_t done = 1; done < count;) {
+      const uint64_t chunk = count - done < done ? count - done : done;
+      copy_bytes(first + done * stride, first, chunk * stride);
+      done += chunk;
+    }
+  }
+}
+
 bool aliases_payload(LangVec *v, const void *pointer) noexcept {
   if (!v->data || !pointer || !v->capacity || !v->stride) return false;
   const uintptr_t begin = reinterpret_cast<uintptr_t>(v->data);
@@ -450,6 +469,16 @@ void copy_trivial_range(LangVec *result, const LangVec *source, uint64_t start,
   result->initialized = count;
 }
 
+// The canonical descriptor-first path used whenever the filled construction
+// cannot take the pooled pair: allocate the empty Vec, then let resize grow,
+// check overflow, fill, and publish the initialized prefix in the usual order.
+LangVec *new_and_fill_unmanaged(uint64_t length, uint64_t stride,
+                                const void *fill) noexcept {
+  auto *v = lang_vec_new_v1(0, stride, nullptr, nullptr);
+  lang_vec_resize_v1(v, length, fill);
+  return v;
+}
+
 }
 
 extern "C" LangVec *lang_vec_new_v1(uint64_t length, uint64_t stride,
@@ -514,6 +543,36 @@ extern "C" LangVec *lang_vec_new_exact_reserved_unmanaged_v1(
     if (!data) vec_panic(5);
   }
   *v = {1, 0, 0, stride, 0, data, nullptr, nullptr, capacity, nullptr};
+  return v;
+}
+
+extern "C" LangVec *lang_vec_new_filled_unmanaged_v1(
+    uint64_t length, uint64_t stride, const void *fill) noexcept {
+  // Vec.make with zero length only constructs the empty descriptor; the
+  // following resize is a no-op. Keep that exact allocation/observer path.
+  if (!length) return lang_vec_new_v1(0, stride, nullptr, nullptr);
+
+  const auto capacity = grown_capacity(0, length);
+  if (lang_vec_observe_v1 || !stride || capacity > kMaxU64 / stride)
+    return new_and_fill_unmanaged(length, stride, fill);
+
+  const auto bytes = capacity * stride;
+  void *data = nullptr;
+  auto *v = static_cast<LangVec *>(
+      lang_try_alloc_pool_pair(kVecHeaderBytes, bytes, data));
+  if (!v) {
+    // No callback can observe this descriptor. Keep descriptor-first
+    // allocation on the ordinary path, including an allocation failure.
+    v = lang_vec_new_v1(0, stride, nullptr, nullptr);
+    data = lang_alloc_v1(bytes, 16);
+    if (!data) vec_panic(5);
+  }
+
+  // The caller supplies a live element. Fresh storage cannot overlap it,
+  // and this path runs no observer or element callback before filling.
+  // Publish the initialized prefix only after every element is ready.
+  fill_non_overlapping(data, fill, length, stride);
+  *v = {1, length, length, stride, 0, data, nullptr, nullptr, capacity, nullptr};
   return v;
 }
 
@@ -998,21 +1057,7 @@ extern "C" void lang_vec_resize_v1(LangVec *v, uint64_t length,
       !byte_ranges_overlap(element(v, old_length),
                            checked_payload_bytes(added, v->stride),
                            source, v->stride)) {
-    void *destination = element(v, old_length);
-    switch (v->stride) {
-    case 1: fill_words<uint8_t>(destination, source, added); break;
-    case 2: fill_words<uint16_t>(destination, source, added); break;
-    case 4: fill_words<uint32_t>(destination, source, added); break;
-    case 8: fill_words<uint64_t>(destination, source, added); break;
-    default:
-      copy_bytes(destination, source, v->stride);
-      for (uint64_t done = 1; done < added;) {
-        const uint64_t chunk = added - done < done ? added - done : done;
-        copy_bytes(element(v, old_length + done), element(v, old_length),
-                   chunk * v->stride);
-        done += chunk;
-      }
-    }
+    fill_non_overlapping(element(v, old_length), source, added, v->stride);
     v->initialized = length;
     v->length = length;
     if (scratch) lang_free_v1(scratch);

@@ -1813,6 +1813,21 @@ func e_value_system_call(instruction nativeir.Instruction,
                     element = parameter_type.type_args[0];
                 }
                 if constructs_vec {
+                    // Filled unmanaged Vecs take one aggregate runtime entry so
+                    // the descriptor and payload share a pool lock and the
+                    // existing trivial fill. Owned or graph-carrying elements
+                    // keep the original constructor/registration sequence; the
+                    // runtime keeps the observer and canonical fallback.
+                    if operation == 35 &&
+                       !emitvalues.owning(element, inout state) &&
+                       !emitvalues.has_strong_edge(element, inout state) {
+                        let aggregate_stride = emitcore.stride(element, inout state);
+                        let aggregate_fill = emitcore.element_storage(element, args[1], inout state);
+                        let aggregate_value = emitcore.runtime("lang_vec_new_filled_unmanaged_v1",
+                            "ptr", [args[0], aggregate_stride, aggregate_fill], inout state);
+                        emitvalues.gc_register_vec(aggregate_value, element, true, inout state);
+                        return option.Option[emitcore.Value].Some(aggregate_value);
+                    }
                     var copy = emitvalues.e_null();
                     if emitvalues.owning(element, inout state) {
                         copy = emitvalues.value_op(element, true, inout state);

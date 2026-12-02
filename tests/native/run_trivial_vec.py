@@ -60,11 +60,13 @@ def need(condition, message):
 
 def parse_ir_calls(text):
     calls = re.findall(r"call ptr @lang_vec_new_v1\(([^)]*)\)", text)
+    filled = re.findall(
+        r"call ptr @lang_vec_new_filled_unmanaged_v1\(([^)]*)\)", text)
     null_calls = [call for call in calls if "ptr null, ptr null" in call]
     owning = [call for call in calls
               if re.search(r"ptr (?:nonnull )?@lang\.copy\.", call)
               and re.search(r"ptr (?:nonnull )?@lang\.drop\.", call)]
-    return calls, null_calls, owning
+    return calls, filled, null_calls, owning
 
 
 def parse_observer(stderr):
@@ -167,18 +169,23 @@ def main():
             ir_text = (helper_dir / (f"O{opt}.before.ll" if opt == 0
                                      else f"O{opt}.after.ll")).read_text(
                 encoding="utf-8")
-            calls, null_calls, owning = parse_ir_calls(ir_text)
-            # Trivial scalar/struct/Unit slices keep null callbacks. Vec[func]
-            # now owns a possibly non-null environment and the nested Vec owns
-            # its elements, so both use generated copy/drop callbacks. The fresh
-            # grow-then-reserve push case adds one trivial scalar Vec.
+            calls, filled, null_calls, owning = parse_ir_calls(ir_text)
+            # Eligible filled constructors use the aggregate runtime entry.
+            # Trivial scalar/struct/Unit slices still keep null callbacks for
+            # their non-filled constructors. Vec[func] owns a possibly non-null
+            # environment, the nested Vec owns its elements, and the explicit
+            # string make owns its copies, so those keep callback constructors.
+            need(len(filled) == 4,
+                 f"O{opt}: expected 4 aggregate filled calls, got {len(filled)}")
             need(len(null_calls) == 10,
-                 f"O{opt}: expected 10 trivial null/null calls, got {len(null_calls)}")
-            need(len(owning) == 2,
-                 f"O{opt}: expected 2 owning callback calls, got {len(owning)}")
+                 f"O{opt}: expected 10 remaining trivial null/null calls, got {len(null_calls)}")
+            need(len(owning) == 3,
+                 f"O{opt}: expected 3 owning callback calls, got {len(owning)}")
             summary["backend"][f"O{opt}"] = {
-                "calls": len(calls), "null_copy_drop": len(null_calls),
+                "calls": len(calls), "filled_unmanaged": len(filled),
+                "null_copy_drop": len(null_calls),
                 "owning_copy_drop": len(owning), "call_records": calls,
+                "filled_records": filled,
                 "ir": str(helper_dir / (f"O{opt}.before.ll" if opt == 0
                                         else f"O{opt}.after.ll")),
             }

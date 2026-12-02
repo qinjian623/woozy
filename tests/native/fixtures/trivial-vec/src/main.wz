@@ -214,5 +214,31 @@ func main() i32 {
     if vec.len(nested) != 4 || nested[3][0] != 11 { return 54; }
     vec.clear(nested_self);
     if vec.len(nested) != 0 { return 22; }
+
+    // Explicit filled constructors cover the unmanaged aggregate entry at
+    // several strides and the pool-pair boundary, plus an owning element that
+    // must keep the original copy/drop path. The observer build also links
+    // this fixture, so the aggregate runtime takes its canonical fallback.
+    let made_i32 Vec[i32] = vec.make[i32](8, -3);
+    if vec.len(made_i32) != 8 || vec.capacity(made_i32) != 8 { return 55; }
+    for value in made_i32 {
+        if value != -3 { return 56; }
+    }
+    let made_empty Vec[i32] = vec.make[i32](0, 5);
+    if vec.len(made_empty) != 0 || vec.capacity(made_empty) != 0 { return 57; }
+    let made_u8 Vec[u8] = vec.make[u8](1024, 200);
+    if vec.len(made_u8) != 1024 || vec.capacity(made_u8) != 1024 ||
+       made_u8[0] != 200 || made_u8[1023] != 200 { return 58; }
+    let made_u64 Vec[u64] = vec.make[u64](2048, 1234567890123);
+    if vec.len(made_u64) != 2048 || vec.capacity(made_u64) != 2048 ||
+       made_u64[0] != 1234567890123 || made_u64[2047] != 1234567890123 {
+        return 59;
+    }
+    let made_packed Vec[Packed] = vec.make[Packed](16, Packed(a: 7, b: 9));
+    if vec.len(made_packed) != 16 || vec.capacity(made_packed) != 16 ||
+       made_packed[0].a != 7 || made_packed[15].b != 9 { return 60; }
+    let made_string Vec[string] = vec.make[string](3, "seed");
+    if vec.len(made_string) != 3 || vec.capacity(made_string) != 4 ||
+       made_string[0] != "seed" || made_string[2] != "seed" { return 61; }
     return 0;
 }
