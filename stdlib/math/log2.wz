@@ -1,0 +1,93 @@
+/*
+ * Double-precision log2(x) function.
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+package math;
+
+// Follows the non-FMA path in vendored musl log2.c. See runtime/native/math/COPYRIGHT.
+pub func log2(value0 f64) f64 {
+    const near_low u64 = 0x3feea4af00000000;
+    const near_high u64 = 0x3ff0b55900000000;
+    const offset u64 = 0x3fe6000000000000;
+    let inverse_high = __woozy_math_f64_from_bits(0x3ff7154765200000);
+    let inverse_low = __woozy_math_f64_from_bits(0x3de705fc2eefa200);
+    var bits = __woozy_num_f64_bits(value0);
+    if bits - near_low < near_high - near_low {
+        if bits == 0x3ff0000000000000 { return 0.0; }
+        return log2_near_one(value0 - 1.0, inverse_high, inverse_low);
+    }
+
+    let high_word = u32(bits >> 32);
+    let top = high_word >> 16;
+    if top - 0x0010 >= 0x7ff0 - 0x0010 {
+        // Separate integer word tests keep a flushed subnormal distinct from zero.
+        if (high_word & 0x7fffffff) == 0 && (bits & 0xffffffff) == 0 {
+            return -1.0 / (value0 * value0);
+        }
+        if bits == 0x7ff0000000000000 { return value0; }
+        if (top & 0x8000) != 0 || (top & 0x7ff0) == 0x7ff0 {
+            let difference = value0 - value0;
+            return difference / difference;
+        }
+        // Normalization is exact for positive subnormal inputs.
+        bits = __woozy_num_f64_bits(value0 * 4503599627370496.0) - (u64(52) << 52);
+    }
+
+    // x = 2^k * z with exact z. The six mantissa bits index its subinterval.
+    let relative = bits - offset;
+    let index = (relative >> 46) & 63;
+    let power = i32(relative >> 52) - i32((relative >> 63) << 12);
+    let reduced = __woozy_math_f64_from_bits(bits - (relative & 0xfff0000000000000));
+    let inverse = __woozy_math_f64_from_bits(log2_table_inverse(index));
+    let log_center = __woozy_math_f64_from_bits(log2_table_log_center(index));
+    let center_high = __woozy_math_f64_from_bits(log2_table_center_high(index));
+    let center_low = __woozy_math_f64_from_bits(log2_table_center_low(index));
+
+    let residual = (reduced - center_high - center_low) * inverse;
+    let residual_high = __woozy_math_f64_from_bits(
+        __woozy_num_f64_bits(residual) & 0xffffffff00000000);
+    let residual_low = residual - residual_high;
+    let t1 = residual_high * inverse_high;
+    let t2 = residual_low * inverse_high + residual * inverse_low;
+    let t3 = f64(power) + log_center;
+    let high = t3 + t1;
+    let low = t3 - high + t1 + t2;
+    let r2 = residual * residual;
+    let r4 = r2 * r2;
+    let a0 = __woozy_math_f64_from_bits(0xbfe71547652b8339);
+    let a1 = __woozy_math_f64_from_bits(0x3fdec709dc3a04be);
+    let a2 = __woozy_math_f64_from_bits(0xbfd7154764702ffb);
+    let a3 = __woozy_math_f64_from_bits(0x3fd2776c50034c48);
+    let a4 = __woozy_math_f64_from_bits(0xbfcec7b328ea92bc);
+    let a5 = __woozy_math_f64_from_bits(0x3fca6225e117f92e);
+    let polynomial = a0 + residual * a1 + r2 * (a2 + residual * a3) +
+        r4 * (a4 + residual * a5);
+    return low + r2 * polynomial + high;
+}
+
+func log2_near_one(residual f64, inverse_high f64, inverse_low f64) f64 {
+    let residual_high = __woozy_math_f64_from_bits(
+        __woozy_num_f64_bits(residual) & 0xffffffff00000000);
+    let residual_low = residual - residual_high;
+    let high = residual_high * inverse_high;
+    let low = residual_low * inverse_high + residual * inverse_low;
+    let r2 = residual * residual;
+    let r4 = r2 * r2;
+    let b0 = __woozy_math_f64_from_bits(0xbfe71547652b82fe);
+    let b1 = __woozy_math_f64_from_bits(0x3fdec709dc3a03f7);
+    let b2 = __woozy_math_f64_from_bits(0xbfd71547652b7c3f);
+    let b3 = __woozy_math_f64_from_bits(0x3fd2776c50f05be4);
+    let b4 = __woozy_math_f64_from_bits(0xbfcec709dd768fe5);
+    let b5 = __woozy_math_f64_from_bits(0x3fca61761ec4e736);
+    let b6 = __woozy_math_f64_from_bits(0xbfc7153fbc64a79b);
+    let b7 = __woozy_math_f64_from_bits(0x3fc484d154f01b4a);
+    let b8 = __woozy_math_f64_from_bits(0xbfc289e4a72c383c);
+    let b9 = __woozy_math_f64_from_bits(0x3fc0b32f285aee66);
+    let p = r2 * (b0 + residual * b1);
+    let sum = high + p;
+    let rounding = high - sum + p;
+    let correction = r4 * (b2 + residual * b3 + r2 * (b4 + residual * b5) +
+        r4 * (b6 + residual * b7 + r2 * (b8 + residual * b9)));
+    return sum + ((low + rounding) + correction);
+}
