@@ -1,0 +1,104 @@
+/*
+ * Argument reduction from FreeBSD lib/msun/src/e_rem_pio2.c.
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunSoft, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this software is freely
+ * granted, provided that this notice is preserved.
+ *
+ * Optimized by Bruce D. Evans.
+ */
+package math;
+
+const TRIG_REDUCTION_LIMIT u64 = 0x413921fb;
+
+struct ReducedAngle {
+    leading f64;
+    trailing f64;
+    quadrant i32;
+}
+
+// Callers restrict the magnitude to less than approximately 2^20*(pi/2).
+func reduce_trig_angle(value f64, magnitude_high u64) ReducedAngle {
+    let negative = (__woozy_num_f64_bits(value) >> 63) != 0;
+    if magnitude_high <= 0x400f6a7a {
+        // Arguments close to a multiple of pi/2 need the wider reduction.
+        if (magnitude_high & 0xfffff) != 0x921fb {
+            if magnitude_high <= 0x4002d97c {
+                return subtract_quarters(value, negative, 1,
+                    __woozy_math_f64_from_bits(0x3ff921fb54400000), __woozy_math_f64_from_bits(0x3dd0b4611a626331));
+            }
+            return subtract_quarters(value, negative, 2,
+                __woozy_math_f64_from_bits(0x400921fb54400000), __woozy_math_f64_from_bits(0x3de0b4611a626331));
+        }
+    } else if magnitude_high <= 0x401c463b {
+        if magnitude_high <= 0x4015fdbc {
+            if magnitude_high != 0x4012d97c {
+                return subtract_quarters(value, negative, 3,
+                    __woozy_math_f64_from_bits(0x4012d97c7f300000), __woozy_math_f64_from_bits(0x3de90e91a79394ca));
+            }
+        } else if magnitude_high != 0x401921fb {
+            return subtract_quarters(value, negative, 4,
+                __woozy_math_f64_from_bits(0x401921fb54400000), __woozy_math_f64_from_bits(0x3df0b4611a626331));
+        }
+    }
+
+    let inv = __woozy_math_f64_from_bits(0x3fe45f306dc9c883);
+    let half_pi_high = __woozy_math_f64_from_bits(0x3ff921fb54400000);
+    let half_pi_low = __woozy_math_f64_from_bits(0x3dd0b4611a626331);
+    let quarter_pi = __woozy_math_f64_from_bits(0x3fe921fb54442d18);
+    let shift = 6755399441055744.0;
+    // In this bounded interval the shift rounds to an exact multiple of one.
+    // Its low two bits are the quarter count modulo four, including for x < 0.
+    let shifted = value * inv + shift;
+    var multiple = shifted - shift;
+    var n = i32(__woozy_num_f64_bits(shifted) & 3);
+    var remainder = value - multiple * half_pi_high;
+    var tail = multiple * half_pi_low;
+    if remainder - tail < -quarter_pi {
+        n -= 1;
+        multiple -= 1.0;
+        remainder = value - multiple * half_pi_high;
+        tail = multiple * half_pi_low;
+    } else if remainder - tail > quarter_pi {
+        n += 1;
+        multiple += 1.0;
+        remainder = value - multiple * half_pi_high;
+        tail = multiple * half_pi_low;
+    }
+
+    var leading = remainder - tail;
+    let exponent = i32(magnitude_high >> 20);
+    var shift_lost = exponent - i32((__woozy_num_f64_bits(leading) >> 52) & 0x7ff);
+    if shift_lost > 16 {
+        let before = remainder;
+        let part = multiple * __woozy_math_f64_from_bits(0x3dd0b4611a600000);
+        remainder = before - part;
+        tail = multiple * __woozy_math_f64_from_bits(0x3ba3198a2e037073) - ((before - remainder) - part);
+        leading = remainder - tail;
+        shift_lost = exponent - i32((__woozy_num_f64_bits(leading) >> 52) & 0x7ff);
+        if shift_lost > 49 {
+            let before_deep = remainder;
+            let part_deep = multiple * __woozy_math_f64_from_bits(0x3ba3198a2e000000);
+            remainder = before_deep - part_deep;
+            tail = multiple * __woozy_math_f64_from_bits(0x397b839a252049c1) -
+                ((before_deep - remainder) - part_deep);
+            leading = remainder - tail;
+        }
+    }
+    return ReducedAngle(leading: leading, trailing: (remainder - leading) - tail, quadrant: n & 3);
+}
+
+func subtract_quarters(value f64, negative bool, count i32, high f64, low f64) ReducedAngle {
+    var n = count;
+    var upper = high;
+    var lower = low;
+    if negative {
+        n = -n;
+        upper = -upper;
+        lower = -lower;
+    }
+    let remainder = value - upper;
+    let leading = remainder - lower;
+    return ReducedAngle(leading: leading, trailing: (remainder - leading) - lower, quadrant: n & 3);
+}

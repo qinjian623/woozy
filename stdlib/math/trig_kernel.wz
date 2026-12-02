@@ -8,14 +8,40 @@
  */
 package math;
 
-// The short kernel accepts an unreduced argument in musl's pi/4 range.
-// Larger and nonfinite inputs still use the existing range reducer.
 pub func sin(value0 f64) f64 {
     let high = (__woozy_num_f64_bits(value0) >> 32) & 0x7fffffff;
-    if high > 0x3fe921fb { return __woozy_math_sin(value0); }
-    if high < 0x3e500000 { return value0; }
+    if high <= 0x3fe921fb {
+        if high < 0x3e500000 { return value0; }
+        return sin_kernel(value0, 0.0, false);
+    }
+    if high >= TRIG_REDUCTION_LIMIT { return __woozy_math_sin(value0); }
+    let angle = reduce_trig_angle(value0, high);
+    switch angle.quadrant {
+        case 0: return sin_kernel(angle.leading, angle.trailing, true);
+        case 1: return cos_kernel(angle.leading, angle.trailing, true);
+        case 2: return -sin_kernel(angle.leading, angle.trailing, true);
+        default: return -cos_kernel(angle.leading, angle.trailing, true);
+    }
+}
 
-    let s1 = __woozy_math_f64_from_bits(0xbfc5555555555549);
+pub func cos(value0 f64) f64 {
+    let high = (__woozy_num_f64_bits(value0) >> 32) & 0x7fffffff;
+    if high <= 0x3fe921fb {
+        if high < 0x3e46a09e { return 1.0; }
+        return cos_kernel(value0, 0.0, false);
+    }
+    if high >= TRIG_REDUCTION_LIMIT { return __woozy_math_cos(value0); }
+    let angle = reduce_trig_angle(value0, high);
+    switch angle.quadrant {
+        case 0: return cos_kernel(angle.leading, angle.trailing, true);
+        case 1: return -sin_kernel(angle.leading, angle.trailing, true);
+        case 2: return -cos_kernel(angle.leading, angle.trailing, true);
+        default: return sin_kernel(angle.leading, angle.trailing, true);
+    }
+}
+
+func sin_kernel(value0 f64, tail f64, reduced bool) f64 {
+    let s1_magnitude = __woozy_math_f64_from_bits(0x3fc5555555555549);
     let s2 = __woozy_math_f64_from_bits(0x3f8111111110f8a6);
     let s3 = __woozy_math_f64_from_bits(0xbf2a01a019c161d5);
     let s4 = __woozy_math_f64_from_bits(0x3ec71de357b1fe7d);
@@ -24,14 +50,14 @@ pub func sin(value0 f64) f64 {
     let z = value0 * value0;
     let w = z * z;
     let r = s2 + z * (s3 + z * s4) + z * w * (s5 + z * s6);
-    return value0 + (z * value0) * (s1 + z * r);
+    let cubic = z * value0;
+    if !reduced { return value0 + cubic * (z * r - s1_magnitude); }
+    // Multiply by the positive coefficient before adding. Negating a rounded
+    // product can give a different result under directed rounding.
+    return value0 - ((z * (0.5 * tail - cubic * r) - tail) + cubic * s1_magnitude);
 }
 
-pub func cos(value0 f64) f64 {
-    let high = (__woozy_num_f64_bits(value0) >> 32) & 0x7fffffff;
-    if high > 0x3fe921fb { return __woozy_math_cos(value0); }
-    if high < 0x3e46a09e { return 1.0; }
-
+func cos_kernel(value0 f64, tail f64, reduced bool) f64 {
     let c1 = __woozy_math_f64_from_bits(0x3fa555555555554c);
     let c2 = __woozy_math_f64_from_bits(0xbf56c16c16c15177);
     let c3 = __woozy_math_f64_from_bits(0x3efa01a019cb1590);
@@ -43,5 +69,7 @@ pub func cos(value0 f64) f64 {
     let r = z * (c1 + z * (c2 + z * c3)) + w * w * (c4 + z * (c5 + z * c6));
     let half = 0.5 * z;
     let leading = 1.0 - half;
-    return leading + (((1.0 - leading) - half) + z * r);
+    var correction = z * r;
+    if reduced { correction -= value0 * tail; }
+    return leading + (((1.0 - leading) - half) + correction);
 }

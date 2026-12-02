@@ -295,5 +295,17 @@ func main() i32 throws strconv.Error {
        math.exp(-0.0) != 1.0 || math.exp(-1000.0) != 0.0 ||
        math.exp(1000.0) != -infinity || math.exp(infinity) != 0.0 ||
        math.exp(-infinity) != -infinity || !math.isnan(math.exp(negative_nan)) { return 77; }
+    if math.sin(1.0) != 0.8414709848078965 ||
+       math.cos(1.0) != 0.5403023058681398 ||
+       math.tan(1.0) != 1.5574077246549023 { return 79; }
+    if math.sin(1.5707963267948966) != 1.0 ||
+       math.cos(1.5707963267948966) != 6.123233995736766e-17 ||
+       math.tan(1.5707963267948966) != 1.633123935319537e+16 { return 79; }
+    if math.sin(12345.6789) != -0.7034419212632563 ||
+       math.cos(12345.6789) != 0.7107527442152148 ||
+       math.tan(12345.6789) != -0.9897139715443085 { return 79; }
+    if math.sin(-1048576.125) != -0.4455835824412472 ||
+       math.cos(-1048576.125) != 0.895240342622485 ||
+       math.tan(-1048576.125) != -0.49772509261141046 { return 79; }
     return 0;
 }

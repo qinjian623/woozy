@@ -18,20 +18,30 @@ package math;
 
 // Follow the vendored musl reduction boundary. See runtime/native/math/COPYRIGHT.
 pub func tan(value0 f64) f64 {
+    let high = (__woozy_num_f64_bits(value0) >> 32) & 0x7fffffff;
+    if high <= 0x3fe921fb {
+        // Tiny inputs, including signed zero, retain their original bits.
+        if high < 0x3e400000 { return value0; }
+        return tan_kernel(value0, 0.0, false);
+    }
+    if high >= TRIG_REDUCTION_LIMIT { return __woozy_math_tan(value0); }
+    let angle = reduce_trig_angle(value0, high);
+    return tan_kernel(angle.leading, angle.trailing, (angle.quadrant & 1) != 0);
+}
+
+func tan_kernel(value0 f64, tail f64, odd bool) f64 {
     let bits = __woozy_num_f64_bits(value0);
     let high = (bits >> 32) & 0x7fffffff;
-    if high > 0x3fe921fb { return __woozy_math_tan(value0); }
-    // Tiny inputs, including signed zero, return their original bit pattern.
-    if high < 0x3e400000 { return value0; }
-
     let reflected = high >= 0x3fe59428;
     let negative = (bits >> 63) != 0;
     var x = value0;
+    var y = tail;
     if reflected {
-        if negative { x = -x; }
+        if negative { x = -x; y = -y; }
         let pi_over_four = __woozy_math_f64_from_bits(0x3fe921fb54442d18);
         let low = __woozy_math_f64_from_bits(0x3c81a62633145c07);
-        x = (pi_over_four - x) + low;
+        x = (pi_over_four - x) + (low - y);
+        y = 0.0;
     }
 
     let t0 = __woozy_math_f64_from_bits(0x3fd5555555555563);
@@ -56,12 +66,23 @@ pub func tan(value0 f64) f64 {
     let even_terms = square * (t2 + fourth * (t4 + fourth * (t6 +
         fourth * (t8 + fourth * (t10 + fourth * t12)))));
     let cube = square * x;
-    let correction = 0.0 + square * (cube * (odd_terms + even_terms) + 0.0) + cube * t0;
+    let correction = y + square * (cube * (odd_terms + even_terms) + y) + cube * t0;
     let sum = x + correction;
-    if !reflected { return sum; }
+    if reflected {
+        // Reconstruct the reflected angle with the original split sum.
+        var sign = 1.0;
+        if odd { sign = -1.0; }
+        let transformed = sign - 2.0 * (x + (correction - sum * sum / (sum + sign)));
+        if negative { return -transformed; }
+        return transformed;
+    }
+    if !odd { return sum; }
 
-    // tan(pi/4 - x) = (1 - tan(x))/(1 + tan(x)), using the split sum.
-    let transformed = 1.0 - 2.0 * (x + (correction - sum * sum / (sum + 1.0)));
-    if negative { return -transformed; }
-    return transformed;
+    // Compute -1/(x + correction) with a split denominator and quotient.
+    let sum_high = __woozy_math_f64_from_bits(__woozy_num_f64_bits(sum) & 0xffffffff00000000);
+    let residual = correction - (sum_high - x);
+    let quotient = -1.0 / sum;
+    let quotient_high = __woozy_math_f64_from_bits(
+        __woozy_num_f64_bits(quotient) & 0xffffffff00000000);
+    return quotient_high + quotient * (1.0 + quotient_high * sum_high + quotient_high * residual);
 }
