@@ -56,7 +56,7 @@ pub struct Writer {
 
 func reader_state(input io.Reader, parser csv.Parser) Reader {
     return Reader(input: input, parser: parser,
-        ended: vec.make[usize](1, 0));
+        ended: [usize(0)]);
 }
 
 pub func reader(input io.Reader) Reader {
@@ -158,7 +158,7 @@ pub func read_all(input Reader) Vec[Vec[string]] throws Error {
 
 func writer_state(output io.Writer, encoder csv.Encoder) Writer {
     return Writer(output: output, encoder: encoder,
-        pending: vec.empty[u8](), cursor: vec.make[usize](1, 0));
+        pending: vec.empty[u8](), cursor: [usize(0)]);
 }
 
 pub func writer(output io.Writer) Writer {

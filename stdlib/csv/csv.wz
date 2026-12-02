@@ -132,7 +132,7 @@ pub struct Parser {
 func parser_byte(delimiter u8, constraints Limits) Parser {
     return Parser(delimiter: delimiter, limits: constraints,
         field: vec.empty[u8](), offsets: vec.empty[usize](),
-        row: vec.make[Vec[string]](1, vec.empty[string]()),
+        row: [vec.empty[string]()],
         status: vec.make[usize](S_COUNT, 0), failure: vec.empty[Error]());
 }
 
