@@ -33,8 +33,12 @@
     return closed_gc_world && gc_only_acyclic_vecs;
   }
 
-  template <typename Fast, typename Fallback>
-  llvm::Value *emit_gc_free_vec_move(Fast fast_path, Fallback fallback_path) {
+  struct GcFreeVecBlocks {
+    llvm::BasicBlock *fallback;
+    llvm::BasicBlock *done;
+  };
+
+  GcFreeVecBlocks gc_free_vec_begin(llvm::Value *eligible = nullptr) {
     // A later function may register a graph. Finalize the constant after
     // emission rather than treating the registrations seen so far as complete.
     if (!gc_free_vec_move)
@@ -44,17 +48,25 @@
     auto *fast = llvm::BasicBlock::Create(context, "vec.move.typed", function);
     auto *fallback = llvm::BasicBlock::Create(context, "vec.move.runtime", function);
     auto *done = llvm::BasicBlock::Create(context, "vec.move.done", function);
-    builder.CreateCondBr(builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_move),
-                         fast, fallback);
+    auto *allowed = static_cast<llvm::Value *>(
+        builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_move));
+    if (eligible) allowed = builder.CreateAnd(allowed, eligible);
+    builder.CreateCondBr(allowed, fast, fallback);
     builder.SetInsertPoint(fast);
+    return {fallback, done};
+  }
+
+  template <typename Fast, typename Fallback>
+  llvm::Value *emit_gc_free_vec_move(Fast fast_path, Fallback fallback_path) {
+    const auto blocks = gc_free_vec_begin();
     auto *typed_value = fast_path();
     auto *typed_end = builder.GetInsertBlock();
-    builder.CreateBr(done);
-    builder.SetInsertPoint(fallback);
+    builder.CreateBr(blocks.done);
+    builder.SetInsertPoint(blocks.fallback);
     auto *runtime_value = fallback_path();
     auto *runtime_end = builder.GetInsertBlock();
-    builder.CreateBr(done);
-    builder.SetInsertPoint(done);
+    builder.CreateBr(blocks.done);
+    builder.SetInsertPoint(blocks.done);
     auto *result = builder.CreatePHI(typed_value->getType(), 2);
     result->addIncoming(typed_value, typed_end);
     result->addIncoming(runtime_value, runtime_end);

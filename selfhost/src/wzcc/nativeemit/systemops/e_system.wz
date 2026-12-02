@@ -925,7 +925,7 @@ struct VecMoveBlocks {
     done emitcore.BlockRef;
 }
 
-func e_vec_move_begin(state inout emitcore.Emitter) VecMoveBlocks throws emitcore.Error {
+func e_vec_move_begin(eligible emitcore.Value, state inout emitcore.Emitter) VecMoveBlocks throws emitcore.Error {
     // Set this constant after every potential GC graph registration is emitted.
     state.d.gc_free_vec_move = true;
     let enabled = emitcore.result("i1", "load i1, ptr " +
@@ -934,7 +934,9 @@ func e_vec_move_begin(state inout emitcore.Emitter) VecMoveBlocks throws emitcor
     let fast = emitcore.new_block(fn_index, "vec.move.typed", inout state);
     let fallback = emitcore.new_block(fn_index, "vec.move.runtime", inout state);
     let done = emitcore.new_block(fn_index, "vec.move.done", inout state);
-    emitvalues.c_cond_branch(enabled, fast, fallback, inout state);
+    let allowed = emitvalues.c_binop("and", "i1", enabled.reference, eligible.reference,
+        inout state);
+    emitvalues.c_cond_branch(allowed, fast, fallback, inout state);
     emitcore.position(fast, inout state);
     return VecMoveBlocks(fallback: fallback, done: done);
 }
@@ -951,6 +953,54 @@ func e_vec_move_finish(done emitcore.BlockRef, typed_value emitcore.Value,
     return result.value;
 }
 
+pub func vec_set_owned(value emitcore.Value, index emitcore.Value, element usize,
+                       next emitcore.Value, state inout emitcore.Emitter) throws emitcore.Error {
+    if state.d.closed_gc_world && e_vec_pop_value_layout(element, true, inout state) &&
+       !emitcore.b_empty_size_id(element, inout state) {
+        let drop = emitvalues.value_op(element, false, inout state);
+        // Match the runtime's inline staging size and its payload callback.
+        let actual = emitcore.vec_field(value, 7, "ptr", inout state);
+        let same_drop = emitvalues.c_icmp("eq", "ptr", actual.reference, drop.reference,
+            inout state);
+        let actual_stride = emitcore.vec_field(value, 3, "i64", inout state);
+        let stride = emitcore.stride(element, inout state);
+        let same_stride = emitvalues.c_icmp("eq", "i64", actual_stride.reference, stride.reference,
+            inout state);
+        let fits = emitvalues.c_icmp("ule", "i64", stride.reference, "64", inout state);
+        let same_layout = emitvalues.c_binop("and", "i1", same_stride.reference, fits.reference,
+            inout state);
+        let eligible = emitvalues.c_binop("and", "i1", same_drop.reference, same_layout.reference,
+            inout state);
+        let blocks = e_vec_move_begin(eligible, inout state);
+        let length = emitcore.vec_field(value, 1, "i64", inout state);
+        let initialized = emitcore.vec_field(value, 2, "i64", inout state);
+        let past_length = emitvalues.c_icmp("uge", "i64", index.reference, length.reference,
+            inout state);
+        let past_init = emitvalues.c_icmp("uge", "i64", index.reference, initialized.reference,
+            inout state);
+        let invalid = emitvalues.c_binop("or", "i1", past_length.reference, past_init.reference,
+            inout state);
+        emitcore.guard(invalid, 4, model.Span(snapshot: 0, begin_byte: 0, end_byte: 0), inout state);
+        let layout = emitcore.lower_type(element, inout state);
+        let data = emitcore.vec_field(value, 5, "ptr", inout state);
+        let target = emitcore.result("ptr", "getelementptr " + layout + ", ptr " + data.reference +
+            ", i64 " + index.reference, inout state);
+        let previous = emitvalues.c_load_tagged(layout, target, inout state);
+        emitvalues.c_store_tagged(next, target, inout state);
+        let saved = emitcore.element_storage(element, previous, inout state);
+        emitvalues.c_call(drop, [saved], "void", inout state);
+        emitvalues.c_branch(blocks.done, inout state);
+        emitcore.position(blocks.fallback, inout state);
+        let source = emitcore.element_storage(element, next, inout state);
+        emitcore.runtime("lang_vec_set_v1", "void", [value, index, source], inout state);
+        emitvalues.c_branch(blocks.done, inout state);
+        emitcore.position(blocks.done, inout state);
+        return;
+    }
+    let source = emitcore.element_storage(element, next, inout state);
+    emitcore.runtime("lang_vec_set_v1", "void", [value, index, source], inout state);
+}
+
 func e_vec_pop(value emitcore.Value, element usize, result_type usize, span model.Span,
                state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     if e_vec_pop_inline(element, inout state) {
@@ -960,7 +1010,7 @@ func e_vec_pop(value emitcore.Value, element usize, result_type usize, span mode
        emitcore.b_empty_size_id(element, inout state) {
         return e_vec_pop_runtime(value, element, result_type, inout state);
     }
-    let blocks = e_vec_move_begin(inout state);
+    let blocks = e_vec_move_begin(emitvalues.e_true(), inout state);
     let raw_span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
     let typed_value = e_vec_pop_typed(value, element, result_type, raw_span, inout state);
     let typed_end = emitcore.here(state);
@@ -1000,7 +1050,7 @@ func e_vec_swap_take(value emitcore.Value, index emitcore.Value, element usize, 
        emitcore.b_empty_size_id(element, inout state) {
         return e_vec_swap_take_runtime(value, index, element, layout, span, inout state);
     }
-    let blocks = e_vec_move_begin(inout state);
+    let blocks = e_vec_move_begin(emitvalues.e_true(), inout state);
     let typed_value = e_vec_swap_take_typed(value, index, layout, span, inout state);
     let typed_end = emitcore.here(state);
     emitvalues.c_branch(blocks.done, inout state);

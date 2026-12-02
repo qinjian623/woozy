@@ -354,9 +354,7 @@ func c_emit_vec_set(instruction nativeir.Instruction, args Vec[emitcore.Value],
         emitvalues.c_store_tagged(args[2], address, inout state);
         return;
     }
-    let address = emitcore.element_storage(value_type_id, args[2], inout state);
-    let ignored = emitcore.runtime("lang_vec_set_v1", "void", [args[0], index, address],
-        inout state);
+    emitops.vec_set_owned(args[0], index, element_type, args[2], inout state);
 }
 
 func c_emit_vec_slice(instruction nativeir.Instruction, args Vec[emitcore.Value],

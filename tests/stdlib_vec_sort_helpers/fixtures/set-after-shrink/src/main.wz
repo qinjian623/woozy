@@ -1,0 +1,17 @@
+package app;
+
+import "std/vec" as vec;
+
+func shrink(alias Vec[Vec[i32]]) Vec[i32] {
+    vec.clear(alias);
+    return [33];
+}
+
+func main() i32 {
+    let original Vec[i32] = [19];
+    let values Vec[Vec[i32]] = [original];
+    let alias = values;
+    // The first bounds check passes. Evaluation of the new value invalidates the slot.
+    values[0] = shrink(alias);
+    return 1;
+}

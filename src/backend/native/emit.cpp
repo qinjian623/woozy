@@ -2225,8 +2225,38 @@ class Emitter {
         auto *elem_addr = builder.CreateGEP(lower_type(element_type), data, index);
         vec_memory(builder.CreateStore(args[2], elem_addr), false);
       } else {
-        auto *address = element_storage(value_types.at(i.inputs[2]), args[2]);
-        runtime("lang_vec_set_v1", builder.getVoidTy(), {args[0], index, address});
+        auto *vec = args[0];
+        auto *layout = lower_type(element_type);
+        GcFreeVecBlocks blocks{nullptr, nullptr};
+        const auto &data_layout = module.getDataLayout();
+        if (closed_gc_world && direct_vec_element(element_type, true) &&
+            data_layout.getTypeAllocSize(layout).getFixedValue() <= 64 &&
+            data_layout.getABITypeAlign(layout).value() <= 16) {
+          auto *drop = value_op(element_type, false);
+          // Match the runtime's inline staging size and its payload callback.
+          auto *matching_drop = builder.CreateICmpEQ(
+              vec_field(vec, 7, builder.getPtrTy()), drop);
+          auto *matching_stride = builder.CreateICmpEQ(
+              vec_field(vec, 3, builder.getInt64Ty()),
+              builder.getInt64(stride(element_type)));
+          blocks = gc_free_vec_begin(builder.CreateAnd(matching_drop, matching_stride));
+          // The runtime attributes a late bounds failure to the default span.
+          emit_vec_check(vec, index, SourceSpan{SourceSnapshotId{0}, 0, 0});
+          auto *data = vec_field(vec, 5, builder.getPtrTy());
+          auto *target = builder.CreateGEP(layout, data, index);
+          auto *saved = builder.CreateLoad(layout, target);
+          vec_memory(saved, false);
+          vec_memory(builder.CreateStore(args[2], target), false);
+          builder.CreateCall(drop, {value_address(element_type, saved)});
+          builder.CreateBr(blocks.done);
+          builder.SetInsertPoint(blocks.fallback);
+        }
+        auto *address = element_storage(element_type, args[2]);
+        runtime("lang_vec_set_v1", builder.getVoidTy(), {vec, index, address});
+        if (blocks.done) {
+          builder.CreateBr(blocks.done);
+          builder.SetInsertPoint(blocks.done);
+        }
       }
       break;
     }
