@@ -15,7 +15,7 @@ pub const DATA_LAYOUT string = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i1
 pub const DARWIN_ARM64_TRIPLE string = "arm64-apple-macosx11.0.0";
 const DARWIN_ARM64_LAYOUT string = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32";
 pub const VEC_TYPE string = "%\"lang.vec\"";
-pub const GC_FREE_VEC_POP string = "lang.vec.gc_free_pop";
+pub const GC_FREE_VEC_MOVE string = "lang.vec.gc_free_move";
 pub const FN_TYPE string = "%\"lang.fn\"";
 pub const WEAK_TYPE string = "%\"lang.weak\"";
 pub const DYN_TYPE string = "%\"lang.dyn\"";
@@ -206,7 +206,7 @@ pub struct DState {
     pub gc_ops_type option.Option[string];
     pub gc_invalidate option.Option[Value];
     pub gc_program_required bool;
-    pub gc_free_vec_pop bool;
+    pub gc_free_vec_move bool;
     pub closed_gc_world bool;
     pub gc_only_acyclic_vecs bool;
     pub gc_acyclic_types Vec[bool];
@@ -332,7 +332,7 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
             single_thread_vec_refs: false),
         d: DState(async_symbols: [], promises: [], trace_vecs: [], trace_fields: [], ops_vecs: [],
             ops_fields: [], gc_ops_type: option.Option[string].None, gc_invalidate: option.Option[Value].None,
-            gc_program_required: false, gc_free_vec_pop: false, closed_gc_world: false, gc_only_acyclic_vecs: true,
+            gc_program_required: false, gc_free_vec_move: false, closed_gc_world: false, gc_only_acyclic_vecs: true,
             gc_acyclic_types: [], gc_poll_loads: [],
             closure_owns_c_resource: false, trait_box_owns_c_resource: false),
         e: EState(c_records: [], callback_bridges: [], registration_dispatchers: [],

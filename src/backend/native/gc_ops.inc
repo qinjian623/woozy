@@ -27,10 +27,38 @@
   bool gc_only_acyclic_vecs = true;
   std::set<uint64_t> gc_acyclic_types;
   std::vector<llvm::LoadInst *> gc_poll_loads;
-  llvm::GlobalVariable *gc_free_vec_pop = nullptr;
+  llvm::GlobalVariable *gc_free_vec_move = nullptr;
 
   bool gc_controller_unneeded() const {
     return closed_gc_world && gc_only_acyclic_vecs;
+  }
+
+  template <typename Fast, typename Fallback>
+  llvm::Value *emit_gc_free_vec_move(Fast fast_path, Fallback fallback_path) {
+    // A later function may register a graph. Finalize the constant after
+    // emission rather than treating the registrations seen so far as complete.
+    if (!gc_free_vec_move)
+      gc_free_vec_move = new llvm::GlobalVariable(module, builder.getInt1Ty(), true,
+          llvm::GlobalValue::PrivateLinkage, builder.getFalse(), "lang.vec.gc_free_move");
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto *fast = llvm::BasicBlock::Create(context, "vec.move.typed", function);
+    auto *fallback = llvm::BasicBlock::Create(context, "vec.move.runtime", function);
+    auto *done = llvm::BasicBlock::Create(context, "vec.move.done", function);
+    builder.CreateCondBr(builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_move),
+                         fast, fallback);
+    builder.SetInsertPoint(fast);
+    auto *typed_value = fast_path();
+    auto *typed_end = builder.GetInsertBlock();
+    builder.CreateBr(done);
+    builder.SetInsertPoint(fallback);
+    auto *runtime_value = fallback_path();
+    auto *runtime_end = builder.GetInsertBlock();
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    auto *result = builder.CreatePHI(typed_value->getType(), 2);
+    result->addIncoming(typed_value, typed_end);
+    result->addIncoming(runtime_value, runtime_end);
+    return result;
   }
 
   // True only when the concrete ownership graph reachable from id has no type

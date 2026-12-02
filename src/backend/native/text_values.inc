@@ -426,8 +426,9 @@
       }
       const auto &data_layout = module.getDataLayout();
       const auto bytes = data_layout.getTypeAllocSize(layout).getFixedValue();
-      if (!owning(t) && bytes != 0 && bytes == stride(t) &&
-          data_layout.getABITypeAlign(layout).value() <= 16) {
+      const bool typed = bytes != 0 && bytes == stride(t) &&
+                         data_layout.getABITypeAlign(layout).value() <= 16;
+      auto inline_swap_take = [&] {
         auto *vec = args[0], *index = args[1];
         auto *length = vec_field(vec, 1, builder.getInt64Ty());
         auto *initialized = vec_field(vec, 2, builder.getInt64Ty());
@@ -459,16 +460,22 @@
         vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 2)), true);
         vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 1)), true);
         return moved;
-      }
-      auto *out = storage(bytes == 0 ? builder.getInt8Ty() : layout);
-      start_lifetime(out);
-      runtime("lang_vec_swap_take_v1", builder.getVoidTy(),
-              {args[0], args[1], out, builder.getInt64(i.source.snapshot.value),
-               builder.getInt64(i.source.begin_byte),
-               builder.getInt64(i.source.end_byte)});
-      auto *moved = builder.CreateLoad(layout, out);
-      end_lifetime(out);
-      return moved;
+      };
+      auto runtime_swap_take = [&] {
+        auto *out = storage(bytes == 0 ? builder.getInt8Ty() : layout);
+        start_lifetime(out);
+        runtime("lang_vec_swap_take_v1", builder.getVoidTy(),
+                {args[0], args[1], out, builder.getInt64(i.source.snapshot.value),
+                 builder.getInt64(i.source.begin_byte),
+                 builder.getInt64(i.source.end_byte)});
+        auto *moved = builder.CreateLoad(layout, out);
+        end_lifetime(out);
+        return moved;
+      };
+      if (!typed) return runtime_swap_take();
+      if (!owning(t)) return inline_swap_take();
+      if (!closed_gc_world) return runtime_swap_take();
+      return emit_gc_free_vec_move(inline_swap_take, runtime_swap_take);
     }
     case SystemOperation::vec_pop: {
       const auto t = element();
@@ -531,31 +538,8 @@
       };
       if (!closed_gc_world || !typed) return runtime_pop();
 
-      // Publishing the shorter owning prefix normally requires a GC critical
-      // section. A later function may register a graph, so set this constant
-      // only after the module's GC analysis is complete.
-      if (!gc_free_vec_pop)
-        gc_free_vec_pop = new llvm::GlobalVariable(module, builder.getInt1Ty(), true,
-            llvm::GlobalValue::PrivateLinkage, builder.getFalse(), "lang.vec.gc_free_pop");
-      auto *function = builder.GetInsertBlock()->getParent();
-      auto *fast = llvm::BasicBlock::Create(context, "vec.pop.typed", function);
-      auto *fallback = llvm::BasicBlock::Create(context, "vec.pop.runtime", function);
-      auto *done = llvm::BasicBlock::Create(context, "vec.pop.done", function);
-      builder.CreateCondBr(builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_pop),
-                           fast, fallback);
-      builder.SetInsertPoint(fast);
-      auto *typed_value = inline_pop();
-      auto *typed_end = builder.GetInsertBlock();
-      builder.CreateBr(done);
-      builder.SetInsertPoint(fallback);
-      auto *runtime_value = runtime_pop();
-      auto *runtime_end = builder.GetInsertBlock();
-      builder.CreateBr(done);
-      builder.SetInsertPoint(done);
-      auto *result = builder.CreatePHI(typed_value->getType(), 2);
-      result->addIncoming(typed_value, typed_end);
-      result->addIncoming(runtime_value, runtime_end);
-      return result;
+      // Publishing a shorter owning prefix normally requires a critical section.
+      return emit_gc_free_vec_move(inline_pop, runtime_pop);
     }
     case SystemOperation::vec_resize: {
       auto t = element();

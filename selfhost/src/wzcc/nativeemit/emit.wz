@@ -94,10 +94,10 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
     }
     if emitcore.owns_function(state, entry) { emit_main(entry, inout state); }
     emitvalues.finalize_c_adapter(inout state);
-    if state.d.gc_free_vec_pop {
+    if state.d.gc_free_vec_move {
         var constant = "false";
         if emitvalues.gc_controller_unneeded(state) { constant = "true"; }
-        let global = emitcore.define_global(emitcore.GC_FREE_VEC_POP,
+        let global = emitcore.define_global(emitcore.GC_FREE_VEC_MOVE,
             "private constant i1 " + constant, inout state);
     }
     // In a closed executable the main wrapper is the only way to start GC.

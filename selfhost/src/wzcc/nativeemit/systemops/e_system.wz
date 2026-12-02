@@ -878,6 +878,37 @@ func e_vec_pop_runtime(value emitcore.Value, element usize, result_type usize,
     return emitvalues.e_stdlib_finish(join, payload, inout state);
 }
 
+struct VecMoveBlocks {
+    fallback emitcore.BlockRef;
+    done emitcore.BlockRef;
+}
+
+func e_vec_move_begin(state inout emitcore.Emitter) VecMoveBlocks throws emitcore.Error {
+    // Set this constant after every potential GC graph registration is emitted.
+    state.d.gc_free_vec_move = true;
+    let enabled = emitcore.result("i1", "load i1, ptr " +
+        emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+    let fn_index = emitcore.current_function(state);
+    let fast = emitcore.new_block(fn_index, "vec.move.typed", inout state);
+    let fallback = emitcore.new_block(fn_index, "vec.move.runtime", inout state);
+    let done = emitcore.new_block(fn_index, "vec.move.done", inout state);
+    emitvalues.c_cond_branch(enabled, fast, fallback, inout state);
+    emitcore.position(fast, inout state);
+    return VecMoveBlocks(fallback: fallback, done: done);
+}
+
+func e_vec_move_finish(done emitcore.BlockRef, typed_value emitcore.Value,
+                       typed_end emitcore.BlockRef, fallback_value emitcore.Value,
+                       state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let fallback_end = emitcore.here(state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(done, inout state);
+    let result = emitvalues.c_phi_begin(typed_value.type_name, inout state);
+    emitvalues.c_phi_set(result, [emitvalues.CPhiIncoming(value: typed_value, block: typed_end),
+        emitvalues.CPhiIncoming(value: fallback_value, block: fallback_end)], inout state);
+    return result.value;
+}
+
 func e_vec_pop(value emitcore.Value, element usize, result_type usize, span model.Span,
                state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     if e_vec_pop_inline(element, inout state) {
@@ -887,30 +918,53 @@ func e_vec_pop(value emitcore.Value, element usize, result_type usize, span mode
        emitcore.b_empty_size_id(element, inout state) {
         return e_vec_pop_runtime(value, element, result_type, inout state);
     }
-
-    // Set this constant after every potential GC graph registration is emitted.
-    state.d.gc_free_vec_pop = true;
-    let enabled = emitcore.result("i1", "load i1, ptr " +
-        emitcore.global_reference(emitcore.GC_FREE_VEC_POP), inout state);
-    let fn_index = emitcore.current_function(state);
-    let fast = emitcore.new_block(fn_index, "vec.pop.typed", inout state);
-    let fallback = emitcore.new_block(fn_index, "vec.pop.runtime", inout state);
-    let done = emitcore.new_block(fn_index, "vec.pop.done", inout state);
-    emitvalues.c_cond_branch(enabled, fast, fallback, inout state);
-    emitcore.position(fast, inout state);
+    let blocks = e_vec_move_begin(inout state);
     let raw_span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
     let typed_value = e_vec_pop_typed(value, element, result_type, raw_span, inout state);
     let typed_end = emitcore.here(state);
-    emitvalues.c_branch(done, inout state);
-    emitcore.position(fallback, inout state);
+    emitvalues.c_branch(blocks.done, inout state);
+    emitcore.position(blocks.fallback, inout state);
     let fallback_value = e_vec_pop_runtime(value, element, result_type, inout state);
-    let fallback_end = emitcore.here(state);
-    emitvalues.c_branch(done, inout state);
-    emitcore.position(done, inout state);
-    let result = emitvalues.c_phi_begin(typed_value.type_name, inout state);
-    emitvalues.c_phi_set(result, [emitvalues.CPhiIncoming(value: typed_value, block: typed_end),
-        emitvalues.CPhiIncoming(value: fallback_value, block: fallback_end)], inout state);
-    return result.value;
+    return e_vec_move_finish(blocks.done, typed_value, typed_end, fallback_value, inout state);
+}
+
+func e_vec_swap_take_runtime(value emitcore.Value, index emitcore.Value, element usize,
+                             layout string, span model.Span, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    var scratch = layout;
+    if emitcore.b_empty_size_id(element, inout state) { scratch = "i8"; }
+    let out = emitcore.storage(scratch, inout state);
+    emitcore.start_lifetime(out, inout state);
+    let snapshot = emitcore.Value(type_name: "i64", reference: strconv.format_u64(span.snapshot));
+    let begin = emitcore.Value(type_name: "i64", reference: strconv.format_u64(span.begin_byte));
+    let end = emitcore.Value(type_name: "i64", reference: strconv.format_u64(span.end_byte));
+    emitcore.runtime("lang_vec_swap_take_v1", "void", [value, index, out, snapshot, begin, end], inout state);
+    let moved = emitvalues.e_load(layout, out, inout state);
+    emitcore.end_lifetime(out, inout state);
+    return moved;
+}
+
+func e_vec_swap_take(value emitcore.Value, index emitcore.Value, element usize, span model.Span,
+                     state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let layout = emitcore.lower_type(element, inout state);
+    if emitvalues.map_probe_requires_copy(element, inout state) {
+        emitcore.guard(emitvalues.e_true(), 10, span, inout state);
+        return emitcore.Value(type_name: layout, reference: "undef");
+    }
+    if e_vec_pop_inline(element, inout state) {
+        return e_vec_swap_take_typed(value, index, layout, span, inout state);
+    }
+    if !state.d.closed_gc_world || !e_vec_pop_value_layout(element, true, inout state) ||
+       emitcore.b_empty_size_id(element, inout state) {
+        return e_vec_swap_take_runtime(value, index, element, layout, span, inout state);
+    }
+    let blocks = e_vec_move_begin(inout state);
+    let typed_value = e_vec_swap_take_typed(value, index, layout, span, inout state);
+    let typed_end = emitcore.here(state);
+    emitvalues.c_branch(blocks.done, inout state);
+    emitcore.position(blocks.fallback, inout state);
+    let fallback_value = e_vec_swap_take_runtime(value, index, element, layout, span, inout state);
+    return e_vec_move_finish(blocks.done, typed_value, typed_end, fallback_value, inout state);
 }
 
 // ---- text cursor read fast path --------------------------------------------
@@ -1295,29 +1349,8 @@ func e_value_system_call(instruction nativeir.Instruction,
                 return option.Option[emitcore.Value].Some(rotated);
             }
             if operation == 253 {
-                let element = instruction.type_id;
-                let layout = emitcore.lower_type(element, inout state);
-                if emitvalues.map_probe_requires_copy(element, inout state) {
-                    emitcore.guard(emitvalues.e_true(), 10, instruction.source, inout state);
-                    return option.Option[emitcore.Value].Some(emitcore.Value(type_name: layout, reference: "undef"));
-                }
-                if e_vec_pop_inline(element, inout state) {
-                    let selected = e_vec_swap_take_typed(args[0], args[1], layout, instruction.source, inout state);
-                    return option.Option[emitcore.Value].Some(selected);
-                }
-                var scratch = layout;
-                if emitcore.b_empty_size_id(element, inout state) { scratch = "i8"; }
-                let out = emitcore.storage(scratch, inout state);
-                emitcore.start_lifetime(out, inout state);
-                let source = instruction.source;
-                let snapshot = emitcore.Value(type_name: "i64", reference: strconv.format_u64(source.snapshot));
-                let begin = emitcore.Value(type_name: "i64", reference: strconv.format_u64(source.begin_byte));
-                let end = emitcore.Value(type_name: "i64", reference: strconv.format_u64(source.end_byte));
-                emitcore.runtime("lang_vec_swap_take_v1", "void",
-                    [args[0], args[1], out, snapshot, begin, end], inout state);
-                let moved = emitvalues.e_load(layout, out, inout state);
-                emitcore.end_lifetime(out, inout state);
-                return option.Option[emitcore.Value].Some(moved);
+                return option.Option[emitcore.Value].Some(e_vec_swap_take(args[0], args[1],
+                    instruction.type_id, instruction.source, inout state));
             }
             if operation >= 34 && operation <= 42 {
                 let declared = emitcore.type_of(state, instruction.type_id);

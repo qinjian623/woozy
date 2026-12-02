@@ -20,6 +20,13 @@ impl hash.Hash for PairKey {
     }
 }
 
+struct CollidingKey { id i32; }
+
+impl hash.Hash for CollidingKey {
+    func hash(value Self) u64 { return 0; }
+    func equals(left Self, right Self) bool { return left.id == right.id; }
+}
+
 func main() i32 {
     // Custom struct keys use the trait implementation, not pointer identity.
     let pairs = map.new[PairKey,i32]();
@@ -52,5 +59,22 @@ func main() i32 {
         case option.Option.Some(value): if vec.len(value) != 2 { return 10; }
         case option.Option.None: return 11;
     }
+
+    // Removing the first slot moves the other owner to its position.
+    let colliding = map.new[CollidingKey,Vec[string]]();
+    let first = CollidingKey(id: 1);
+    let last = CollidingKey(id: 2);
+    map.insert(colliding, first, [text.repeat("first", 32)]);
+    map.insert(colliding, last, [text.repeat("last", 32)]);
+    switch map.remove(colliding, first) {
+        case option.Option.Some(value): if value[0] != text.repeat("first", 32) { return 12; }
+        case option.Option.None: return 13;
+    }
+    if map.len(colliding) != 1 || map.contains(colliding, first) { return 14; }
+    switch map.remove(colliding, last) {
+        case option.Option.Some(value): if value[0] != text.repeat("last", 32) { return 15; }
+        case option.Option.None: return 16;
+    }
+    if map.len(colliding) != 0 { return 17; }
     return 0;
 }
