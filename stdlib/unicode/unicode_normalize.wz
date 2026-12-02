@@ -267,10 +267,20 @@ func wz_normalize_compose(buffer Vec[u32]) usize {
 }
 
 // Encode exactly limit scalars in two passes so the output allocation is made
-// once.  The byte-width sum is at most 4*limit.  runes is a real Vec[u32] with
-// a checked backing allocation, and every private caller passes limit <= len,
-// so 4*limit fits usize along with the exact allocation below.
+// once.  A single scalar goes straight through the checked rune encoder, which
+// avoids the temporary byte buffer and its length pass entirely.  The
+// byte-width sum is at most 4*limit.  runes is a real Vec[u32] with a checked
+// backing allocation, and every private caller passes limit <= len, so 4*limit
+// fits usize along with the exact allocation below.
 func wz_normalize_encode(runes Vec[u32], limit usize) string {
+    if limit == 1 {
+        try {
+            return text.from_rune(runes[0]);
+        } catch error text.Error {
+            // All input and table scalars are valid Unicode scalar values.
+            return "";
+        }
+    }
     var size usize = 0;
     var index usize = 0;
     for index < limit {
