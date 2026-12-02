@@ -106,16 +106,6 @@ func append(buffer inout Buffer, piece string, count usize, offset usize) throws
     store(inout buffer,piece,count,size);
 }
 
-// Combine in a balanced tree so many small fields do not repeatedly copy the
-// whole result. Every leaf has already passed the total output bound.
-func combine(pieces Vec[string], start usize, end usize) string {
-    let count = end - start;
-    if count == 0 { return ""; }
-    if count == 1 { return pieces[start]; }
-    let middle = start + count / 2;
-    return combine(pieces,start,middle) + combine(pieces,middle,end);
-}
-
 func append_value(buffer inout Buffer, value string, width usize,
         alignment u32, offset usize) throws Error {
     let count = text.len(value);
@@ -135,42 +125,79 @@ func append_value(buffer inout Buffer, value string, width usize,
     store(inout buffer,padded,width,size+padding);
 }
 
+// Track both the public scalar offset for errors and the byte cursor for
+// literal spans. Mixed UTF-8 consumes each scalar only once.
+struct Reader {
+    index usize;
+    offset u64;
+    next u64;
+    rune u32;
+}
+
+func read_rune(value string, ascii bool, reader inout Reader) {
+    if ascii {
+        reader.rune = value[reader.index];
+        reader.next += 1;
+    } else {
+        var next = reader.next;
+        let rune = text.cursor_next(value,inout next);
+        reader.rune = rune;
+        reader.next = next;
+    }
+}
+
+func advance(value string, length usize, ascii bool, reader inout Reader) {
+    reader.index += 1;
+    reader.offset = reader.next;
+    if reader.index < length { read_rune(value,ascii,inout reader); }
+}
+
 pub func format(template string, values Vec[string]) string throws Error {
     var out = Buffer(first:"",pieces:option.Option[Vec[string]].None,code_points:0,bytes:0);
     let length = text.len(template);
-    var cursor usize = 0;
+    let ascii = length == text.byte_len(template);
+    var reader = Reader(index:0,offset:0,next:0,rune:0);
+    if length != 0 { read_rune(template,ascii,inout reader); }
     var automatic_index usize = 0;
     var mode u32 = MODE_NONE;
-    for cursor < length {
-        let literal_start = cursor;
-        var brace u32 = 0;
-        for cursor < length {
-            brace = template[cursor];
-            if brace == LEFT_BRACE || brace == RIGHT_BRACE { break; }
-            cursor += 1;
+    for reader.index < length {
+        let literal_start = reader.index;
+        let literal_offset = reader.offset;
+        for reader.index < length && reader.rune != LEFT_BRACE && reader.rune != RIGHT_BRACE {
+            advance(template,length,ascii,inout reader);
         }
-        if cursor > literal_start {
-            if literal_start == 0 && cursor == length {
+        let brace = reader.rune;
+        if reader.index > literal_start {
+            let count = reader.index-literal_start;
+            if literal_start == 0 && reader.index == length {
                 check_size(0,0,length,text.byte_len(template),0);
                 return template;
             }
-            append(inout out,template[literal_start:cursor],cursor-literal_start,literal_start);
+            if ascii {
+                append(inout out,template[literal_start:reader.index],count,literal_start);
+            } else {
+                // A literal that exceeds the scalar limit must throw before
+                // compacting a heap-backed view.
+                check_size(out.code_points,out.bytes,count,0,literal_start);
+                let literal = text.compact_cursor_slice(template,literal_offset,reader.offset);
+                append(inout out,literal,count,literal_start);
+            }
         }
-        if cursor >= length { break; }
+        if reader.index >= length { break; }
         if brace == LEFT_BRACE {
-            let offset = cursor;
-            cursor += 1;
-            if cursor < length && template[cursor] == LEFT_BRACE {
+            let offset = reader.index;
+            advance(template,length,ascii,inout reader);
+            if reader.index < length && reader.rune == LEFT_BRACE {
                 append(inout out,"{",1,offset);
-                cursor += 1;
+                advance(template,length,ascii,inout reader);
                 continue;
             }
             var has_index = false;
             var field_index usize = 0;
-            if cursor < length && is_digit(template[cursor]) {
+            if reader.index < length && is_digit(reader.rune) {
                 has_index = true;
-                for cursor < length && is_digit(template[cursor]) {
-                    let digit = digit_value(template[cursor]);
+                for reader.index < length && is_digit(reader.rune) {
+                    let digit = digit_value(reader.rune);
                     if field_index > MAX_FIELD_INDEX / 10 {
                         throw Error.MalformedTemplate(offset,Reason.FieldIndexTooLarge);
                     }
@@ -178,29 +205,30 @@ pub func format(template string, values Vec[string]) string throws Error {
                     if field_index > MAX_FIELD_INDEX {
                         throw Error.MalformedTemplate(offset,Reason.FieldIndexTooLarge);
                     }
-                    cursor += 1;
+                    advance(template,length,ascii,inout reader);
                 }
             }
             var alignment u32 = 0;
             var width usize = 0;
-            if cursor < length && template[cursor] == COLON {
-                cursor += 1;
-                if cursor >= length {
+            if reader.index < length && reader.rune == COLON {
+                advance(template,length,ascii,inout reader);
+                if reader.index >= length {
                     throw Error.MalformedTemplate(offset,Reason.UnclosedBrace);
                 }
-                let spec = template[cursor];
+                let spec = reader.rune;
                 if spec == LESS || spec == GREATER || spec == CARET {
                     alignment = spec;
-                    cursor += 1;
+                    advance(template,length,ascii,inout reader);
                 }
-                if cursor < length && is_digit(template[cursor]) {
-                    if template[cursor] == ZERO && cursor + 1 < length &&
-                        is_digit(template[cursor + 1]) {
-                        throw Error.MalformedTemplate(
-                            offset,Reason.ZeroPaddingUnsupported);
+                if reader.index < length && is_digit(reader.rune) {
+                    if reader.rune == ZERO {
+                        advance(template,length,ascii,inout reader);
+                        if reader.index < length && is_digit(reader.rune) {
+                            throw Error.MalformedTemplate(offset,Reason.ZeroPaddingUnsupported);
+                        }
                     }
-                    for cursor < length && is_digit(template[cursor]) {
-                        let digit = digit_value(template[cursor]);
+                    for reader.index < length && is_digit(reader.rune) {
+                        let digit = digit_value(reader.rune);
                         if width > MAX_WIDTH / 10 {
                             throw Error.MalformedTemplate(offset,Reason.WidthTooLarge);
                         }
@@ -208,22 +236,22 @@ pub func format(template string, values Vec[string]) string throws Error {
                         if width > MAX_WIDTH {
                             throw Error.MalformedTemplate(offset,Reason.WidthTooLarge);
                         }
-                        cursor += 1;
+                        advance(template,length,ascii,inout reader);
                     }
                 } else {
-                    if cursor >= length {
+                    if reader.index >= length {
                         throw Error.MalformedTemplate(offset,Reason.UnclosedBrace);
                     }
                     throw Error.MalformedTemplate(offset,Reason.InvalidPlaceholder);
                 }
             }
-            if cursor >= length {
+            if reader.index >= length {
                 throw Error.MalformedTemplate(offset,Reason.UnclosedBrace);
             }
-            if template[cursor] != RIGHT_BRACE {
+            if reader.rune != RIGHT_BRACE {
                 throw Error.MalformedTemplate(offset,Reason.InvalidPlaceholder);
             }
-            cursor += 1;
+            advance(template,length,ascii,inout reader);
             if has_index {
                 if mode == MODE_AUTO {
                     throw Error.MixedPositionalModes(offset);
@@ -246,18 +274,21 @@ pub func format(template string, values Vec[string]) string throws Error {
             let value = values[field_index];
             append_value(inout out,value,width,alignment,offset);
         } else {
-            let offset = cursor;
-            cursor += 1;
-            if cursor < length && template[cursor] == RIGHT_BRACE {
+            let offset = reader.index;
+            advance(template,length,ascii,inout reader);
+            if reader.index < length && reader.rune == RIGHT_BRACE {
                 append(inout out,"}",1,offset);
-                cursor += 1;
+                advance(template,length,ascii,inout reader);
             } else {
                 throw Error.MalformedTemplate(offset,Reason.UnexpectedClosingBrace);
             }
         }
     }
     switch out.pieces {
-        case option.Option.Some(pieces): return combine(pieces,0,vec.len(pieces));
+        case option.Option.Some(pieces):
+            // The two-piece case needs a single concatenation.
+            if vec.len(pieces) == 2 { return pieces[0] + pieces[1]; }
+            return text.join(pieces,"");
         case option.Option.None: return out.first;
     }
 }

@@ -256,6 +256,10 @@ func check_format_success() i32 {
         if fmt.format("{:3}",["a\0"]) != "a\0 " { return 1342; }
         if fmt.format("{:3}",["中"]) != "中  " { return 1343; }
 
+        let mixed_template = text.repeat("中{0:^4}😀{{}}",257);
+        let mixed_expected = text.repeat("中 x  😀{}",257);
+        if fmt.format(mixed_template,["x"]) != mixed_expected { return 1346; }
+
         let wide = fmt.format("{:>1000000}",["x"]);
         if text.len(wide) != fmt.MAX_WIDTH { return 1326; }
         if wide[0] != 32 || wide[text.len(wide)-1] != 120 { return 1327; }
@@ -276,6 +280,9 @@ func check_format_errors() i32 {
     code = expect_fmt_missing("x{} {}",["a"],4,1,1421);
     if code != 0 { return code; }
     code = expect_fmt_missing("中{} {}",["a"],4,1,1431);
+    if code != 0 { return code; }
+    let mixed_prefix = text.repeat("中😀",513);
+    code = expect_fmt_missing(mixed_prefix+"{1}",["x"],1026,1,1436);
     if code != 0 { return code; }
     code = expect_fmt_missing("{:>4}",[],0,0,1441);
     if code != 0 { return code; }
