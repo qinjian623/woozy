@@ -424,6 +424,19 @@ void test_empty_vec_with_capacity_hint() {
   }
 }
 
+void test_reserve_rounding_from_empty() {
+  const uint64_t requests[] = {2, 3, 4, 5, 17, 64, 65, 1023, 1025};
+  const uint64_t capacities[] = {2, 4, 4, 8, 32, 64, 128, 1024, 2048};
+  for (std::size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+    reset_tracking();
+    auto *vec = lang_vec_new_v1(0, sizeof(int), nullptr, nullptr);
+    lang_vec_reserve_v1(vec, requests[i]);
+    CHECK(vec->capacity == capacities[i] && vec->length == 0 && vec->initialized == 0);
+    lang_vec_release_v1(vec);
+    CHECK(live_allocations() == 0);
+  }
+}
+
 void test_repeated_geometric_growth_and_aliases() {
   reset_tracking();
   LangVec *vec = lang_vec_new_v1(0, sizeof(int), nullptr, nullptr);
@@ -1123,6 +1136,7 @@ extern "C" void lang_vec_observe_v1(uint32_t event, const void *vec, uint64_t de
 int main() {
   test_layout_and_new_capacity();
   test_empty_vec_with_capacity_hint();
+  test_reserve_rounding_from_empty();
   test_repeated_geometric_growth_and_aliases();
   test_pool_slot_growth_preserves_logical_capacity();
   test_reserve_noop_growth_and_single_free();

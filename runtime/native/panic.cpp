@@ -1,3 +1,4 @@
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include "alloc.hpp"
@@ -276,7 +277,14 @@ bool byte_ranges_overlap(const void *first, uint64_t first_bytes,
 }
 
 uint64_t grown_capacity(uint64_t current, uint64_t minimum) noexcept {
-  uint64_t capacity = current ? current : 1;
+  if (!current) {
+    if (minimum <= 1) return 1;
+    // A reserve on an empty Vec starts at one and doubles. If the next
+    // power cannot fit, preserve the minimum-capacity fallback.
+    if (minimum > (uint64_t{1} << 63)) return minimum;
+    return uint64_t{1} << std::bit_width(minimum - 1);
+  }
+  uint64_t capacity = current;
   while (capacity < minimum) {
     if (capacity > kMaxU64 / 2) return minimum;
     capacity *= 2;
