@@ -75,20 +75,21 @@ build_static() {
 
 check_static_elf() {
   local binary="$1"
-  if "$readelf_bin" -l "$binary" | grep -q 'INTERP'; then
+  if "$readelf_bin" -l "$binary" | grep 'INTERP' >/dev/null; then
     echo "static ELF unexpectedly has INTERP: $binary" >&2
     return 1
   fi
-  if "$readelf_bin" -d "$binary" 2>/dev/null | grep -q 'NEEDED'; then
+  if "$readelf_bin" -d "$binary" 2>/dev/null | grep 'NEEDED' >/dev/null; then
     echo "static ELF unexpectedly has NEEDED: $binary" >&2
     return 1
   fi
-  if "$nm_bin" -u "$binary" | grep -Eq '^[[:space:]]*U[[:space:]]'; then
+  if "$nm_bin" -u "$binary" | grep -E '^[[:space:]]*U[[:space:]]' >/dev/null; then
     echo "static ELF has strong undefined symbols: $binary" >&2
     "$nm_bin" -u "$binary" >&2
     return 1
   fi
-  if ! "$readelf_bin" -h "$binary" | grep -q 'Type:.*EXEC'; then
+  # Read the whole stream so a successful match cannot SIGPIPE the producer.
+  if ! "$readelf_bin" -h "$binary" | grep 'Type:.*EXEC' >/dev/null; then
     echo "static ELF is not a fixed EXEC image: $binary" >&2
     return 1
   fi

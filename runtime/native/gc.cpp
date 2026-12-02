@@ -214,6 +214,7 @@ struct MarkContext {
   uint64_t count;
   Node **stack;
   uint64_t top;
+  uint64_t unmarked;
 };
 
 static void mark_visitor(void *target, void *context) noexcept {
@@ -224,6 +225,7 @@ static void mark_visitor(void *target, void *context) noexcept {
   Node &node = state->nodes[index];
   if (node.flags & kReachable) return;
   node.flags |= kReachable;
+  --state->unmarked;
   if (state->top == state->count)
     gc_panic(7, reinterpret_cast<uintptr_t>(target));
   state->stack[state->top++] = &node;
@@ -395,7 +397,7 @@ lang_gc_collect_stopped_v1(LangGcStats *out) noexcept {
       lang_alloc_v1(count * sizeof(Node *), alignof(Node *)));
   if (!stack) gc_panic(5, count * sizeof(Node *));
 
-  MarkContext marking{nodes, count, stack, 0};
+  MarkContext marking{nodes, count, stack, 0, count};
   for (uint64_t index = 0; index < count; ++index) {
     Node &node = nodes[index];
     if (!node.refs)
@@ -407,22 +409,23 @@ lang_gc_collect_stopped_v1(LangGcStats *out) noexcept {
     if (node.refs != node.incoming) {
       if (!(node.flags & kReachable)) {
         node.flags |= kReachable;
+        --marking.unmarked;
         if (marking.top == marking.count)
           gc_panic(7, reinterpret_cast<uintptr_t>(node.object));
         stack[marking.top++] = &node;
       }
     }
   }
-  while (marking.top) {
+  // Once every snapshot node is marked, further traversal cannot
+  // change reachability. The incoming-count pass has already traced every
+  // edge, and tracing has no other effects in the stopped world.
+  while (marking.top && marking.unmarked) {
     Node *node = stack[--marking.top];
     node->ops.trace(node->object, mark_visitor, &marking);
   }
 
-  uint64_t reachable = 0;
-  for (uint64_t index = 0; index < count; ++index)
-    if (nodes[index].flags & kReachable) ++reachable;
-  stats.reachable = reachable;
-  stats.candidates = count - reachable;
+  stats.reachable = count - marking.unmarked;
+  stats.candidates = marking.unmarked;
 
   // Pin every candidate before any clear callback can drop an edge.  This
   // keeps the whole candidate set addressable through the clear phase.
