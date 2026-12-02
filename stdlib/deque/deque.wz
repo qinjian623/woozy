@@ -274,6 +274,7 @@ pub func to_vec[T](values Deque[T]) Vec[T] {
     let state = values.cursor[0];
     let slots = values.slots;
     let out = vec.empty[T]();
+    if state.length == 0 { return move out; }
     vec.reserve(out, state.length);
     let ring = state.capacity;
     // The live range is at most two contiguous pieces: from head to the end
@@ -281,8 +282,10 @@ pub func to_vec[T](values Deque[T]) Vec[T] {
     var first = ring - state.head;
     if state.length < first { first = state.length; }
     copy_range(out, slots, ring, state.head, first);
-    copy_range(out, slots, ring, 0, state.length - first);
-    return out;
+    if first != state.length {
+        copy_range(out, slots, ring, 0, state.length - first);
+    }
+    return move out;
 }
 
 // clear removes all elements and keeps the allocated ring for reuse. Only
