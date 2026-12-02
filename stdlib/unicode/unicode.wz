@@ -225,7 +225,8 @@ func graphemes_ascii(value string,total usize) Vec[string] {
     vec.reserve(out,count_ascii_graphemes(value,total));
     var index usize = 0;
     for index < total {
-        let current = value[index];
+        // This branch has one UTF-8 byte per scalar.
+        let current = value[index] & 0x7f;
         if current == 0x0d && index + 1 < total && value[index+1] == 0x0a {
             vec.push(out,"\r\n");
             index += 2;
