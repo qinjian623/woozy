@@ -191,7 +191,7 @@ pub func pop_front[T](values Deque[T]) option.Option[T] {
     // still retained if a collector runs here, and aliases observe one
     // completed pop because the dead slot is outside the live range.
     values.slots[position] = option.Option[T].None;
-    return stored;
+    return move stored;
 }
 
 // pop_back removes and returns the back element, or None when empty.
@@ -211,7 +211,7 @@ pub func pop_back[T](values Deque[T]) option.Option[T] {
     let stored = values.slots[position];
     values.cursor[0] = Cursor(head:state.head,length:state.length - 1,capacity:ring);
     values.slots[position] = option.Option[T].None;
-    return stored;
+    return move stored;
 }
 
 // peek_front returns a normal owned copy of the front element without
