@@ -1,7 +1,9 @@
 #include "slice.hpp"
 
+#if defined(__linux__) && defined(__x86_64__)
 extern "C" const unsigned char lang_vec_single_thread_inline_v1 __attribute__((weak));
 extern "C" void lang_vec_observe_v1(uint32_t, const void *, uint64_t) __attribute__((weak));
+#endif
 
 extern "C" [[noreturn]] void lang_native_panic_v1(uint32_t, uint64_t,
                                                  uint64_t, uint64_t) noexcept;
@@ -45,10 +47,12 @@ void validate_live(const LangSlice &slice, bool check_initialized) noexcept {
   validate_range(slice.owner, slice.start, slice.length, check_initialized);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
 // Called only by a compiler that has already ruled out other threads.
 bool use_ordinary_counters() noexcept {
   return &lang_vec_single_thread_inline_v1 && !lang_vec_observe_v1;
 }
+#endif
 
 template <bool Ordinary> void unpin_and_release(LangVec *owner) noexcept {
   if constexpr (Ordinary) {
@@ -149,6 +153,7 @@ extern "C" void lang_slice_drop_v1(void *storage) noexcept {
   slice_drop<false>(storage);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
 // The compiler resolves these optional hooks only for proven single-threaded
 // executables. Keep observer links and runtimes without the marker atomic.
 extern "C" void lang_slice_new_single_thread_v1(
@@ -166,6 +171,7 @@ extern "C" void lang_slice_drop_single_thread_v1(void *storage) noexcept {
   if (use_ordinary_counters()) slice_drop<true>(storage);
   else slice_drop<false>(storage);
 }
+#endif
 
 extern "C" void lang_slice_sub_v1(LangSlice *out, const LangSlice *source,
                                   uint64_t start, uint64_t end) noexcept {
