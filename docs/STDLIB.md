@@ -205,6 +205,7 @@ func main() throws os.Error {
 | `cursor_end(value string) u64` | 返回末尾游标。游标只用于生成它的字符串，起点是 0 |
 | `cursor_next(value, inout cursor)`、`cursor_previous(value, inout cursor)` | 读取游标后或前的码点，并移动到相邻边界。读过末尾或开头会 Panic |
 | `cursor_slice(value, first, end)` | 取两个游标之间的子串，共用不可变存储。输入必须是同一字符串上的有效边界，且 first ≤ end |
+| `join_cursor_ranges(value string, ranges Vec[u64], separator string) string` | 按给定顺序连接同一字符串的游标区间。`ranges` 依次保存每段的起点和终点，可以重叠或重复。空区间也参与分隔。没有区间时返回空串。端点缺失、单段起点在终点之后或端点无效时 Panic |
 | `starts_with`、`ends_with`、`contains` | 前缀、后缀、包含判断 |
 | `find(value string, needle string) option.Option[usize]` | 第一次出现的位置，按码点计 |
 | `find_from(value string, needle string, start usize)` | 从指定码点位置开始查找 |

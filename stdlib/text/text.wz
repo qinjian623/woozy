@@ -325,6 +325,13 @@ pub func join(values Vec[string], separator string) string {
     }
     return text_from_buffer(out);
 }
+// Join cursor ranges from value in the order given, separated by separator.
+// Endpoints are start/end pairs from that string, including empty ranges.
+// Ranges may overlap or repeat. No pairs produce an empty string.
+// An incomplete pair, reversed endpoints or an invalid boundary panics.
+pub func join_cursor_ranges(value string, ranges Vec[u64], separator string) string {
+    return __woozy_text_join_ranges(value,ranges,separator);
+}
 // Return the cursor after the next occurrence. Zero denotes no match because
 // every scalar advances the cursor by at least one unit.
 func next_scalar(value string, needle u32, start u64, end u64) u64 {

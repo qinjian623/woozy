@@ -49,12 +49,23 @@ func main() i32 throws strconv.Error {
        vec.len(seen) != 0 || switch_with_effect(1, seen) != 20 ||
        vec.len(seen) != 1 || seen[0] != 1 { return 82; }
     if text.join(text.split("中,,😀,",","),"|") != "中||😀|" { return 1; }
+    let range_source = "中/é";
+    var middle_start u64 = 0;
+    if text.cursor_next(range_source,inout middle_start) != 20013 { return 93; }
+    var last_start = middle_start;
+    if text.cursor_next(range_source,inout last_start) != 47 { return 93; }
+    let range_end = text.cursor_end(range_source);
+    if text.join_cursor_ranges(range_source,[last_start,range_end,0,middle_start,last_start,last_start],"|") != "é|中|" ||
+       text.join_cursor_ranges(range_source,[],"|") != "" { return 93; }
     if text.replace("😀ab😀","","|") != "|😀|a|b|😀|" || text.repeat("😀x",9) != "😀x😀x😀x😀x😀x😀x😀x😀x😀x" { return 2; }
     if option.unwrap_or(option.map[i32,i32](option.Option[i32].Some(3),twice),0) != 6 { return 3; }
     let present = option.Option[Vec[i32]].Some([3]);
     if option.is_none(present) || !option.is_none(option.Option[Vec[i32]].None) { return 31; }
     if result.unwrap_or(result.map[i32,i32,string](result.Result[i32,string].Ok(4),twice),0) != 8 { return 4; }
     if path.clean("a/../b//./c") != "b/c" || path.dir("/a/中.wz") != "/a" { return 5; }
+    let separated = "gone/../../a/.//é日/skip/../Ω//";
+    if path.clean(separated) != "../a/é日/Ω" || path.dir(separated) != "../a/é日" ||
+       path.clean("a\0/b/../é/c/../天") != "a\0/é/天" { return 94; }
     let long_name = text.repeat("中é😀",80)+".wz";
     let messy_path = "/"+long_name+"//../数据//"+long_name+"/.";
     if path.clean(messy_path) != "/数据/"+long_name ||

@@ -27,7 +27,10 @@ func normalize(value string) Normalized {
     var last_width usize = 0;
     var run_start u64 = 0;
     var run_end u64 = 0;
-    var suffixes = option.Option[Vec[string]].None;
+    var ranges = option.Option[Vec[u64]].None;
+    var suffix_start u64 = 0;
+    var suffix_end u64 = 0;
+    var suffix_count usize = 0;
     // Walk backwards so ".." can cancel a component before we copy it.
     for cursor != 0 {
         let end = cursor;
@@ -72,11 +75,23 @@ func normalize(value string) Normalized {
         } else if end+1 != run_start {
             // Keep a slash with each later run. Consecutive components
             // already have the right separators inside their shared span.
-            let piece = text.cursor_slice(value,run_start-1,run_end);
-            switch suffixes {
-                case option.Option.Some(pieces): vec.push(pieces,piece);
-                case option.Option.None: suffixes = option.Option[Vec[string]].Some([piece]);
+            let range_start = run_start-1;
+            if suffix_count == 0 {
+                suffix_start = range_start;
+                suffix_end = run_end;
+            } else {
+                if suffix_count == 1 {
+                    ranges = option.Option[Vec[u64]].Some([suffix_start,suffix_end]);
+                }
+                switch ranges {
+                    case option.Option.Some(pairs): {
+                        vec.push(pairs,range_start);
+                        vec.push(pairs,run_end);
+                    }
+                    case option.Option.None: {}
+                }
             }
+            suffix_count += 1;
             run_end = end;
         }
         run_start = start;
@@ -92,26 +107,51 @@ func normalize(value string) Normalized {
     }
 
     var result = "";
-    if absolute && run_start == 1 {
-        result = text.cursor_slice(value,0,run_end);
-    } else {
-        result = text.cursor_slice(value,run_start,run_end);
-        if absolute { result = "/"+result; }
-        else if parents != 0 { result = text.repeat("../",parents)+result; }
-    }
-    switch suffixes {
-        case option.Option.Some(pieces): result += combine_reverse(pieces,0,vec.len(pieces));
-        case option.Option.None: {}
+    switch ranges {
+        case option.Option.Some(pairs): {
+            // Pairs were discovered from right to left. Add the leftmost run
+            // and reverse whole pairs so the runtime copies source order.
+            var main_start = run_start;
+            if absolute && run_start == 1 { main_start = 0; }
+            vec.push(pairs,main_start);
+            vec.push(pairs,run_end);
+            reverse_ranges(pairs);
+            result = text.join_cursor_ranges(value,pairs,"");
+            if absolute && run_start != 1 { result = "/"+result; }
+            else if !absolute && parents != 0 { result = text.repeat("../",parents)+result; }
+        }
+        case option.Option.None: {
+            if absolute && run_start == 1 {
+                result = text.cursor_slice(value,0,run_end);
+            } else {
+                result = text.cursor_slice(value,run_start,run_end);
+                if absolute { result = "/"+result; }
+                else if parents != 0 { result = text.repeat("../",parents)+result; }
+            }
+            if suffix_count != 0 {
+                result += text.cursor_slice(value,suffix_start,suffix_end);
+            }
+        }
     }
     return Normalized(value:result,last_width:last_width);
 }
 
-// Balance concatenation so many noncontiguous runs do not repeatedly copy
-// all of the output accumulated so far.
-func combine_reverse(pieces Vec[string], start usize, end usize) string {
-    if end-start == 1 { return pieces[start]; }
-    let middle = start+(end-start)/2;
-    return combine_reverse(pieces,middle,end)+combine_reverse(pieces,start,middle);
+// Reverse complete [start,end] pairs in place.
+func reverse_ranges(ranges Vec[u64]) {
+    var first usize = 0;
+    var last = vec.len(ranges);
+    for first < last {
+        last -= 2;
+        if first < last {
+            let start = ranges[first];
+            let end = ranges[first+1];
+            ranges[first] = ranges[last];
+            ranges[first+1] = ranges[last+1];
+            ranges[last] = start;
+            ranges[last+1] = end;
+        }
+        first += 2;
+    }
 }
 pub func join(left string, right string) string {
     if left == "" || is_absolute(right) { return clean(right); }
