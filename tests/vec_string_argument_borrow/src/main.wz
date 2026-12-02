@@ -27,6 +27,24 @@ func positive(keys Vec[string]) bool {
     return length_matches(keys[0]);
 }
 
+func write_size(out Vec[u8], original string) bool {
+    vec.push(out, u8(text.byte_len(original)));
+    return text.byte_len(original) == 13;
+}
+
+func positive_writer(keys Vec[string], out Vec[u8]) bool {
+    return write_size(out, keys[0]);
+}
+
+func append_owner(keys Vec[string], original string) bool {
+    vec.push(keys, "new");
+    return text.byte_len(original) == 13;
+}
+
+func refused_owning_push(keys Vec[string]) bool {
+    return append_owner(keys, keys[0]);
+}
+
 func replace(keys Vec[string]) {
     keys[0] = "replaced";
 }
@@ -107,5 +125,16 @@ func main() i32 {
     let query = ReentrantKey(id: 0, source: shared, edit: true);
     if !reentrant[0](values, query, shared) { return 15; }
     if shared[0] != "replaced" || !map.is_empty(values) { return 16; }
+
+    // A byte buffer can resize without disturbing the projected String.
+    let writes Vec[func(Vec[string], Vec[u8]) bool] = [positive_writer];
+    let bytes = vec.empty[u8]();
+    let source = [sample_key()];
+    for var i usize = 0; i < 96; i += 1 {
+        if !writes[0](source, bytes) { return 17; }
+        if bytes[i] != 13 || !read_key(source[0]) { return 18; }
+    }
+    let owner_push Vec[func(Vec[string]) bool] = [refused_owning_push];
+    if !owner_push[0](source) || !read_key(source[0]) || source[1] != "new" { return 19; }
     return 0;
 }

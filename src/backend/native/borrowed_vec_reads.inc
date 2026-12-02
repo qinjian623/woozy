@@ -518,8 +518,20 @@
               i.system == hir::SystemOperation::text_byte_len ||
               i.system == hir::SystemOperation::text_cursor_at ||
               i.system == hir::SystemOperation::text_cursor_read ||
-              i.system == hir::SystemOperation::text_bytes)
+              i.system == hir::SystemOperation::text_bytes ||
+              i.system == hir::SystemOperation::text_classify_ascii)
             break;
+          // These fixed signatures append bytes to a Vec[u8] and only read
+          // the string. They cannot replace or run callbacks for a Vec[string].
+          if (i.system == hir::SystemOperation::text_append_utf8_range ||
+              i.system == hir::SystemOperation::text_append_doubled_ascii)
+            break;
+          if (i.system == hir::SystemOperation::vec_push) {
+            if (!vec_receiver(i) ||
+                owning(type(define(i.inputs[0])->type).type_args[0]))
+              return std::nullopt;
+            break;
+          }
           if (i.system == hir::SystemOperation::vec_pop ||
               i.system == hir::SystemOperation::map_swap_take) {
             if (!leaf_vec_receiver(i)) return std::nullopt;
