@@ -55,6 +55,14 @@ func main() i32 throws strconv.Error {
     if option.is_none(present) || !option.is_none(option.Option[Vec[i32]].None) { return 31; }
     if result.unwrap_or(result.map[i32,i32,string](result.Result[i32,string].Ok(4),twice),0) != 8 { return 4; }
     if path.clean("a/../b//./c") != "b/c" || path.dir("/a/中.wz") != "/a" { return 5; }
+    let long_name = text.repeat("中é😀",80)+".wz";
+    let messy_path = "/"+long_name+"//../数据//"+long_name+"/.";
+    if path.clean(messy_path) != "/数据/"+long_name ||
+       path.base(messy_path) != long_name || path.dir(messy_path) != "/数据" ||
+       path.extension(messy_path) != ".wz" { return 83; }
+    if path.base("/") != "/" || path.dir("/") != "/" || path.base("../../") != ".." ||
+       path.dir("../../") != ".." || path.extension(".profile") != "" ||
+       path.extension("a.") != "." { return 84; }
     if path.join("", "file") != "file" || path.join("", "") != "." ||
        path.join("a", "") != "a" || path.join("a", "/b") != "/b" ||
        path.join("a", "../b") != "b" { return 17; }

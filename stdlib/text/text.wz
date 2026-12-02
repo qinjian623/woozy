@@ -56,6 +56,18 @@ pub func cursor_next(value string, cursor inout u64) u32 {
     cursor += read & CURSOR_STEP_MASK;
     return u32(read >> 32);
 }
+// Read the scalar before cursor, moving it back one scalar in value.
+pub func cursor_previous(value string, cursor inout u64) u32 {
+    let read = __woozy_text_cursor_read_back(value,cursor);
+    cursor -= read & CURSOR_STEP_MASK;
+    return u32(read >> 32);
+}
+
+// Borrow the immutable span between two cursor positions in value.
+pub func cursor_slice(value string, first u64, end u64) string {
+    return __woozy_text_cursor_slice(value,first,end);
+}
+
 pub func compact_cursor_slice(value string, first u64, end u64) string {
     return __woozy_text_cursor_compact(value,first,end);
 }

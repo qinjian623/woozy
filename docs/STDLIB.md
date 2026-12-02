@@ -202,6 +202,9 @@ func main() throws os.Error {
 | `from_bytes_range(value Vec[u8], start usize, end usize) string throws Error` | 严格按 UTF-8 从字节区间建立字符串；区间不满足 `0 <= start <= end <= len(value)` 时 Panic，不保留输入 Vec 视图 |
 | `from_rune(value u32) string throws Error` | 从码点建立字符串 |
 | `runes(value string) Vec[u32]` | 拆成码点容器 |
+| `cursor_end(value string) u64` | 返回末尾游标。游标只用于生成它的字符串，起点是 0 |
+| `cursor_next(value, inout cursor)`、`cursor_previous(value, inout cursor)` | 读取游标后或前的码点，并移动到相邻边界。读过末尾或开头会 Panic |
+| `cursor_slice(value, first, end)` | 取两个游标之间的子串，共用不可变存储。输入必须是同一字符串上的有效边界，且 first ≤ end |
 | `starts_with`、`ends_with`、`contains` | 前缀、后缀、包含判断 |
 | `find(value string, needle string) option.Option[usize]` | 第一次出现的位置，按码点计 |
 | `find_from(value string, needle string, start usize)` | 从指定码点位置开始查找 |
