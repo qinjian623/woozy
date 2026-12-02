@@ -55,6 +55,20 @@ func check(item Case) i32 {
     return 0;
 }
 
+func dynamic_ascii_parts() Vec[string] {
+    let value = text.repeat("a\0b", 2);
+    return unicode.graphemes(value);
+}
+
+func same_parts(actual Vec[string], expected Vec[string]) bool {
+    let length = vec.len(expected);
+    if vec.len(actual) != length { return false; }
+    for var index usize = 0; index < length; index += 1 {
+        if actual[index] != expected[index] { return false; }
+    }
+    return true;
+}
+
 func main() i32 {
     let cases = vec.make[Case](12, Case(name: "", value: "", spec: "0"));
     cases[0] = Case(name: "empty", value: "", spec: "0");
@@ -82,5 +96,10 @@ func main() i32 {
         }
     }
     if unicode.grapheme_count(text.repeat("\r\n",134)) != 134 { return 114; }
+    let literal_parts = unicode.graphemes("_a\0b_"[1:4]);
+    if !same_parts(literal_parts, ["a", "\0", "b"]) { return 115; }
+    // Returned graphemes must outlive a heap-backed source local.
+    let dynamic_parts = dynamic_ascii_parts();
+    if !same_parts(dynamic_parts, ["a", "\0", "b", "a", "\0", "b"]) { return 116; }
     return 0;
 }

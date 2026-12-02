@@ -1381,7 +1381,71 @@ func e_value_system_call(instruction nativeir.Instruction,
                     actual, inout state);
                 return option.Option[emitcore.Value].Some(value);
             }
-            if operation == 228 || operation == 235 || operation == 241 ||
+            if operation == 235 {
+                // A static ASCII view is already canonical: no owner, one byte
+                // per scalar, and only single-byte offsets.  Slicing keeps the
+                // same storage and scalar count, so compose the typed descriptor
+                // without an output slot, allocation, or owner traffic.  Empty,
+                // owned, multibyte, and every invalid range keep the checked
+                // runtime call, including its Panic and owner handling.
+                let layout = emitcore.lower_type(instruction.type_id, inout state);
+                let data = emitvalues.e_extract(args[0], 0, "ptr", inout state);
+                let bytes = emitvalues.e_extract(args[0], 1, "i64", inout state);
+                let scalars = emitvalues.e_extract(args[0], 2, "i64", inout state);
+                let owner = emitvalues.e_extract(args[0], 3, "ptr", inout state);
+                let start = emitvalues.e_int_cast(args[1], "i64", false, inout state);
+                let end = emitvalues.e_int_cast(args[2], "i64", false, inout state);
+                let unowned = emitvalues.c_icmp("eq", "ptr", owner.reference, "null", inout state);
+                let readable = emitvalues.c_icmp("ne", "ptr", data.reference, "null", inout state);
+                let ascii = emitvalues.c_icmp("eq", "i64", bytes.reference,
+                    scalars.reference, inout state);
+                let ordered = emitvalues.c_icmp("ult", "i64", start.reference,
+                    end.reference, inout state);
+                let bounded = emitvalues.c_icmp("ule", "i64", end.reference,
+                    bytes.reference, inout state);
+                let static_view = emitvalues.c_binop("and", "i1", unowned.reference,
+                    readable.reference, inout state);
+                let in_range = emitvalues.c_binop("and", "i1", ordered.reference,
+                    bounded.reference, inout state);
+                let ascii_range = emitvalues.c_binop("and", "i1", ascii.reference,
+                    in_range.reference, inout state);
+                let typed_ready = emitvalues.c_binop("and", "i1", static_view.reference,
+                    ascii_range.reference, inout state);
+                let function_index = emitcore.current_function(state);
+                let typed = emitcore.new_block(function_index, "text.slice.typed", inout state);
+                let slow = emitcore.new_block(function_index, "text.slice.runtime", inout state);
+                let done = emitcore.new_block(function_index, "text.slice.done", inout state);
+                emitvalues.c_cond_branch(typed_ready, typed, slow, inout state);
+                emitcore.position(typed, inout state);
+                let span = emitvalues.c_binop("sub", "i64", end.reference,
+                    start.reference, inout state);
+                let address = emitcore.result("ptr", "getelementptr i8, ptr " +
+                    data.reference + ", i64 " + start.reference, inout state);
+                var result = emitcore.Value(type_name: layout, reference: "undef");
+                result = emitvalues.e_insert_value(layout, result, address, "0", inout state);
+                result = emitvalues.e_insert_value(layout, result, span, "1", inout state);
+                result = emitvalues.e_insert_value(layout, result, span, "2", inout state);
+                result = emitvalues.e_insert_value(layout, result, emitvalues.e_null(), "3", inout state);
+                let typed_end = emitcore.here(state);
+                emitvalues.c_branch(done, inout state);
+                emitcore.position(slow, inout state);
+                let out = emitcore.storage(layout, inout state);
+                emitcore.start_lifetime(out, inout state);
+                let receiver_type = emitcore.value_type(state, instruction.inputs[0]);
+                let source_address = emitvalues.value_address(receiver_type, args[0], inout state);
+                emitcore.runtime("lang_text_cursor_slice_v1", "void",
+                    [out, source_address, start, end], inout state);
+                let loaded = emitvalues.e_load(layout, out, inout state);
+                emitcore.end_lifetime(out, inout state);
+                let slow_end = emitcore.here(state);
+                emitvalues.c_branch(done, inout state);
+                emitcore.position(done, inout state);
+                let value = emitcore.result(layout, "phi " + layout + " [ " +
+                    result.reference + ", " + typed_end.reference + " ], [ " +
+                    loaded.reference + ", " + slow_end.reference + " ]", inout state);
+                return option.Option[emitcore.Value].Some(value);
+            }
+            if operation == 228 || operation == 241 ||
                 operation == 245 || operation == 252 {
                 let layout = emitcore.lower_type(instruction.type_id, inout state);
                 let out = emitcore.storage(layout, inout state);
@@ -1403,7 +1467,6 @@ func e_value_system_call(instruction nativeir.Instruction,
                 } else {
                     vec.push(actual, args[1]);
                     vec.push(actual, args[2]);
-                    if operation == 235 { name = "lang_text_cursor_slice_v1"; }
                     if operation == 245 { name = "lang_text_cursor_compact_v1"; }
                 }
                 emitcore.runtime(name, "void", actual, inout state);

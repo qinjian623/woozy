@@ -295,16 +295,70 @@
       end_lifetime(out);
       return loaded;
     }
-    case SystemOperation::text_cursor_slice:
+    case SystemOperation::text_cursor_slice: {
+      // A static ASCII view is already canonical: no owner, one byte per
+      // scalar, and only single-byte offsets. Slicing it keeps the same
+      // storage and scalar count, so compose the descriptor as typed SSA
+      // without an output slot, allocation, or reference-count traffic.
+      // Empty, owned, multibyte, and every invalid range keep the checked
+      // runtime call, including its Panic and owner handling.
+      auto *data = builder.CreateExtractValue(args[0], {0});
+      auto *bytes = builder.CreateExtractValue(args[0], {1});
+      auto *length = builder.CreateExtractValue(args[0], {2});
+      auto *owner = builder.CreateExtractValue(args[0], {3});
+      auto *start = args[1];
+      auto *end = args[2];
+      if (start->getType() != builder.getInt64Ty())
+        start = builder.CreateIntCast(start, builder.getInt64Ty(), false);
+      if (end->getType() != builder.getInt64Ty())
+        end = builder.CreateIntCast(end, builder.getInt64Ty(), false);
+      // The descriptor must be a readable static view; a nonempty span then
+      // implies data is non-null. Anything else belongs to the runtime.
+      auto *typed_ready = builder.CreateAnd(
+          builder.CreateAnd(builder.CreateIsNull(owner),
+                            builder.CreateIsNotNull(data)),
+          builder.CreateAnd(
+              builder.CreateICmpEQ(bytes, length),
+              builder.CreateAnd(builder.CreateICmpULT(start, end),
+                                builder.CreateICmpULE(end, bytes))));
+      auto *function = builder.GetInsertBlock()->getParent();
+      auto *typed = llvm::BasicBlock::Create(context, "text.slice.typed", function);
+      auto *slow = llvm::BasicBlock::Create(context, "text.slice.runtime", function);
+      auto *done = llvm::BasicBlock::Create(context, "text.slice.done", function);
+      builder.CreateCondBr(typed_ready, typed, slow);
+      builder.SetInsertPoint(typed);
+      auto *span = builder.CreateSub(end, start);
+      llvm::Value *result = llvm::UndefValue::get(lower_type(i.type));
+      result = builder.CreateInsertValue(
+          result, builder.CreateGEP(builder.getInt8Ty(), data, start), {0});
+      result = builder.CreateInsertValue(result, span, {1});
+      result = builder.CreateInsertValue(result, span, {2});
+      result = builder.CreateInsertValue(
+          result, llvm::ConstantPointerNull::get(builder.getPtrTy()), {3});
+      auto *typed_end = builder.GetInsertBlock();
+      builder.CreateBr(done);
+      builder.SetInsertPoint(slow);
+      auto *out = storage(lower_type(i.type));
+      start_lifetime(out);
+      runtime("lang_text_cursor_slice_v1", builder.getVoidTy(),
+              {out, pointer(0), start, end});
+      auto *loaded = builder.CreateLoad(lower_type(i.type), out);
+      end_lifetime(out);
+      auto *slow_end = builder.GetInsertBlock();
+      builder.CreateBr(done);
+      builder.SetInsertPoint(done);
+      auto *value = builder.CreatePHI(lower_type(i.type), 2);
+      value->addIncoming(result, typed_end);
+      value->addIncoming(loaded, slow_end);
+      return value;
+    }
     case SystemOperation::text_cursor_compact:
     case SystemOperation::unicode_text_take: {
       auto *out = storage(lower_type(i.type));
       start_lifetime(out);
-      const char *name = "lang_unicode_text_take_v1";
-      if (*i.system == SystemOperation::text_cursor_slice)
-        name = "lang_text_cursor_slice_v1";
-      if (*i.system == SystemOperation::text_cursor_compact)
-        name = "lang_text_cursor_compact_v1";
+      const char *name = *i.system == SystemOperation::text_cursor_compact
+                             ? "lang_text_cursor_compact_v1"
+                             : "lang_unicode_text_take_v1";
       runtime(name, builder.getVoidTy(), {out, pointer(0), args[1], args[2]});
       auto *loaded = builder.CreateLoad(lower_type(i.type), out);
       end_lifetime(out);
