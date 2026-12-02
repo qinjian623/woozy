@@ -292,15 +292,26 @@ func parser_push_field(p Parser, offset usize, row Vec[string], field Vec[u8],
     data Vec[u8], range_start usize, range_end usize, max_fields usize)
     throws Error {
     let fields = vec.len(row);
-    if vec.len(row) >= max_fields {
+    if fields >= max_fields {
         throw parser_field_count_limit(p, offset, fields);
     }
     if range_start < range_end {
+        // A direct range is used only while no prefix is buffered. The field
+        // and offset scratch buffers are therefore already empty.
         if parser_try_push_range(row, data, range_start, range_end) { return; }
         vec.push(row, parser_field(p, data[range_start:range_end]));
-    } else {
-        vec.push(row, parser_field(p, field));
+        return;
     }
+    // offsets is either empty or exactly as long as field: bytes and their
+    // original offsets are appended together, and escaped quotes initialize
+    // both buffers without leaving an offset-only prefix. An empty buffered
+    // field is therefore valid UTF-8 and maps to the empty string without
+    // entering the conversion and cleanup path.
+    if vec.len(field) == 0 {
+        vec.push(row, "");
+        return;
+    }
+    vec.push(row, parser_field(p, field));
     vec.clear(p.field);
     vec.clear(p.offsets);
 }
@@ -345,7 +356,7 @@ func parser_next_field(p Parser, offset usize, row Vec[string], field Vec[u8],
     parser_push_field(p, offset, row, field, data, range_start, range_end, max_fields);
     // A delimiter proves that another field follows, even if it is empty.
     let fields = vec.len(row);
-    if vec.len(row) >= max_fields {
+    if fields >= max_fields {
         throw parser_field_count_limit(p, offset, fields);
     }
     p.status[S_MODE] = MODE_FIELD;
@@ -579,6 +590,45 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
             let byte = data[cursor];
             cursor += 1;
             let next_offset = p.status[S_OFFSET];
+            // Outside quoted data, a delimiter or record terminator is the
+            // common chunk boundary. Apply the same offset and row-byte
+            // accounting as parser_transition directly; quoted data and a
+            // pending CRLF pair still take the general transition path.
+            if p.status[S_SKIP_LF] == 0 && p.status[S_MODE] != MODE_QUOTED &&
+                (byte == delimiter || byte == 10 || byte == 13) {
+                p.status[S_OFFSET] = next_offset + 1;
+                if byte == delimiter {
+                    if p.status[S_ROW_BYTES] >= constraints.max_row_bytes {
+                        throw parser_row_limit(p, next_offset);
+                    }
+                    p.status[S_ROW_BYTES] = p.status[S_ROW_BYTES] + 1;
+                    let fields = vec.len(row);
+                    if fields >= constraints.max_row_fields {
+                        throw parser_field_count_limit(p, next_offset, fields);
+                    }
+                    if range_start == range_end && vec.len(field) == 0 {
+                        // The same empty-field append and delimiter accounting
+                        // as parser_next_field, without a call for each field.
+                        vec.push(row, "");
+                        let after = fields + 1;
+                        if after >= constraints.max_row_fields {
+                            throw parser_field_count_limit(p, next_offset, after);
+                        }
+                        p.status[S_MODE] = MODE_FIELD;
+                        p.status[S_COLUMN] = p.status[S_COLUMN] + 1;
+                        p.status[S_RECORD_STARTED] = 1;
+                        p.status[S_FIELD_OFFSET] = p.status[S_OFFSET];
+                    } else {
+                        parser_next_field(p, next_offset, row, field, data, range_start, range_end,
+                            constraints.max_row_fields);
+                    }
+                } else {
+                    if byte == 13 { p.status[S_SKIP_LF] = 1; }
+                    return option.Option[Vec[string]].Some(parser_finish_record(p, next_offset,
+                        row, field, data, range_start, range_end, constraints.max_row_fields));
+                }
+                continue;
+            }
             switch parser_transition(p, byte, next_offset, delimiter, constraints.max_row_bytes) {
                 case Transition.Continue: {}
                 case Transition.Field:
