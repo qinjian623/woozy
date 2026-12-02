@@ -630,6 +630,45 @@ func check_capture_limits() bool throws regex.Error {
     if regex.replace_all(many, "az", "-") != "a-" { return false; }
     if !capture_unavailable(many, 0) { return false; }
     if !capture_unavailable(many, 9) { return false; }
+    // Groups opened in the right branch still affect numbering after it.
+    let nested = regex.compile_captures("^(中|((😀)|(a)))(b)$");
+    switch capture_supported(nested, "ab") {
+        case option.Option.Some(found): {
+            if regex.group_count(found) != 5 { return false; }
+            if !some_span(regex.group(found, 1), 0, 1) { return false; }
+            if !some_span(regex.group(found, 2), 0, 1) { return false; }
+            if !none_span(regex.group(found, 3)) { return false; }
+            if !some_span(regex.group(found, 4), 0, 1) { return false; }
+            if !some_span(regex.group(found, 5), 1, 2) { return false; }
+        }
+        case option.Option.None: return false;
+    }
+    // The retry without tags must reach the syntax error after the 33rd group.
+    let reversed_range = "中(😀|(a))|" + text.repeat("()", 30) + "()[😀-中]";
+    try {
+        let compiled = regex.compile_captures(reversed_range);
+        return false;
+    } catch error regex.Error {
+        switch error {
+            case regex.Error.PatternTooLarge(offset): {
+                if offset != 69 { return false; }
+            }
+            case regex.Error.Syntax(offset): return false;
+            case regex.Error.NestingTooDeep(offset): return false;
+        }
+    }
+    try {
+        let compiled = regex.compile(reversed_range);
+        return false;
+    } catch error regex.Error {
+        switch error {
+            case regex.Error.Syntax(offset): {
+                if offset != 73 { return false; }
+            }
+            case regex.Error.PatternTooLarge(offset): return false;
+            case regex.Error.NestingTooDeep(offset): return false;
+        }
+    }
     // The automatic path also accepts exactly 32 groups.
     let at_limit = regex.compile(text.repeat("()", 32));
     switch capture_supported(at_limit, "") {

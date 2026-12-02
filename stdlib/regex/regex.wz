@@ -119,11 +119,14 @@ struct Frag {
 
 struct Compiler {
     pattern Vec[u32];
-    cursor Vec[usize];
     states Vec[Inst];
     ranges Vec[Range];
     capture bool;
-    groups Vec[usize];
+}
+
+struct ParserState {
+    cursor usize;
+    groups usize;
 }
 
 struct Runner {
@@ -162,34 +165,34 @@ struct CaptureRunner {
     active Vec[CaptureThread];
 }
 
-func at_end(c Compiler) bool {
-    return c.cursor[0] >= vec.len(c.pattern);
+func at_end(pattern Vec[u32], cursor usize) bool {
+    return cursor >= vec.len(pattern);
 }
 
-func peek(c Compiler) u32 {
-    if at_end(c) { return 0x110000; }
-    return c.pattern[c.cursor[0]];
+func peek(pattern Vec[u32], cursor usize) u32 {
+    if at_end(pattern, cursor) { return 0x110000; }
+    return pattern[cursor];
 }
 
-func advance(c Compiler) {
-    c.cursor[0] += 1;
+func advance(s inout ParserState) {
+    s.cursor += 1;
 }
 
-func emit(c Compiler, kind u32, next usize, alt usize, value u32,
+func emit(states Vec[Inst], kind u32, next usize, alt usize, value u32,
           range_start usize, range_end usize, offset usize) usize throws Error {
-    if vec.len(c.states) >= MAX_STATES {
+    if vec.len(states) >= MAX_STATES {
         throw Error.PatternTooLarge(offset);
     }
-    vec.push(c.states, Inst(kind:kind, next:next, alt:alt, value:value,
+    vec.push(states, Inst(kind:kind, next:next, alt:alt, value:value,
         range_start:range_start, range_end:range_end));
-    return vec.len(c.states) - 1;
+    return vec.len(states) - 1;
 }
 
-func add_range(c Compiler, low u32, high u32, offset usize) throws Error {
-    if vec.len(c.ranges) >= MAX_CLASS_RANGES {
+func add_range(ranges Vec[Range], low u32, high u32, offset usize) throws Error {
+    if vec.len(ranges) >= MAX_CLASS_RANGES {
         throw Error.PatternTooLarge(offset);
     }
-    vec.push(c.ranges, Range(low:low, high:high));
+    vec.push(ranges, Range(low:low, high:high));
 }
 
 func single_fragment(start usize, state usize, alt bool, repeatable bool) Frag {
@@ -197,19 +200,19 @@ func single_fragment(start usize, state usize, alt bool, repeatable bool) Frag {
         rest:option.Option[Vec[Patch]].None, repeatable:repeatable);
 }
 
-func patch_one(c Compiler, item Patch, target usize) {
+func patch_one(states Vec[Inst], item Patch, target usize) {
     if item.alt {
-        c.states[item.state].alt = target;
+        states[item.state].alt = target;
     } else {
-        c.states[item.state].next = target;
+        states[item.state].next = target;
     }
 }
 
-func patch(c Compiler, fragment Frag, target usize) {
-    patch_one(c, fragment.first, target);
+func patch(states Vec[Inst], fragment Frag, target usize) {
+    patch_one(states, fragment.first, target);
     switch fragment.rest {
         case option.Option.Some(items): {
-            for item in items { patch_one(c, item, target); }
+            for item in items { patch_one(states, item, target); }
         }
         case option.Option.None: {}
     }
@@ -264,36 +267,36 @@ func combine_pending(left Frag, right Frag, start usize) Frag {
     }
 }
 
-func empty_fragment(c Compiler, offset usize) Frag throws Error {
-    let state = emit(c, KIND_JUMP, NO_STATE, NO_STATE, 0, 0, 0, offset);
+func empty_fragment(states Vec[Inst], offset usize) Frag throws Error {
+    let state = emit(states, KIND_JUMP, NO_STATE, NO_STATE, 0, 0, 0, offset);
     return single_fragment(state, state, false, true);
 }
 
-func char_fragment(c Compiler, value u32, offset usize) Frag throws Error {
-    let state = emit(c, KIND_CHAR, NO_STATE, NO_STATE, value, 0, 0, offset);
+func char_fragment(states Vec[Inst], value u32, offset usize) Frag throws Error {
+    let state = emit(states, KIND_CHAR, NO_STATE, NO_STATE, value, 0, 0, offset);
     return single_fragment(state, state, false, true);
 }
 
-func simple_fragment(c Compiler, kind u32, offset usize) Frag throws Error {
-    let state = emit(c, kind, NO_STATE, NO_STATE, 0, 0, 0, offset);
+func simple_fragment(states Vec[Inst], kind u32, offset usize) Frag throws Error {
+    let state = emit(states, kind, NO_STATE, NO_STATE, 0, 0, 0, offset);
     return single_fragment(state, state, false, true);
 }
 
-func concat_fragments(c Compiler, left Frag, right Frag) Frag {
-    patch(c, left, right.start);
+func concat_fragments(states Vec[Inst], left Frag, right Frag) Frag {
+    patch(states, left, right.start);
     return Frag(start:left.start, first:right.first, rest:right.rest,
         repeatable:true);
 }
 
-func escaped_rune(c Compiler) u32 throws Error {
-    let slash = c.cursor[0];
-    advance(c);
-    if at_end(c) {
+func escaped_rune(c Compiler, s inout ParserState) u32 throws Error {
+    let slash = s.cursor;
+    advance(inout s);
+    if at_end(c.pattern, s.cursor) {
         throw Error.Syntax(slash);
     }
-    let offset = c.cursor[0];
-    let rune = peek(c);
-    advance(c);
+    let offset = s.cursor;
+    let rune = peek(c.pattern, s.cursor);
+    advance(inout s);
     if rune == 110 { return 10; }
     if rune == 114 { return 13; }
     if rune == 116 { return 9; }
@@ -306,192 +309,193 @@ func escaped_rune(c Compiler) u32 throws Error {
     throw Error.Syntax(offset);
 }
 
-func parse_class(c Compiler) usize throws Error {
-    let open = c.cursor[0] - 1;
+func parse_class(c Compiler, s inout ParserState) usize throws Error {
+    let open = s.cursor - 1;
     var negated = false;
-    if peek(c) == 94 {
+    if peek(c.pattern, s.cursor) == 94 {
         negated = true;
-        advance(c);
+        advance(inout s);
     }
     let range_start = vec.len(c.ranges);
     var items usize = 0;
     for true {
-        if at_end(c) {
-            throw Error.Syntax(c.cursor[0]);
+        if at_end(c.pattern, s.cursor) {
+            throw Error.Syntax(s.cursor);
         }
-        if peek(c) == 93 {
+        if peek(c.pattern, s.cursor) == 93 {
             if items == 0 {
-                throw Error.Syntax(c.cursor[0]);
+                throw Error.Syntax(s.cursor);
             }
-            advance(c);
+            advance(inout s);
             break;
         }
-        let first_offset = c.cursor[0];
+        let first_offset = s.cursor;
         var first u32 = 0;
-        if peek(c) == 92 {
-            first = escaped_rune(c);
+        if peek(c.pattern, s.cursor) == 92 {
+            first = escaped_rune(c, inout s);
         } else {
-            first = peek(c);
-            advance(c);
+            first = peek(c.pattern, s.cursor);
+            advance(inout s);
         }
-        if peek(c) == 45 {
-            let dash = c.cursor[0];
-            advance(c);
-            if at_end(c) {
-                throw Error.Syntax(c.cursor[0]);
+        if peek(c.pattern, s.cursor) == 45 {
+            let dash = s.cursor;
+            advance(inout s);
+            if at_end(c.pattern, s.cursor) {
+                throw Error.Syntax(s.cursor);
             }
-            if peek(c) == 93 {
-                add_range(c, first, first, first_offset);
-                add_range(c, 45, 45, dash);
+            if peek(c.pattern, s.cursor) == 93 {
+                add_range(c.ranges, first, first, first_offset);
+                add_range(c.ranges, 45, 45, dash);
                 items += 2;
                 continue;
             }
             var second u32 = 0;
-            if peek(c) == 92 {
-                second = escaped_rune(c);
+            if peek(c.pattern, s.cursor) == 92 {
+                second = escaped_rune(c, inout s);
             } else {
-                second = peek(c);
-                advance(c);
+                second = peek(c.pattern, s.cursor);
+                advance(inout s);
             }
             if second < first {
                 throw Error.Syntax(dash);
             }
-            add_range(c, first, second, dash);
+            add_range(c.ranges, first, second, dash);
             items += 1;
         } else {
-            add_range(c, first, first, first_offset);
+            add_range(c.ranges, first, first, first_offset);
             items += 1;
         }
     }
     let range_end = vec.len(c.ranges);
     var kind = KIND_CLASS;
     if negated { kind = KIND_NEG_CLASS; }
-    return emit(c, kind, NO_STATE, NO_STATE, 0, range_start, range_end, open);
+    return emit(c.states, kind, NO_STATE, NO_STATE, 0, range_start, range_end, open);
 }
 
-func parse_atom(c Compiler, depth usize) Frag throws Error {
-    let offset = c.cursor[0];
-    let rune = peek(c);
+func parse_atom(c Compiler, s inout ParserState, depth usize) Frag throws Error {
+    let offset = s.cursor;
+    let rune = peek(c.pattern, s.cursor);
     if rune == 40 {
-        advance(c);
+        advance(inout s);
         if depth >= MAX_NESTING {
             throw Error.NestingTooDeep(offset);
         }
         if !c.capture {
-            let inner = parse_alternation(c, depth + 1);
-            if at_end(c) || peek(c) != 41 {
-                throw Error.Syntax(c.cursor[0]);
+            let inner = parse_alternation(c, inout s, depth + 1);
+            if at_end(c.pattern, s.cursor) || peek(c.pattern, s.cursor) != 41 {
+                throw Error.Syntax(s.cursor);
             }
-            advance(c);
+            advance(inout s);
             return Frag(start:inner.start, first:inner.first, rest:inner.rest,
                 repeatable:true);
         }
-        if c.groups[0] >= MAX_CAPTURE_GROUPS {
+        if s.groups >= MAX_CAPTURE_GROUPS {
             throw Error.PatternTooLarge(offset);
         }
-        let group = c.groups[0];
-        c.groups[0] += 1;
-        let open = emit(c, KIND_TAG_START, NO_STATE, NO_STATE, u32(group * 2),
+        let group = s.groups;
+        s.groups += 1;
+        let open = emit(c.states, KIND_TAG_START, NO_STATE, NO_STATE, u32(group * 2),
             0, 0, offset);
-        let inner = parse_alternation(c, depth + 1);
-        if at_end(c) || peek(c) != 41 {
-            throw Error.Syntax(c.cursor[0]);
+        let inner = parse_alternation(c, inout s, depth + 1);
+        if at_end(c.pattern, s.cursor) || peek(c.pattern, s.cursor) != 41 {
+            throw Error.Syntax(s.cursor);
         }
-        advance(c);
-        let close = emit(c, KIND_TAG_END, NO_STATE, NO_STATE,
+        advance(inout s);
+        let close = emit(c.states, KIND_TAG_END, NO_STATE, NO_STATE,
             u32(group * 2 + 1), 0, 0, offset);
-        patch(c, inner, close);
+        patch(c.states, inner, close);
         c.states[open].next = inner.start;
         return single_fragment(open, close, false, true);
     }
     if rune == 91 {
-        advance(c);
-        let state = parse_class(c);
+        advance(inout s);
+        let state = parse_class(c, inout s);
         return single_fragment(state, state, false, true);
     }
     if rune == 46 {
-        advance(c);
-        return simple_fragment(c, KIND_ANY, offset);
+        advance(inout s);
+        return simple_fragment(c.states, KIND_ANY, offset);
     }
     if rune == 94 {
-        advance(c);
-        let result = simple_fragment(c, KIND_START, offset);
+        advance(inout s);
+        let result = simple_fragment(c.states, KIND_START, offset);
         return Frag(start:result.start, first:result.first, rest:result.rest,
             repeatable:false);
     }
     if rune == 36 {
-        advance(c);
-        let result = simple_fragment(c, KIND_END, offset);
+        advance(inout s);
+        let result = simple_fragment(c.states, KIND_END, offset);
         return Frag(start:result.start, first:result.first, rest:result.rest,
             repeatable:false);
     }
     if rune == 92 {
-        let value = escaped_rune(c);
-        return char_fragment(c, value, offset);
+        let value = escaped_rune(c, inout s);
+        return char_fragment(c.states, value, offset);
     }
     if rune == 42 || rune == 43 || rune == 63 || rune == 41 ||
        rune == 93 || rune == 123 || rune == 125 || rune == 124 {
         throw Error.Syntax(offset);
     }
-    if at_end(c) {
+    if at_end(c.pattern, s.cursor) {
         throw Error.Syntax(offset);
     }
-    advance(c);
-    return char_fragment(c, rune, offset);
+    advance(inout s);
+    return char_fragment(c.states, rune, offset);
 }
 
-func parse_repetition(c Compiler, depth usize) Frag throws Error {
-    let atom = parse_atom(c, depth);
-    if at_end(c) {
+func parse_repetition(c Compiler, s inout ParserState, depth usize) Frag throws Error {
+    let atom = parse_atom(c, inout s, depth);
+    if at_end(c.pattern, s.cursor) {
         return atom;
     }
-    let rune = peek(c);
+    let rune = peek(c.pattern, s.cursor);
     if rune != 42 && rune != 43 && rune != 63 {
         return atom;
     }
-    let offset = c.cursor[0];
+    let offset = s.cursor;
     if !atom.repeatable {
         throw Error.Syntax(offset);
     }
-    advance(c);
-    if !at_end(c) {
-        let after = peek(c);
+    advance(inout s);
+    if !at_end(c.pattern, s.cursor) {
+        let after = peek(c.pattern, s.cursor);
         if after == 42 || after == 43 || after == 63 {
-            throw Error.Syntax(c.cursor[0]);
+            throw Error.Syntax(s.cursor);
         }
     }
     if rune == 42 {
-        let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
-        patch(c, atom, split);
+        let split = emit(c.states, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
+        patch(c.states, atom, split);
         return single_fragment(split, split, true, true);
     }
     if rune == 43 {
-        let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
-        patch(c, atom, split);
+        let split = emit(c.states, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
+        patch(c.states, atom, split);
         return single_fragment(atom.start, split, true, true);
     }
-    let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
+    let split = emit(c.states, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
     let pending = append_pending(atom, Patch(state:split, alt:true));
     return Frag(start:split, first:pending.first, rest:pending.rest,
         repeatable:true);
 }
 
-func parse_concat(c Compiler, depth usize) Frag throws Error {
-    var result = empty_fragment(c, c.cursor[0]);
-    for !at_end(c) && peek(c) != 124 && peek(c) != 41 {
-        let next = parse_repetition(c, depth);
-        result = concat_fragments(c, result, next);
+func parse_concat(c Compiler, s inout ParserState, depth usize) Frag throws Error {
+    let offset = s.cursor;
+    var result = empty_fragment(c.states, offset);
+    for !at_end(c.pattern, s.cursor) && peek(c.pattern, s.cursor) != 124 && peek(c.pattern, s.cursor) != 41 {
+        let next = parse_repetition(c, inout s, depth);
+        result = concat_fragments(c.states, result, next);
     }
     return result;
 }
 
-func parse_alternation(c Compiler, depth usize) Frag throws Error {
-    var result = parse_concat(c, depth);
-    for peek(c) == 124 {
-        let offset = c.cursor[0];
-        advance(c);
-        let right = parse_concat(c, depth);
-        let split = emit(c, KIND_SPLIT, result.start, right.start, 0, 0, 0, offset);
+func parse_alternation(c Compiler, s inout ParserState, depth usize) Frag throws Error {
+    var result = parse_concat(c, inout s, depth);
+    for peek(c.pattern, s.cursor) == 124 {
+        let offset = s.cursor;
+        advance(inout s);
+        let right = parse_concat(c, inout s, depth);
+        let split = emit(c.states, KIND_SPLIT, result.start, right.start, 0, 0, 0, offset);
         result = combine_pending(result, right, split);
     }
     return result;
@@ -535,19 +539,19 @@ func compile_pattern(pattern string, capture bool) Pattern throws Error {
     }
     let c = Compiler(
         pattern:runes,
-        cursor:vec.make[usize](1, 0),
         states:vec.empty[Inst](),
         ranges:vec.empty[Range](),
-        capture:capture,
-        groups:vec.make[usize](1, 0));
-    let root = parse_alternation(c, 0);
-    if !at_end(c) {
-        throw Error.Syntax(c.cursor[0]);
+        capture:capture);
+    var s = ParserState(cursor:0, groups:0);
+    let root = parse_alternation(c, inout s, 0);
+    if !at_end(c.pattern, s.cursor) {
+        throw Error.Syntax(s.cursor);
     }
-    let match_state = emit(c, KIND_MATCH, NO_STATE, NO_STATE, 0, 0, 0, c.cursor[0]);
-    patch(c, root, match_state);
+    let offset = s.cursor;
+    let match_state = emit(c.states, KIND_MATCH, NO_STATE, NO_STATE, 0, 0, 0, offset);
+    patch(c.states, root, match_state);
     let nfa = Nfa(states:c.states, ranges:c.ranges, start:root.start,
-        groups:c.groups[0], captures_available:capture);
+        groups:s.groups, captures_available:capture);
     return Pattern(nfa:nfa,literal:as_literal(pattern,runes,c.states,root.start));
 }
 
