@@ -18,21 +18,25 @@ pub func nfkd(value string) string { return normalize(value,Form.NFKD); }
 pub func casefold(value string) string {
     let total = text.byte_len(value);
     if total == 0 { return value; }
-    let data = text.bytes(value);
-
     if total == text.len(value) {
-        var changed = false;
-        for var index usize = 0; index < total; index += 1 {
-            let byte = data[index];
-            if byte >= 0x41 && byte <= 0x5a {
-                data[index] = byte + 0x20;
-                changed = true;
-            }
+        // Find the first uppercase byte without copying unchanged text.
+        var first usize = 0;
+        for first < total {
+            let rune = value[first];
+            if rune >= 0x41 && rune <= 0x5a { break; }
+            first += 1;
         }
-        if !changed { return value; }
+        if first == total { return value; }
+
+        let data = text.bytes(value);
+        for var index = first; index < total; index += 1 {
+            let byte = data[index];
+            if byte >= 0x41 && byte <= 0x5a { data[index] = byte + 0x20; }
+        }
         return string_from_bytes(data);
     }
 
+    let data = text.bytes(value);
     let out = vec.empty[u8]();
     vec.reserve(out,total);
     var offset usize = 0;
