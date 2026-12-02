@@ -62,6 +62,12 @@ func check_legacy() i32 {
     try {
         if text.from_bytes(bytes) != "中\0😀" { return 117; }
         if text.from_rune(0x1f600) != "😀" { return 118; }
+        for var scalar u32 = 0; scalar < 0x80; scalar += 1 {
+            let encoded = text.from_rune(scalar);
+            if text.len(encoded) != 1 || text.byte_len(encoded) != 1 || encoded[0] != scalar {
+                return 118;
+            }
+        }
     } catch error text.Error {
         return 119;
     }

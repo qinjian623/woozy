@@ -28,9 +28,15 @@ pub func from_bytes_range(value Vec[u8], start usize, end usize) string throws E
         case result.Result.Err(error): throw Error.InvalidUtf8;
     }
 }
+// One byte and one code point per entry, including NUL.
+const ASCII_SCALARS string = "\0\u{01}\u{02}\u{03}\u{04}\u{05}\u{06}\u{07}\u{08}\t\n\u{0b}\u{0c}\r\u{0e}\u{0f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f} !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u{7f}";
 pub func from_rune(value u32) string throws Error {
+    if value < 0x80 {
+        let offset = u64(value);
+        return __woozy_text_cursor_slice(ASCII_SCALARS,offset,offset+1);
+    }
     switch __woozy_text_from_rune(value) {
-        case result.Result.Ok(text): return text;
+        case result.Result.Ok(text): return move text;
         case result.Result.Err(error): throw Error.InvalidScalar(value);
     }
 }
