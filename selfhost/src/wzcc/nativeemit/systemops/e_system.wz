@@ -1186,13 +1186,19 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let value = emitcore.runtime("lang_text_bytes_v1", "ptr", actual, inout state);
                 return option.Option[emitcore.Value].Some(value);
             }
-            if operation == 248 || operation == 251 {
+            if operation == 248 || operation == 251 || operation == 255 {
                 let text_type = emitcore.value_type(state, instruction.inputs[1]);
                 let text_address = emitvalues.value_address(text_type, args[1], inout state);
                 var name = "lang_text_append_utf8_range_v1";
                 if operation == 251 { name = "lang_text_append_cursor_range_v1"; }
+                var last = args[3];
+                if operation == 255 {
+                    name = "lang_text_append_doubled_ascii_v1";
+                    last = emitcore.result("i32", "zext " + emitcore.typed(args[3]) +
+                        " to i32", inout state);
+                }
                 emitcore.runtime(name, "void",
-                    [args[0], text_address, args[2], args[3]], inout state);
+                    [args[0], text_address, args[2], last], inout state);
                 return option.Option[emitcore.Value].Some(e_async_zero(instruction, inout state));
             }
             if operation == 31 || operation == 32 || operation == 246 {

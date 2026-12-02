@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 255))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 256))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -39,7 +39,7 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253})
+                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
@@ -282,6 +282,9 @@ def validate_registry_entries() -> None:
     expected_header[254] = (
         '{SystemOperation::text_classify_ascii, "__woozy_text_classify_ascii", '
         '"Option[u64]", {"string", "u32"}, 2, "std/text"},')
+    expected_header[255] = (
+        '{SystemOperation::text_append_doubled_ascii, "__woozy_text_append_doubled_ascii", '
+        '"Unit", {"Vec[u8]", "string", "usize", "u8"}, 4, "std/text"},')
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
               'result: "Result[std/os.FileInfo,i32]", parameters: ["Vec[u8]"], '
@@ -405,6 +408,10 @@ def validate_registry_entries() -> None:
     expected_system[254] = (
         'OperationSpec(operation: 254, name: "__woozy_text_classify_ascii", '
         'result: "Option[u64]", parameters: ["string", "u32"], '
+        'owner: "std/text", type_arity: 0)')
+    expected_system[255] = (
+        'OperationSpec(operation: 255, name: "__woozy_text_append_doubled_ascii", '
+        'result: "Unit", parameters: ["Vec[u8]", "string", "usize", "u8"], '
         'owner: "std/text", type_arity: 0)')
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:

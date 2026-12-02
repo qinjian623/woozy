@@ -1018,6 +1018,39 @@ extern "C" void lang_io_vec_append_bytes_v1(LangVec *v,
   v->length = new_length;
   if (distinct_source) lang_vec_end_v1(const_cast<LangVec *>(source));
 }
+extern "C" void lang_text_append_doubled_ascii_v1(
+    LangVec *destination, const LangText *text, uint64_t first,
+    uint32_t needle) noexcept {
+  if (!destination || destination->stride != 1 || destination->copy ||
+      destination->drop || !text)
+    vec_panic(4);
+  const uint64_t bytes = text->bytes;
+  if (first >= bytes || needle >= 128) vec_panic(9);
+  if (__atomic_load_n(&destination->iterations, __ATOMIC_ACQUIRE)) vec_panic(8);
+  const uint64_t previous = destination->length;
+  if (destination->initialized != previous || !text->data) vec_panic(4);
+  if (bytes >= kMaxU64 - previous) vec_panic(6);
+  const auto *data = text->data;
+  if (data[first] != needle) vec_panic(9);
+
+  uint64_t extra = 1;
+  for (uint64_t i = first + 1; i < bytes; ++i) extra += data[i] == needle;
+  if (extra > kMaxU64 - previous - bytes) vec_panic(6);
+  const uint64_t length = previous + bytes + extra;
+  if (length > destination->capacity) grow_storage(destination, length);
+  // The immutable text does not alias the mutable output Vec.
+  auto *write = static_cast<uint8_t *>(element(destination, previous));
+  copy_bytes(write, data, first);
+  write += first;
+  for (uint64_t i = first; i < bytes; ++i) {
+    const uint8_t byte = data[i];
+    *write++ = byte;
+    if (byte == needle) *write++ = byte;
+  }
+  destination->initialized = length;
+  destination->length = length;
+}
+
 extern "C" void lang_text_append_utf8_range_v1(
     LangVec *destination, const LangText *text, uint64_t start,
     uint64_t end) noexcept {

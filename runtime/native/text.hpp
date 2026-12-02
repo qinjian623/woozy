@@ -82,4 +82,8 @@ LangVec *lang_text_bytes_v1(const LangText *text) noexcept;
 // the copy only. The range need not align with Unicode scalar boundaries.
 void lang_text_append_utf8_range_v1(LangVec *destination, const LangText *text,
                                     uint64_t start, uint64_t end) noexcept;
+// Append all bytes, doubling an ASCII byte at and after its known first match.
+// An invalid offset or a nonmatching/non-ASCII byte Panics.
+void lang_text_append_doubled_ascii_v1(LangVec *destination, const LangText *text,
+                                       uint64_t first, uint32_t byte) noexcept;
 }

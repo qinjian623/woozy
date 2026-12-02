@@ -9,7 +9,7 @@ import "std/strconv" as strconv;
 import "std/vec" as vec;
 
 func check_csv_text_access() bool {
-    let operations Vec[u32] = [248, 254];
+    let operations Vec[u32] = [248, 254, 255];
     for operation in operations {
         if !system.allows_module(operation, "std/text", "std/text") ||
            !system.allows_module(operation, "std/text", "std/csv") { return false; }

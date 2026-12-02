@@ -255,6 +255,10 @@
       return runtime("lang_text_find_byte_v1", builder.getInt64Ty(), {args[0], args[1], args[2]});
     case SystemOperation::text_bytes:
       return runtime("lang_text_bytes_v1", builder.getPtrTy(), {pointer(0)});
+    case SystemOperation::text_append_doubled_ascii:
+      runtime("lang_text_append_doubled_ascii_v1", builder.getVoidTy(),
+              {args[0], pointer(1), args[2], builder.CreateZExt(args[3], builder.getInt32Ty())});
+      return llvm::ConstantInt::get(builder.getInt8Ty(), 0);
     case SystemOperation::text_append_utf8_range:
       runtime("lang_text_append_utf8_range_v1", builder.getVoidTy(),
               {args[0], pointer(1), args[2], args[3]});

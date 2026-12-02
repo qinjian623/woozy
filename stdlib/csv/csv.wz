@@ -779,12 +779,7 @@ func encode_field(out Vec[u8], value string, markers u32, lone bool) {
             if first == u64(size) {
                 __woozy_text_append_utf8_range(out, value, 0, size);
             } else {
-                for byte in text.bytes(value) {
-                    if byte == QUOTE {
-                        vec.push(out, QUOTE);
-                    }
-                    vec.push(out, byte);
-                }
+                __woozy_text_append_doubled_ascii(out, value, usize(first), QUOTE);
             }
             vec.push(out, QUOTE);
     }

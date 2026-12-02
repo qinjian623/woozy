@@ -140,7 +140,8 @@ void emit_wz(const std::vector<const SystemOperationSpec *> &specs) {
 
 void validate_csv_text_access() {
   for (const auto operation : {lang::hir::SystemOperation::text_classify_ascii,
-                               lang::hir::SystemOperation::text_append_utf8_range}) {
+                               lang::hir::SystemOperation::text_append_utf8_range,
+                               lang::hir::SystemOperation::text_append_doubled_ascii}) {
     const auto *spec = lang::hir::system_operation_spec(operation);
     if (!spec || spec->owner != "std/text")
       die("wrong owner for a shared std/csv text operation");

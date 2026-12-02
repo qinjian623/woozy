@@ -453,6 +453,30 @@ void append_range() {
          "copied range changed after the text owner was released");
   lang_vec_release_v1(output);
 }
+void append_doubled_ascii() {
+  auto source = text({'a',0xe4,0xb8,0xad,0,'b',0,'c'});
+  auto *output = bytes({'X'});
+  panic("vec-slice", [&]{lang_text_append_doubled_ascii_v1(output, &source, 8, 0);});
+  panic("vec-slice", [&]{lang_text_append_doubled_ascii_v1(output, &source, 3, 0);});
+  panic("vec-slice", [&]{lang_text_append_doubled_ascii_v1(output, &source, 1, 0xe4);});
+  lang_vec_begin_v1(output);
+  panic("active-iteration", [&]{lang_text_append_doubled_ascii_v1(output, &source, 4, 0);});
+  lang_vec_end_v1(output);
+  panic("allocation-size-overflow", [&]{
+    output->initialized = output->length = output->capacity = ~uint64_t{0};
+    lang_text_append_doubled_ascii_v1(output, &source, 4, 0);
+  });
+  lang_text_append_doubled_ascii_v1(output, &source, 4, 0);
+  drop(source);
+  LangText result;
+  need(lang_text_from_bytes_v1(&result, output) == 0,
+       "duplicated ASCII must preserve UTF-8");
+  equal_bytes(result, {'X','a',0xe4,0xb8,0xad,0,0,'b',0,0,'c'});
+  need(output->initialized == output->length && result.length == 9,
+       "duplicate append did not publish the complete output");
+  drop(result);
+  lang_vec_release_v1(output);
+}
 void join_ranges() {
   auto source = text({mixed, mixed + sizeof(mixed)});
   auto separator = text({0xc3, 0xb8});
@@ -511,7 +535,8 @@ void concurrency() {
 }
 } // namespace
 int main() {
-  try { values(); invalid(); range_conversion(); find_byte_range(); append_range(); join_ranges(); ownership(); failures(); concurrency(); }
+  try { values(); invalid(); range_conversion(); find_byte_range(); append_range();
+  append_doubled_ascii(); join_ranges(); ownership(); failures(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }
