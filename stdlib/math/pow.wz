@@ -1,0 +1,201 @@
+/*
+ * Double-precision x^y function, from vendored musl pow.c.
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+package math;
+
+struct PowLog { high f64; low f64; }
+
+// Split log(x) into its rounded value and the low part needed by pow.
+func pow_log(bits u64) PowLog {
+    let relative = bits - 0x3fe6955500000000;
+    let index = (relative >> 45) & 127;
+    let exponent = i32((relative >> 52) ^ 0x800) - 0x800;
+    let reduced_bits = bits - (relative & 0xfff0000000000000);
+    let reduced = __woozy_math_f64_from_bits(reduced_bits);
+    let power = f64(exponent);
+
+    let inverse = __woozy_math_f64_from_bits(pow_log_inverse(index));
+    let log_center = __woozy_math_f64_from_bits(pow_log_center(index));
+    let center_tail = __woozy_math_f64_from_bits(pow_log_tail(index));
+    // Splitting z makes both residual terms and the high term's square exact.
+    let zhigh = __woozy_math_f64_from_bits((reduced_bits + 0x80000000) & 0xffffffff00000000);
+    let zlow = reduced - zhigh;
+    let rhigh = zhigh * inverse - 1.0;
+    let rlow = zlow * inverse;
+    let r = rhigh + rlow;
+
+    let ln2_high = __woozy_math_f64_from_bits(0x3fe62e42fefa3800);
+    let ln2_low = __woozy_math_f64_from_bits(0x3d2ef35793c76730);
+    let t1 = power * ln2_high + log_center;
+    let t2 = t1 + r;
+    let lo1 = power * ln2_low + center_tail;
+    let lo2 = t1 - t2 + r;
+
+    let ar = -0.5 * r;
+    let ar2 = r * ar;
+    let ar3 = r * ar2;
+    let arhigh = -0.5 * rhigh;
+    let correction_high = rhigh * arhigh;
+    let high = t2 + correction_high;
+    let lo3 = rlow * (ar + arhigh);
+    let lo4 = t2 - high + correction_high;
+
+    let a1 = __woozy_math_f64_from_bits(0xbfe5555555555560);
+    let a2 = __woozy_math_f64_from_bits(0x3fe0000000000006);
+    let a3 = __woozy_math_f64_from_bits(0x3fe999999959554e);
+    let a4 = __woozy_math_f64_from_bits(0xbfe555555529a47a);
+    let a5 = __woozy_math_f64_from_bits(0xbff2495b9b4845e9);
+    let a6 = __woozy_math_f64_from_bits(0x3ff0002b8b263fc3);
+    let p = ar3 * (a1 + r * a2 + ar2 * (a3 + r * a4 + ar2 * (a5 + r * a6)));
+    let low = lo1 + lo2 + lo3 + lo4 + p;
+    let rounded = high + low;
+    return PowLog(high: rounded, low: high - rounded + low);
+}
+
+func pow_range_limit(bits u64, negative bool, underflows bool) f64 {
+    // Use normal products so the rounding direction selects zero, a
+    // subnormal, a finite maximum or infinity, with the correct sign.
+    var power u64 = 0x7000000000000000;
+    if underflows { power = 0x1000000000000000; }
+    let magnitude = power | (bits & 0x000fffffffffffff);
+    let factor = __woozy_math_f64_from_bits(magnitude);
+    if negative {
+        return __woozy_math_f64_from_bits(magnitude | 0x8000000000000000) * factor;
+    }
+    return factor * factor;
+}
+
+func pow_exp_extreme(correction f64, scale_bits u64, k u64) f64 {
+    if (k & 0x80000000) == 0 {
+        let scale = __woozy_math_f64_from_bits(scale_bits - (u64(1009) << 52));
+        let up = __woozy_math_f64_from_bits(0x7f00000000000000);
+        return up * (scale + scale * correction);
+    }
+    let corrected_scale = scale_bits + (u64(1022) << 52);
+    let scale = __woozy_math_f64_from_bits(corrected_scale);
+    var value = scale + scale * correction;
+    if fabs(value) < 1.0 {
+        // Round at the final precision before scaling into the subnormal range.
+        var one = 1.0;
+        if value < 0.0 { one = -1.0; }
+        let error = scale - value + scale * correction;
+        let leading = one + value;
+        let trailing = one - leading + value + error;
+        value = (leading + trailing) - one;
+        if value == 0.0 {
+            value = __woozy_math_f64_from_bits(corrected_scale & 0x8000000000000000);
+        }
+    }
+    return __woozy_math_f64_from_bits(0x0010000000000000) * value;
+}
+
+func pow_exp(value f64, low f64, negative bool) f64 {
+    let bits = __woozy_num_f64_bits(value);
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 0x3c9 {
+        let one = 1.0 + value;
+        if negative { return -one; }
+        return one;
+    }
+    if exponent >= 0x409 {
+        return pow_range_limit(bits, negative, (bits >> 63) != 0);
+    }
+
+    // Share the exp/exp2 table. Add the log product's low part to the
+    // reduced argument after subtracting both pieces of k*ln(2)/128.
+    let inv = __woozy_math_f64_from_bits(0x40671547652b82fe);
+    let shift = __woozy_math_f64_from_bits(0x4338000000000000);
+    let shifted = inv * value + shift;
+    let k = __woozy_num_f64_bits(shifted);
+    let rounded = shifted - shift;
+    let hi = __woozy_math_f64_from_bits(0xbf762e42fefa0000);
+    let lo = __woozy_math_f64_from_bits(0xbd0cf79abc9e3b3a);
+    let r = value + rounded * hi + rounded * lo + low;
+    let index = k & 127;
+    let tail = __woozy_math_f64_from_bits(exp2_table_tail(index));
+    var scale_bits = exp2_table_scale(index) + (k << 45);
+    if negative { scale_bits += 0x8000000000000000; }
+
+    let c2 = __woozy_math_f64_from_bits(0x3fdffffffffffdbd);
+    let c3 = __woozy_math_f64_from_bits(0x3fc555555555543c);
+    let c4 = __woozy_math_f64_from_bits(0x3fa55555cf172b91);
+    let c5 = __woozy_math_f64_from_bits(0x3f81111167a4d017);
+    let r2 = r * r;
+    let correction = tail + r + r2 * (c2 + r * c3) + r2 * r2 * (c4 + r * c5);
+    if exponent >= 0x408 { return pow_exp_extreme(correction, scale_bits, k); }
+    let scale = __woozy_math_f64_from_bits(scale_bits);
+    return scale + scale * correction;
+}
+
+// Nonzero finite exponents classify as fractional, odd integer or even integer.
+func pow_integer_parity(bits u64) u32 {
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 0x3ff { return 0; }
+    if exponent > 0x433 { return 2; }
+    let unit = u64(1) << (0x433 - exponent);
+    if (bits & (unit - 1)) != 0 { return 0; }
+    if (bits & unit) != 0 { return 1; }
+    return 2;
+}
+
+pub func pow(value0 f64, value1 f64) f64 {
+    const sign u64 = 0x8000000000000000;
+    const one u64 = 0x3ff0000000000000;
+    const infinity u64 = 0x7ff0000000000000;
+    var x = __woozy_num_f64_bits(value0);
+    let y = __woozy_num_f64_bits(value1);
+    let base = x & (sign - 1);
+    let exponent = y & (sign - 1);
+    let negative_exponent = (y & sign) != 0;
+    let top = exponent >> 52;
+    var negative = false;
+
+    if (x >> 52) - 1 >= 0x7fe || top - 0x3be >= 0x80 {
+        if exponent == 0 || exponent >= infinity {
+            if exponent == 0 || x == one { return 1.0; }
+            if base > infinity || exponent > infinity { return value0 + value1; }
+            if base == one { return 1.0; }
+            if (base < one) != negative_exponent { return 0.0; }
+            return value1 * value1;
+        }
+        if base == 0 || base >= infinity {
+            var squared = value0 * value0;
+            if (x & sign) != 0 && pow_integer_parity(y) == 1 { squared = -squared; }
+            if negative_exponent { return 1.0 / squared; }
+            return squared;
+        }
+        if (x & sign) != 0 {
+            let parity = pow_integer_parity(y);
+            if parity == 0 {
+                let difference = value0 - value0;
+                return difference / difference;
+            }
+            negative = parity == 1;
+            x = base;
+        }
+        if top - 0x3be >= 0x80 {
+            if base == one { return 1.0; }
+            if top < 0x3be {
+                if base > one { return 1.0 + value1; }
+                return 1.0 - value1;
+            }
+            return pow_range_limit(y, false, (base > one) == negative_exponent);
+        }
+        if (x >> 52) == 0 {
+            let normalized = __woozy_num_f64_bits(value0 * 4503599627370496.0);
+            x = (normalized & (sign - 1)) - (u64(52) << 52);
+        }
+    }
+
+    let logarithm = pow_log(x);
+    // Multiply the unevaluated log sum using an exact high product.
+    let yhigh = __woozy_math_f64_from_bits(y & 0xfffffffff8000000);
+    let ylow = value1 - yhigh;
+    let lhigh = __woozy_math_f64_from_bits(__woozy_num_f64_bits(logarithm.high) & 0xfffffffff8000000);
+    let llow = logarithm.high - lhigh + logarithm.low;
+    let high = yhigh * lhigh;
+    let low = ylow * lhigh + value1 * llow;
+    return pow_exp(high, low, negative);
+}
