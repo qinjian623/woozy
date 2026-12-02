@@ -259,6 +259,10 @@ func check_format_success() i32 {
         let mixed_template = text.repeat("中{0:^4}😀{{}}",257);
         let mixed_expected = text.repeat("中 x  😀{}",257);
         if fmt.format(mixed_template,["x"]) != mixed_expected { return 1346; }
+        if fmt.format("{0:>3}{1:^4}",["中","😀"]) != "  中 😀  " { return 1347; }
+        let mixed_prefix = text.repeat("中😀",513);
+        if fmt.format(mixed_prefix+"{0}",["x"]) != mixed_prefix+"x" { return 1348; }
+        if fmt.format("{0}中😀{1}",["","x"]) != "中😀x" { return 1349; }
 
         let wide = fmt.format("{:>1000000}",["x"]);
         if text.len(wide) != fmt.MAX_WIDTH { return 1326; }

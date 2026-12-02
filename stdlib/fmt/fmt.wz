@@ -67,9 +67,18 @@ const MODE_NONE u32 = 0;
 const MODE_AUTO u32 = 1;
 const MODE_INDEXED u32 = 2;
 
+struct Piece {
+    value string;
+    start usize;
+    stop usize;
+    scalar_start usize;
+    left usize;
+    right usize;
+}
+
 struct Buffer {
-    first string;
-    pieces option.Option[Vec[string]];
+    first Piece;
+    data option.Option[Vec[u8]];
     code_points usize;
     bytes usize;
 }
@@ -85,44 +94,131 @@ func check_size(code_points usize, bytes usize, count usize, size usize,
     }
 }
 
-func store(buffer inout Buffer, piece string, count usize, size usize) {
-    if count == 0 { return; }
+// All segments were checked against both result limits before being stored.
+func write_piece(data Vec[u8], value string, start usize, stop usize,
+        left usize, right usize) {
+    if left != 0 { vec.resize(data,vec.len(data)+left,32); }
+    if start != stop {
+        __woozy_text_append_utf8_range(data,value,start,stop);
+    }
+    if right != 0 { vec.resize(data,vec.len(data)+right,32); }
+}
+
+func piece_text(value string, start usize, stop usize) string {
+    let size = text.byte_len(value);
+    if start == 0 && stop == size { return value; }
+    if text.len(value) == size { return value[start:stop]; }
+    return text.compact_cursor_slice(value,u64(start),u64(stop));
+}
+
+// Concatenation consumes temporary immutable views. A single returned
+// substring instead retains the normal compact-copy policy for mixed UTF-8.
+func concat_operand(value string, start usize, stop usize,
+        scalar_start usize, count usize) string {
+    if start == 0 && stop == text.byte_len(value) { return value; }
+    return value[scalar_start:scalar_start+count];
+}
+
+// Retain the first piece as a source range until it can be returned or until
+// a second piece requires storage.
+func store_pending(buffer inout Buffer, value string, start usize, stop usize,
+        scalar_start usize, count usize, left usize, right usize,
+        size usize, terminal bool) {
     if buffer.code_points == 0 {
-        buffer.first = piece;
-    } else {
-        switch buffer.pieces {
-            case option.Option.Some(pieces): vec.push(pieces,piece);
-            case option.Option.None:
-                buffer.pieces = option.Option[Vec[string]].Some([buffer.first,piece]);
-        }
+        buffer.first = Piece(value:value,start:start,stop:stop,
+            scalar_start:scalar_start,left:left,right:right);
+        return;
+    }
+    let first = buffer.first;
+    // Two unpadded pieces need only the normal String concatenation.
+    if terminal && left == 0 && right == 0 && first.left == 0 && first.right == 0 {
+        let head = concat_operand(first.value,first.start,first.stop,
+            first.scalar_start,buffer.code_points);
+        let tail = concat_operand(value,start,stop,scalar_start,count);
+        let joined = head+tail;
+        buffer.first = Piece(value:joined,start:0,stop:buffer.bytes+size,
+            scalar_start:0,left:0,right:0);
+        return;
+    }
+    let data = vec.empty[u8]();
+    vec.reserve(data,buffer.bytes+size);
+    write_piece(data,first.value,first.start,first.stop,first.left,first.right);
+    write_piece(data,value,start,stop,left,right);
+    buffer.data = option.Option[Vec[u8]].Some(data);
+}
+
+func append_span(buffer inout Buffer, value string, start usize,
+        stop usize, count usize, offset usize, terminal bool) throws Error {
+    if count == 0 { return; }
+    let size = stop-start;
+    check_size(buffer.code_points,buffer.bytes,count,size,offset);
+    switch buffer.data {
+        case option.Option.Some(data):
+            __woozy_text_append_utf8_range(data,value,start,stop);
+        case option.Option.None:
+            store_pending(inout buffer,value,start,stop,offset,count,0,0,size,terminal);
     }
     buffer.code_points += count;
     buffer.bytes += size;
 }
 
-func append(buffer inout Buffer, piece string, count usize, offset usize) throws Error {
-    let size = text.byte_len(piece);
-    check_size(buffer.code_points,buffer.bytes,count,size,offset);
-    store(inout buffer,piece,count,size);
-}
-
 func append_value(buffer inout Buffer, value string, width usize,
-        alignment u32, offset usize) throws Error {
+        alignment u32, offset usize, terminal bool) throws Error {
     let count = text.len(value);
+    let size = text.byte_len(value);
     if width <= count {
-        append(inout buffer,value,count,offset);
+        if count == 0 { return; }
+        check_size(buffer.code_points,buffer.bytes,count,size,offset);
+        switch buffer.data {
+            case option.Option.Some(data):
+                __woozy_text_append_utf8_range(data,value,0,size);
+            case option.Option.None:
+                store_pending(inout buffer,value,0,size,0,count,0,0,size,terminal);
+        }
+        buffer.code_points += count;
+        buffer.bytes += size;
         return;
     }
     let padding = width-count;
-    let size = text.byte_len(value);
-    // Check before allocating padding. Check value bytes separately so the
-    // padded byte count cannot overflow before we enforce the result limit.
     check_size(buffer.code_points,buffer.bytes,width,size,offset);
     if padding > MAX_OUTPUT_BYTES-buffer.bytes-size {
         throw Error.OutputTooLarge(offset);
     }
-    let padded = aligned(value,padding,alignment);
-    store(inout buffer,padded,width,size+padding);
+    var left usize = 0;
+    if alignment == GREATER { left = padding; }
+    if alignment == CARET { left = padding/2; }
+    switch buffer.data {
+        case option.Option.Some(data): write_piece(data,value,0,size,left,padding-left);
+        case option.Option.None: store_pending(inout buffer,value,0,size,0,count,left,padding-left,size+padding,false);
+    }
+    buffer.code_points += width;
+    buffer.bytes += size+padding;
+}
+
+func finish_bytes(data Vec[u8]) string {
+    try {
+        return text.from_bytes(data);
+    } catch invalid text.Error {
+        // Complete spans of valid strings and ASCII spaces preserve UTF-8.
+        let impossible = data[vec.len(data)];
+        vec.push(data,impossible);
+        return "";
+    }
+}
+
+func finish(buffer inout Buffer) string {
+    switch buffer.data {
+        case option.Option.Some(data): return finish_bytes(data);
+        case option.Option.None:
+            let piece = buffer.first;
+            if piece.left != 0 || piece.right != 0 {
+                let data = vec.empty[u8]();
+                vec.reserve(data,buffer.bytes);
+                write_piece(data,piece.value,piece.start,piece.stop,piece.left,piece.right);
+                return finish_bytes(data);
+            }
+            return piece_text(piece.value,piece.start,piece.stop);
+    }
 }
 
 // Track both the public scalar offset for errors and the byte cursor for
@@ -153,7 +249,8 @@ func advance(value string, length usize, ascii bool, reader inout Reader) {
 }
 
 pub func format(template string, values Vec[string]) string throws Error {
-    var out = Buffer(first:"",pieces:option.Option[Vec[string]].None,code_points:0,bytes:0);
+    let empty = Piece(value:"",start:0,stop:0,scalar_start:0,left:0,right:0);
+    var out = Buffer(first:empty,data:option.Option[Vec[u8]].None,code_points:0,bytes:0);
     let length = text.len(template);
     let ascii = length == text.byte_len(template);
     var reader = Reader(index:0,offset:0,next:0,rune:0);
@@ -173,22 +270,15 @@ pub func format(template string, values Vec[string]) string throws Error {
                 check_size(0,0,length,text.byte_len(template),0);
                 return template;
             }
-            if ascii {
-                append(inout out,template[literal_start:reader.index],count,literal_start);
-            } else {
-                // A literal that exceeds the scalar limit must throw before
-                // compacting a heap-backed view.
-                check_size(out.code_points,out.bytes,count,0,literal_start);
-                let literal = text.compact_cursor_slice(template,literal_offset,reader.offset);
-                append(inout out,literal,count,literal_start);
-            }
+            append_span(inout out,template,usize(literal_offset),usize(reader.offset),
+                count,literal_start,reader.index == length);
         }
         if reader.index >= length { break; }
         if brace == LEFT_BRACE {
             let offset = reader.index;
             advance(template,length,ascii,inout reader);
             if reader.index < length && reader.rune == LEFT_BRACE {
-                append(inout out,"{",1,offset);
+                append_span(inout out,"{",0,1,1,offset,reader.index+1 == length);
                 advance(template,length,ascii,inout reader);
                 continue;
             }
@@ -272,33 +362,17 @@ pub func format(template string, values Vec[string]) string throws Error {
                 throw Error.MissingField(offset,field_index);
             }
             let value = values[field_index];
-            append_value(inout out,value,width,alignment,offset);
+            append_value(inout out,value,width,alignment,offset,reader.index == length);
         } else {
             let offset = reader.index;
             advance(template,length,ascii,inout reader);
             if reader.index < length && reader.rune == RIGHT_BRACE {
-                append(inout out,"}",1,offset);
+                append_span(inout out,"}",0,1,1,offset,reader.index+1 == length);
                 advance(template,length,ascii,inout reader);
             } else {
                 throw Error.MalformedTemplate(offset,Reason.UnexpectedClosingBrace);
             }
         }
     }
-    switch out.pieces {
-        case option.Option.Some(pieces):
-            // The two-piece case needs a single concatenation.
-            if vec.len(pieces) == 2 { return pieces[0] + pieces[1]; }
-            return text.join(pieces,"");
-        case option.Option.None: return out.first;
-    }
-}
-
-func aligned(value string, padding usize, alignment u32) string {
-    if alignment == GREATER { return text.repeat(" ",padding)+value; }
-    if alignment == CARET {
-        let left = padding/2;
-        return text.repeat(" ",left)+value+text.repeat(" ",padding-left);
-    }
-    // A bare width and explicit left alignment use the same padding.
-    return value+text.repeat(" ",padding);
+    return finish(inout out);
 }

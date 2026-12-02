@@ -504,6 +504,8 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
       logical_path == "std/io") return true;
   if (spec.operation == SystemOperation::vec_try_move_trivial &&
       logical_path == "std/deque") return true;
+  if (spec.operation == SystemOperation::text_append_utf8_range &&
+      logical_path == "std/fmt") return true;
   if (logical_path == "std/csv" &&
       (spec.operation == SystemOperation::text_classify_ascii ||
        spec.operation == SystemOperation::text_append_utf8_range ||

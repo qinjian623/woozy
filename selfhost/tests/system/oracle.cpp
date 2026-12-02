@@ -148,6 +148,10 @@ void validate_csv_access() {
     const auto *spec = lang::hir::system_operation_spec(operation);
     if (!spec || spec->owner != owner)
       die("wrong owner for a shared std/csv operation");
+    if (lang::hir::system_operation_allows_module(*spec, "std/fmt") !=
+        (operation == text_append_utf8_range) ||
+        lang::hir::system_operation_allows_module(*spec, "std/fmt/child"))
+      die("unexpected access to a shared std/fmt operation");
     for (const std::string_view allowed : {owner, std::string_view("std/csv")})
       if (!lang::hir::system_operation_allows_module(*spec, allowed))
         die("missing owner or std/csv access");
