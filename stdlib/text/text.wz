@@ -507,7 +507,12 @@ pub func count(value string, needle string) usize {
     if needle_length == 0 { return length+1; }
     if needle_length > length { return 0; }
     // A single scalar has no prefix or overlap state to maintain.
-    if needle_length == 1 { return __woozy_text_count_rune(value,needle[0]); }
+    if needle_length == 1 {
+        let width = byte_len(needle);
+        // Each non-ASCII scalar consumes part of the input's extra UTF-8 bytes.
+        if width > 1 && width-1 > byte_len(value)-length { return 0; }
+        return __woozy_text_count_rune(value,needle[0]);
+    }
     let table = match_table(needle,false);
     var cursor = SearchCursor(offset:0,index:0);
     return scan_matches(value,table,inout cursor,~usize(0),0);

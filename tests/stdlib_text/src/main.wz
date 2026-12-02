@@ -570,6 +570,11 @@ func check_count() i32 {
         text.count(scalars,"\u{10ffff}") != 2 ||
         text.count(scalars,"\u{81}") != 0 ||
         text.count("","\u{10ffff}") != 0 { return 318; }
+    let prefix = text.repeat("a",128);
+    let sparse = prefix + "é";
+    if text.count(sparse,"😀") != 0 || text.count(sparse,"é") != 1 { return 319; }
+    let equal_width = prefix + "中";
+    if text.count(equal_width,"中") != 1 || text.count(equal_width,"串") != 0 { return 320; }
     return 0;
 }
 
