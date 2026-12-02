@@ -10,9 +10,9 @@
 // push_front/push_back are amortized O(1): a full ring grows by doubling and
 // may move one wrapped segment, so n pushes cost O(n) total. pop_front,
 // pop_back, peek_front, peek_back, get and is_empty are O(1). to_vec copies
-// the live range front-to-back into a new Vec in O(length). clear is O(length)
-// and keeps the allocated ring for reuse. Popping an empty deque returns
-// option.Option.None; it never panics or throws.
+// the live range front-to-back into a new Vec in O(length). clear keeps the
+// ring for reuse and only visits slots that may hold owners. Popping an empty
+// deque returns option.Option.None without panicking or throwing.
 package deque;
 
 import "std/option" as option;
@@ -289,14 +289,19 @@ pub func to_vec[T](values Deque[T]) Vec[T] {
     return move out;
 }
 
-// clear removes all elements and keeps the allocated ring for reuse. Only
-// the live logical range is visited, so the cost is O(len), not O(capacity).
+// clear removes all elements and keeps the allocated ring for reuse.
 pub func clear[T](values Deque[T]) {
     let state = values.cursor[0];
     let slots = values.slots;
     let ring = state.capacity;
     var i = state.head;
     var remaining = state.length;
+    // A successful zero-length move proves the slots have no copy or drop
+    // operations. Dead slots are overwritten before they are reused.
+    if remaining != 0 &&
+       __woozy_vec_try_move_trivial[option.Option[T]](slots, 0, 0, 0) {
+        remaining = 0;
+    }
     // Clear one contiguous segment at a time, starting with the head.
     for remaining != 0 {
         var count = ring - i;

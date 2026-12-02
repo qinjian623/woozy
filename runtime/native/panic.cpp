@@ -615,6 +615,7 @@ extern "C" bool lang_vec_try_move_trivial_v1(
   if (destination > limit || source > limit ||
       count > limit - destination || count > limit - source)
     vec_panic(4);
+  // Even an empty move reports whether the element has owner operations.
   if (has_owner_ops(v)) return false;
   if (count && destination != source) {
     (void)checked_payload_bytes(limit, v->stride);
