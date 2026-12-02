@@ -16,6 +16,7 @@ namespace {
 
 constexpr uint64_t kMaxU64 = ~uint64_t{0};
 constexpr uint32_t kReachable = 1u;
+constexpr uint32_t kHasSnapshotEdges = 2u;
 
 uint32_t g_lock_next;
 uint32_t g_lock_serving;
@@ -197,6 +198,7 @@ struct CountContext {
   Node *nodes;
   uint64_t count;
   uint64_t edges;
+  bool has_snapshot_edges;
 };
 
 static void count_visitor(void *target, void *context) noexcept {
@@ -210,6 +212,7 @@ static void count_visitor(void *target, void *context) noexcept {
   if (state->nodes[index].incoming == kMaxU64)
     gc_panic(7, reinterpret_cast<uintptr_t>(target));
   ++state->nodes[index].incoming;
+  state->has_snapshot_edges = true;
 }
 
 struct MarkContext {
@@ -388,10 +391,12 @@ lang_gc_collect_stopped_v1(LangGcStats *out) noexcept {
   for (uint64_t index = 0; index < count; ++index)
     nodes[index].refs = load_refs(nodes[index].object);
 
-  CountContext counting{nodes, count, 0};
+  CountContext counting{nodes, count, 0, false};
   for (uint64_t index = 0; index < count; ++index) {
     Node &node = nodes[index];
+    counting.has_snapshot_edges = false;
     node.ops.trace(node.object, count_visitor, &counting);
+    if (counting.has_snapshot_edges) node.flags |= kHasSnapshotEdges;
   }
   stats.traced_edges = counting.edges;
 
@@ -424,7 +429,10 @@ lang_gc_collect_stopped_v1(LangGcStats *out) noexcept {
   // edge, and tracing has no other effects in the stopped world.
   while (marking.top && marking.unmarked) {
     Node *node = stack[--marking.top];
-    node->ops.trace(node->object, mark_visitor, &marking);
+    // The complete count pass has already identified which callbacks have
+    // any targets in the same snapshot. External edges cannot grow the mark.
+    if (node->flags & kHasSnapshotEdges)
+      node->ops.trace(node->object, mark_visitor, &marking);
   }
 
   stats.reachable = count - marking.unmarked;

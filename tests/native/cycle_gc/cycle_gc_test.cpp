@@ -772,16 +772,24 @@ static void release_snapshot_test_cell(void *opaque) noexcept {
 static bool test_traced_addresses_in_and_outside_snapshot() noexcept {
   // The endpoints are registered. The gaps and the two addresses outside
   // the range are valid leaf objects the collector must count but never mark.
-  GcObject cells[7]{};
+  GcObject cells[9]{};
   for (auto &cell : cells) cell.refs = 1;
   GcObject &root = cells[3];
   root.refs += 3; // The two back edges and the external root.
-  for (auto &cell : cells) root.edges[root.edge_count++] = &cell;
-  constexpr int endpoints[] = {1, 5};
+  constexpr int root_targets[] = {0, 1, 2, 3, 4, 6, 7};
+  for (const int index : root_targets)
+    root.edges[root.edge_count++] = &cells[index];
+  constexpr int endpoints[] = {1, 7};
   for (const int endpoint : endpoints) {
     cells[endpoint].edges[0] = &root;
     cells[endpoint].edge_count = 1;
   }
+
+  // Sorted after root, so this root is popped before the two endpoints have
+  // been reached. Its single edge points outside the registered graph.
+  GcObject &leaf_owner = cells[5];
+  leaf_owner.edges[0] = &cells[8];
+  leaf_owner.edge_count = 1;
 
   const LangGcOps ops{
       object_trace,
@@ -794,23 +802,27 @@ static bool test_traced_addresses_in_and_outside_snapshot() noexcept {
       [](void *opaque) noexcept { ++static_cast<GcObject *>(opaque)->refs; },
       release_snapshot_test_cell};
 
-  constexpr int registration_order[] = {1, 5, 3};
+  constexpr int registration_order[] = {1, 7, 3, 5};
   for (const int index : registration_order)
     REQUIRE(lang_gc_register_v1(&cells[index], &ops) == LANG_GC_OK);
 
   LangGcStats stats{};
   REQUIRE(lang_gc_collect_stopped_v1(&stats) == LANG_GC_OK);
-  REQUIRE(stats.registered == 3 && stats.traced_edges == 9);
-  REQUIRE(stats.reachable == 3 && stats.registry_live_after == 3);
+  REQUIRE(stats.registered == 4 && stats.traced_edges == 10);
+  REQUIRE(stats.reachable == 4 && stats.registry_live_after == 4);
   REQUIRE(stats.candidates == 0 && stats.pinned == 0);
   REQUIRE(stats.cleared == 0 && stats.collected == 0);
 
   release_snapshot_test_cell(&root);
   REQUIRE(lang_gc_collect_stopped_v1(&stats) == LANG_GC_OK);
-  REQUIRE(stats.registered == 3 && stats.traced_edges == 9);
-  REQUIRE(stats.reachable == 0 && stats.registry_live_after == 0);
+  REQUIRE(stats.registered == 4 && stats.traced_edges == 10);
+  REQUIRE(stats.reachable == 1 && stats.registry_live_after == 1);
   REQUIRE(stats.candidates == 3 && stats.pinned == 3);
   REQUIRE(stats.cleared == 3 && stats.collected == 3);
+  REQUIRE(leaf_owner.refs == 1 && cells[8].refs == 1);
+  ops.clear(&leaf_owner);
+  release_snapshot_test_cell(&leaf_owner);
+  REQUIRE(lang_gc_registry_live_v1() == 0);
   for (const auto &cell : cells) REQUIRE(cell.refs == 0);
   REQUIRE(track_live_count() == 0);
   return true;
