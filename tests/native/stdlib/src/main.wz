@@ -51,6 +51,16 @@ func dates() bool {
         }
         if !range_error || !date_error { return false; }
         if time.parse_rfc3339("1970-01-01T08:00:00+08:00").seconds != 0 { return false; }
+        let fractional = time.parse_rfc3339("1969-12-31t16:00:00.123456789-08:00");
+        if fractional.seconds != 0 || fractional.nanoseconds != 123456789 { return false; }
+        for invalid in ["２０２６-01-01T00:00:00Z","1970-01-01T00:00:00.","1970-01-01T00:00:00+24:00"] {
+            var invalid_date = false;
+            try { let ignored = time.parse_rfc3339(invalid); }
+            catch error time.Error {
+                switch error { case time.Error.InvalidDate: invalid_date=true; default: return false; }
+            }
+            if !invalid_date { return false; }
+        }
         let minimum = os.Timespec(seconds:-9223372036854775808,nanoseconds:999999999);
         let maximum = os.Timespec(seconds:9223372036854775807,nanoseconds:0);
         if time.to_timestamp(time.from_timestamp(minimum)).seconds != minimum.seconds ||

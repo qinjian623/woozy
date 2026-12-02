@@ -161,32 +161,30 @@ pub func parse_rfc3339(value string) os.Timespec throws Error {
     // scanning the fraction so an unbounded digit run is constant-time work.
     if length < 20 || length > 35 { throw Error.InvalidDate; }
     // The accepted grammar is ASCII-only. Equal byte and scalar counts mean
-    // this valid UTF-8 text is ASCII, so reject every other text before the
-    // single bounded byte copy below.
+    // this valid UTF-8 text is ASCII, so scalar indexing reads bytes directly.
     if text.byte_len(value) != length { throw Error.InvalidDate; }
-    let b = text.bytes(value);
-    if b[4] != 45 || b[7] != 45 || (b[10] != 84 && b[10] != 116) ||
-       b[13] != 58 || b[16] != 58 { throw Error.InvalidDate; }
-    if b[0] < 48 || b[0] > 57 || b[1] < 48 || b[1] > 57 ||
-       b[2] < 48 || b[2] > 57 || b[3] < 48 || b[3] > 57 ||
-       b[5] < 48 || b[5] > 57 || b[6] < 48 || b[6] > 57 ||
-       b[8] < 48 || b[8] > 57 || b[9] < 48 || b[9] > 57 ||
-       b[11] < 48 || b[11] > 57 || b[12] < 48 || b[12] > 57 ||
-       b[14] < 48 || b[14] > 57 || b[15] < 48 || b[15] > 57 ||
-       b[17] < 48 || b[17] > 57 || b[18] < 48 || b[18] > 57 { throw Error.InvalidDate; }
-    let year = i64(b[0]-48)*1000+i64(b[1]-48)*100+i64(b[2]-48)*10+i64(b[3]-48);
-    let month = i64(b[5]-48)*10+i64(b[6]-48);
-    let day = i64(b[8]-48)*10+i64(b[9]-48);
-    let hour = i64(b[11]-48)*10+i64(b[12]-48);
-    let minute = i64(b[14]-48)*10+i64(b[15]-48);
-    let second = i64(b[17]-48)*10+i64(b[18]-48);
+    if value[4] != 45 || value[7] != 45 || (value[10] != 84 && value[10] != 116) ||
+       value[13] != 58 || value[16] != 58 { throw Error.InvalidDate; }
+    if value[0] < 48 || value[0] > 57 || value[1] < 48 || value[1] > 57 ||
+       value[2] < 48 || value[2] > 57 || value[3] < 48 || value[3] > 57 ||
+       value[5] < 48 || value[5] > 57 || value[6] < 48 || value[6] > 57 ||
+       value[8] < 48 || value[8] > 57 || value[9] < 48 || value[9] > 57 ||
+       value[11] < 48 || value[11] > 57 || value[12] < 48 || value[12] > 57 ||
+       value[14] < 48 || value[14] > 57 || value[15] < 48 || value[15] > 57 ||
+       value[17] < 48 || value[17] > 57 || value[18] < 48 || value[18] > 57 { throw Error.InvalidDate; }
+    let year = i64(value[0]-48)*1000+i64(value[1]-48)*100+i64(value[2]-48)*10+i64(value[3]-48);
+    let month = i64(value[5]-48)*10+i64(value[6]-48);
+    let day = i64(value[8]-48)*10+i64(value[9]-48);
+    let hour = i64(value[11]-48)*10+i64(value[12]-48);
+    let minute = i64(value[14]-48)*10+i64(value[15]-48);
+    let second = i64(value[17]-48)*10+i64(value[18]-48);
     var nanoseconds i64 = 0;
     var end usize = 19;
-    if b[end] == 46 {
+    if value[end] == 46 {
         end += 1;
         let start = end;
         for end < length {
-            let digit = b[end];
+            let digit = value[end];
             if digit < 48 || digit > 57 { break; }
             nanoseconds = nanoseconds*10+i64(digit)-48;
             end += 1;
@@ -195,18 +193,18 @@ pub func parse_rfc3339(value string) os.Timespec throws Error {
         for var index = end-start; index < 9; index += 1 { nanoseconds *= 10; }
     }
     var offset i64 = 0;
-    if end+1 == length && (b[end] == 90 || b[end] == 122) {}
+    if end+1 == length && (value[end] == 90 || value[end] == 122) {}
     else {
-        if end+6 != length || (b[end] != 43 && b[end] != 45) || b[end+3] != 58 { throw Error.InvalidDate; }
-        if b[end+1] < 48 || b[end+1] > 57 || b[end+2] < 48 || b[end+2] > 57 ||
-           b[end+4] < 48 || b[end+4] > 57 || b[end+5] < 48 || b[end+5] > 57 {
+        if end+6 != length || (value[end] != 43 && value[end] != 45) || value[end+3] != 58 { throw Error.InvalidDate; }
+        if value[end+1] < 48 || value[end+1] > 57 || value[end+2] < 48 || value[end+2] > 57 ||
+           value[end+4] < 48 || value[end+4] > 57 || value[end+5] < 48 || value[end+5] > 57 {
             throw Error.InvalidDate;
         }
-        let offset_hour = i64(b[end+1]-48)*10+i64(b[end+2]-48);
-        let offset_minute = i64(b[end+4]-48)*10+i64(b[end+5]-48);
+        let offset_hour = i64(value[end+1]-48)*10+i64(value[end+2]-48);
+        let offset_minute = i64(value[end+4]-48)*10+i64(value[end+5]-48);
         if offset_hour > 23 || offset_minute > 59 { throw Error.InvalidDate; }
         offset = offset_hour*3600+offset_minute*60;
-        if b[end] == 45 { offset = -offset; }
+        if value[end] == 45 { offset = -offset; }
     }
     let result = to_timestamp(DateTime(year:year,month:month,day:day,hour:hour,
         minute:minute,second:second,nanoseconds:nanoseconds));
