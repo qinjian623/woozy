@@ -45,35 +45,42 @@ pub func socket(family i32, kind i32, protocol i32) Socket throws os.Error {
     return from_fd(os.check(__woozy_net_socket(family,kind,protocol)));
 }
 pub func close(socket Socket) throws os.Error { os.close(file(socket)); }
-func ipv4(value string) Address throws os.Error {
-    let length = text.len(value);
-    // Dotted decimal has four components of one to three ASCII digits.
-    if length < 7 || length > 15 || text.byte_len(value) != length {
-        throw os.Error.System(22,0);
+const INVALID_IPV4_BITS u64 = 0x100000000;
+
+// Dotted decimal has four components of one to three ASCII digits.
+func ipv4_bits(value string, start usize) u64 {
+    let end = text.len(value);
+    let length = end-start;
+    if length < 7 || length > 15 || text.byte_len(value) != end {
+        return INVALID_IPV4_BITS;
     }
     var combined u32 = 0;
     var number u32 = 0;
     var separators usize = 0;
     var has_digit = false;
-    for var index usize = 0; index < length; index += 1 {
+    for var index = start; index < end; index += 1 {
         let byte = value[index];
         if byte == 46 {
-            if !has_digit || separators == 3 { throw os.Error.System(22,0); }
+            if !has_digit || separators == 3 { return INVALID_IPV4_BITS; }
             combined = (combined << 8) | number;
             separators += 1;
             number = 0;
             has_digit = false;
         } else {
             if byte < 48 || byte > 57 || (has_digit && number == 0) {
-                throw os.Error.System(22,0);
+                return INVALID_IPV4_BITS;
             }
             number = number * 10 + byte - 48;
-            if number > 255 { throw os.Error.System(22,0); }
+            if number > 255 { return INVALID_IPV4_BITS; }
             has_digit = true;
         }
     }
-    if separators != 3 || !has_digit { throw os.Error.System(22,0); }
-    combined = (combined << 8) | number;
+    if separators != 3 || !has_digit { return INVALID_IPV4_BITS; }
+    return u64((combined << 8) | number);
+}
+func ipv4(value string) Address throws os.Error {
+    let combined = ipv4_bits(value,0);
+    if combined == INVALID_IPV4_BITS { throw os.Error.System(22,0); }
     return Address(family:AF_INET,port:0,flags:0,scope:0,reserved:0,
         data:[u8(combined >> 24),u8((combined >> 16) & 255),
               u8((combined >> 8) & 255),u8(combined & 255)]);

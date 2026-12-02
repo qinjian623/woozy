@@ -167,7 +167,32 @@ func numeric_lookup() bool throws os.Error {
         lookup_error("127.0.0.1.",net.AF_INET6,2) &&
         lookup_error("",net.AF_UNSPEC,22) && lookup_error("",net.AF_UNIX,97);
 }
+func packed_ipv4() bool throws os.Error {
+    let direct = net.inet_pton(net.AF_INET,"255.255.255.255");
+    let embedded = net.inet_pton(net.AF_INET6,"::ffff:255.255.255.255");
+    if vec.len(direct.data) != 4 || vec.len(embedded.data) != 16 { return false; }
+    for var index usize = 0; index < 4; index += 1 {
+        if direct.data[index] != 255 || embedded.data[index+12] != 255 { return false; }
+    }
+    for family in [net.AF_INET,net.AF_INET6] {
+        for malformed in ["255.255.255.256","01.2.3.4"] {
+            var value = malformed;
+            if family == net.AF_INET6 { value = "::ffff:"+malformed; }
+            var rejected = false;
+            try { let address = net.inet_pton(family,value); }
+            catch error os.Error {
+                switch error {
+                    case os.Error.System(code,completed): rejected = code == 22 && completed == 0;
+                    default: {}
+                }
+            }
+            if !rejected { return false; }
+        }
+    }
+    return true;
+}
 func networking() bool throws os.Error {
+    if !packed_ipv4() { return false; }
     if !numeric_lookup() { return false; }
     if !numeric_ipv6() { return false; }
     let resolved = net.getaddrinfo("localhost",80,net.AF_UNSPEC);
