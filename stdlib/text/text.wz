@@ -14,7 +14,7 @@ pub func len(value string) usize { return __woozy_text_len(value); }
 pub func byte_len(value string) usize { return __woozy_text_byte_len(value); }
 pub func from_bytes(value Vec[u8]) string throws Error {
     switch __woozy_text_from_bytes(value) {
-        case result.Result.Ok(text): return text;
+        case result.Result.Ok(text): return move text;
         case result.Result.Err(error): throw Error.InvalidUtf8;
     }
 }
