@@ -380,7 +380,7 @@ func wz_normalize_string_from_bytes(data Vec[u8]) string {
 func wz_normalize_single_scalar(value string, compat bool) string {
     var cursor u64 = 0;
     let rune = text.cursor_next(value,inout cursor);
-    if rune >= 0xac00 && rune <= 0xd7a3 { return wz_normalize_impl(value,compat,false); }
+    if rune >= 0xac00 && rune <= 0xd7a3 { return wz_normalize_single_hangul(rune); }
     var row string = "";
     if compat {
         row = wz_normalize_single_row_nfkd(rune);
@@ -389,4 +389,25 @@ func wz_normalize_single_scalar(value string, compat bool) string {
     }
     if row == "" { return value; }
     return row;
+}
+
+
+// For one Hangul syllable the Jamo are all three-byte UTF-8 scalars with
+// combining class zero. Emit those bytes directly without a rune buffer.
+func wz_normalize_jamo_bytes(out Vec[u8], offset usize, rune u32) {
+    out[offset] = u8(0xe0 | (rune >> 12));
+    out[offset + 1] = u8(0x80 | ((rune >> 6) & 0x3f));
+    out[offset + 2] = u8(0x80 | (rune & 0x3f));
+}
+
+func wz_normalize_single_hangul(rune u32) string {
+    let index = rune - 0xac00;
+    let tail = index % 28;
+    var length usize = 6;
+    if tail != 0 { length = 9; }
+    let bytes = vec.make[u8](length,0);
+    wz_normalize_jamo_bytes(bytes,0,0x1100 + index / 588);
+    wz_normalize_jamo_bytes(bytes,3,0x1161 + (index % 588) / 28);
+    if tail != 0 { wz_normalize_jamo_bytes(bytes,6,0x11a7 + tail); }
+    return wz_normalize_string_from_bytes(bytes);
 }
