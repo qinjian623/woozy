@@ -12,7 +12,9 @@
   std::map<const ir::Instruction *, std::vector<LocalSlotId>> restore_text_patterns_before;
 
   // The original enum copy already validated and retained this owner on
-  // the exact matched tag. Test overflow at the original projection copy.
+  // the exact matched tag. String is not a traced GC edge, so the same
+  // stack-only borrowing is valid whether or not the program needs GC.
+  // Test overflow at the original projection copy.
   llvm::Value *text_pattern_initial_owner(llvm::Value *value) {
     auto *owner = builder.CreateExtractValue(value, {3});
     auto *entry = builder.GetInsertBlock();
@@ -25,7 +27,7 @@
     builder.SetInsertPoint(choose);
     auto *unobserved = builder.CreateAnd(builder.CreateIsNull(vec_observer()),
         builder.CreateIsNotNull(single_thread_vec_marker()));
-    builder.CreateCondBr(builder.CreateAnd(unobserved, gc_free_vec_allowed()), inspect, retain);
+    builder.CreateCondBr(unobserved, inspect, retain);
     builder.SetInsertPoint(inspect);
     auto *refs = builder.CreateLoad(builder.getInt64Ty(), owner);
     refs->setAlignment(llvm::Align(8));

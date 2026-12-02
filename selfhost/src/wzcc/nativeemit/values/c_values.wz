@@ -434,11 +434,7 @@ pub func text_pattern_initial_owner(value emitcore.Value,
     let no_observer = c_icmp("eq", "ptr", observer.reference, "null", inout state);
     let marked = c_icmp("ne", "ptr", marker.reference, "null", inout state);
     let unobserved = c_binop("and", "i1", no_observer.reference, marked.reference, inout state);
-    state.d.gc_free_vec_move = true;
-    let gc_free = emitcore.result("i1", "load i1, ptr " +
-        emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
-    let allowed = c_binop("and", "i1", unobserved.reference, gc_free.reference, inout state);
-    c_cond_branch(allowed, inspect, retain, inout state);
+    c_cond_branch(unobserved, inspect, retain, inout state);
     emitcore.position(inspect, inout state);
     let refs = emitcore.result("i64", "load atomic i64, ptr " + owner.reference +
         " monotonic, align 8", inout state);
