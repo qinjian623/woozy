@@ -1940,6 +1940,9 @@ class Emitter {
     case ir::Op::move:
       v = builder.CreateLoad(lower_type(i.type), slots.at(i.slot.value));
       if (active.at(i.slot.value)) builder.CreateStore(builder.getFalse(), active.at(i.slot.value));
+      if (auto subject = transferred_pattern_subjects.find(i.slot);
+          subject != transferred_pattern_subjects.end())
+        builder.CreateStore(builder.getFalse(), active.at(subject->second.value));
       break;
     case ir::Op::take:
       builder.CreateStore(builder.getFalse(), active.at(i.slot.value)); break;

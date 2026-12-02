@@ -431,6 +431,7 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
         let plan = patternborrow.plan(function, state.input.hir);
         state.frame.borrowed_pattern_copies = plan.copies;
         state.frame.borrowed_pattern_slots = plan.slots;
+        state.frame.transferred_pattern_subjects = plan.transfers;
         switch comparisons {
             case option.Option.Some(proven): projected_vec_read_plan(function, proven, inout state);
             case option.Option.None: {}

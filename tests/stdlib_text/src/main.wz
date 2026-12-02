@@ -88,6 +88,23 @@ func check_legacy() i32 {
         if text.join(["", "", ""], "") != "" { return 127; }
         if text.replace("中🌱\0🌱中", "🌱", ".") != "中.\0.中" { return 128; }
     } catch error text.Error { return 129; }
+    try {
+        var decoded = text.from_bytes(text.bytes("中\0😀z"));
+        let alias = decoded[1:];
+        decoded = text.from_bytes(vec.empty[u8]());
+        if decoded != "" || alias != "\0😀z" { return 130; }
+        try {
+            var invalid Vec[u8] = [0xff];
+            decoded = text.from_bytes(invalid);
+            return 131;
+        } catch error text.Error {
+            switch error {
+                case text.Error.InvalidUtf8: {}
+                case text.Error.InvalidScalar(value): return 132;
+            }
+        }
+        if decoded != "" || alias != "\0😀z" { return 133; }
+    } catch error text.Error { return 134; }
     return 0;
 }
 

@@ -11,6 +11,7 @@ import "std/vec" as vec;
 pub struct Plan {
     pub copies Vec[bool];
     pub slots Vec[bool];
+    pub transfers option.Option[map.Map[usize, usize]];
 }
 
 struct Point {
@@ -190,13 +191,18 @@ func same_input(left Vec[usize], right Vec[usize]) bool {
 
 func starts_candidate(body ir.Function, context types.Context, selected usize,
                       predecessor usize) bool {
-    let row = body.blocks[selected].instructions;
+    let arm = body.blocks[selected];
+    let row = arm.instructions;
     if vec.len(row) < 4 || !op_is(row[0].op, ir.Op.EnumPayload) ||
        !op_is(row[1].op, ir.Op.Copy) || !op_is(row[2].op, ir.Op.Store) ||
        !input_is(row[1].inputs, row[0].result) ||
-       !input_is(row[2].inputs, row[1].result) ||
-       model.type_kind_id(value_kind(context, row[1].type_id)) !=
-           model.type_kind_id(model.TypeKind.Vec) { return false; }
+       !input_is(row[2].inputs, row[1].result) { return false; }
+    let kind = model.type_kind_id(value_kind(context, row[1].type_id));
+    if kind != model.type_kind_id(model.TypeKind.Vec) &&
+       kind != model.type_kind_id(model.TypeKind.String) { return false; }
+    if kind == model.type_kind_id(model.TypeKind.String) &&
+       (vec.len(row) != 10 || ir.exit_id(arm.terminator.kind) != ir.exit_id(ir.Exit.Return) ||
+        !op_is(row[3].op, ir.Op.Move)) { return false; }
 
     let binding = body.slots[row[2].slot];
     if option.is_some(binding.parameter) || binding.is_inout { return false; }
@@ -290,8 +296,115 @@ func safe_arm(body ir.Function, context types.Context, index Index,
     return false;
 }
 
+// These native text operations publish a fresh owner on success, including
+// the ownerless empty string. A read, call, or alias-returning slice cannot
+// establish that the ordinary String retain would be unobservable.
+func fresh_text_result(producer ir.Instruction, identity u64) bool {
+    if !op_is(producer.op, ir.Op.SystemCall) ||
+       !option.is_some(producer.origin) { return false; }
+    switch producer.origin {
+        case option.Option.Some(origin): if u64(origin) != identity { return false; }
+        case option.Option.None: return false;
+    }
+    switch producer.system {
+        case option.Option.Some(operation):
+            // text_from_bytes, text_from_rune, text_from_bytes_range.
+            return operation == 31 || operation == 32 || operation == 246;
+        case option.Option.None: return false;
+    }
+}
+
+func is_type_parameter(context types.Context, id usize, parameter usize) bool {
+    switch types.find(context, id) {
+        case option.Option.Some(value):
+            return model.type_kind_id(value.kind) ==
+                model.type_kind_id(model.TypeKind.TypeParameter) &&
+                value.declaration == parameter;
+        case option.Option.None: return false;
+    }
+}
+
+func text_result_shape(module hir.HirModule, id usize, payload usize, selected usize) bool {
+    let context = module.types;
+    switch types.find(context, id) {
+        case option.Option.Some(value): {
+            if vec.len(value.type_args) != 2 || value.type_args[0] != payload { return false; }
+            switch types.find(context, value.type_args[1]) {
+                case option.Option.Some(error_type):
+                    if model.type_kind_id(error_type.kind) !=
+                        model.type_kind_id(model.TypeKind.SignedInt) ||
+                        error_type.bits != 32 { return false; }
+                case option.Option.None: return false;
+            }
+            for decl in module.nominals {
+                if decl.symbol != value.declaration { continue; }
+                let variants = decl.variants;
+                if vec.len(decl.params) != 2 || vec.len(variants) != 2 ||
+                   variants[0].symbol != selected || vec.len(variants[0].payload) != 1 ||
+                   vec.len(variants[1].payload) != 1 { return false; }
+                return is_type_parameter(context, variants[0].payload[0].type_id,
+                                         decl.params[0].symbol) &&
+                       is_type_parameter(context, variants[1].payload[0].type_id,
+                                         decl.params[1].symbol);
+            }
+        }
+        case option.Option.None: {}
+    }
+    return false;
+}
+
+func safe_transfer(body ir.Function, module hir.HirModule, index Index,
+                   candidate Candidate, subject usize) bool {
+    let arm = body.blocks[candidate.selected];
+    let row = arm.instructions;
+    // Logical copy/store must feed a sole move-return, with the binding and
+    // subject as the two final cleanup operations and no callbacks between.
+    if option.is_none(single_user(body, index, row[0].result, ir.Op.Copy)) ||
+       option.is_none(single_user(body, index, row[1].result, ir.Op.Store)) ||
+       index.accesses[candidate.binding].total != 3 ||
+       row[3].slot != candidate.binding ||
+       !op_is(row[4].op, ir.Op.Store) || !op_is(row[5].op, ir.Op.Take) ||
+       row[5].slot != row[4].slot || row[4].slot == subject ||
+       row[4].slot == candidate.binding || index.accesses[row[4].slot].total != 2 ||
+       !op_is(row[6].op, ir.Op.ExitBegin) || !op_is(row[7].op, ir.Op.SaveOutput) ||
+       !op_is(row[8].op, ir.Op.Destroy) || row[8].slot != candidate.binding ||
+       !op_is(row[9].op, ir.Op.Destroy) || row[9].slot != subject { return false; }
+    switch row[6].exit {
+        case option.Option.Some(site): {
+            switch site.kind {
+                case hir.ExitKind.Return: {}
+                default: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+    let result = row[3].result;
+    if !input_is(row[4].inputs, result) || !input_is(row[6].inputs, result) ||
+       !input_is(row[7].inputs, result) || !input_is(arm.terminator.inputs, result) {
+        return false;
+    }
+    switch map.get(index.users, arm.terminator.inputs[0]) {
+        case option.Option.Some(use):
+            return use.count == 4 &&
+                text_result_shape(module, body.slots[subject].type_id, row[0].type_id,
+                                  row[0].variant);
+        case option.Option.None: return false;
+    }
+}
+
+func mark_transfer(output inout Plan, binding usize, subject usize) {
+    switch output.transfers {
+        case option.Option.Some(transfers): map.insert(transfers, binding, subject);
+        case option.Option.None: {
+            let transfers = map.new[usize, usize]();
+            map.insert(transfers, binding, subject);
+            output.transfers = option.Option[map.Map[usize, usize]].Some(transfers);
+        }
+    }
+}
+
 func prove(body ir.Function, module hir.HirModule, index Index, candidate Candidate,
-           output Plan) {
+           output inout Plan) {
     let entry = body.blocks[candidate.entry].instructions;
     let test = entry[vec.len(entry) - 1];
     let definition = map.get(index.definitions, test.inputs[0]);
@@ -335,23 +448,43 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
                 live_on_edge = false;
             }
         }
-        if live_on_edge && safe_arm(body, module.types, index, candidate, i.slot) {
-            switch body.blocks[candidate.selected].instructions[1].result {
-                case option.Option.Some(id):
+        if !live_on_edge { continue; }
+        let copied = body.blocks[candidate.selected].instructions[1];
+        switch copied.result {
+            case option.Option.Some(id): {
+                if model.type_kind_id(value_kind(module.types, copied.type_id)) ==
+                    model.type_kind_id(model.TypeKind.String) {
+                    if loaded_subject { continue; }
+                    switch slot.owner {
+                        case option.Option.Some(owner): {
+                            switch defined(body, index, test.inputs[0]) {
+                                case option.Option.Some(producer):
+                                    if fresh_text_result(producer, owner.identity) &&
+                                       safe_transfer(body, module, index, candidate, i.slot) {
+                                        mark(output.copies, id);
+                                        mark_transfer(inout output, candidate.binding, i.slot);
+                                    }
+                                case option.Option.None: {}
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
+                } else if safe_arm(body, module.types, index, candidate, i.slot) {
                     mark(output.copies, id);
                     mark(output.slots, candidate.binding);
-                case option.Option.None: {}
+                }
             }
+            case option.Option.None: {}
         }
     }
 }
 
-// Only the straight-line arm of a computed, independently owned enum can
-// borrow its checked scalar-indexed Vec payload. NativeIR still verifies the
-// original owning slots and every exit; the emitter suppresses only the
-// redundant physical copy and drop when this proof succeeds.
+// Both proofs start from a private, still-owned enum subject. Its matched arm
+// can borrow a scalar-indexed Vec, or immediately transfer a new String to a
+// return. NativeIR still verifies the original copies, slots, and exits.
 pub func plan(body ir.Function, module hir.HirModule) Plan {
-    let result = Plan(copies: [], slots: []);
+    var result = Plan(copies: [], slots: [],
+        transfers: option.Option[map.Map[usize, usize]].None);
     let incoming = vec.make[usize](vec.len(body.blocks), 0);
     let predecessor = vec.make[usize](vec.len(body.blocks), 0);
     for var b usize = 0; b < vec.len(body.blocks); b += 1 {
@@ -370,7 +503,7 @@ pub func plan(body ir.Function, module hir.HirModule) Plan {
     if vec.len(candidates) == 0 { return result; }
     let index = make_index(body);
     for candidate in candidates {
-        prove(body, module, index, candidate, result);
+        prove(body, module, index, candidate, inout result);
     }
     return result;
 }

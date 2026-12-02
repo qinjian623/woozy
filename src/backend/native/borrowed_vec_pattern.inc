@@ -2,13 +2,16 @@
   // enum tag facts. Keep those logical operations intact for validation. In a
   // closed Native build, two stack slots may share one actual Vec reference
   // when one is the private, still-live switch subject and the other a
-  // read-only projection.
+  // read-only projection. An immediate move-return may instead take the
+  // subject's one reference to a newly built String.
   std::set<ValueId> borrowed_pattern_copies;
   std::set<LocalSlotId> borrowed_pattern_slots;
+  std::map<LocalSlotId, LocalSlotId> transferred_pattern_subjects;
 
   void find_borrowed_vec_patterns(const ir::Function &f) {
     borrowed_pattern_copies.clear();
     borrowed_pattern_slots.clear();
+    transferred_pattern_subjects.clear();
     const auto &h = input.hir.module();
     if (!closed_gc_world)
       return;
@@ -34,12 +37,18 @@
     };
     std::vector<Candidate> candidates;
     for (size_t b = 1; b < f.blocks.size(); ++b) {
-      const auto &row = f.blocks[b].instructions;
+      const auto &arm = f.blocks[b];
+      const auto &row = arm.instructions;
       if (incoming[b] != 1 || row.size() < 4 ||
           row[0].op != Op::enum_payload || row[1].op != Op::copy ||
           row[2].op != Op::store || row[1].inputs[0] != *row[0].result ||
           row[2].inputs[0] != *row[1].result ||
-          type(row[1].type).kind != hir::TypeKind::Vec)
+          (type(row[1].type).kind != hir::TypeKind::Vec &&
+           type(row[1].type).kind != hir::TypeKind::String))
+        continue;
+      if (type(row[1].type).kind == hir::TypeKind::String &&
+          (row.size() != 10 || arm.terminator.kind != ir::Exit::return_ ||
+           row[3].op != Op::move))
         continue;
       const auto &binding = f.slots[row[2].slot.value];
       if (binding.parameter || binding.inout || !binding.owner ||
@@ -176,6 +185,69 @@
       return finished && saw_read && accounted == accesses[candidate.binding.value].size();
     };
 
+    // Initially cover native constructors whose successful result carries one
+    // freshly allocated, ordinary String (or the ownerless empty string).
+    // This avoids alias/resource callbacks and observable retain overflow.
+    auto fresh_text_result = [](const ir::Instruction *producer) {
+      if (!producer || producer->op != Op::system_call || !producer->system)
+        return false;
+      switch (*producer->system) {
+      case hir::SystemOperation::text_from_bytes:
+      case hir::SystemOperation::text_from_bytes_range:
+      case hir::SystemOperation::text_from_rune:
+        return true;
+      default:
+        return false;
+      }
+    };
+    auto text_result_shape = [&](TypeId id, TypeId payload, SymbolId selected) {
+      const auto &result = type(id);
+      const auto &decl = aggregates.declaration(id);
+      const auto &variants = decl.variants;
+      if (result.type_args.size() != 2 || result.type_args[0] != payload ||
+          decl.params.size() != 2 || variants.size() != 2 ||
+          variants[0].symbol != selected || variants[0].payload.size() != 1 ||
+          variants[1].payload.size() != 1)
+        return false;
+      const auto &error = type(result.type_args[1]);
+      const auto &ok_payload = type(variants[0].payload[0].type);
+      const auto &error_payload = type(variants[1].payload[0].type);
+      return error.kind == hir::TypeKind::SignedInt && error.bits == 32 &&
+             ok_payload.kind == hir::TypeKind::TypeParameter &&
+             ok_payload.declaration == decl.params[0].symbol &&
+             error_payload.kind == hir::TypeKind::TypeParameter &&
+             error_payload.declaration == decl.params[1].symbol;
+    };
+    auto safe_transfer = [&](const Candidate &candidate, LocalSlotId subject) {
+      const auto &arm = f.blocks[candidate.block];
+      const auto &row = arm.instructions;
+      // Only an immediate return that already moves the binding. No calls,
+      // cleanup, extra projection, address or other exit can use this owner.
+      if (unique_user(*row[0].result, Op::copy) != &row[1] ||
+          unique_user(*row[1].result, Op::store) != &row[2] ||
+          accesses[candidate.binding.value].size() != 3 ||
+          row[3].slot != candidate.binding ||
+          !row[3].result || row[4].op != Op::store || row[5].op != Op::take ||
+          row[5].slot != row[4].slot ||
+          row[4].slot == subject || row[4].slot == candidate.binding ||
+          accesses[row[4].slot.value].size() != 2 ||
+          row[6].op != Op::exit_begin || !row[6].exit ||
+          row[6].exit->kind != hir::ExitKind::return_ ||
+          row[7].op != Op::save_output ||
+          row[8].op != Op::destroy || row[8].slot != candidate.binding ||
+          row[9].op != Op::destroy || row[9].slot != subject)
+        return false;
+      const auto result = *row[3].result;
+      const auto uses_only_result = [result](const std::vector<ValueId> &inputs) {
+        return inputs.size() == 1 && inputs.front() == result;
+      };
+      return uses_only_result(row[4].inputs) && uses_only_result(row[6].inputs) &&
+             uses_only_result(row[7].inputs) && uses_only_result(arm.terminator.inputs) &&
+             uses[result].size() == 4 &&
+             text_result_shape(f.slots[subject.value].type, row[0].type,
+                               candidate.test->variant);
+    };
+
     for (const auto &candidate : candidates) {
       const auto &entry = f.blocks[predecessor[candidate.block]].instructions;
       auto definition = definitions.find(candidate.test->inputs[0]);
@@ -211,7 +283,16 @@
         for (const auto &before_test : entry)
           if (before_test.op == Op::destroy && before_test.slot == i.slot)
             live_on_edge = false;
-        if (live_on_edge && safe_arm(candidate, i.slot)) {
+        if (!live_on_edge)
+          continue;
+        if (type(candidate.copy->type).kind == hir::TypeKind::String) {
+          if (!loaded_subject && fresh_text_result(load) && load->origin &&
+              load->origin->value == slot.owner->identity &&
+              safe_transfer(candidate, i.slot)) {
+            borrowed_pattern_copies.insert(*candidate.copy->result);
+            transferred_pattern_subjects.emplace(candidate.binding, i.slot);
+          }
+        } else if (safe_arm(candidate, i.slot)) {
           borrowed_pattern_copies.insert(*candidate.copy->result);
           borrowed_pattern_slots.insert(candidate.binding);
         }

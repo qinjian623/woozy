@@ -7,6 +7,7 @@ import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeemit/systemops" as emitops;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
+import "std/map" as map;
 import "std/option" as option;
 import "std/text" as text;
 import "std/vec" as vec;
@@ -612,6 +613,23 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             switch entry.active {
                 case option.Option.Some(active): {
                     emitvalues.c_store(emitvalues.c_false(), active, inout state);
+                }
+                case option.Option.None: {}
+            }
+            switch state.frame.transferred_pattern_subjects {
+                case option.Option.Some(transfers): {
+                    switch map.get(transfers, instruction.slot) {
+                        case option.Option.Some(subject): {
+                            let source = emitvalues.c_slot_storage(subject, state);
+                            switch source.active {
+                                case option.Option.Some(active):
+                                    emitvalues.c_store(emitvalues.c_false(), active, inout state);
+                                case option.Option.None:
+                                    throw emitcore.invalid("transferred pattern subject has no active flag");
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
                 }
                 case option.Option.None: {}
             }
