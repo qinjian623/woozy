@@ -51,8 +51,8 @@ func ensure_bucket[K hash.Hash,V](buckets Vec[Vec[Entry[K,V]]], index usize) Vec
 
 // new creates an empty map with an initial capacity of eight buckets.
 pub func new[K hash.Hash,V]() Map[K,V] {
-    let buckets = vec.make[Vec[Vec[Entry[K,V]]]](1, empty_buckets[K,V](INITIAL_CAPACITY));
-    return Map[K,V](buckets: buckets, size: vec.make[usize](1, 0));
+    let buckets = [empty_buckets[K,V](INITIAL_CAPACITY)];
+    return Map[K,V](buckets: buckets, size: [usize(0)]);
 }
 
 pub func len[K hash.Hash,V](values Map[K,V]) usize {

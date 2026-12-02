@@ -43,8 +43,8 @@ pub struct Set[K hash.Hash] {
 
 pub func new[K hash.Hash]() Set[K] {
     return Set[K](
-        table: vec.make[Vec[Slot[K]]](1, vec.make[Slot[K]](INITIAL_CAPACITY, Slot[K].Empty)),
-        meta: vec.make[Header](1, Header(size: 0, capacity: INITIAL_CAPACITY, generation: 0)),
+        table: [vec.make[Slot[K]](INITIAL_CAPACITY, Slot[K].Empty)],
+        meta: [Header(size: 0, capacity: INITIAL_CAPACITY, generation: 0)],
     );
 }
 
