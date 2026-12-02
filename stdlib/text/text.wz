@@ -630,9 +630,58 @@ func split_pieces(value string, separator string, limit usize, compact bool) Vec
     return out;
 }
 
+// The checked ASCII search compares 16 bytes at a time. Scan as many
+// bytes directly as one group in each of the two searches would inspect.
+const ASCII_LINE_PREFIX_BYTES usize = 2 * 16;
+
+// Each saved match advances monotonically, even if one delimiter is absent.
+func split_ascii_lines(out Vec[string], value string, length usize) {
+    var lf usize = 0;
+    var cr usize = 0;
+    var start usize = 0;
+    for start < length {
+        var offset = start;
+        var limit = length;
+        if length - start > ASCII_LINE_PREFIX_BYTES {
+            limit = start + ASCII_LINE_PREFIX_BYTES;
+        }
+        var rune u32 = 0;
+        for offset < limit {
+            rune = u32(__woozy_text_cursor_read(value,u64(offset)) >> 32);
+            if rune == 10 || rune == 13 { break; }
+            offset += 1;
+        }
+        if offset == limit {
+            if offset == length { break; }
+            if lf < offset { lf = __woozy_text_find_rune(value,offset,10); }
+            if cr < offset { cr = __woozy_text_find_rune(value,offset,13); }
+            offset = lf;
+            if cr < lf { offset = cr; }
+            if offset == length { break; }
+            rune = 10;
+            if offset == cr { rune = 13; }
+        }
+        vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(offset)));
+        start = offset + 1;
+        if rune == 13 && start < length {
+            let following = __woozy_text_cursor_read(value,u64(start));
+            if u32(following >> 32) == 10 { start += 1; }
+        }
+    }
+    if start < length {
+        vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(length)));
+    }
+}
+
 pub func split_lines(value string) Vec[string] {
     let out = vec.empty[string]();
-    let end = __woozy_text_cursor_at(value,len(value));
+    let length = len(value);
+    if length == 0 { return out; }
+    if length >= ASCII_LINE_PREFIX_BYTES && byte_len(value) == length {
+        split_ascii_lines(out,value,length);
+        return out;
+    }
+    let end = __woozy_text_cursor_at(value,length);
     var start u64 = 0;
     var offset u64 = 0;
     for offset < end {

@@ -921,6 +921,11 @@ func check_split_lines() i32 {
     if !same_strings(text.split_lines("中😀\r\né\rx\n"), ["中😀","é","x"]) { return 613; }
     if !same_strings(text.split_lines("a\0b\nc\0"), ["a\0b","c\0"]) { return 614; }
     if !same_strings(text.split_lines("a\0\r\n\0b"), ["a\0","\0b"]) { return 615; }
+    let first = text.repeat("x",32);
+    let second = text.repeat("y\0",19);
+    if !same_strings(text.split_lines(first+"\r\n\n"+second+"\r"+first+"\n"),
+                     [first,"",second,first]) { return 616; }
+    if !same_strings(text.split_lines(first+second), [first+second]) { return 617; }
     return 0;
 }
 
