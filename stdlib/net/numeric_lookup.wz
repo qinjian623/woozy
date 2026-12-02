@@ -1,0 +1,19 @@
+package net;
+
+import "std/text" as text;
+
+func ipv6_literal_end(hostname string) usize {
+    let length = text.len(hostname);
+    // A numeric address fits in 45 bytes before the optional final dot.
+    if length < 2 || length > 46 || text.byte_len(hostname) != length { return 0; }
+    // A colon follows at most four hex digits. A prior dot rules out IPv6.
+    for var index usize = 0; index < length && index <= 4; index += 1 {
+        let byte = hostname[index];
+        if byte == 46 { break; }
+        if byte == 58 {
+            if hostname[length-1] == 46 { return length-1; }
+            return length;
+        }
+    }
+    return 0;
+}

@@ -144,7 +144,31 @@ func numeric_ipv6() bool throws os.Error {
     }
     return true;
 }
+func lookup_error(hostname string, family i32, wanted i32) bool {
+    try { let rows = net.getaddrinfo(hostname,0,family); }
+    catch error os.Error {
+        switch error {
+            case os.Error.System(code,completed): return code == wanted && completed == 0;
+            default: {}
+        }
+    }
+    return false;
+}
+func numeric_lookup() bool throws os.Error {
+    let rows = net.getaddrinfo("2001:0db8::1.",65535,net.AF_UNSPEC);
+    if vec.len(rows) != 1 { return false; }
+    let address = rows[0];
+    vec.clear(rows);
+    if address.family != net.AF_INET6 || address.port != 65535 || address.flags != 0 ||
+       address.scope != 0 || net.inet_ntop(address) != "2001:db8::1" { return false; }
+    let loopback = net.getaddrinfo("LOCALHOST.",0,net.AF_INET6);
+    if vec.len(loopback) != 1 || net.inet_ntop(loopback[0]) != "::1" { return false; }
+    return lookup_error("::1.",net.AF_INET,2) &&
+        lookup_error("127.0.0.1.",net.AF_INET6,2) &&
+        lookup_error("",net.AF_UNSPEC,22) && lookup_error("",net.AF_UNIX,97);
+}
 func networking() bool throws os.Error {
+    if !numeric_lookup() { return false; }
     if !numeric_ipv6() { return false; }
     let resolved = net.getaddrinfo("localhost",80,net.AF_UNSPEC);
     if vec.len(resolved) != 2 || resolved[0].port != 80 { return false; }

@@ -169,5 +169,17 @@ pub func poll(rows Vec[PollFd], timeout_ms i32) i32 throws os.Error {
 
 pub const AF_UNSPEC i32 = 0;
 pub func getaddrinfo(hostname string, port u16, family i32) Vec[Address] throws os.Error {
+    if family == AF_INET6 || family == AF_UNSPEC {
+        let end = ipv6_literal_end(hostname);
+        if end != 0 {
+            var literal = hostname;
+            if end != text.len(hostname) { literal = hostname[0:end]; }
+            try {
+                var address = ipv6(literal);
+                address.port = port;
+                return [address];
+            } catch error os.Error {}
+        }
+    }
     return os.check(__woozy_net_lookup(hostname,port,family));
 }
