@@ -135,24 +135,24 @@ struct FpScan {
     fast_ok bool;
 }
 
-func fp_is_digit(byte u8) bool {
+func fp_is_digit(byte u32) bool {
     return byte >= 48 && byte <= 57;
 }
 
-func fp_ascii_lower(byte u8) u8 {
+func fp_ascii_lower(byte u32) u32 {
     if byte >= 65 && byte <= 90 {
         return byte + 32;
     }
     return byte;
 }
 
-func fp_is_nan_word(data Vec[u8], start usize) bool {
+func fp_is_nan_word(data string, start usize) bool {
     return fp_ascii_lower(data[start]) == 110 &&
     fp_ascii_lower(data[start + 1]) == 97 &&
     fp_ascii_lower(data[start + 2]) == 110;
 }
 
-func fp_is_inf_word(data Vec[u8], start usize) bool {
+func fp_is_inf_word(data string, start usize) bool {
     return fp_ascii_lower(data[start]) == 105 &&
     fp_ascii_lower(data[start + 1]) == 110 &&
     fp_ascii_lower(data[start + 2]) == 102;
@@ -184,8 +184,11 @@ func fp_exact_number(kind i32, negative bool, significand u64,
 
 // Validates the complete input before any numeric work. This mirrors the
 // runtime scanner rather than accepting the wider fast_float C++ grammar.
-func fp_scan_float(data Vec[u8]) FpScan {
-    let length = vec.len(data);
+func fp_scan_float(data string) FpScan {
+    let length = text.len(data);
+    // Decimal syntax, including inf and nan, is ASCII. Check here so both
+    // Native emitters can use direct byte indexing throughout the scan.
+    if text.byte_len(data) != length { return fp_invalid_scan(); }
     var index usize = 0;
     var negative = false;
     if index < length && (data[index] == 43 || data[index] == 45) {
@@ -939,15 +942,7 @@ func fp_make_infinity_f32(negative bool) f32 {
 }
 
 func wz_parse_f64(value string) f64 throws Error {
-    // Legal decimal float spellings, including inf/nan, are ASCII. Rejecting
-    // any other string up front keeps every data[index] below an O(1) byte
-    // read; otherwise a long ASCII prefix followed by a non-ASCII byte could
-    // make the exact scan decode from the string start on every index.
-    if text.byte_len(value) != text.len(value) {
-        throw Error.InvalidSyntax;
-    }
-    let data = text.bytes(value);
-    let scanned = fp_scan_float(data);
+    let scanned = fp_scan_float(value);
     if !scanned.valid {
         throw Error.InvalidSyntax;
     }
@@ -985,7 +980,7 @@ func wz_parse_f64(value string) f64 throws Error {
         }
         return magnitude;
     }
-    let parsed = fp_exact_from_scan(data, scanned, 64);
+    let parsed = fp_exact_from_scan(text.bytes(value), scanned, 64);
     if parsed.significand == 0 {
         if parsed.negative {
             return -0.0;
@@ -1000,15 +995,7 @@ func wz_parse_f64(value string) f64 throws Error {
 }
 
 func wz_parse_f32(value string) f32 throws Error {
-    // Legal decimal float spellings, including inf/nan, are ASCII. Rejecting
-    // any other string up front keeps every data[index] below an O(1) byte
-    // read; otherwise a long ASCII prefix followed by a non-ASCII byte could
-    // make the exact scan decode from the string start on every index.
-    if text.byte_len(value) != text.len(value) {
-        throw Error.InvalidSyntax;
-    }
-    let data = text.bytes(value);
-    let scanned = fp_scan_float(data);
+    let scanned = fp_scan_float(value);
     if !scanned.valid {
         throw Error.InvalidSyntax;
     }
@@ -1046,7 +1033,7 @@ func wz_parse_f32(value string) f32 throws Error {
         }
         return magnitude;
     }
-    let parsed = fp_exact_from_scan(data, scanned, 32);
+    let parsed = fp_exact_from_scan(text.bytes(value), scanned, 32);
     if parsed.significand == 0 {
         if parsed.negative {
             return -0.0;
