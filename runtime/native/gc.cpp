@@ -174,20 +174,23 @@ static void sort_nodes(Node *nodes, uint64_t count) noexcept {
 static bool find_node(const Node *nodes, uint64_t count, const void *object,
                       uint64_t *index) noexcept {
   const uintptr_t key = reinterpret_cast<uintptr_t>(object);
-  uint64_t low = 0;
-  uint64_t high = count;
-  while (low < high) {
-    const uint64_t middle = low + (high - low) / 2;
-    if (node_address(nodes[middle]) < key)
-      low = middle + 1;
-    else
-      high = middle;
+  // Only nonempty snapshots reach the visitors. An address outside the
+  // sorted range cannot occur in the snapshot.
+  if (key < node_address(nodes[0]) || key > node_address(nodes[count - 1]))
+    return false;
+
+  // Find the last address <= key. Both halves use the same remaining
+  // length, overlapping at the middle only when the old length was odd.
+  const Node *position = nodes;
+  while (count > 1) {
+    const uint64_t step = count / 2;
+    const Node *middle = position + step;
+    position = node_address(*middle) <= key ? middle : position;
+    count -= step;
   }
-  if (low < count && node_address(nodes[low]) == key) {
-    *index = low;
-    return true;
-  }
-  return false;
+  if (node_address(*position) != key) return false;
+  *index = static_cast<uint64_t>(position - nodes);
+  return true;
 }
 
 struct CountContext {

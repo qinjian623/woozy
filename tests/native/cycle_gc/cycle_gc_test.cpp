@@ -763,6 +763,59 @@ static bool test_dead_graph_points_to_live_external() noexcept {
   return true;
 }
 
+static void release_snapshot_test_cell(void *opaque) noexcept {
+  // Test cells live on the stack even after their final release.
+  auto &cell = *static_cast<GcObject *>(opaque);
+  if (--cell.refs == 0) (void)lang_gc_unregister_v1(&cell);
+}
+
+static bool test_traced_addresses_in_and_outside_snapshot() noexcept {
+  // The endpoints are registered. The gaps and the two addresses outside
+  // the range are valid leaf objects the collector must count but never mark.
+  GcObject cells[7]{};
+  for (auto &cell : cells) cell.refs = 1;
+  GcObject &root = cells[3];
+  root.refs += 3; // The two back edges and the external root.
+  for (auto &cell : cells) root.edges[root.edge_count++] = &cell;
+  constexpr int endpoints[] = {1, 5};
+  for (const int endpoint : endpoints) {
+    cells[endpoint].edges[0] = &root;
+    cells[endpoint].edge_count = 1;
+  }
+
+  const LangGcOps ops{
+      object_trace,
+      [](void *opaque) noexcept {
+        auto &object = *static_cast<GcObject *>(opaque);
+        for (uint64_t i = 0; i < object.edge_count; ++i)
+          release_snapshot_test_cell(object.edges[i]);
+        object.edge_count = 0;
+      },
+      [](void *opaque) noexcept { ++static_cast<GcObject *>(opaque)->refs; },
+      release_snapshot_test_cell};
+
+  constexpr int registration_order[] = {1, 5, 3};
+  for (const int index : registration_order)
+    REQUIRE(lang_gc_register_v1(&cells[index], &ops) == LANG_GC_OK);
+
+  LangGcStats stats{};
+  REQUIRE(lang_gc_collect_stopped_v1(&stats) == LANG_GC_OK);
+  REQUIRE(stats.registered == 3 && stats.traced_edges == 9);
+  REQUIRE(stats.reachable == 3 && stats.registry_live_after == 3);
+  REQUIRE(stats.candidates == 0 && stats.pinned == 0);
+  REQUIRE(stats.cleared == 0 && stats.collected == 0);
+
+  release_snapshot_test_cell(&root);
+  REQUIRE(lang_gc_collect_stopped_v1(&stats) == LANG_GC_OK);
+  REQUIRE(stats.registered == 3 && stats.traced_edges == 9);
+  REQUIRE(stats.reachable == 0 && stats.registry_live_after == 0);
+  REQUIRE(stats.candidates == 3 && stats.pinned == 3);
+  REQUIRE(stats.cleared == 3 && stats.collected == 3);
+  for (const auto &cell : cells) REQUIRE(cell.refs == 0);
+  REQUIRE(track_live_count() == 0);
+  return true;
+}
+
 static bool test_acyclic_long_chain() noexcept {
   constexpr uint64_t kNodes = 1024;
   REQUIRE(graph_begin(kNodes));
@@ -1378,6 +1431,7 @@ int main() {
       {"shared-subcycle", test_shared_subcycle},
       {"root-then-unroot", test_root_reachable_then_unroot},
       {"dead-points-live", test_dead_graph_points_to_live_external},
+      {"snapshot-address-range", test_traced_addresses_in_and_outside_snapshot},
       {"acyclic-long-chain", test_acyclic_long_chain},
       {"large-cycle-10000", test_large_cycle},
       {"max-u64", test_max_u64_boundary},
