@@ -63,6 +63,11 @@ func main() i32 throws strconv.Error {
     if path.base("/") != "/" || path.dir("/") != "/" || path.base("../../") != ".." ||
        path.dir("../../") != ".." || path.extension(".profile") != "" ||
        path.extension("a.") != "." { return 84; }
+    if path.extension("/目录/report.tar/..") != "" ||
+       path.extension("/目录/...") != "." ||
+       path.extension("/目录/.😀") != "" ||
+       path.extension("/目录/中.😀/./") != ".😀" ||
+       path.extension("a.tar/中.😀/..") != ".tar" { return 92; }
     var suffix = "";
     {
         let dynamic_path = "/"+long_name+"/../a//tail.tar.gz/./";

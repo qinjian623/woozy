@@ -128,6 +128,7 @@ func last_piece(value string, want_extension bool) string {
     var parents usize = 0;
     for position != 0 {
         let end = position;
+        let end_cursor = cursor;
         var start = end;
         var dot = end;
         var first u32 = 0;
@@ -141,7 +142,30 @@ func last_piece(value string, want_extension bool) string {
             if start == end { last = rune; }
             first = rune;
             start = position;
-            if want_extension && dot == end && rune == 46 { dot = position; }
+            if want_extension && dot == end && rune == 46 {
+                dot = position;
+                // The rightmost dot fixes the extension unless it opens
+                // the component or ends a parent marker ("..").
+                if parents == 0 && position != 0 {
+                    var look = cursor;
+                    var previous u32 = 0;
+                    if ascii { previous = value[position-1]; }
+                    else { previous = text.cursor_previous(value,inout look); }
+                    if previous != 47 {
+                        var parent = previous == 46 && end-position == 1;
+                        if parent && position > 1 {
+                            var before u32 = 0;
+                            if ascii { before = value[position-2]; }
+                            else { before = text.cursor_previous(value,inout look); }
+                            parent = before == 47;
+                        }
+                        if !parent {
+                            if ascii { return value[dot:end]; }
+                            return text.cursor_slice(value,cursor,end_cursor);
+                        }
+                    }
+                }
+            }
         }
         let count = end-start;
         if count == 0 || (count == 1 && first == 46) { continue; }
