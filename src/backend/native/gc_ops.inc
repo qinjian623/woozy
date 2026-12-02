@@ -258,8 +258,9 @@
         dispatch->addCase(builder.getInt32(v), body);
         builder.SetInsertPoint(body);
         auto fields = aggregates.fields(id, variants[v].symbol);
-        auto *payload = builder.CreateStructGEP(layout, address, v + 1);
-        auto *payload_type = layout->getElementType(v + 1);
+        const auto slot = enum_payload_slot(id, v);
+        auto *payload = builder.CreateStructGEP(layout, address, slot);
+        auto *payload_type = layout->getElementType(slot);
         for (size_t n = 0; n < fields.size(); ++n)
           if (has_strong_edge(fields[n].type))
             gc_trace_value(fields[n].type,

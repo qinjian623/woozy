@@ -370,8 +370,10 @@
         auto *body = llvm::BasicBlock::Create(context, "payload", fn);
         dispatch->addCase(builder.getInt32(v), body); builder.SetInsertPoint(body);
         auto fields = aggregates.fields(id, variants[v].symbol);
-        auto *payload = builder.CreateStructGEP(lower_type(id), address, v + 1);
-        auto *payload_type = llvm::cast<llvm::StructType>(lower_type(id))->getElementType(v + 1);
+        auto *layout = llvm::cast<llvm::StructType>(lower_type(id));
+        const auto slot = enum_payload_slot(id, v);
+        auto *payload = builder.CreateStructGEP(layout, address, slot);
+        auto *payload_type = layout->getElementType(slot);
         for (size_t n = 0; n < fields.size(); ++n) {
           size_t p = copy ? n : fields.size() - 1 - n;
           if (owning(fields[p].type))

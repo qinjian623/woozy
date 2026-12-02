@@ -119,6 +119,7 @@ pub struct TryOutput {
 }
 pub struct BState {
     pub layouts Vec[TypeLayout];
+    pub enum_payload_slots option.Option[map.Map[usize, Vec[usize]]];
     pub source_functions Vec[SourceFunction];
     pub vec_header_tag option.Option[string];
     pub vec_data_tag option.Option[string];
@@ -326,7 +327,8 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
         reuse_vec_address_check: false,
         cursor: Cursor(function_index: option.Option[usize].None, block_index: option.Option[usize].None),
         frame: empty_frame(), vec_read_borrows: [],
-        b: BState(layouts: [], source_functions: [], vec_header_tag: option.Option[string].None,
+        b: BState(layouts: [], enum_payload_slots: option.Option[map.Map[usize, Vec[usize]]].None,
+            source_functions: [], vec_header_tag: option.Option[string].None,
             vec_data_tag: option.Option[string].None),
         c: CState(value_ops: [], thunks: [], environment_types: [], environment_ops: [],
             bound_adapters: [], trait_vtables: [], trait_drop: [], trait_clone: [], thread_bridges: [],

@@ -54,11 +54,6 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
     state.emit_worker_instances = worker_instances;
     if settings.debug_info { emitdebug.debug_init(inout state); }
     if option.is_some(package_id) { state.source_order = order; }
-    emitcore.declare_runtime_types(inout state);
-    emitvalues.scan_c_resource_flags(inout state);
-    declare_source_functions(inout state);
-    declare_external_functions(externals, inout state);
-    state.gc_entry_symbol = option.Option[usize].Some(entry);
     let project = input.hir.resolved.project;
     var has_async = false;
     for index in state.source_order {
@@ -72,6 +67,15 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
         vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
         settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&
         !project.hosted && vec.len(project.c_bindings) == 0;
+    if state.d.closed_gc_world && vec.len(project.c_libraries) == 0 {
+        state.b.enum_payload_slots = option.Option[map.Map[usize, Vec[usize]]].Some(
+            map.new[usize, Vec[usize]]());
+    }
+    emitcore.declare_runtime_types(inout state);
+    emitvalues.scan_c_resource_flags(inout state);
+    declare_source_functions(inout state);
+    declare_external_functions(externals, inout state);
+    state.gc_entry_symbol = option.Option[usize].Some(entry);
     // A closed executable with no thread spawn has no concurrent Vec owner.
     state.c.single_thread_vec_refs = state.d.closed_gc_world &&
         vec.len(project.c_libraries) == 0 && !uses_thread_spawn(input);

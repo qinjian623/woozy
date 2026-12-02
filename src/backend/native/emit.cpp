@@ -75,6 +75,8 @@ class Emitter {
   }
   ir::detail::AggregateTypes aggregates;
   std::map<TypeId, llvm::Type *> layouts;
+  std::map<TypeId, std::vector<unsigned>> enum_payload_slots;
+  bool merge_equal_enum_payloads = false;
   llvm::LLVMContext context;
   llvm::Module module{"lang.native.scalars", context};
   // Keep guards and dangerous operations in their actual blocks at O0, even
@@ -474,6 +476,11 @@ class Emitter {
       gc_program_required = true;
     return plan;
   }
+  unsigned enum_payload_slot(TypeId id, unsigned tag) {
+    if (!merge_equal_enum_payloads) return tag + 1;
+    lower_type(id);
+    return enum_payload_slots.at(id).at(tag);
+  }
   llvm::Type *lower_type(TypeId id) {
     if (auto found = layouts.find(id); found != layouts.end())
       return found->second;
@@ -531,12 +538,23 @@ class Emitter {
           fields.push_back(lower_type(f.type));
       } else {
         fields.push_back(builder.getInt32Ty());
+        std::map<llvm::StructType *, unsigned> physical_slots;
+        std::vector<unsigned> slots;
         for (const auto &v : aggregates.declaration(id).variants) {
           std::vector<llvm::Type *> payload;
           for (auto f : aggregates.fields(id, v.symbol))
             payload.push_back(lower_type(f.type));
-          fields.push_back(llvm::StructType::get(context, payload));
+          auto *physical = llvm::StructType::get(context, payload);
+          if (!merge_equal_enum_payloads) {
+            fields.push_back(physical);
+            continue;
+          }
+          auto [slot, first] = physical_slots.emplace(physical, fields.size());
+          if (first) fields.push_back(physical);
+          slots.push_back(slot->second);
         }
+        if (merge_equal_enum_payloads)
+          enum_payload_slots.emplace(id, std::move(slots));
       }
       layout->setBody(fields);
       return layout;
@@ -2312,7 +2330,7 @@ class Emitter {
             static_cast<unsigned>(aggregates.variant_index(i.type, i.variant));
         v = builder.CreateInsertValue(v, builder.getInt32(index), {0});
         for (unsigned a = 0; a < args.size(); ++a)
-          v = builder.CreateInsertValue(v, args[a], {index + 1, a});
+          v = builder.CreateInsertValue(v, args[a], {enum_payload_slot(i.type, index), a});
       }
       break;
     }
@@ -2364,7 +2382,7 @@ class Emitter {
           static_cast<unsigned>(aggregates.variant_index(receiver, i.variant));
       auto field = static_cast<unsigned>(
           aggregates.field_index(receiver, i.field, i.variant));
-      v = builder.CreateExtractValue(args[0], {variant + 1, field});
+      v = builder.CreateExtractValue(args[0], {enum_payload_slot(receiver, variant), field});
       break;
     }
     case ir::Op::unary:
@@ -3214,6 +3232,13 @@ public:
           aggregates, [this](TypeId id) { return lower_type(id); }, vec_type, handle_type);
   }
   Output run(SymbolId entry, const Options &options) {
+    const auto &layout_project = *input.hir.module().resolved->project;
+    merge_equal_enum_payloads = options.standalone_executable && !package &&
+        options.optimization == 2 && !options.debug_info &&
+        options.triple == "x86_64-unknown-linux-gnu" && !layout_project.hosted &&
+        layout_project.c_bindings.empty() && layout_project.c_libraries.empty() &&
+        std::none_of(input.functions.begin(), input.functions.end(),
+                     [](const auto &function) { return function.async; });
     // Only concrete CFG functions and their used types reach LLVM. The shared
     // context also contains legal, non-executable generic declarations.
     if (std::getenv("WZ_DUMP_NATIVEIR") != nullptr)

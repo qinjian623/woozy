@@ -227,7 +227,8 @@ pub func stdlib_variant(type_id usize, tag u32, payload option.Option[emitcore.V
         emitcore.number(usize(tag)) + ", 0", inout state);
     switch payload {
         case option.Option.Some(item): {
-            let path = emitcore.number(usize(tag + 1)) + ", 0";
+            let slot = emitcore.enum_payload_slot(type_id, usize(tag), state);
+            let path = emitcore.number(slot) + ", 0";
             value = e_insert_value(layout, value, item, path, inout state);
         }
         case option.Option.None: {}

@@ -592,13 +592,14 @@ func b_enum_init(i nativeir.Instruction, args Vec[emitcore.Value],
                  state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let type_name = emitcore.lower_type(i.type_id, inout state);
     let index = emitcore.variant_index(state, i.type_id, i.variant);
+    let slot = emitcore.enum_payload_slot(i.type_id, index, state);
     var aggregate = emitcore.Value(type_name: type_name, reference: "zeroinitializer");
     aggregate = emitcore.result(type_name, "insertvalue " + type_name + " " +
         aggregate.reference + ", i32 " + emitcore.number(index) + ", 0", inout state);
     for var field usize = 0; field < vec.len(args); field += 1 {
         let expression = "insertvalue " + type_name + " " +
             aggregate.reference + ", " + emitcore.typed(args[field]) + ", " +
-            emitcore.number(index + 1) + ", " + emitcore.number(field);
+            emitcore.number(slot) + ", " + emitcore.number(field);
         aggregate = emitcore.result(type_name, expression, inout state);
     }
     return aggregate;
@@ -881,9 +882,10 @@ func b_emit_ordinary(i nativeir.Instruction, args Vec[emitcore.Value],
             let index = emitcore.field_index(receiver, i.field,
                 option.Option[usize].Some(i.variant), inout state);
             let type_name = emitcore.lower_type(i.type_id, inout state);
+            let slot = emitcore.enum_payload_slot(receiver, variant, state);
             return option.Option[emitcore.Value].Some(emitcore.result(type_name,
                 "extractvalue " + receiver_name + " " + args[0].reference + ", " +
-                emitcore.number(variant + 1) + ", " + emitcore.number(index), inout state));
+                emitcore.number(slot) + ", " + emitcore.number(index), inout state));
         }
         case nativeir.Op.StringLiteral: {
             return option.Option[emitcore.Value].Some(b_string_literal(i, inout state));

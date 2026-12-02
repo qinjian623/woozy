@@ -1,7 +1,7 @@
   llvm::Value *stdlib_variant(TypeId id, unsigned tag, llvm::Value *payload) {
     llvm::Value *result = llvm::UndefValue::get(lower_type(id));
     result = builder.CreateInsertValue(result, builder.getInt32(tag), {0});
-    if (payload) result = builder.CreateInsertValue(result, payload, {tag + 1, 0});
+    if (payload) result = builder.CreateInsertValue(result, payload, {enum_payload_slot(id, tag), 0});
     return result;
   }
   llvm::Value *stdlib_result(TypeId id, llvm::Value *status,

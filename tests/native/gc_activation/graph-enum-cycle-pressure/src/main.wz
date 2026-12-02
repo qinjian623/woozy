@@ -10,6 +10,7 @@ import "std/weak" as weak;
 enum Link {
     End;
     Next(children Vec[Node]);
+    Leaf(labels Vec[string]);
 }
 
 struct Node {
@@ -39,6 +40,8 @@ func main() i32 {
                         if children[0].label != 2 { return 1; }
                     case Link.End:
                         return 2;
+                    case Link.Leaf(labels):
+                        return 8;
                 }
             case option.Option.None:
                 return 3;
@@ -46,6 +49,20 @@ func main() i32 {
     }
     // Keep this straight-line scalar projection in a program that still
     // needs cycle collection. The switch subject must release its Vec.
+    var leaf_observer = weak.empty[Vec[string]]();
+    {
+        let word = "甲😀" + "tail";
+        let labels = [word];
+        leaf_observer = weak.downgrade(labels);
+        let leaf = Link.Leaf(labels: labels);
+        switch leaf {
+            case Link.Leaf(values):
+                if values[0] != word { return 9; }
+            case Link.End: return 10;
+            case Link.Next(children): return 11;
+        }
+    }
+    if option.is_some(weak.upgrade(leaf_observer)) { return 12; }
     let popped = vec.empty[Vec[i32]]();
     var observer = weak.empty[Vec[i32]]();
     {

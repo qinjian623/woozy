@@ -715,6 +715,7 @@ func c_value_op_body(type_id usize, copy bool, function_index usize,
                     option.Option[usize].Some(declaration.variants[index].symbol),
                     inout state);
                 let count = vec.len(fields);
+                let slot = emitcore.enum_payload_slot(type_id, index, state);
                 for var position_index usize = 0; position_index < count;
                     position_index += 1 {
                     var field_index = position_index;
@@ -723,7 +724,7 @@ func c_value_op_body(type_id usize, copy bool, function_index usize,
                     }
                     let field_type = fields[field_index].type_id;
                     if owning(field_type, inout state) {
-                        let address = c_gep2(layout, argument, index + 1,
+                        let address = c_gep2(layout, argument, slot,
                             field_index, inout state);
                         let operation = value_op(field_type, copy, inout state);
                         let ignored = c_call(operation, [address], "void", inout state);

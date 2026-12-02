@@ -5,6 +5,7 @@ import "app/wzcc/model" as model;
 import "app/wzcc/nativeir" as nativeir;
 import "app/wzcc/nativelayout" as nativelayout;
 import "app/wzcc/types" as types;
+import "std/map" as map;
 import "std/option" as option;
 import "std/strconv" as strconv;
 import "std/text" as text;
@@ -217,23 +218,62 @@ func b_struct_body(type_id usize, state inout Emitter) string throws Error {
     return "{ " + text.join(parts, ", ") + " }";
 }
 
+func b_enum_payload_body(type_id usize, variant usize,
+                         state inout Emitter) string throws Error {
+    let fields = aggregate_fields(type_id, option.Option[usize].Some(variant), inout state);
+    if vec.len(fields) == 0 { return "{}"; }
+    let parts = vec.empty[string]();
+    for field in fields {
+        vec.push(parts, lower_type(b_field_of(field), inout state));
+    }
+    return "{ " + text.join(parts, ", ") + " }";
+}
+
 func b_enum_body(type_id usize, state inout Emitter) string throws Error {
     let declaration = aggregate_declaration(state, type_id);
     var body = "{ i32";
-    for variant in declaration.variants {
-        let fields = aggregate_fields(type_id,
-            option.Option[usize].Some(variant.symbol), inout state);
-        if vec.len(fields) == 0 {
-            body += ", {}";
-        } else {
-            var parts = vec.empty[string]();
-            for field in fields {
-                vec.push(parts, lower_type(b_field_of(field), inout state));
+    switch state.b.enum_payload_slots {
+        case option.Option.None: {
+            for variant in declaration.variants {
+                body += ", " + b_enum_payload_body(type_id, variant.symbol, inout state);
             }
-            body += ", { " + text.join(parts, ", ") + " }";
+        }
+        case option.Option.Some(enum_slots): {
+            // A physical slot is shared only by exactly equal LLVM payload
+            // types. Variant tags and source field types remain distinct.
+            let shapes = map.new[string, usize]();
+            let slots = vec.empty[usize]();
+            var next_slot usize = 1;
+            for variant in declaration.variants {
+                let shape = b_enum_payload_body(type_id, variant.symbol, inout state);
+                switch map.get(shapes, shape) {
+                    case option.Option.Some(slot): vec.push(slots, slot);
+                    case option.Option.None: {
+                        body += ", " + shape;
+                        map.insert(shapes, shape, next_slot);
+                        vec.push(slots, next_slot);
+                        next_slot += 1;
+                    }
+                }
+            }
+            if next_slot - 1 != vec.len(slots) {
+                map.insert(enum_slots, type_id, slots);
+            }
         }
     }
     return body + " }";
+}
+
+pub func enum_payload_slot(type_id usize, tag usize, state Emitter) usize {
+    switch state.b.enum_payload_slots {
+        case option.Option.Some(enums):
+            switch map.get(enums, type_id) {
+                case option.Option.Some(slots): return slots[tag];
+                case option.Option.None: {}
+            }
+        case option.Option.None: {}
+    }
+    return tag + 1;
 }
 
 pub func lower_type(type_id usize, state inout Emitter) string throws Error {

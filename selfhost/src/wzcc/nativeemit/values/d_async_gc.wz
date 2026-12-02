@@ -710,7 +710,8 @@ pub func gc_trace_value(type_id usize, address emitcore.Value, visitor emitcore.
             let variant_decl = enum_declaration.variants[payload_variant];
             let variant_fields = emitcore.aggregate_fields(type_id,
                 option.Option[usize].Some(variant_decl.symbol), inout state);
-            let payload_address = d_gep(enum_layout, address, payload_variant + 1, inout state);
+            let slot = emitcore.enum_payload_slot(type_id, payload_variant, state);
+            let payload_address = d_gep(enum_layout, address, slot, inout state);
             let payload_type = d_payload_type(variant_fields, inout state);
             for var variant_field_index usize = 0; variant_field_index < vec.len(variant_fields); variant_field_index += 1 {
                 if !has_strong_edge(variant_fields[variant_field_index].type_id, inout state) { continue; }
