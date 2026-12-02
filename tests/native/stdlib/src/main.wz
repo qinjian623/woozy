@@ -121,7 +121,31 @@ func server(listener net.Socket) i64 {
         return 0;
     } catch error os.Error { return 2; }
 }
+func numeric_ipv6() bool throws os.Error {
+    let mapped = net.ip("::FFFF:192.0.2.128",443);
+    let expected Vec[u8] = [0,0,0,0,0,0,0,0,0,0,255,255,192,0,2,128];
+    if mapped.family != net.AF_INET6 || mapped.port != 443 || mapped.flags != 0 ||
+       mapped.scope != 0 || vec.len(mapped.data) != 16 { return false; }
+    for var index usize = 0; index < 16; index += 1 {
+        if mapped.data[index] != expected[index] { return false; }
+    }
+    let compressed = net.inet_pton(net.AF_INET6,"1:2:3:4:5::6:7");
+    if net.inet_ntop(compressed) != "1:2:3:4:5:0:6:7" { return false; }
+    for malformed in ["1:2:3:4:5:6:7::8","::ffff:01.2.3.4","1::2::3","::1%eth0","::1\0"] {
+        var rejected = false;
+        try { let address = net.inet_pton(net.AF_INET6,malformed); }
+        catch error os.Error {
+            switch error {
+                case os.Error.System(code,completed): rejected = code == 22 && completed == 0;
+                default: {}
+            }
+        }
+        if !rejected { return false; }
+    }
+    return true;
+}
 func networking() bool throws os.Error {
+    if !numeric_ipv6() { return false; }
     let resolved = net.getaddrinfo("localhost",80,net.AF_UNSPEC);
     if vec.len(resolved) != 2 || resolved[0].port != 80 { return false; }
     let numeric = net.getaddrinfo("127.0.0.1",443,net.AF_INET);

@@ -1,0 +1,97 @@
+package net;
+
+import "std/os" as os;
+import "std/text" as text;
+
+struct IPv6Words { high u64; low u64; }
+
+func push_ipv6(words inout IPv6Words, value u64, bits u64) {
+    words.high = (words.high << bits) | (words.low >> (64-bits));
+    words.low = (words.low << bits) | value;
+}
+
+func hex_digit(byte u32) u64 {
+    if byte >= 48 && byte <= 57 { return u64(byte-48); }
+    let lower = byte | 32;
+    if lower >= 97 && lower <= 102 { return u64(lower-87); }
+    return 16;
+}
+
+func ipv6(value string) Address throws os.Error {
+    let length = text.len(value);
+    // At most six four-digit groups and a final dotted-decimal IPv4 address.
+    if length < 2 || length > 45 || text.byte_len(value) != length {
+        throw os.Error.System(22,0);
+    }
+    var position usize = 0;
+    var groups usize = 0;
+    var compressed = false;
+    var prefix_groups usize = 0;
+    var prefix = IPv6Words(high:0,low:0);
+    var words = IPv6Words(high:0,low:0);
+    for position < length {
+        if value[position] == 58 {
+            if compressed || position+1 == length || value[position+1] != 58 {
+                throw os.Error.System(22,0);
+            }
+            compressed = true;
+            prefix_groups = groups;
+            prefix = words;
+            words = IPv6Words(high:0,low:0);
+            position += 2;
+            continue;
+        }
+        let start = position;
+        var word u64 = 0;
+        var dotted = false;
+        for position < length {
+            let byte = value[position];
+            if byte == 58 { break; }
+            if byte == 46 { dotted = true; break; }
+            let digit = hex_digit(byte);
+            if digit == 16 || position-start == 4 { throw os.Error.System(22,0); }
+            word = (word << 4) | digit;
+            position += 1;
+        }
+        if dotted {
+            if groups > 6 { throw os.Error.System(22,0); }
+            let bytes = ipv4(value[start:length]).data;
+            let packed = (u64(bytes[0]) << 24) | (u64(bytes[1]) << 16) |
+                (u64(bytes[2]) << 8) | u64(bytes[3]);
+            push_ipv6(inout words,packed,32);
+            groups += 2;
+            break;
+        }
+        if groups == 8 { throw os.Error.System(22,0); }
+        push_ipv6(inout words,word,16);
+        groups += 1;
+        if position < length && (position+1 == length || value[position+1] != 58) {
+            position += 1;
+            if position == length { throw os.Error.System(22,0); }
+        }
+    }
+    if compressed {
+        if groups == 8 { throw os.Error.System(22,0); }
+        // The suffix is right-aligned. Left-align the prefix, leaving the gap zero.
+        if prefix_groups != 0 {
+            let shift = u64(8-prefix_groups)*16;
+            if shift >= 64 {
+                words.high |= prefix.low << (shift-64);
+            } else {
+                words.high |= (prefix.high << shift) | (prefix.low >> (64-shift));
+                words.low |= prefix.low << shift;
+            }
+        }
+    } else if groups != 8 {
+        throw os.Error.System(22,0);
+    }
+    return Address(family:AF_INET6,port:0,flags:0,scope:0,reserved:0,data:[
+        u8(words.high >> 56),u8((words.high >> 48) & 255),
+        u8((words.high >> 40) & 255),u8((words.high >> 32) & 255),
+        u8((words.high >> 24) & 255),u8((words.high >> 16) & 255),
+        u8((words.high >> 8) & 255),u8(words.high & 255),
+        u8(words.low >> 56),u8((words.low >> 48) & 255),
+        u8((words.low >> 40) & 255),u8((words.low >> 32) & 255),
+        u8((words.low >> 24) & 255),u8((words.low >> 16) & 255),
+        u8((words.low >> 8) & 255),u8(words.low & 255)]);
+}

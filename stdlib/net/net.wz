@@ -80,6 +80,7 @@ func ipv4(value string) Address throws os.Error {
 }
 pub func inet_pton(family i32, value string) Address throws os.Error {
     if family == AF_INET { return ipv4(value); }
+    if family == AF_INET6 { return ipv6(value); }
     return os.check(__woozy_net_inet_pton(family,value));
 }
 pub func inet_ntop(address Address) string throws os.Error {
