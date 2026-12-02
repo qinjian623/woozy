@@ -260,5 +260,12 @@ func main() i32 throws strconv.Error {
     } catch error strconv.Error {
         switch error { case strconv.Error.InvalidSyntax: {} default: return 27; }
     }
+    if math.exp2(value0: -0.0) != 1.0 || math.exp2(0.5) != 1.4142135623730951 ||
+       math.exp2(-1022.0) != 2.2250738585072014e-308 ||
+       math.exp2(-1074.0) != subnormal || math.exp2(-1074.9999999999998) != subnormal ||
+       math.exp2(-1075.0) != 0.0 || math.signbit(math.exp2(-1075.0)) ||
+       math.exp2(1023.9999999999999) != 1.7976931348621742e308 ||
+       math.exp2(1024.0) != -infinity || math.exp2(-infinity) != -infinity ||
+       math.exp2(infinity) != 0.0 || !math.isnan(math.exp2(negative_nan)) { return 57; }
     return 0;
 }
