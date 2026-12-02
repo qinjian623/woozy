@@ -38,18 +38,26 @@ pub func new() Token {
 }
 
 pub func request(token Token) {
+    // Cancellation is permanent. A repeated request does not have to wait
+    // for the current request to copy its snapshot under the token lock.
+    if sync.load(token.cancelled) != 0 { return; }
     sync.lock(token.lock);
     if sync.load(token.cancelled) != 0 {
         sync.unlock(token.lock);
         return;
     }
     sync.store(token.cancelled,1);
+    let count = vec.len(token.subscriptions);
+    if count == 0 {
+        sync.unlock(token.lock);
+        return;
+    }
 
     // Copy the subscription Vec and its structs while holding the token lock.
     // The snapshot owns a new container; releasing the token lock below leaves
     // only this snapshot while gates are acquired and notified.
     let snapshot = vec.empty[Subscription]();
-    vec.reserve(snapshot,vec.len(token.subscriptions));
+    vec.reserve(snapshot,count);
     for subscription in token.subscriptions {
         vec.push(snapshot,subscription);
     }
