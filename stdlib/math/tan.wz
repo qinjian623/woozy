@@ -1,0 +1,67 @@
+/* Origins: FreeBSD /usr/src/lib/msun/src/s_tan.c and k_tan.c. */
+/*
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ */
+/*
+ * Copyright 2004 Sun Microsystems, Inc. All Rights Reserved.
+ *
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ */
+package math;
+
+// Follow the vendored musl reduction boundary. See runtime/native/math/COPYRIGHT.
+pub func tan(value0 f64) f64 {
+    let bits = __woozy_num_f64_bits(value0);
+    let high = (bits >> 32) & 0x7fffffff;
+    if high > 0x3fe921fb { return __woozy_math_tan(value0); }
+    // Tiny inputs, including signed zero, return their original bit pattern.
+    if high < 0x3e400000 { return value0; }
+
+    let reflected = high >= 0x3fe59428;
+    let negative = (bits >> 63) != 0;
+    var x = value0;
+    if reflected {
+        if negative { x = -x; }
+        let pi_over_four = __woozy_math_f64_from_bits(0x3fe921fb54442d18);
+        let low = __woozy_math_f64_from_bits(0x3c81a62633145c07);
+        x = (pi_over_four - x) + low;
+    }
+
+    let t0 = __woozy_math_f64_from_bits(0x3fd5555555555563);
+    let t1 = __woozy_math_f64_from_bits(0x3fc111111110fe7a);
+    let t2 = __woozy_math_f64_from_bits(0x3faba1ba1bb341fe);
+    let t3 = __woozy_math_f64_from_bits(0x3f9664f48406d637);
+    let t4 = __woozy_math_f64_from_bits(0x3f8226e3e96e8493);
+    let t5 = __woozy_math_f64_from_bits(0x3f6d6d22c9560328);
+    let t6 = __woozy_math_f64_from_bits(0x3f57dbc8fee08315);
+    let t7 = __woozy_math_f64_from_bits(0x3f4344d8f2f26501);
+    let t8 = __woozy_math_f64_from_bits(0x3f3026f71a8d1068);
+    let t9 = __woozy_math_f64_from_bits(0x3f147e88a03792a6);
+    let t10 = __woozy_math_f64_from_bits(0x3f12b80f32f0a7e9);
+    let t11 = __woozy_math_f64_from_bits(0xbef375cbdb605373);
+    let t12 = __woozy_math_f64_from_bits(0x3efb2a7074bf7ad4);
+
+    // The two polynomial groups use powers of x^4, with one x^2 factor.
+    let square = x * x;
+    let fourth = square * square;
+    let odd_terms = t1 + fourth * (t3 + fourth * (t5 + fourth * (t7 +
+        fourth * (t9 + fourth * t11))));
+    let even_terms = square * (t2 + fourth * (t4 + fourth * (t6 +
+        fourth * (t8 + fourth * (t10 + fourth * t12)))));
+    let cube = square * x;
+    let correction = 0.0 + square * (cube * (odd_terms + even_terms) + 0.0) + cube * t0;
+    let sum = x + correction;
+    if !reflected { return sum; }
+
+    // tan(pi/4 - x) = (1 - tan(x))/(1 + tan(x)), using the split sum.
+    let transformed = 1.0 - 2.0 * (x + (correction - sum * sum / (sum + 1.0)));
+    if negative { return -transformed; }
+    return transformed;
+}

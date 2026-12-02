@@ -228,6 +228,12 @@ func main() i32 throws strconv.Error {
        math.log1p(0.4142136573791504) != 0.3465736574593964 ||
        math.log1p(-0.292893648147583) != -0.34657419745030715 ||
        math.log1p(math.ldexp(1.0,54)) != 37.42994775023705 { return 53; }
+    if math.tan(value0: -0.0) != 0.0 || !math.signbit(math.tan(-0.0)) ||
+       math.signbit(math.tan(0.0)) || math.tan(subnormal) != subnormal ||
+       math.tan(-subnormal) != -subnormal || math.tan(0.5) != 0.5463024898437905 ||
+       math.tan(0.75) != 0.9315964599440725 || math.tan(-0.75) != -0.9315964599440725 ||
+       !math.isnan(math.tan(infinity)) || !math.isnan(math.tan(-infinity)) ||
+       !math.isnan(math.tan(negative_nan)) { return 60; }
     if math.log(value0: 1.0) != 0.0 || math.signbit(math.log(1.0)) ||
        math.log(0.5) != -0.6931471805599453 || math.log(2.0) != 0.6931471805599453 ||
        math.log(subnormal) != -744.4400719213812 ||
