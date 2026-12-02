@@ -115,15 +115,16 @@ check_static() {
     echo "static integration ELF has strong undefined symbols" >&2
     return 1
   fi
-  if "$readelf_bin" -d "$binary" 2>&1 | grep -q NEEDED; then
+  # Read all output so a match cannot close readelf's pipe early under pipefail.
+  if "$readelf_bin" -d "$binary" 2>&1 | grep NEEDED >/dev/null; then
     echo "static integration ELF has NEEDED" >&2
     return 1
   fi
-  if "$readelf_bin" -l "$binary" 2>&1 | grep -q INTERP; then
+  if "$readelf_bin" -l "$binary" 2>&1 | grep INTERP >/dev/null; then
     echo "static integration ELF has INTERP" >&2
     return 1
   fi
-  if ! "$readelf_bin" -h "$binary" | grep -q 'Type:.*EXEC'; then
+  if ! "$readelf_bin" -h "$binary" | grep 'Type:.*EXEC' >/dev/null; then
     echo "static integration ELF is not EXEC" >&2
     return 1
   fi

@@ -250,15 +250,16 @@ if grep -qE '[[:space:]]U ' <<<"${NOSTD_UNDEFINED}"; then
   printf 'nostdlib ELF unexpectedly has strong undefined symbols\n' >&2
   exit 1
 fi
-if "${READELF}" -d "${BUILD_DIR}/weak_nostdlib" 2>&1 | grep -q NEEDED; then
+# Drain readelf's output so a match cannot cause SIGPIPE under pipefail.
+if "${READELF}" -d "${BUILD_DIR}/weak_nostdlib" 2>&1 | grep NEEDED >/dev/null; then
   printf 'nostdlib ELF unexpectedly has a dynamic dependency\n' >&2
   exit 1
 fi
-if "${READELF}" -l "${BUILD_DIR}/weak_nostdlib" 2>&1 | grep -q INTERP; then
+if "${READELF}" -l "${BUILD_DIR}/weak_nostdlib" 2>&1 | grep INTERP >/dev/null; then
   printf 'nostdlib ELF unexpectedly has INTERP\n' >&2
   exit 1
 fi
-if ! "${READELF}" -h "${BUILD_DIR}/weak_nostdlib" | grep -q 'Type:.*EXEC'; then
+if ! "${READELF}" -h "${BUILD_DIR}/weak_nostdlib" | grep 'Type:.*EXEC' >/dev/null; then
   printf 'nostdlib ELF is not EXEC\n' >&2
   exit 1
 fi
@@ -296,11 +297,11 @@ if grep -qE '[[:space:]]U ' <<<"${NOSTD_UNDEFINED_O0}"; then
   printf 'nostdlib O0 ELF unexpectedly has strong undefined symbols\n' >&2
   exit 1
 fi
-if "${READELF}" -d "${BUILD_DIR}/weak_nostdlib_o0" 2>&1 | grep -q NEEDED; then
+if "${READELF}" -d "${BUILD_DIR}/weak_nostdlib_o0" 2>&1 | grep NEEDED >/dev/null; then
   printf 'nostdlib O0 ELF unexpectedly has a dynamic dependency\n' >&2
   exit 1
 fi
-if "${READELF}" -l "${BUILD_DIR}/weak_nostdlib_o0" 2>&1 | grep -q INTERP; then
+if "${READELF}" -l "${BUILD_DIR}/weak_nostdlib_o0" 2>&1 | grep INTERP >/dev/null; then
   printf 'nostdlib O0 ELF unexpectedly has INTERP\n' >&2
   exit 1
 fi
