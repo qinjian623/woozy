@@ -84,6 +84,16 @@ func main() i32 throws strconv.Error {
        math.atan2(subnormal,1.0) != subnormal || math.atan2(subnormal,-1.0) != math.PI ||
        !math.isnan(math.atan2(negative_nan,0.0)) ||
        !math.isnan(math.atan2(0.0,negative_nan)) { return 51; }
+    let outside_unit_interval = 1.0000000000000002;
+    if math.asin(value0: -0.0) != 0.0 || !math.signbit(math.asin(-0.0)) ||
+       math.asin(subnormal) != subnormal || math.asin(-subnormal) != -subnormal ||
+       math.acos(-0.0) != math.PI * 0.5 || math.acos(subnormal) != math.PI * 0.5 ||
+       math.asin(1.0) != math.PI * 0.5 || math.asin(-1.0) != -math.PI * 0.5 ||
+       math.acos(1.0) != 0.0 || math.signbit(math.acos(1.0)) || math.acos(value0: -1.0) != math.PI ||
+       math.asin(0.5) != 0.5235987755982989 || math.asin(0.975) != 1.3467210414930773 ||
+       math.acos(0.5) != 1.0471975511965979 || math.acos(-0.975) != 2.917517368287974 ||
+       !math.isnan(math.asin(outside_unit_interval)) || !math.isnan(math.acos(-outside_unit_interval)) ||
+       !math.isnan(math.asin(negative_nan)) || !math.isnan(math.acos(negative_nan)) { return 52; }
     if math.floor(-subnormal) != -1.0 || math.ceil(subnormal) != 1.0 ||
        math.floor(subnormal) != 0.0 || math.signbit(math.floor(subnormal)) ||
        math.ceil(-subnormal) != 0.0 || !math.signbit(math.ceil(-subnormal)) ||

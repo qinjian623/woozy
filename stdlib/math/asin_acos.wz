@@ -1,0 +1,97 @@
+/* origin: FreeBSD /usr/src/lib/msun/src/e_asin.c */
+/* origin: FreeBSD /usr/src/lib/msun/src/e_acos.c */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunSoft, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+package math;
+
+// Both functions use the same rational approximation from the vendored musl
+// asin.c and acos.c. See runtime/native/math/COPYRIGHT.
+const INVERSE_PI_HALF_LOW_BITS u64 = 0x3c91a62633145c07;
+const ASIN_TINY_BITS u64 = 0x3870000000000000;
+
+func asin_rational(z f64) f64 {
+    let p0 = __woozy_math_f64_from_bits(0x3fc5555555555555);
+    let p1 = __woozy_math_f64_from_bits(0xbfd4d61203eb6f7d);
+    let p2 = __woozy_math_f64_from_bits(0x3fc9c1550e884455);
+    let p3 = __woozy_math_f64_from_bits(0xbfa48228b5688f3b);
+    let p4 = __woozy_math_f64_from_bits(0x3f49efe07501b288);
+    let p5 = __woozy_math_f64_from_bits(0x3f023de10dfdf709);
+    let q1 = __woozy_math_f64_from_bits(0xc0033a271c8a2d4b);
+    let q2 = __woozy_math_f64_from_bits(0x40002ae59c598ac8);
+    let q3 = __woozy_math_f64_from_bits(0xbfe6066c1b8d0159);
+    let q4 = __woozy_math_f64_from_bits(0x3fb3b8c5b12e9282);
+    let p = z * (p0 + z * (p1 + z * (p2 + z * (p3 + z * (p4 + z * p5)))));
+    let q = 1.0 + z * (q1 + z * (q2 + z * (q3 + z * q4)));
+    return p / q;
+}
+
+pub func asin(value0 f64) f64 {
+    let bits = __woozy_num_f64_bits(value0);
+    let high = u32(bits >> 32) & 0x7fffffff;
+    let pi_half = PI * 0.5;
+    if high >= 0x3ff00000 {
+        if (bits & 0x7fffffffffffffff) == 0x3ff0000000000000 {
+            return value0 * pi_half + __woozy_math_f64_from_bits(ASIN_TINY_BITS);
+        }
+        return 0.0 / (value0 - value0);
+    }
+    if high < 0x3fe00000 {
+        if high < 0x3e500000 && high >= 0x00100000 { return value0; }
+        return value0 + value0 * asin_rational(value0 * value0);
+    }
+
+    let z = (1.0 - fabs(value0)) * 0.5;
+    let s = sqrt(z);
+    let r = asin_rational(z);
+    let pi_low = __woozy_math_f64_from_bits(INVERSE_PI_HALF_LOW_BITS);
+    var angle f64 = 0.0;
+    if high >= 0x3fef3333 {
+        angle = pi_half - (2.0 * (s + s * r) - pi_low);
+    } else {
+        let f = __woozy_math_f64_from_bits(__woozy_num_f64_bits(s) & 0xffffffff00000000);
+        let c = (z - f * f) / (s + f);
+        angle = 0.5 * pi_half - (2.0 * s * r - (pi_low - 2.0 * c) - (0.5 * pi_half - 2.0 * f));
+    }
+    return copysign(angle, value0);
+}
+
+pub func acos(value0 f64) f64 {
+    let bits = __woozy_num_f64_bits(value0);
+    let high = u32(bits >> 32) & 0x7fffffff;
+    let negative = (bits >> 63) != 0;
+    let pi_half = PI * 0.5;
+    let pi_low = __woozy_math_f64_from_bits(INVERSE_PI_HALF_LOW_BITS);
+    if high >= 0x3ff00000 {
+        if (bits & 0x7fffffffffffffff) == 0x3ff0000000000000 {
+            if negative { return PI; }
+            return 0.0;
+        }
+        return 0.0 / (value0 - value0);
+    }
+    if high < 0x3fe00000 {
+        // The original constant pi/2 + 2^-120 is rounded at compile time.
+        if high <= 0x3c600000 { return pi_half; }
+        return pi_half - (value0 - (pi_low - value0 * asin_rational(value0 * value0)));
+    }
+    if negative {
+        let z = (1.0 + value0) * 0.5;
+        let s = sqrt(z);
+        let w = asin_rational(z) * s - pi_low;
+        return 2.0 * (pi_half - (s + w));
+    }
+
+    let z = (1.0 - value0) * 0.5;
+    let s = sqrt(z);
+    let f = __woozy_math_f64_from_bits(__woozy_num_f64_bits(s) & 0xffffffff00000000);
+    let c = (z - f * f) / (s + f);
+    let w = asin_rational(z) * s + c;
+    return 2.0 * (f + w);
+}
