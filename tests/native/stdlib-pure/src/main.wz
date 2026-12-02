@@ -76,6 +76,28 @@ func main() i32 throws strconv.Error {
        path.join("a", "../b") != "b" { return 17; }
     if strconv.format_f32(strconv.parse_f32("1.000000059604644775390625")) != "1" { return 6; }
     if strconv.format_f32(strconv.parse_f32("1.000000059604644775390626")) != "1.0000001" { return 7; }
+    // Halfway between the largest number below 2 and 2 itself.
+    if strconv.parse_f32("1.999999940395355224609375") != 2.0 ||
+       strconv.parse_f32("1.999999940395355224609374") != 1.99999988079071044921875 {
+        return 87;
+    }
+    if strconv.parse_f64("1.99999999999999988897769753748434595763683319091796875") != 2.0 ||
+       strconv.parse_f64("1.99999999999999988897769753748434595763683319091796874") !=
+       1.9999999999999998 {
+        return 88;
+    }
+    // The exponent comparison includes two whole 32-bit limbs.
+    if strconv.parse_f64("18446744073709550592.00000000000000000001") !=
+       18446744073709551616.0 ||
+       strconv.parse_f64("18446744073709550591.99999999999999999999") !=
+       18446744073709549568.0 {
+        return 89;
+    }
+    let midpoint = "1.00000000000000011102230246251565404236316680908203125";
+    if strconv.parse_f64(midpoint) != 1.0 ||
+       strconv.parse_f64(midpoint + text.repeat("0", 800) + "1") != 1.0000000000000002 {
+        return 90;
+    }
     if strconv.format_f64(strconv.parse_f64("-0")) != "-0" || strconv.format_f64(strconv.parse_f64("1e-99999")) != "0" { return 8; }
     if strconv.format_f64(1e-6) != "0.000001" || strconv.format_f64(1e-7) != "1e-7" ||
        strconv.format_f64(1e20) != "100000000000000000000" || strconv.format_f64(1e21) != "1e+21" { return 9; }

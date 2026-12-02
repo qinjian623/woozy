@@ -322,8 +322,8 @@ func fp_scan_float(data string) FpScan {
 // perform one exact division, then apply ties-to-even. Carries out of the
 // precision are absorbed into the exponent, and a subnormal rounding that
 // reaches 2^(precision-1) becomes the minimum normal.
-func fp_round_ratio(negative bool, numerator Vec[u32],
-    denominator Vec[u32], width u32) FpNumber throws Error {
+func fp_round_ratio(negative bool, numerator move Vec[u32],
+    denominator move Vec[u32], width u32) FpNumber throws Error {
     if fp_big_is_zero(denominator) {
         throw Error.InvalidSyntax;
     }
@@ -339,13 +339,11 @@ func fp_round_ratio(negative bool, numerator Vec[u32],
     var e i64 = i64(fp_big_bit_length(numerator)) -
     i64(fp_big_bit_length(denominator));
     if e >= 0 {
-        let scaled = fp_big_shift_left(denominator, u64(e));
-        if fp_big_compare(numerator, scaled) < 0 {
+        if fp_big_compare_shifted(numerator, denominator, u64(e)) < 0 {
             e -= 1;
         }
     } else {
-        let scaled = fp_big_shift_left(numerator, u64(-e));
-        if fp_big_compare(scaled, denominator) < 0 {
+        if fp_big_compare_shifted(denominator, numerator, u64(-e)) > 0 {
             e -= 1;
         }
     }
@@ -358,39 +356,34 @@ func fp_round_ratio(negative bool, numerator Vec[u32],
         floor_e = subnormal_exponent;
     }
     let scale = i64(precision) - 1 - floor_e;
-    var top = numerator;
-    var bottom = denominator;
+    var top = move numerator;
+    var bottom = move denominator;
     if scale >= 0 {
         top = fp_big_shift_left(top, u64(scale));
     } else {
         bottom = fp_big_shift_left(bottom, u64(-scale));
     }
-    let parts = fp_big_divrem(top, bottom);
-    var quotient = parts.quotient;
-    let twice_remainder = fp_big_shift_left(parts.remainder, 1);
-    let relation = fp_big_compare(twice_remainder, bottom);
-    var round_up = false;
-    if relation > 0 {
-        round_up = true;
-    } else if relation == 0 && fp_big_is_odd(quotient) {
-        round_up = true;
+    // top is a private working vector. Division leaves the exact remainder
+    // there, so the rounding comparison can use it directly.
+    var quotient = fp_big_divrem_inplace(top, bottom);
+    let relation = fp_big_compare_shifted(bottom, top, 1);
+    // Scaling yields a quotient below 2^precision. Only rounding can
+    // bring it to that value, and both target precisions fit in u64.
+    if relation < 0 || (relation == 0 && (quotient & 1) != 0) {
+        quotient += 1;
     }
-    if round_up {
-        quotient = fp_big_add(quotient, fp_big_from_u64(1));
-    }
-    if fp_big_compare(quotient, fp_big_pow2(u64(precision))) >= 0 {
-        quotient = fp_big_shift_right(quotient, 1);
+    if quotient == (u64(1) << u64(precision)) {
+        quotient = quotient >> 1;
         e += 1;
     }
     if e > bias {
         return fp_exact_number(FP_KIND_INFINITY, negative, 0, 0);
     }
-    let significand = fp_big_low_u64(quotient);
     var stored_e = e;
     if stored_e < subnormal_exponent {
         stored_e = subnormal_exponent;
     }
-    return fp_exact_number(FP_KIND_FINITE, negative, significand,
+    return fp_exact_number(FP_KIND_FINITE, negative, quotient,
         stored_e - (i64(precision) - 1));
 }
 
@@ -803,8 +796,8 @@ func fp_exact_from_scan(data Vec[u8], scanned FpScan,
     } else if decimal_exponent < 0 {
         denominator = fp_big_pow10(u64(-decimal_exponent));
     }
-    let rounded = fp_round_ratio(scanned.negative, numerator, denominator,
-        width);
+    let rounded = fp_round_ratio(scanned.negative, move numerator,
+        move denominator, width);
     // A finite spelling that rounds past the largest finite value is an
     // out-of-range error, not a successful infinity. Explicit inf tokens were
     // handled by the caller.
