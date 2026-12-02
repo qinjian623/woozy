@@ -65,12 +65,15 @@
     std::map<ValueId, const ir::Instruction *> definitions;
     std::map<ValueId, std::vector<Use>> uses;
     std::vector<std::vector<const ir::Instruction *>> accesses(f.slots.size());
+    std::vector<size_t> stores(f.slots.size());
     for (const auto &block : f.blocks) {
       for (const auto &i : block.instructions) {
         if (i.result)
           definitions.emplace(*i.result, &i);
         for (size_t arg = 0; arg < i.inputs.size(); ++arg)
           uses[i.inputs[arg]].push_back({&i, arg});
+        if (i.op == Op::store)
+          ++stores[i.slot.value];
         switch (i.op) {
         case Op::load: case Op::store: case Op::address: case Op::move:
         case Op::take: case Op::destroy: case Op::begin_borrow:
@@ -175,19 +178,35 @@
 
     for (const auto &candidate : candidates) {
       const auto &entry = f.blocks[predecessor[candidate.block]].instructions;
-      for (const auto &i : entry) {
-        if (i.op != Op::store || i.inputs != candidate.test->inputs)
+      auto definition = definitions.find(candidate.test->inputs[0]);
+      const auto *load = definition == definitions.end() ? nullptr : definition->second;
+      const auto entry_load = load && load->op == Op::load
+                                  ? std::find_if(entry.begin(), entry.end(), [&](const auto &i) {
+                                      return &i == load;
+                                    })
+                                  : entry.end();
+      for (auto store = entry.begin(); store != entry.end(); ++store) {
+        const auto &i = *store;
+        if (i.op != Op::store || stores[i.slot.value] != 1)
           continue;
+        // An iterator's private Option can be stored then reloaded before
+        // the tag test. Accept the exact load after the initializing store.
+        const bool loaded_subject =
+            entry_load != entry.end() && store < entry_load && load->slot == i.slot;
+        if (!loaded_subject && i.inputs != candidate.test->inputs) continue;
         const auto &slot = f.slots[i.slot.value];
-        if (!slot.owner || slot.owner->kind != hir::OwnerKind::temporary ||
-            type(slot.type).kind != hir::TypeKind::NominalEnum ||
-            h.nodes[slot.owner->identity].kind() == hir::NodeKind::read)
+        if (!slot.owner || slot.inout || slot.parameter ||
+            type(slot.type).kind != hir::TypeKind::NominalEnum)
           continue;
-        // The unique initializing store is on the incoming true edge.
-        // Reject any extra store, projection address, move or early cleanup.
+        if (!loaded_subject &&
+            (slot.owner->kind != hir::OwnerKind::temporary ||
+             h.nodes[slot.owner->identity].kind() == hir::NodeKind::read))
+          continue;
+        // Reject any extra store, address, move or early cleanup.
         bool live_on_edge = true;
         for (const auto *access : accesses[i.slot.value])
-          if (access != &i && access->op != Op::destroy)
+          if (access != &i && !(loaded_subject && access == load) &&
+              access->op != Op::destroy)
             live_on_edge = false;
         for (const auto &before_test : entry)
           if (before_test.op == Op::destroy && before_test.slot == i.slot)

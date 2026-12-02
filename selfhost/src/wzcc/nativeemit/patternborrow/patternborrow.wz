@@ -294,23 +294,41 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
            output Plan) {
     let entry = body.blocks[candidate.entry].instructions;
     let test = entry[vec.len(entry) - 1];
-    for i in entry {
-        if !op_is(i.op, ir.Op.Store) || !same_input(i.inputs, test.inputs) { continue; }
+    let definition = map.get(index.definitions, test.inputs[0]);
+    for var pos usize = 0; pos < vec.len(entry); pos += 1 {
+        let i = entry[pos];
+        if !op_is(i.op, ir.Op.Store) { continue; }
+        // The iterator can test its private Option through a load after its store.
+        var loaded_subject = false;
+        switch definition {
+            case option.Option.Some(point):
+                if point.block == candidate.entry && point.position > pos {
+                    let load = entry[point.position];
+                    loaded_subject = op_is(load.op, ir.Op.Load) && load.slot == i.slot;
+                }
+            case option.Option.None: {}
+        }
+        if !loaded_subject && !same_input(i.inputs, test.inputs) { continue; }
         let slot = body.slots[i.slot];
+        if slot.is_inout || option.is_some(slot.parameter) ||
+           model.type_kind_id(value_kind(module.types, slot.type_id)) !=
+               model.type_kind_id(model.TypeKind.NominalEnum) { continue; }
         switch slot.owner {
             case option.Option.Some(owner):
-                switch owner.kind {
-                    case hir.OwnerKind.Temporary: {}
-                    default: continue;
-                }
-                if model.type_kind_id(value_kind(module.types, slot.type_id)) !=
-                       model.type_kind_id(model.TypeKind.NominalEnum) ||
-                   hir.node_kind_id(hir.node_kind(module.nodes[usize(owner.identity)].data)) ==
+                if !loaded_subject {
+                    switch owner.kind {
+                        case hir.OwnerKind.Temporary: {}
+                        default: continue;
+                    }
+                    if hir.node_kind_id(hir.node_kind(module.nodes[usize(owner.identity)].data)) ==
                        hir.node_kind_id(hir.NodeKind.Read) { continue; }
+                }
             case option.Option.None: continue;
         }
         let count = index.accesses[i.slot];
-        if count.stores != 1 || count.total != count.destroys + 1 { continue; }
+        var permitted usize = 1;
+        if loaded_subject { permitted = 2; }
+        if count.stores != 1 || count.total != count.destroys + permitted { continue; }
         var live_on_edge = true;
         for before_test in entry {
             if op_is(before_test.op, ir.Op.Destroy) && before_test.slot == i.slot {

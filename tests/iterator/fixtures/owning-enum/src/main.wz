@@ -4,6 +4,16 @@ import "std/option" as option;
 
 enum Payload { Empty; Full(values Vec[i32]); }
 struct Stream { values Vec[Payload]; index i32; count i32; }
+struct Rows { index i32; }
+
+impl iter.Iterator[Vec[i32]] for Rows {
+    func next(cursor inout Self) option.Option[Vec[i32]] {
+        if cursor.index >= 3 { return option.Option[Vec[i32]].None; }
+        cursor.index += 1;
+        let n = cursor.index;
+        return option.Option[Vec[i32]].Some([n, n * 10]);
+    }
+}
 
 impl iter.Iterator[Payload] for Stream {
     func next(cursor inout Self) option.Option[Payload] {
@@ -33,5 +43,12 @@ func main() i32 {
             if values[1] != 2 { return 2; }
         case Payload.Empty: return 3;
     }
+    // These rows are owned only by the loop's temporary Option.
+    let rows = Rows(index: 0);
+    var digits i32 = 0;
+    for row in rows {
+        digits += row[0] + row[1];
+    }
+    if rows.index != 0 || digits != 66 { return 4; }
     return total - 20;
 }
