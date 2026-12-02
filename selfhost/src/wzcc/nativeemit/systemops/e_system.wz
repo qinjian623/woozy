@@ -786,6 +786,43 @@ func e_vec_iterations_acquire(vec emitcore.Value, state inout emitcore.Emitter) 
         " acquire, align 8" + suffix, inout state);
 }
 
+func e_vec_swap_take_typed(value emitcore.Value, index emitcore.Value, layout string,
+                          span model.Span, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let length = emitcore.vec_field(value, 1, "i64", inout state);
+    let initialized = emitcore.vec_field(value, 2, "i64", inout state);
+    // Match the runtime's full-prefix check before testing the iteration pin.
+    let bounds = emitvalues.c_icmp("uge", "i64", index.reference, length.reference, inout state);
+    let partial = emitvalues.c_icmp("ne", "i64", initialized.reference, length.reference, inout state);
+    let invalid = emitvalues.c_binop("or", "i1", bounds.reference, partial.reference, inout state);
+    emitcore.guard(invalid, 4, span, inout state);
+    let iterations = e_vec_iterations_acquire(value, inout state);
+    let pinned = emitvalues.c_icmp("ne", "i64", iterations.reference, "0", inout state);
+    emitcore.guard(pinned, 8, span, inout state);
+    let last = emitvalues.c_binop("sub", "i64", length.reference, "1", inout state);
+    let data = emitcore.vec_field(value, 5, "ptr", inout state);
+    let prefix = "getelementptr " + layout + ", ptr " + data.reference + ", i64 ";
+    let selected = emitcore.result("ptr", prefix + index.reference, inout state);
+    let moved = emitvalues.c_load_tagged(layout, selected, inout state);
+    let fn = emitcore.current_function(state);
+    let replace = emitcore.new_block(fn, "vec.swap_take.replace", inout state);
+    let publish = emitcore.new_block(fn, "vec.swap_take.publish", inout state);
+    let needed = emitvalues.c_icmp("ne", "i64", index.reference, last.reference, inout state);
+    emitvalues.c_cond_branch(needed, replace, publish, inout state);
+    emitcore.position(replace, inout state);
+    let final_slot = emitcore.result("ptr", prefix + last.reference, inout state);
+    let replacement = emitvalues.c_load_tagged(layout, final_slot, inout state);
+    emitvalues.c_store_tagged(replacement, selected, inout state);
+    emitvalues.c_branch(publish, inout state);
+    emitcore.position(publish, inout state);
+    let initialized_field = emitvalues.c_gep(emitcore.VEC_TYPE, value, 2, inout state);
+    let length_field = emitvalues.c_gep(emitcore.VEC_TYPE, value, 1, inout state);
+    let suffix = emitcore.vec_memory(true, inout state);
+    emitcore.append("store i64 " + last.reference + ", ptr " + initialized_field.reference + suffix, inout state);
+    emitcore.append("store i64 " + last.reference + ", ptr " + length_field.reference + suffix, inout state);
+    return moved;
+}
+
 func e_vec_pop_typed(value emitcore.Value, element usize, result_type usize, span model.Span,
                     state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let layout = emitcore.lower_type(element, inout state);
@@ -1263,6 +1300,10 @@ func e_value_system_call(instruction nativeir.Instruction,
                 if emitvalues.map_probe_requires_copy(element, inout state) {
                     emitcore.guard(emitvalues.e_true(), 10, instruction.source, inout state);
                     return option.Option[emitcore.Value].Some(emitcore.Value(type_name: layout, reference: "undef"));
+                }
+                if e_vec_pop_inline(element, inout state) {
+                    let selected = e_vec_swap_take_typed(args[0], args[1], layout, instruction.source, inout state);
+                    return option.Option[emitcore.Value].Some(selected);
                 }
                 var scratch = layout;
                 if emitcore.b_empty_size_id(element, inout state) { scratch = "i8"; }

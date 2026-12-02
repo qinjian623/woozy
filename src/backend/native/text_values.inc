@@ -424,8 +424,43 @@
         guard(builder.getTrue(), 10, i.source);
         return llvm::UndefValue::get(layout);
       }
-      const auto bytes = module.getDataLayout().getTypeAllocSize(layout);
-      auto *out = storage(bytes.getFixedValue() == 0 ? builder.getInt8Ty() : layout);
+      const auto &data_layout = module.getDataLayout();
+      const auto bytes = data_layout.getTypeAllocSize(layout).getFixedValue();
+      if (!owning(t) && bytes != 0 && bytes == stride(t) &&
+          data_layout.getABITypeAlign(layout).value() <= 16) {
+        auto *vec = args[0], *index = args[1];
+        auto *length = vec_field(vec, 1, builder.getInt64Ty());
+        auto *initialized = vec_field(vec, 2, builder.getInt64Ty());
+        // The runtime rejects a partial prefix even when index is initialized.
+        guard(builder.CreateOr(builder.CreateICmpUGE(index, length),
+                               builder.CreateICmpNE(initialized, length)),
+              4, i.source);
+        auto *iterations = builder.CreateLoad(
+            builder.getInt64Ty(), builder.CreateStructGEP(vec_type, vec, 4));
+        iterations->setAtomic(llvm::AtomicOrdering::Acquire);
+        iterations->setAlignment(llvm::Align(8));
+        vec_memory(iterations, true);
+        guard(builder.CreateICmpNE(iterations, builder.getInt64(0)), 8, i.source);
+        auto *last = builder.CreateSub(length, builder.getInt64(1));
+        auto *data = vec_field(vec, 5, builder.getPtrTy());
+        auto *selected = builder.CreateGEP(layout, data, index);
+        auto *moved = builder.CreateLoad(layout, selected);
+        vec_memory(moved, false);
+        auto *function = builder.GetInsertBlock()->getParent();
+        auto *replace = llvm::BasicBlock::Create(context, "vec.swap_take.replace", function);
+        auto *publish = llvm::BasicBlock::Create(context, "vec.swap_take.publish", function);
+        builder.CreateCondBr(builder.CreateICmpNE(index, last), replace, publish);
+        builder.SetInsertPoint(replace);
+        auto *replacement = builder.CreateLoad(layout, builder.CreateGEP(layout, data, last));
+        vec_memory(replacement, false);
+        vec_memory(builder.CreateStore(replacement, selected), false);
+        builder.CreateBr(publish);
+        builder.SetInsertPoint(publish);
+        vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 2)), true);
+        vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 1)), true);
+        return moved;
+      }
+      auto *out = storage(bytes == 0 ? builder.getInt8Ty() : layout);
       start_lifetime(out);
       runtime("lang_vec_swap_take_v1", builder.getVoidTy(),
               {args[0], args[1], out, builder.getInt64(i.source.snapshot.value),
