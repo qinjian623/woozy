@@ -38,18 +38,21 @@
     llvm::BasicBlock *done;
   };
 
-  GcFreeVecBlocks gc_free_vec_begin(llvm::Value *eligible = nullptr) {
+  llvm::Value *gc_free_vec_allowed() {
     // A later function may register a graph. Finalize the constant after
     // emission rather than treating the registrations seen so far as complete.
     if (!gc_free_vec_move)
       gc_free_vec_move = new llvm::GlobalVariable(module, builder.getInt1Ty(), true,
           llvm::GlobalValue::PrivateLinkage, builder.getFalse(), "lang.vec.gc_free_move");
+    return builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_move);
+  }
+
+  GcFreeVecBlocks gc_free_vec_begin(llvm::Value *eligible = nullptr) {
+    auto *allowed = gc_free_vec_allowed();
     auto *function = builder.GetInsertBlock()->getParent();
     auto *fast = llvm::BasicBlock::Create(context, "vec.move.typed", function);
     auto *fallback = llvm::BasicBlock::Create(context, "vec.move.runtime", function);
     auto *done = llvm::BasicBlock::Create(context, "vec.move.done", function);
-    auto *allowed = static_cast<llvm::Value *>(
-        builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_move));
     if (eligible) allowed = builder.CreateAnd(allowed, eligible);
     builder.CreateCondBr(allowed, fast, fallback);
     builder.SetInsertPoint(fast);

@@ -137,6 +137,25 @@
     auto callee = module.getOrInsertFunction(name, llvm::FunctionType::get(result, types, false));
     return builder.CreateCall(callee, args);
   }
+  llvm::Function *vec_observer() {
+    auto callee = module.getOrInsertFunction(
+        "lang_vec_observe_v1",
+        llvm::FunctionType::get(builder.getVoidTy(),
+                                {builder.getInt32Ty(), builder.getPtrTy(),
+                                 builder.getInt64Ty()}, false));
+    auto *observer = llvm::cast<llvm::Function>(callee.getCallee());
+    observer->setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
+    return observer;
+  }
+  llvm::GlobalVariable *single_thread_vec_marker() {
+    constexpr auto name = "lang_vec_single_thread_inline_v1";
+    auto *supported = module.getNamedGlobal(name);
+    if (!supported)
+      supported = new llvm::GlobalVariable(
+          module, builder.getInt8Ty(), true,
+          llvm::GlobalValue::ExternalWeakLinkage, nullptr, name);
+    return supported;
+  }
   // The test-only Vec observer is a weak declaration. A null resolved address
   // means no observer is linked, so the common refcount updates can stay
   // inline. Any resolved observer, including a reentrant one, keeps the
@@ -144,6 +163,17 @@
   // overflow cases also return to the runtime: retain at UINT64_MAX and
   // release at zero or at the final reference. Refcount 1 must stay with the
   // runtime's iteration check, reverse element drop and free.
+  llvm::Value *vec_rc_requires_runtime() {
+    auto *observer_decl = vec_observer();
+    auto *null = llvm::ConstantPointerNull::get(builder.getPtrTy());
+    auto *use_runtime = builder.CreateICmpNE(observer_decl, null);
+    if (single_thread_vec_refs) {
+      auto *supported = single_thread_vec_marker();
+      // Unmarked runtimes and linked observers use the existing atomic entry.
+      use_runtime = builder.CreateOr(use_runtime, builder.CreateICmpEQ(supported, null));
+    }
+    return use_runtime;
+  }
   llvm::Function *vec_rc(bool retain) {
     auto *&cached = retain ? vec_retain_fast : vec_release_fast;
     if (cached) return cached;
@@ -157,14 +187,6 @@
     builder.SetCurrentDebugLocation({});
     builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", fn));
     auto *vec = fn->getArg(0);
-    auto observer = module.getOrInsertFunction(
-        "lang_vec_observe_v1",
-        llvm::FunctionType::get(builder.getVoidTy(),
-                                {builder.getInt32Ty(), builder.getPtrTy(),
-                                 builder.getInt64Ty()},
-                                false));
-    auto *observer_decl = llvm::cast<llvm::Function>(observer.getCallee());
-    observer_decl->setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
     auto runtime_fn = module.getOrInsertFunction(
         retain ? "lang_vec_retain_v1" : "lang_vec_release_v1",
         llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()},
@@ -175,19 +197,7 @@
         llvm::BasicBlock::Create(context, "check", fn);
     auto *update = llvm::BasicBlock::Create(context, "update", fn);
     auto *done = llvm::BasicBlock::Create(context, "done", fn);
-    auto *null = llvm::ConstantPointerNull::get(builder.getPtrTy());
-    auto *use_runtime = builder.CreateICmpNE(observer_decl, null);
-    if (single_thread_vec_refs) {
-      constexpr auto name = "lang_vec_single_thread_inline_v1";
-      auto *supported = module.getNamedGlobal(name);
-      if (!supported)
-        supported = new llvm::GlobalVariable(
-            module, builder.getInt8Ty(), true,
-            llvm::GlobalValue::ExternalWeakLinkage, nullptr, name);
-      // Unmarked runtimes and linked observers use the existing atomic entry.
-      use_runtime = builder.CreateOr(use_runtime, builder.CreateICmpEQ(supported, null));
-    }
-    builder.CreateCondBr(use_runtime, slow, fast);
+    builder.CreateCondBr(vec_rc_requires_runtime(), slow, fast);
     builder.SetInsertPoint(fast);
     auto *address = builder.CreateStructGEP(vec_type, vec, 0);
     auto *initial = builder.CreateLoad(builder.getInt64Ty(), address);

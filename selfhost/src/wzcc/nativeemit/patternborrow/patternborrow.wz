@@ -4,13 +4,18 @@ import "app/wzcc/hir" as hir;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeir" as ir;
 import "app/wzcc/types" as types;
+import "app/wzcc/valueops" as valueops;
 import "std/map" as map;
 import "std/option" as option;
 import "std/vec" as vec;
 
+pub struct Restore { pub block usize; pub position usize; pub slot usize; }
+
 pub struct Plan {
     pub copies Vec[bool];
     pub slots Vec[bool];
+    pub text_slots Vec[bool];
+    pub text_restores Vec[Restore];
     pub transfers option.Option[map.Map[usize, usize]];
 }
 
@@ -200,9 +205,6 @@ func starts_candidate(body ir.Function, context types.Context, selected usize,
     let kind = model.type_kind_id(value_kind(context, row[1].type_id));
     if kind != model.type_kind_id(model.TypeKind.Vec) &&
        kind != model.type_kind_id(model.TypeKind.String) { return false; }
-    if kind == model.type_kind_id(model.TypeKind.String) &&
-       (vec.len(row) != 10 || ir.exit_id(arm.terminator.kind) != ir.exit_id(ir.Exit.Return) ||
-        !op_is(row[3].op, ir.Op.Move)) { return false; }
 
     let binding = body.slots[row[2].slot];
     if option.is_some(binding.parameter) || binding.is_inout { return false; }
@@ -357,6 +359,8 @@ func safe_transfer(body ir.Function, module hir.HirModule, index Index,
                    candidate Candidate, subject usize) bool {
     let arm = body.blocks[candidate.selected];
     let row = arm.instructions;
+    if vec.len(row) != 10 || ir.exit_id(arm.terminator.kind) != ir.exit_id(ir.Exit.Return) ||
+       !op_is(row[3].op, ir.Op.Move) { return false; }
     // Logical copy/store must feed a sole move-return, with the binding and
     // subject as the two final cleanup operations and no callbacks between.
     if option.is_none(single_user(body, index, row[0].result, ir.Op.Copy)) ||
@@ -403,7 +407,187 @@ func mark_transfer(output inout Plan, binding usize, subject usize) {
     }
 }
 
+func text_passive(body ir.Function, module hir.HirModule, index Index, i ir.Instruction) bool {
+    switch i.op {
+        case ir.Op.Load: return true;
+        case ir.Op.Borrow: return true;
+        case ir.Op.Constant: return true;
+        case ir.Op.FieldRead: return true;
+        case ir.Op.OwnershipBegin: return true;
+        case ir.Op.OwnershipEnd: return true;
+        case ir.Op.ExitBegin: return true;
+        case ir.Op.BeginBorrow: return true;
+        case ir.Op.EndBorrow: return true;
+        case ir.Op.SaveOutput: return true;
+        case ir.Op.Function: return vec.len(i.inputs) == 0;
+        case ir.Op.Unary: return is_scalar(module.types, i.type_id);
+        case ir.Op.Binary: return is_scalar(module.types, i.type_id);
+        case ir.Op.Convert: return is_scalar(module.types, i.type_id);
+        case ir.Op.Store: return local_scalar(body, module.types, i.slot);
+        case ir.Op.VecRead: {
+            switch defined(body, index, i.inputs[0]) {
+                case option.Option.Some(receiver): {
+                    switch value_kind(module.types, receiver.type_id) {
+                        case model.TypeKind.Vec: {
+                            try {
+                                return !valueops.classify_value(module, i.type_id).needs_drop &&
+                                       !valueops.owning_value(module, i.type_id);
+                            } catch error model.SupportError { return false; }
+                        }
+                        default: return false;
+                    }
+                }
+                case option.Option.None: return false;
+            }
+        }
+        default: return false;
+    }
+}
+
+func direct_comparison(module hir.HirModule, comparisons map.Map[usize, bool],
+                       i ir.Instruction, value usize) bool {
+    if op_is(i.op, ir.Op.Binary) {
+        switch i.binary {
+            case hir.BinaryOp.Equal: return true;
+            case hir.BinaryOp.NotEqual: return true;
+            case hir.BinaryOp.Less: return true;
+            case hir.BinaryOp.LessEqual: return true;
+            case hir.BinaryOp.Greater: return true;
+            case hir.BinaryOp.GreaterEqual: return true;
+            default: return false;
+        }
+    }
+    if !op_is(i.op, ir.Op.Call) || vec.len(i.inputs) != 3 || i.inputs[0] == value {
+        return false;
+    }
+    switch i.origin {
+        case option.Option.Some(id): {
+            if id >= vec.len(module.nodes) { return false; }
+            switch module.nodes[id].data {
+                case hir.NodeData.Call(call): {
+                    switch call.kind {
+                        case hir.CalleeKind.Direct: {
+                            switch call.direct_symbol {
+                                case option.Option.Some(symbol): return option.is_some(map.get(comparisons, symbol));
+                                case option.Option.None: return false;
+                            }
+                        }
+                        default: return false;
+                    }
+                }
+                default: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func comparison_prefix(body ir.Function, module hir.HirModule, index Index,
+                       candidate Candidate, comparisons map.Map[usize, bool]) option.Option[usize] {
+    let row = body.blocks[candidate.selected].instructions;
+    if option.is_none(single_user(body, index, row[0].result, ir.Op.Copy)) ||
+       option.is_none(single_user(body, index, row[1].result, ir.Op.Store)) {
+        return option.Option[usize].None;
+    }
+    var borrowed = option.Option[usize].None;
+    var begins usize = 0;
+    for var pos usize = 3; pos < vec.len(row); pos += 1 {
+        let i = row[pos];
+        if op_is(i.op, ir.Op.Load) && i.slot == candidate.binding {
+            if option.is_some(borrowed) { return option.Option[usize].None; }
+            switch single_user(body, index, i.result, ir.Op.Borrow) {
+                case option.Option.Some(read): borrowed = read.result;
+                case option.Option.None: return option.Option[usize].None;
+            }
+            continue;
+        }
+        switch borrowed {
+            case option.Option.Some(value): {
+                if op_is(i.op, ir.Op.BeginBorrow) && i.slot == candidate.binding {
+                    if !input_is(i.inputs, borrowed) { return option.Option[usize].None; }
+                    begins += 1;
+                    continue;
+                }
+                if direct_comparison(module, comparisons, i, value) {
+                    var occurrences usize = 0;
+                    for arg in i.inputs { if arg == value { occurrences += 1; } }
+                    if occurrences == 1 {
+                        let count = index.accesses[candidate.binding];
+                        switch map.get(index.users, value) {
+                            case option.Option.Some(use): {
+                                if use.count == begins + 1 && count.stores == 1 &&
+                                   count.total == count.destroys + begins + 2 {
+                                    return option.Option[usize].Some(pos);
+                                }
+                            }
+                            case option.Option.None: {}
+                        }
+                        return option.Option[usize].None;
+                    }
+                }
+            }
+            case option.Option.None: {}
+        }
+        if !text_passive(body, module, index, i) { return option.Option[usize].None; }
+    }
+    return option.Option[usize].None;
+}
+
+// Keep a verified enum snapshot intact. Before any effect or shared edge,
+// restore the projection owner so unknown code sees the original count.
+func plan_text(body ir.Function, module hir.HirModule, index Index, candidate Candidate,
+               comparisons map.Map[usize, bool], incoming Vec[usize], id usize,
+               output inout Plan) {
+    if body.is_async || vec.len(body.handlers) != 0 { return; }
+    var first usize = 0;
+    switch comparison_prefix(body, module, index, candidate, comparisons) {
+        case option.Option.Some(position): first = position + 1;
+        case option.Option.None: return;
+    }
+    let pending = [Point(block: candidate.selected, position: first)];
+    let visited Vec[bool] = [];
+    let restore Vec[Restore] = [];
+    var clean_exit = false;
+    for var next usize = 0; next < vec.len(pending); next += 1 {
+        let point = pending[next];
+        if marked(visited, point.block) { return; }
+        mark(visited, point.block);
+        let block = body.blocks[point.block];
+        var pos = point.position;
+        for pos < vec.len(block.instructions) {
+            let i = block.instructions[pos];
+            if op_is(i.op, ir.Op.Destroy) && i.slot == candidate.binding {
+                clean_exit = true;
+                break;
+            }
+            if !text_passive(body, module, index, i) {
+                vec.push(restore, Restore(block: point.block, position: pos, slot: candidate.binding));
+                break;
+            }
+            pos += 1;
+        }
+        if pos != vec.len(block.instructions) { continue; }
+        var follow = false;
+        switch block.terminator.kind {
+            case ir.Exit.Branch: follow = true;
+            case ir.Exit.Conditional: follow = true;
+            default: {}
+        }
+        for target in block.terminator.targets { if incoming[target] != 1 { follow = false; } }
+        if follow {
+            for target in block.terminator.targets { vec.push(pending, Point(block: target, position: 0)); }
+        } else {
+            vec.push(restore, Restore(block: point.block, position: pos, slot: candidate.binding));
+        }
+    }
+    if !clean_exit { return; }
+    mark(output.copies, id);
+    mark(output.text_slots, candidate.binding);
+    for point in restore { vec.push(output.text_restores, point); }
+}
+
 func prove(body ir.Function, module hir.HirModule, index Index, candidate Candidate,
+           comparisons option.Option[map.Map[usize, bool]], incoming Vec[usize],
            output inout Plan) {
     let entry = body.blocks[candidate.entry].instructions;
     let test = entry[vec.len(entry) - 1];
@@ -463,6 +647,22 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
                                        safe_transfer(body, module, index, candidate, i.slot) {
                                         mark(output.copies, id);
                                         mark_transfer(inout output, candidate.binding, i.slot);
+                                    } else if op_is(producer.op, ir.Op.VecRead) {
+                                        switch defined(body, index, producer.inputs[0]) {
+                                            case option.Option.Some(receiver): {
+                                                switch value_kind(module.types, receiver.type_id) {
+                                                    case model.TypeKind.Vec: {
+                                                        switch comparisons {
+                                                            case option.Option.Some(known): plan_text(body, module, index,
+                                                                candidate, known, incoming, id, inout output);
+                                                            case option.Option.None: {}
+                                                        }
+                                                    }
+                                                    default: {}
+                                                }
+                                            }
+                                            case option.Option.None: {}
+                                        }
                                     }
                                 case option.Option.None: {}
                             }
@@ -479,11 +679,11 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
     }
 }
 
-// Both proofs start from a private, still-owned enum subject. Its matched arm
-// can borrow a scalar-indexed Vec, or immediately transfer a new String to a
-// return. NativeIR still verifies the original copies, slots, and exits.
-pub func plan(body ir.Function, module hir.HirModule) Plan {
-    var result = Plan(copies: [], slots: [],
+// Each proof starts from a private, still-owned enum subject. NativeIR still
+// verifies the original copies, slots, and exits.
+pub func plan(body ir.Function, module hir.HirModule,
+              comparisons option.Option[map.Map[usize, bool]]) Plan {
+    var result = Plan(copies: [], slots: [], text_slots: [], text_restores: [],
         transfers: option.Option[map.Map[usize, usize]].None);
     let incoming = vec.make[usize](vec.len(body.blocks), 0);
     let predecessor = vec.make[usize](vec.len(body.blocks), 0);
@@ -503,7 +703,7 @@ pub func plan(body ir.Function, module hir.HirModule) Plan {
     if vec.len(candidates) == 0 { return result; }
     let index = make_index(body);
     for candidate in candidates {
-        prove(body, module, index, candidate, inout result);
+        prove(body, module, index, candidate, comparisons, incoming, inout result);
     }
     return result;
 }

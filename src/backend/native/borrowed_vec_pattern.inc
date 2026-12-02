@@ -7,20 +7,71 @@
   std::set<ValueId> borrowed_pattern_copies;
   std::set<LocalSlotId> borrowed_pattern_slots;
   std::map<LocalSlotId, LocalSlotId> transferred_pattern_subjects;
+  std::set<LocalSlotId> borrowed_text_patterns;
+  std::map<size_t, std::vector<LocalSlotId>> restore_text_patterns_at_exit;
+  std::map<const ir::Instruction *, std::vector<LocalSlotId>> restore_text_patterns_before;
+
+  // The original enum copy already validated and retained this owner on
+  // the exact matched tag. Test overflow at the original projection copy.
+  llvm::Value *text_pattern_initial_owner(llvm::Value *value) {
+    auto *owner = builder.CreateExtractValue(value, {3});
+    auto *entry = builder.GetInsertBlock();
+    auto *function = entry->getParent();
+    auto *choose = llvm::BasicBlock::Create(context, "pattern.text.choose", function);
+    auto *inspect = llvm::BasicBlock::Create(context, "pattern.text.inspect", function);
+    auto *retain = llvm::BasicBlock::Create(context, "pattern.text.retain", function);
+    auto *done = llvm::BasicBlock::Create(context, "pattern.text.done", function);
+    builder.CreateCondBr(builder.CreateIsNull(owner), done, choose);
+    builder.SetInsertPoint(choose);
+    auto *unobserved = builder.CreateAnd(builder.CreateIsNull(vec_observer()),
+        builder.CreateIsNotNull(single_thread_vec_marker()));
+    builder.CreateCondBr(builder.CreateAnd(unobserved, gc_free_vec_allowed()), inspect, retain);
+    builder.SetInsertPoint(inspect);
+    auto *refs = builder.CreateLoad(builder.getInt64Ty(), owner);
+    refs->setAlignment(llvm::Align(8));
+    refs->setAtomic(llvm::AtomicOrdering::Monotonic);
+    auto *invalid = builder.CreateICmpUGE(builder.CreateSub(refs, builder.getInt64(1)),
+                                         builder.getInt64(UINT64_MAX - 1));
+    builder.CreateCondBr(invalid, retain, done);
+    builder.SetInsertPoint(retain);
+    runtime("lang_handle_retain_v1", builder.getVoidTy(), {owner});
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    auto *owned = builder.CreatePHI(builder.getInt1Ty(), 3);
+    owned->addIncoming(builder.getFalse(), entry);
+    owned->addIncoming(builder.getFalse(), inspect);
+    owned->addIncoming(builder.getTrue(), retain);
+    return owned;
+  }
+
+  void restore_text_pattern(LocalSlotId slot) {
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto *restore = llvm::BasicBlock::Create(context, "pattern.text.restore", function);
+    auto *done = llvm::BasicBlock::Create(context, "pattern.text.owned", function);
+    auto *flag = active.at(slot.value);
+    builder.CreateCondBr(builder.CreateLoad(builder.getInt1Ty(), flag), done, restore);
+    builder.SetInsertPoint(restore);
+    auto id = current_function->slots.at(slot.value).type;
+    copy_value(id, builder.CreateLoad(lower_type(id), slots.at(slot.value)));
+    builder.CreateStore(builder.getTrue(), flag);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+  }
 
   void find_borrowed_vec_patterns(const ir::Function &f) {
     borrowed_pattern_copies.clear();
     borrowed_pattern_slots.clear();
     transferred_pattern_subjects.clear();
+    borrowed_text_patterns.clear();
+    restore_text_patterns_at_exit.clear();
+    restore_text_patterns_before.clear();
     const auto &h = input.hir.module();
     if (!closed_gc_world)
       return;
 
     using ir::Op;
-    // Only one straight-line arm is optimized by this proof. All failure
-    // edges keep the original subject. In the selected arm the pattern slot
-    // is destroyed before the subject, with no user calls or callbacks in
-    // between.
+    // Start with an exact, single-predecessor tag match. Each operation
+    // below separately proves how long the subject can hold the projection.
     std::vector<size_t> incoming(f.blocks.size());
     std::vector<size_t> predecessor(f.blocks.size());
     for (size_t b = 0; b < f.blocks.size(); ++b)
@@ -45,10 +96,6 @@
           row[2].inputs[0] != *row[1].result ||
           (type(row[1].type).kind != hir::TypeKind::Vec &&
            type(row[1].type).kind != hir::TypeKind::String))
-        continue;
-      if (type(row[1].type).kind == hir::TypeKind::String &&
-          (row.size() != 10 || arm.terminator.kind != ir::Exit::return_ ||
-           row[3].op != Op::move))
         continue;
       const auto &binding = f.slots[row[2].slot.value];
       if (binding.parameter || binding.inout || !binding.owner ||
@@ -221,6 +268,9 @@
     auto safe_transfer = [&](const Candidate &candidate, LocalSlotId subject) {
       const auto &arm = f.blocks[candidate.block];
       const auto &row = arm.instructions;
+      if (row.size() != 10 || arm.terminator.kind != ir::Exit::return_ ||
+          row[3].op != Op::move)
+        return false;
       // Only an immediate return that already moves the binding. No calls,
       // cleanup, extra projection, address or other exit can use this owner.
       if (unique_user(*row[0].result, Op::copy) != &row[1] ||
@@ -246,6 +296,119 @@
              uses[result].size() == 4 &&
              text_result_shape(f.slots[subject.value].type, row[0].type,
                                candidate.test->variant);
+    };
+
+    // A selected String can borrow the enum's retained payload until the
+    // first effect on each path. Restore the ordinary owner before that
+    // effect, so even reentrant calls see the original reference count.
+    auto plan_text_comparison = [&](const Candidate &candidate) {
+      if (!single_thread_vec_refs || !f.handlers.empty()) return;
+      const auto &row = f.blocks[candidate.block].instructions;
+      if (unique_user(*row[0].result, Op::copy) != &row[1] ||
+          unique_user(*row[1].result, Op::store) != &row[2])
+        return;
+      const ir::Instruction *load = nullptr;
+      for (const auto *access : accesses[candidate.binding.value]) {
+        if (access == &row[2] || access->op == Op::destroy ||
+            access->op == Op::begin_borrow) continue;
+        if (access->op != Op::load || load) return;
+        load = access;
+      }
+      if (!load) return;
+      const auto *borrow = unique_user(*load->result, Op::borrow);
+      if (!borrow) return;
+      for (const auto *access : accesses[candidate.binding.value])
+        if (access->op == Op::begin_borrow &&
+            (access->inputs.size() != 1 || access->inputs[0] != *borrow->result))
+          return;
+      const ir::Instruction *comparison = nullptr;
+      for (const auto &use : uses[*borrow->result]) {
+        if (!use.instruction) return;
+        const auto &i = *use.instruction;
+        if (i.op == Op::begin_borrow) continue;
+        if (comparison) return;
+        if (i.op == Op::call && i.origin && use.operand != 0) {
+          const auto &origin = call_origin(i.origin, i.source);
+          if (origin.kind != hir::CalleeKind::direct || !origin.direct_symbol ||
+              !string_comparison(*origin.direct_symbol))
+            return;
+        } else if (i.op != Op::binary || i.binary < hir::BinaryOp::equal ||
+                   i.binary > hir::BinaryOp::greater_equal ||
+                   type(i.type).kind != hir::TypeKind::Bool) {
+          return;
+        }
+        comparison = &i;
+      }
+      if (!comparison) return;
+
+      auto passive = [&](const ir::Instruction &i) {
+        switch (i.op) {
+        case Op::load: case Op::borrow: case Op::constant: case Op::field_read:
+        case Op::ownership_begin: case Op::ownership_end: case Op::exit_begin:
+        case Op::begin_borrow: case Op::end_borrow: case Op::save_output:
+          return true;
+        case Op::function:
+          return i.inputs.empty();
+        case Op::unary: case Op::binary: case Op::convert:
+          return scalar(i.type);
+        case Op::store:
+          return local_scalar(i.slot);
+        case Op::vec_read:
+          return type(definitions.at(i.inputs[0])->type).kind == hir::TypeKind::Vec &&
+                 !owning(i.type);
+        default:
+          return false;
+        }
+      };
+      auto compare = row.begin() + 3;
+      while (compare != row.end() && &*compare != comparison) {
+        if (!passive(*compare)) return;
+        ++compare;
+      }
+      if (compare == row.end()) return;
+
+      std::vector<const ir::Instruction *> before;
+      std::vector<size_t> exits;
+      std::vector<std::pair<size_t, size_t>> pending{
+          {candidate.block, static_cast<size_t>(compare - row.begin()) + 1}};
+      std::set<size_t> visited;
+      bool clean_exit = false;
+      while (!pending.empty()) {
+        const auto [b, first] = pending.back();
+        pending.pop_back();
+        if (!visited.insert(b).second) return;
+        const auto &block = f.blocks[b];
+        size_t next = first;
+        for (; next < block.instructions.size(); ++next) {
+          const auto &i = block.instructions[next];
+          if (i.op == Op::destroy && i.slot == candidate.binding) {
+            clean_exit = true;
+            break;
+          }
+          if (!passive(i)) {
+            before.push_back(&i);
+            break;
+          }
+        }
+        if (next != block.instructions.size()) continue;
+        const auto &exit = block.terminator;
+        // No shared blocks or backedges while the slot is only borrowed.
+        if ((exit.kind == ir::Exit::branch || exit.kind == ir::Exit::conditional) &&
+            std::all_of(exit.targets.begin(), exit.targets.end(), [&](auto target) {
+              return incoming[target.value] == 1;
+            })) {
+          for (auto target : exit.targets) pending.emplace_back(target.value, 0);
+        } else {
+          exits.push_back(b);
+        }
+      }
+      if (!clean_exit) return;
+      for (const auto *i : before)
+        restore_text_patterns_before[i].push_back(candidate.binding);
+      for (auto b : exits)
+        restore_text_patterns_at_exit[b].push_back(candidate.binding);
+      borrowed_text_patterns.insert(candidate.binding);
+      borrowed_pattern_copies.insert(*candidate.copy->result);
     };
 
     for (const auto &candidate : candidates) {
@@ -291,6 +454,12 @@
               safe_transfer(candidate, i.slot)) {
             borrowed_pattern_copies.insert(*candidate.copy->result);
             transferred_pattern_subjects.emplace(candidate.binding, i.slot);
+          } else if (!loaded_subject && load && load->op == Op::vec_read &&
+                     type(definitions.at(load->inputs[0])->type).kind == hir::TypeKind::Vec) {
+            // VecRead copied the enum and retained this active variant's
+            // String. Never rely on an inferred last arm or on a read-only
+            // Vec projection masquerading as an owning enum.
+            plan_text_comparison(candidate);
           }
         } else if (safe_arm(candidate, i.slot)) {
           borrowed_pattern_copies.insert(*candidate.copy->result);

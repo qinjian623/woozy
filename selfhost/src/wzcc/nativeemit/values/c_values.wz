@@ -391,6 +391,65 @@ func c_vec_observer_declaration(state inout emitcore.Emitter) emitcore.Value thr
     return emitcore.define_global("lang_vec_observe_v1", "extern_weak global i8", inout state);
 }
 
+// The matched enum copy has already retained and validated the owner. Keep
+// the original retain on overflow or when normal runtime calls are observed.
+pub func text_pattern_initial_owner(value emitcore.Value,
+                                   state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let owner = e_extract(value, 3, "ptr", inout state);
+    let entry = emitcore.here(state);
+    let fun = entry.function_index;
+    let choose = emitcore.new_block(fun, "pattern.text.choose", inout state);
+    let inspect = emitcore.new_block(fun, "pattern.text.inspect", inout state);
+    let retain = emitcore.new_block(fun, "pattern.text.retain", inout state);
+    let done = emitcore.new_block(fun, "pattern.text.done", inout state);
+    let empty = c_icmp("eq", "ptr", owner.reference, "null", inout state);
+    c_cond_branch(empty, done, choose, inout state);
+    emitcore.position(choose, inout state);
+    let observer = c_vec_observer_declaration(inout state);
+    let marker = emitcore.define_global("lang_vec_single_thread_inline_v1", "extern_weak constant i8", inout state);
+    let no_observer = c_icmp("eq", "ptr", observer.reference, "null", inout state);
+    let marked = c_icmp("ne", "ptr", marker.reference, "null", inout state);
+    let unobserved = c_binop("and", "i1", no_observer.reference, marked.reference, inout state);
+    state.d.gc_free_vec_move = true;
+    let gc_free = emitcore.result("i1", "load i1, ptr " +
+        emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+    let allowed = c_binop("and", "i1", unobserved.reference, gc_free.reference, inout state);
+    c_cond_branch(allowed, inspect, retain, inout state);
+    emitcore.position(inspect, inout state);
+    let refs = emitcore.result("i64", "load atomic i64, ptr " + owner.reference +
+        " monotonic, align 8", inout state);
+    let adjusted = c_binop("sub", "i64", refs.reference, "1", inout state);
+    let invalid = c_icmp("uge", "i64", adjusted.reference, "-2", inout state);
+    c_cond_branch(invalid, retain, done, inout state);
+    emitcore.position(retain, inout state);
+    let ignored = emitcore.runtime("lang_handle_retain_v1", "void", [owner], inout state);
+    c_branch(done, inout state);
+    emitcore.position(done, inout state);
+    return emitcore.result("i1", "phi i1 [ false, " + entry.reference + " ], [ false, " +
+        inspect.reference + " ], [ true, " + retain.reference + " ]", inout state);
+}
+
+pub func restore_text_pattern(type_id usize, slot emitcore.SlotStorage,
+                             state inout emitcore.Emitter) throws emitcore.Error {
+    switch slot.active {
+        case option.Option.Some(flag): {
+            let function = emitcore.current_function(state);
+            let restore = emitcore.new_block(function, "pattern.text.restore", inout state);
+            let done = emitcore.new_block(function, "pattern.text.owned", inout state);
+            let active = e_load("i1", flag, inout state);
+            c_cond_branch(active, done, restore, inout state);
+            emitcore.position(restore, inout state);
+            let layout = emitcore.lower_type(type_id, inout state);
+            let value = e_load(layout, slot.address, inout state);
+            let ignored = copy_value(type_id, value, inout state);
+            c_store(c_true(), flag, inout state);
+            c_branch(done, inout state);
+            emitcore.position(done, inout state);
+        }
+        case option.Option.None: throw emitcore.invalid("borrowed String slot has no active flag");
+    }
+}
+
 // An older runtime has no optional Slice hook. The normal symbol stays a
 // strong reference, including in optimized freestanding executables.
 pub func c_slice_owner_call(action string, args Vec[emitcore.Value],
@@ -409,6 +468,19 @@ pub func c_slice_owner_call(action string, args Vec[emitcore.Value],
     let target = emitcore.result("ptr", "select " + emitcore.typed(available) +
         ", " + emitcore.typed(fast) + ", " + emitcore.typed(slow), inout state);
     let ignored = emitcore.call(signature, target, args, inout state);
+}
+
+pub func vec_rc_requires_runtime(state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let observer = c_vec_observer_declaration(inout state);
+    var use_runtime = c_icmp("ne", "ptr", observer.reference, "null", inout state);
+    if state.c.single_thread_vec_refs {
+        let support = emitcore.define_global("lang_vec_single_thread_inline_v1",
+            "extern_weak constant i8", inout state);
+        // Unmarked runtimes use the existing atomic entry.
+        let missing = c_icmp("eq", "ptr", support.reference, "null", inout state);
+        use_runtime = c_binop("or", "i1", use_runtime.reference, missing.reference, inout state);
+    }
+    return use_runtime;
 }
 
 func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
@@ -435,15 +507,7 @@ func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws e
     let done = emitcore.new_block(function_index, "done", inout state);
 
     emitcore.position(entry, inout state);
-    let observer = c_vec_observer_declaration(inout state);
-    var use_runtime = c_icmp("ne", "ptr", observer.reference, "null", inout state);
-    if single_thread {
-        let support = emitcore.define_global("lang_vec_single_thread_inline_v1",
-            "extern_weak constant i8", inout state);
-        // Unmarked runtimes use the existing atomic entry.
-        let missing = c_icmp("eq", "ptr", support.reference, "null", inout state);
-        use_runtime = c_binop("or", "i1", use_runtime.reference, missing.reference, inout state);
-    }
+    let use_runtime = vec_rc_requires_runtime(inout state);
     c_cond_branch(use_runtime, runtime_block, fast, inout state);
 
     emitcore.position(fast, inout state);

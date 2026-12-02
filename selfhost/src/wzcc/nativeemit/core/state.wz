@@ -240,6 +240,15 @@ pub struct EState {
 }
 
 pub struct VecReadBorrowPlan { pub reads Vec[bool]; pub slots Vec[bool]; }
+pub struct GetterField { pub index usize; pub type_id usize; }
+pub struct VecGetterProjection {
+    pub receiver_fields Vec[GetterField];
+    pub result usize;
+    pub index_type usize;
+    pub index_bits u64;
+    pub source model.Span;
+    pub owner_fields Vec[GetterField];
+}
 
 // Source-function bookkeeping is separate from the LLVM text cursor. A helper
 // can change cursor without replacing the caller's NativeIR values or slots.
@@ -251,11 +260,14 @@ pub struct FunctionFrame {
     pub slots Vec[SlotStorage];
     pub borrowed_pattern_copies Vec[bool];
     pub borrowed_pattern_slots Vec[bool];
+    pub borrowed_text_patterns Vec[bool];
     pub transferred_pattern_subjects option.Option[map.Map[usize, usize]];
     pub borrowed_vec_read option.Option[VecReadBorrowPlan];
     pub projected_vec_reads Vec[bool];
     pub projected_vec_temporaries Vec[bool];
     pub projected_vec_copies Vec[bool];
+    pub borrowed_getter_calls option.Option[map.Map[usize, VecGetterProjection]];
+    pub getter_temporary_owned option.Option[map.Map[usize, Value]];
     pub transferred_pushes option.Option[map.Map[usize, usize]];
     pub blocks Vec[BlockRef];
     pub try_outputs Vec[TryOutput];
@@ -283,6 +295,7 @@ pub struct Emitter {
     pub cursor Cursor;
     pub frame FunctionFrame;
     pub vec_read_borrows Vec[option.Option[VecReadBorrowPlan]];
+    pub vec_getter_projections option.Option[map.Map[usize, VecGetterProjection]];
     pub b BState;
     pub c CState;
     pub d DState;
@@ -297,11 +310,14 @@ pub struct Emitter {
 pub func empty_frame() FunctionFrame {
     return FunctionFrame(native_index: option.Option[usize].None,
         values: [], constants: [], function_values: [], slots: [],
-        borrowed_pattern_copies: [], borrowed_pattern_slots: [],
+        borrowed_pattern_copies: [], borrowed_pattern_slots: [], borrowed_text_patterns: [],
         transferred_pattern_subjects: option.Option[map.Map[usize, usize]].None,
         borrowed_vec_read: option.Option[VecReadBorrowPlan].None,
         projected_vec_reads: [], projected_vec_temporaries: [],
-        projected_vec_copies: [], transferred_pushes: option.Option[map.Map[usize, usize]].None,
+        projected_vec_copies: [],
+        borrowed_getter_calls: option.Option[map.Map[usize, VecGetterProjection]].None,
+        getter_temporary_owned: option.Option[map.Map[usize, Value]].None,
+        transferred_pushes: option.Option[map.Map[usize, usize]].None,
         blocks: [],
         try_outputs: [], incoming: [], debug_slots: [], debug_scopes: [],
         debug_frame: option.Option[DebugFrame].None, async_state: option.Option[AsyncState].None);
@@ -327,6 +343,7 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
         reuse_vec_address_check: false,
         cursor: Cursor(function_index: option.Option[usize].None, block_index: option.Option[usize].None),
         frame: empty_frame(), vec_read_borrows: [],
+        vec_getter_projections: option.Option[map.Map[usize, VecGetterProjection]].None,
         b: BState(layouts: [], enum_payload_slots: option.Option[map.Map[usize, Vec[usize]]].None,
             source_functions: [], vec_header_tag: option.Option[string].None,
             vec_data_tag: option.Option[string].None),

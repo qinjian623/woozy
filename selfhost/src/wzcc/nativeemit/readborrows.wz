@@ -1005,3 +1005,295 @@ func vec_read_borrow_plans(state inout emitcore.Emitter) ReadPlans throws emitco
     }
     return ReadPlans(vec_reads: plans, string_reads: string_reads);
 }
+
+struct GetterCandidate {
+    value usize;
+    temporary usize;
+    projection emitcore.VecGetterProjection;
+}
+
+func getter_input(instruction ir.Instruction, value usize) bool {
+    return vec.len(instruction.inputs) == 1 && instruction.inputs[0] == value;
+}
+
+// A copied result may contain one Vec owner through value-struct fields.
+func getter_owner_fields(type_id usize, fields Vec[emitcore.GetterField],
+                         state inout emitcore.Emitter) bool throws emitcore.Error {
+    var current = type_id;
+    for var depth u32 = 0; depth <= 64; depth += 1 {
+        let ty = emitcore.type_of(state, current);
+        switch ty.kind {
+            case model.TypeKind.Vec: return true;
+            case model.TypeKind.NominalStruct: {}
+            default: return false;
+        }
+        if depth == 64 { return false; }
+        let item = emitcore.aggregate_fields(current, option.Option[usize].None, inout state);
+        var found = false;
+        for var index usize = 0; index < vec.len(item); index += 1 {
+            let field = item[index].type_id;
+            if emitvalues.owning(field, inout state) {
+                if found { return false; }
+                vec.push(fields, emitcore.GetterField(index: index, type_id: field));
+                current = field;
+                found = true;
+            }
+        }
+        if !found { return false; }
+    }
+    return false;
+}
+
+func inspect_vec_getter(body ir.Function, state inout emitcore.Emitter)
+    option.Option[emitcore.VecGetterProjection] throws emitcore.Error {
+    let none = option.Option[emitcore.VecGetterProjection].None;
+    if body.is_async || vec.len(body.handlers) != 0 || vec.len(body.blocks) != 1 ||
+       vec.len(body.slots) == 0 { return none; }
+    let slot = body.slots[0];
+    if option.unwrap_or(slot.parameter, u32(1)) != 0 || slot.is_inout || slot.owning_parameter {
+        return none;
+    }
+    let sig = emitcore.type_of(state, body.signature);
+    if option.is_some(sig.throws_type) || vec.len(sig.parameters) != 1 { return none; }
+    switch sig.parameters[0].mode {
+        case model.ParamMode.Ordinary: {}
+        default: return none;
+    }
+    let block = body.blocks[0];
+    if vec.len(block.parameters) != 0 { return none; }
+    switch block.terminator.kind {
+        case ir.Exit.Return: {}
+        default: return none;
+    }
+    let row = block.instructions;
+    if vec.len(row) < 4 || !read_op(row[0].op, ir.Op.Load) || row[0].slot != 0 ||
+       !read_op(row[1].op, ir.Op.Borrow) || !getter_input(row[1], read_id(row[0].result)) {
+        return none;
+    }
+    let receiver_fields = vec.empty[emitcore.GetterField]();
+    var receiver = read_id(row[1].result);
+    var receiver_type = row[1].type_id;
+    var next usize = 2;
+    for next < vec.len(row) && read_op(row[next].op, ir.Op.FieldRead) {
+        let field = row[next];
+        let ty = emitcore.type_of(state, receiver_type);
+        switch ty.kind {
+            case model.TypeKind.NominalStruct: {}
+            default: return none;
+        }
+        if !getter_input(field, receiver) { return none; }
+        let index = emitcore.field_index(receiver_type, field.field,
+            option.Option[usize].None, inout state);
+        vec.push(receiver_fields, emitcore.GetterField(index: index, type_id: field.type_id));
+        receiver = read_id(field.result);
+        receiver_type = field.type_id;
+        next += 1;
+    }
+    if next + 1 >= vec.len(row) || !read_is_vec(receiver_type, state) { return none; }
+    let index = row[next];
+    let read = row[next + 1];
+    next += 2;
+    if !read_op(index.op, ir.Op.Constant) || !read_op(read.op, ir.Op.VecRead) ||
+       read.type_id != sig.result || vec.len(read.inputs) != 2 ||
+       read.inputs[0] != receiver || read.inputs[1] != read_id(index.result) ||
+       vec.len(block.terminator.inputs) != 1 ||
+       block.terminator.inputs[0] != read_id(read.result) {
+        return none;
+    }
+    let owner_fields = vec.empty[emitcore.GetterField]();
+    if emitvalues.owning(sig.result, inout state) {
+        if next + 4 != vec.len(row) || !getter_owner_fields(sig.result, owner_fields, inout state) {
+            return none;
+        }
+        let store = row[next];
+        let take = row[next + 1];
+        if !read_op(store.op, ir.Op.Store) || !getter_input(store, read_id(read.result)) ||
+           !read_owner(body.slots[store.slot], hir.OwnerKind.Temporary) ||
+           !read_op(take.op, ir.Op.Take) || take.slot != store.slot ||
+           !read_op(row[next + 2].op, ir.Op.ExitBegin) ||
+           !read_op(row[next + 3].op, ir.Op.SaveOutput) ||
+           !getter_input(row[next + 3], read_id(read.result)) {
+            return none;
+        }
+    } else if next != vec.len(row) { return none; }
+    return option.Option[emitcore.VecGetterProjection].Some(
+        emitcore.VecGetterProjection(receiver_fields: receiver_fields, result: sig.result,
+            index_type: index.type_id, index_bits: index.bits, source: read.source,
+            owner_fields: owner_fields));
+}
+
+func vec_getter_projections(state inout emitcore.Emitter)
+    map.Map[usize, emitcore.VecGetterProjection] throws emitcore.Error {
+    switch state.vec_getter_projections {
+        case option.Option.Some(projections): return projections;
+        case option.Option.None: {}
+    }
+    let noncapturing = map.new[usize, bool]();
+    for function in state.input.hir.functions {
+        if vec.len(function.captures) == 0 { map.insert(noncapturing, function.symbol, true); }
+    }
+    let projections = map.new[usize, emitcore.VecGetterProjection]();
+    for function in state.input.functions {
+        if !map.contains(noncapturing, function.symbol) { continue; }
+        switch inspect_vec_getter(function, inout state) {
+            case option.Option.Some(projection): map.insert(projections, function.symbol, projection);
+            case option.Option.None: {}
+        }
+    }
+    state.vec_getter_projections = option.Option[map.Map[usize, emitcore.VecGetterProjection]].Some(projections);
+    return projections;
+}
+
+func getter_call(instruction ir.Instruction, projections map.Map[usize, emitcore.VecGetterProjection],
+                 state emitcore.Emitter) option.Option[emitcore.VecGetterProjection] throws emitcore.Error {
+    let none = option.Option[emitcore.VecGetterProjection].None;
+    if !read_op(instruction.op, ir.Op.Call) || option.is_none(instruction.origin) ||
+       vec.len(instruction.inputs) != 2 { return none; }
+    let call = b_call_origin(state, instruction.origin, instruction.source);
+    switch call.kind {
+        case hir.CalleeKind.Direct: {
+            switch call.direct_symbol {
+                case option.Option.Some(symbol): return map.get(projections, symbol);
+                case option.Option.None: return none;
+            }
+        }
+        default: return none;
+    }
+}
+
+func getter_anchor(body ir.Function, row Vec[ir.Instruction], at usize,
+                   state emitcore.Emitter) bool {
+    let load = row[at - 3];
+    let root = row[at - 2];
+    let borrow = row[at - 1];
+    if !read_op(load.op, ir.Op.Load) || !read_op(root.op, ir.Op.Borrow) ||
+       !getter_input(root, read_id(load.result)) || !read_op(borrow.op, ir.Op.BeginBorrow) ||
+       borrow.slot != load.slot || !getter_input(borrow, read_id(root.result)) ||
+       row[at].inputs[1] != read_id(root.result) {
+        return false;
+    }
+    let slot = body.slots[load.slot];
+    if slot.is_inout || slot.owning_parameter ||
+       (option.is_none(slot.parameter) && !read_owner(slot, hir.OwnerKind.Binding)) ||
+       read_plan_marks(state.frame.borrowed_pattern_slots, load.slot) ||
+       read_plan_marks(state.frame.projected_vec_temporaries, load.slot) {
+        return false;
+    }
+    switch state.frame.borrowed_vec_read {
+        case option.Option.Some(plan): return !read_plan_marks(plan.slots, load.slot);
+        case option.Option.None: return true;
+    }
+}
+
+func getter_marker(op ir.Op) bool {
+    switch op {
+        case ir.Op.OwnershipBegin: return true;
+        case ir.Op.OwnershipEnd: return true;
+        case ir.Op.EndBorrow: return true;
+        default: return false;
+    }
+}
+
+func getter_passive_tail(instruction ir.Instruction, scalars Vec[bool], addresses Vec[bool],
+                         state inout emitcore.Emitter) bool throws emitcore.Error {
+    if getter_marker(instruction.op) { return true; }
+    switch instruction.op {
+        case ir.Op.Constant: return !emitvalues.owning(instruction.type_id, inout state);
+        case ir.Op.Binary: {
+            if emitvalues.owning(instruction.type_id, inout state) { return false; }
+            for value in instruction.inputs {
+                if !read_plan_marks(scalars, value) { return false; }
+            }
+            return true;
+        }
+        case ir.Op.StoreIndirect: return read_plan_marks(addresses, instruction.inputs[0]);
+        default: return false;
+    }
+}
+
+func getter_candidates(body ir.Function, projections map.Map[usize, emitcore.VecGetterProjection],
+                       state inout emitcore.Emitter) Vec[GetterCandidate] throws emitcore.Error {
+    let sites = vec.empty[GetterCandidate]();
+    for block in body.blocks {
+        let row = block.instructions;
+        let producers = vec.empty[usize]();
+        for var at usize = 3; at < vec.len(row); at += 1 {
+            let call = row[at];
+            if read_op(call.op, ir.Op.Call) && emitvalues.owning(call.type_id, inout state) &&
+               option.is_some(getter_call(call, projections, state)) && getter_anchor(body, row, at, state) {
+                vec.push(producers, at);
+            }
+        }
+        if vec.len(producers) == 0 { continue; }
+
+        let scalars = vec.empty[bool]();
+        let addresses = vec.empty[bool]();
+        for instruction in row {
+            if option.is_none(instruction.result) { continue; }
+            let value = read_id(instruction.result);
+            if !emitvalues.owning(instruction.type_id, inout state) { read_mark(scalars, value); }
+            if read_op(instruction.op, ir.Op.Address) {
+                let slot = body.slots[instruction.slot];
+                if !slot.is_inout && !emitvalues.owning(slot.type_id, inout state) {
+                    read_mark(addresses, value);
+                }
+            }
+        }
+        for at in producers {
+            let call = row[at];
+            let value = read_id(call.result);
+            var next = at + 1;
+            for next < vec.len(row) && getter_marker(row[next].op) { next += 1; }
+            if next + 2 >= vec.len(row) { continue; }
+            let store = row[next];
+            let borrow = row[next + 1];
+            let consume = row[next + 2];
+            if !read_op(store.op, ir.Op.Store) || !getter_input(store, value) ||
+               !read_owner(body.slots[store.slot], hir.OwnerKind.Temporary) ||
+               !read_op(borrow.op, ir.Op.BeginBorrow) || borrow.slot != store.slot ||
+               !getter_input(borrow, value) ||
+               option.is_none(getter_call(consume, projections, state)) ||
+               emitvalues.owning(consume.type_id, inout state) || consume.inputs[1] != value {
+                continue;
+            }
+            next += 3;
+            for next < vec.len(row) && getter_passive_tail(row[next], scalars, addresses, inout state) {
+                next += 1;
+            }
+            if next == vec.len(row) || !read_op(row[next].op, ir.Op.Destroy) ||
+               row[next].slot != store.slot { continue; }
+            switch getter_call(call, projections, state) {
+                case option.Option.Some(projection):
+                    vec.push(sites, GetterCandidate(value: value, temporary: store.slot, projection: projection));
+                case option.Option.None: {}
+            }
+        }
+    }
+    return sites;
+}
+
+func identify_borrowed_getter_calls(body ir.Function, state inout emitcore.Emitter) throws emitcore.Error {
+    if !state.c.single_thread_vec_refs || body.is_async { return; }
+    let projections = vec_getter_projections(inout state);
+    let sites = getter_candidates(body, projections, inout state);
+    if vec.len(sites) == 0 { return; }
+    let uses = map.new[usize, usize]();
+    for site in sites { map.insert(uses, site.value, 0); }
+    let accesses = vec.make[usize](vec.len(body.slots), 0);
+    for block in body.blocks {
+        for instruction in block.instructions {
+            for value in instruction.inputs { projected_count_use(uses, value); }
+            if projected_slot_access(instruction.op) { accesses[instruction.slot] += 1; }
+        }
+        for value in block.terminator.inputs { projected_count_use(uses, value); }
+    }
+    let plans = map.new[usize, emitcore.VecGetterProjection]();
+    for site in sites {
+        if read_id(map.get(uses, site.value)) == 3 &&
+           accesses[site.temporary] == 2 {
+            map.insert(plans, site.value, site.projection);
+        }
+    }
+    state.frame.borrowed_getter_calls = option.Option[map.Map[usize, emitcore.VecGetterProjection]].Some(plans);
+    state.frame.getter_temporary_owned = option.Option[map.Map[usize, emitcore.Value]].Some(map.new[usize, emitcore.Value]());
+}

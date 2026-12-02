@@ -652,3 +652,245 @@
     auto plan = read_only_plans.find(f.symbol);
     borrowed_vec_reads = plan == read_only_plans.end() ? nullptr : &plan->second;
   }
+
+  struct VecGetterProjection {
+    std::vector<unsigned> receiver_fields;
+    TypeId result;
+    TypeId index;
+    uint64_t index_bits;
+    SourceSpan source;
+    std::vector<unsigned> owner_fields;
+  };
+
+  std::optional<std::map<SymbolId, VecGetterProjection>> vec_getter_projections;
+  std::map<const ir::Instruction *, const VecGetterProjection *> borrowed_getter_calls;
+  std::map<ValueId, llvm::Value *> getter_temporary_owned;
+
+  // A copied result may hold one Vec reference through value-struct fields.
+  // Strings, weak references, foreign resources, and sums need other proofs.
+  bool sole_vec_owner(TypeId id, std::vector<unsigned> &fields, unsigned depth = 0) {
+    if (type(id).kind == hir::TypeKind::Vec) return true;
+    if (depth == 64 || type(id).kind != hir::TypeKind::NominalStruct) return false;
+    std::optional<std::pair<TypeId, unsigned>> owner;
+    unsigned index = 0;
+    for (const auto &field : aggregates.fields(id)) {
+      if (owning(field.type)) {
+        if (owner) return false;
+        owner.emplace(field.type, index);
+      }
+      ++index;
+    }
+    if (!owner) return false;
+    fields.push_back(owner->second);
+    return sole_vec_owner(owner->first, fields, depth + 1);
+  }
+
+  std::optional<VecGetterProjection> inspect_vec_getter(const ir::Function &f) {
+    using ir::Op;
+    const auto &sig = type(f.signature);
+    if (f.async || !f.handlers.empty() || f.blocks.size() != 1 ||
+        sig.throws_type || sig.parameters.size() != 1 ||
+        sig.parameters[0].mode != hir::ParamMode::ordinary ||
+        f.slots.empty() || f.slots[0].parameter != 0 || f.slots[0].inout ||
+        f.slots[0].owning_parameter)
+      return std::nullopt;
+    const auto hf = hir_functions.find(f.symbol);
+    if (hf == hir_functions.end() || !hf->second->captures.empty()) return std::nullopt;
+    const auto &block = f.blocks.front();
+    const auto &row = block.instructions;
+    if (!block.parameters.empty() || block.terminator.kind != ir::Exit::return_ ||
+        row.size() < 4 || row[0].op != Op::load || row[0].slot != LocalSlotId{0} ||
+        row[1].op != Op::borrow || row[1].inputs != std::vector<ValueId>{*row[0].result})
+      return std::nullopt;
+    VecGetterProjection projection{{}, sig.result, TypeId{0}, 0, f.source, {}};
+    auto receiver = *row[1].result;
+    auto receiver_type = row[1].type;
+    size_t next = 2;
+    for (; next < row.size() && row[next].op == Op::field_read; ++next) {
+      const auto &field = row[next];
+      if (type(receiver_type).kind != hir::TypeKind::NominalStruct ||
+          field.inputs != std::vector<ValueId>{receiver})
+        return std::nullopt;
+      projection.receiver_fields.push_back(aggregates.field_index(receiver_type, field.field));
+      receiver = *field.result;
+      receiver_type = field.type;
+    }
+    if (next + 1 >= row.size() || type(receiver_type).kind != hir::TypeKind::Vec)
+      return std::nullopt;
+    const auto &index = row[next++];
+    const auto &read = row[next++];
+    if (index.op != Op::constant || read.op != Op::vec_read || read.type != sig.result ||
+        read.inputs != std::vector<ValueId>{receiver, *index.result})
+      return std::nullopt;
+    projection.index = index.type;
+    projection.index_bits = index.bits;
+    projection.source = read.source;
+    if (block.terminator.inputs != std::vector<ValueId>{*read.result})
+      return std::nullopt;
+    if (!owning(sig.result))
+      return next == row.size() ? std::optional{std::move(projection)} : std::nullopt;
+    if (!sole_vec_owner(sig.result, projection.owner_fields) || next + 4 != row.size())
+      return std::nullopt;
+    const auto &store = row[next];
+    const auto &take = row[next + 1];
+    if (store.op != Op::store || store.inputs != block.terminator.inputs)
+      return std::nullopt;
+    const auto &temporary = f.slots[store.slot.value];
+    if (!temporary.owner || temporary.owner->kind != hir::OwnerKind::temporary ||
+        take.op != Op::take || take.slot != store.slot ||
+        row[next + 2].op != Op::exit_begin || row[next + 3].op != Op::save_output ||
+        row[next + 3].inputs != block.terminator.inputs)
+      return std::nullopt;
+    return projection;
+  }
+
+  void identify_borrowed_getter_calls(const ir::Function &f) {
+    using ir::Op;
+    borrowed_getter_calls.clear();
+    getter_temporary_owned.clear();
+    if (!single_thread_vec_refs || f.async) return;
+    if (!vec_getter_projections) {
+      vec_getter_projections.emplace();
+      for (const auto &fn : input.functions)
+        if (auto getter = inspect_vec_getter(fn))
+          vec_getter_projections->emplace(fn.symbol, std::move(*getter));
+    }
+    auto getter = [&](const ir::Instruction &i) -> const VecGetterProjection * {
+      if (i.op != Op::call || !i.origin || i.inputs.size() != 2) return nullptr;
+      const auto &call = call_origin(i.origin, i.source);
+      if (call.kind != hir::CalleeKind::direct || !call.direct_symbol) return nullptr;
+      auto found = vec_getter_projections->find(*call.direct_symbol);
+      return found == vec_getter_projections->end() ? nullptr : &found->second;
+    };
+    auto marker = [](Op op) {
+      return op == Op::ownership_begin || op == Op::ownership_end ||
+             op == Op::end_borrow;
+    };
+    struct Site {
+      const ir::Instruction *call;
+      const VecGetterProjection *projection;
+      LocalSlotId temporary;
+    };
+    std::vector<Site> sites;
+    for (const auto &block : f.blocks) {
+      const auto &row = block.instructions;
+      if (std::none_of(row.begin(), row.end(), [&](const auto &i) {
+            return i.op == Op::call && owning(i.type) && getter(i);
+          }))
+        continue;
+      std::set<ValueId> local_scalar_addresses;
+      std::set<ValueId> local_scalar_values;
+      for (const auto &value : row)
+        if (value.result && !owning(value.type))
+          local_scalar_values.insert(*value.result);
+      for (size_t at = 0; at < row.size(); ++at) {
+        const auto &call = row[at];
+        if (call.op == Op::address) {
+          const auto &slot = f.slots[call.slot.value];
+          if (!slot.inout && !owning(slot.type))
+            local_scalar_addresses.insert(*call.result);
+        }
+        if (at < 3 || call.op != Op::call || !owning(call.type)) continue;
+        const auto *project = getter(call);
+        if (!project) continue;
+        const auto &load = row[at - 3];
+        const auto &root = row[at - 2];
+        const auto &borrow = row[at - 1];
+        if (load.op != Op::load || root.op != Op::borrow ||
+            root.inputs != std::vector<ValueId>{*load.result} ||
+            borrow.op != Op::begin_borrow || borrow.slot != load.slot ||
+            borrow.inputs != std::vector<ValueId>{*root.result} ||
+            call.inputs[1] != *root.result)
+          continue;
+        const auto &anchor = f.slots[load.slot.value];
+        if (anchor.inout || anchor.owning_parameter ||
+            (!anchor.parameter &&
+             (!anchor.owner || anchor.owner->kind != hir::OwnerKind::binding)) ||
+            borrowed_pattern_slots.contains(load.slot) ||
+            projected_vec_temporaries.contains(load.slot) ||
+            (borrowed_vec_reads && borrowed_vec_reads->bindings.contains(load.slot)))
+          continue;
+        auto next = at + 1;
+        while (next < row.size() && marker(row[next].op)) ++next;
+        if (next + 2 >= row.size()) continue;
+        const auto &store = row[next];
+        const auto &begin = row[next + 1];
+        const auto &consume = row[next + 2];
+        if (store.op != Op::store || store.inputs != std::vector<ValueId>{*call.result} ||
+            begin.op != Op::begin_borrow || begin.slot != store.slot || begin.inputs != store.inputs ||
+            !getter(consume) || owning(consume.type) || consume.inputs[1] != *call.result)
+          continue;
+        const auto &temporary = f.slots[store.slot.value];
+        if (!temporary.owner || temporary.owner->kind != hir::OwnerKind::temporary)
+          continue;
+        next += 3;
+        for (; next < row.size(); ++next) {
+          const auto &effect = row[next];
+          if (marker(effect.op) ||
+              (effect.op == Op::constant && !owning(effect.type)) ||
+              (effect.op == Op::binary && !owning(effect.type) &&
+               std::all_of(effect.inputs.begin(), effect.inputs.end(),
+                   [&](ValueId id) { return local_scalar_values.contains(id); })) ||
+              (effect.op == Op::store_indirect &&
+               local_scalar_addresses.contains(effect.inputs[0])))
+            continue;
+          if (effect.op == Op::destroy && effect.slot == store.slot)
+            sites.push_back({&call, project, store.slot});
+          break;
+        }
+      }
+    }
+    if (sites.empty()) return;
+    std::map<ValueId, size_t> uses;
+    std::map<LocalSlotId, size_t> slot_accesses;
+    for (const auto &block : f.blocks) {
+      for (const auto &i : block.instructions) {
+        for (auto value : i.inputs) ++uses[value];
+        switch (i.op) {
+        case Op::load: case Op::store: case Op::address: case Op::move: case Op::take:
+        case Op::begin_borrow: case Op::iteration_begin: case Op::iteration_end:
+        case Op::iteration_test: case Op::iteration_read: case Op::iteration_next:
+          ++slot_accesses[i.slot];
+          break;
+        default:
+          break;
+        }
+      }
+      for (auto value : block.terminator.inputs) ++uses[value];
+    }
+    for (const auto &site : sites)
+      if (uses[*site.call->result] == 3 && slot_accesses[site.temporary] == 2)
+        borrowed_getter_calls.emplace(site.call, site.projection);
+  }
+
+  llvm::Value *emit_borrowed_getter(const ir::Instruction &i,
+                                    const VecGetterProjection &getter,
+                                    llvm::Value *receiver) {
+    // Preserve the getter's entry poll, signed-index check and runtime span.
+    gc_poll();
+    for (auto field : getter.receiver_fields)
+      receiver = builder.CreateExtractValue(receiver, {field});
+    auto *constant = llvm::ConstantInt::get(lower_type(getter.index), getter.index_bits);
+    auto *index = checked_index(constant, getter.index, getter.source, 4);
+    auto *value = checked_vec_load(receiver, getter.result, index);
+    auto *owner = value;
+    for (auto field : getter.owner_fields)
+      owner = builder.CreateExtractValue(owner, {field});
+    auto blocks = gc_free_vec_begin(builder.CreateNot(vec_rc_requires_runtime()));
+    auto *ready = llvm::BasicBlock::Create(context, "vec.get.borrowed",
+                                          builder.GetInsertBlock()->getParent());
+    auto *refs = vec_field(owner, 0, builder.getInt64Ty());
+    auto *maximum = llvm::ConstantInt::get(builder.getInt64Ty(), ~uint64_t{0});
+    builder.CreateCondBr(builder.CreateICmpEQ(refs, maximum), blocks.fallback, ready);
+    builder.SetInsertPoint(ready);
+    builder.CreateBr(blocks.done);
+    builder.SetInsertPoint(blocks.fallback);
+    copy_value(getter.result, value);
+    builder.CreateBr(blocks.done);
+    builder.SetInsertPoint(blocks.done);
+    auto *owned = builder.CreatePHI(builder.getInt1Ty(), 2);
+    owned->addIncoming(builder.getFalse(), ready);
+    owned->addIncoming(builder.getTrue(), blocks.fallback);
+    getter_temporary_owned.emplace(*i.result, owned);
+    return value;
+  }

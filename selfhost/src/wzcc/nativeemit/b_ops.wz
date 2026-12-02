@@ -4,6 +4,7 @@ import "app/wzcc/hir" as hir;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeemit/core" as emitcore;
 import "app/wzcc/nativeemit/debug" as emitdebug;
+import "app/wzcc/nativeemit/patternborrow" as patternborrow;
 import "app/wzcc/nativeemit/systemops" as emitops;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
@@ -552,18 +553,34 @@ func b_replace_indirect(i nativeir.Instruction, args Vec[emitcore.Value],
     }
 }
 
+func b_restore_text_at(points Vec[patternborrow.Restore], position usize,
+                       state inout emitcore.Emitter) throws emitcore.Error {
+    for point in points {
+        if point.position != position { continue; }
+        let slot = b_slot(state, point.slot);
+        let type_id = b_current(state).slots[point.slot].type_id;
+        emitvalues.restore_text_pattern(type_id, slot, inout state);
+    }
+}
+
 func b_store_slot(i nativeir.Instruction, args Vec[emitcore.Value],
                   state inout emitcore.Emitter) throws emitcore.Error {
     if read_plan_marks(state.frame.projected_vec_temporaries, i.slot) { return; }
     let slot = b_slot(state, i.slot);
     let current = b_current(state);
     let slot_type = current.slots[i.slot].type_id;
+    var owned = emitcore.Value(type_name: "i1", reference: "true");
+    switch state.frame.getter_temporary_owned {
+        case option.Option.Some(values): owned = option.unwrap_or(map.get(values, i.inputs[0]), owned);
+        case option.Option.None: {}
+    }
+    if patternborrow.marked(state.frame.borrowed_text_patterns, i.slot) {
+        owned = emitvalues.text_pattern_initial_owner(args[0], inout state);
+    }
     b_gc_store(args[0], slot.address, slot_type,
         b_gc_stack_slot(current, i.slot), inout state);
     switch slot.active {
-        case option.Option.Some(flag): {
-            emitcore.append("store i1 true, ptr " + flag.reference, inout state);
-        }
+        case option.Option.Some(flag): emitvalues.c_store(owned, flag, inout state);
         case option.Option.None: {}
     }
 }
@@ -623,6 +640,66 @@ func b_string_literal(i nativeir.Instruction,
         ", ptr null }");
 }
 
+func emit_borrowed_getter(i nativeir.Instruction, getter emitcore.VecGetterProjection,
+                          argument emitcore.Value, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    emitvalues.gc_poll(inout state);
+    var receiver = argument;
+    for field in getter.receiver_fields {
+        let name = emitcore.lower_type(field.type_id, inout state);
+        receiver = emitvalues.c_extract(name, receiver, field.index, inout state);
+    }
+    let index_name = emitcore.lower_type(getter.index_type, inout state);
+    let width = emitcore.b_integer_width(state, getter.index_type);
+    let literal = emitcore.Value(type_name: index_name,
+        reference: emitcore.b_integer_literal(getter.index_bits, width));
+    let index = emitcore.checked_index(literal, getter.index_type, getter.source, 4, inout state);
+    let value = c_checked_vec_load(receiver, getter.result, index, inout state);
+    var owner = value;
+    for field in getter.owner_fields {
+        let name = emitcore.lower_type(field.type_id, inout state);
+        owner = emitvalues.c_extract(name, owner, field.index, inout state);
+    }
+    // The module finalizer decides whether a later function requires GC.
+    state.d.gc_free_vec_move = true;
+    let gc_free = emitcore.result("i1", "load i1, ptr " +
+        emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+    let runtime_required = emitvalues.vec_rc_requires_runtime(inout state);
+    let inline_rc = emitvalues.c_binop("xor", "i1", runtime_required.reference, "true", inout state);
+    let allowed = emitvalues.c_binop("and", "i1", gc_free.reference, inline_rc.reference, inout state);
+    let fn_index = emitcore.current_function(state);
+    let inspect = emitcore.new_block(fn_index, "vec.get.inspect", inout state);
+    let fallback = emitcore.new_block(fn_index, "vec.get.owned", inout state);
+    let ready = emitcore.new_block(fn_index, "vec.get.borrowed", inout state);
+    let done = emitcore.new_block(fn_index, "vec.get.done", inout state);
+    emitvalues.c_cond_branch(allowed, inspect, fallback, inout state);
+
+    emitcore.position(inspect, inout state);
+    let refs = emitcore.vec_field(owner, 0, "i64", inout state);
+    let maximum = emitvalues.c_icmp("eq", "i64", refs.reference, "18446744073709551615", inout state);
+    emitvalues.c_cond_branch(maximum, fallback, ready, inout state);
+    emitcore.position(ready, inout state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(fallback, inout state);
+    let ignored = emitvalues.copy_value(getter.result, value, inout state);
+    let copied = emitcore.here(state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(done, inout state);
+    let owned = emitvalues.c_phi_begin("i1", inout state);
+    emitvalues.c_phi_set(owned, [
+        emitvalues.CPhiIncoming(value: emitvalues.c_false(), block: ready),
+        emitvalues.CPhiIncoming(value: emitcore.Value(type_name: "i1", reference: "true"), block: copied),
+    ], inout state);
+    switch state.frame.getter_temporary_owned {
+        case option.Option.Some(values):
+            map.insert(values, read_id(i.result), owned.value);
+        case option.Option.None:
+            throw emitcore.invalid("borrowed getter has no temporary ownership table");
+    }
+    return value;
+}
+
 func b_call_instruction(i nativeir.Instruction, args Vec[emitcore.Value],
                         state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let origin = b_call_origin(state, i.origin, i.source);
@@ -660,6 +737,16 @@ func b_call_instruction(i nativeir.Instruction, args Vec[emitcore.Value],
                                     }
                                     return emitcore.Value(type_name: "i8", reference: "0");
                                 }
+                                case option.Option.None: {}
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
+                    switch state.frame.borrowed_getter_calls {
+                        case option.Option.Some(plans): {
+                            switch map.get(plans, read_id(i.result)) {
+                                case option.Option.Some(getter):
+                                    return emit_borrowed_getter(i, getter, actual[0], inout state);
                                 case option.Option.None: {}
                             }
                         }

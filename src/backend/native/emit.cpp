@@ -1944,6 +1944,9 @@ class Emitter {
 #include "owned_vec_push.inc"
 
   void instruction(const ir::Instruction &i) {
+    if (auto restore = restore_text_patterns_before.find(&i);
+        restore != restore_text_patterns_before.end())
+      for (auto slot : restore->second) restore_text_pattern(slot);
     std::vector<llvm::Value *> args;
     for (auto v : i.inputs)
       args.push_back(values.at(v));
@@ -2345,9 +2348,14 @@ class Emitter {
       if (projected_vec_temporaries.contains(i.slot))
         break;
       const auto slot_type = current_function->slots.at(i.slot.value).type;
+      const auto owner = getter_temporary_owned.find(i.inputs[0]);
+      llvm::Value *owned = owner == getter_temporary_owned.end() ? builder.getTrue() : owner->second;
+      if (borrowed_text_patterns.contains(i.slot))
+        owned = text_pattern_initial_owner(args[0]);
       gc_store(args[0], slots.at(i.slot.value), slot_type,
                gc_stack_slot(i.slot));
-      if (active.at(i.slot.value)) builder.CreateStore(builder.getTrue(), active.at(i.slot.value));
+      if (auto *flag = active.at(i.slot.value))
+        builder.CreateStore(owned, flag);
       break;
     }
     case ir::Op::struct_init:
@@ -2558,6 +2566,9 @@ class Emitter {
           runtime("lang_vec_push_v1", builder.getVoidTy(), {args[1], element});
           builder.CreateStore(builder.getFalse(), active.at(transferred->second.value));
           v = builder.getInt8(0);
+        } else if (auto getter = borrowed_getter_calls.find(&i);
+                   getter != borrowed_getter_calls.end()) {
+          v = emit_borrowed_getter(i, *getter->second, actual[0]);
         } else {
           v = builder.CreateCall(target, actual);
         }
@@ -2599,6 +2610,7 @@ class Emitter {
     identify_projected_vec_reads(f);
     identify_string_read_arguments(f);
     identify_transferred_vec_pushes(f);
+    identify_borrowed_getter_calls(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];
@@ -2998,6 +3010,9 @@ class Emitter {
       }
       const auto &t = f.blocks[b].terminator;
       if (debug) builder.SetCurrentDebugLocation(debug->location(t.source));
+      if (auto restore = restore_text_patterns_at_exit.find(b);
+          restore != restore_text_patterns_at_exit.end())
+        for (auto slot : restore->second) restore_text_pattern(slot);
       switch (t.kind) {
       case ir::Exit::branch:
         builder.CreateBr(blocks[t.targets[0].value]);
