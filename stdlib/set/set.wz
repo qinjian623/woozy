@@ -188,6 +188,9 @@ func contains_retry[K hash.Hash](values Set[K], key K, attempt usize) bool {
 }
 
 func insertion_position[K hash.Hash](cells Vec[Slot[K]], key K, header Header, home usize, first_tomb usize) usize {
+    if header.size == 0 && first_tomb != NO_POSITION {
+        return first_tomb;
+    }
     let mask = header.capacity - 1;
     var offset = (home + 1) & mask;
     var position = first_tomb;
