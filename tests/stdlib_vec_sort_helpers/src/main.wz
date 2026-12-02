@@ -433,6 +433,30 @@ func test_pinned_empty_extend() i32 {
     return 0;
 }
 
+func replace_gather_values(values inout Vec[i32]) i32 {
+    values = [42];
+    return values[0];
+}
+
+func check_gather_then_replace(previous i32, current i32) bool {
+    return previous == 17 && current == 42;
+}
+
+func test_checked_vec_gather() i32 {
+    let order Vec[usize] = [1, 0, 2];
+    if order[order[0]] != 0 { return 180; }
+
+    var values Vec[i32] = [17, 29, 31];
+    let rows = [Item(key: 0, tag: 9)];
+    rows[0].key = values[order[order[0]]];
+    if rows[0].key != 17 || rows[0].tag != 9 { return 181; }
+
+    let replaced = check_gather_then_replace(values[order[1]],
+                                             replace_gather_values(inout values));
+    if !replaced || values[0] != 42 { return 182; }
+    return 0;
+}
+
 func main() i32 {
     var failure = test_empty_and_edges();
     if failure != 0 { return failure; }
@@ -449,6 +473,8 @@ func main() i32 {
     failure = test_key_stability();
     if failure != 0 { return failure; }
     failure = test_pinned_empty_extend();
+    if failure != 0 { return failure; }
+    failure = test_checked_vec_gather();
     if failure != 0 { return failure; }
     return 0;
 }

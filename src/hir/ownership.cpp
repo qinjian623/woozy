@@ -772,22 +772,31 @@ class Analysis {
 
   // Only a builtin integer tree of literals, integer reads, unary negate/bit
   // complement and integer binary arithmetic/bit/shift may be evaluated while
-  // the receiver binding is borrowed. Calls, moves, inout arguments,
-  // assignments, conversions and short-circuit forms stay on the copy path.
+  // the receiver binding is borrowed. The restricted Native read below also
+  // accepts checked integer reads from direct Vec bindings. Calls, moves,
+  // inout arguments, assignments, conversions and short-circuit forms stay on
+  // the copy path.
   // Wrapping overflow and division/remainder Panic rules are unchanged:
   // borrowing only removes an extra handle, not the index evaluation or
   // bounds checks.
-  bool pure_integer_index(HirNodeId id) const {
+  bool pure_integer_index(HirNodeId id, bool allow_vec_reads = false) const {
     const auto &x = n(id);
     if (!integer_index_kind(ty(m, x.type).kind))
       return false;
     if (x.kind() == NodeKind::integer_literal || x.kind() == NodeKind::read)
       return true;
+    if (allow_vec_reads && x.kind() == NodeKind::index_read &&
+        x.children.size() == 2) {
+      const auto &receiver = n(x.children[0]);
+      return receiver.kind() == NodeKind::read &&
+             ty(m, receiver.type).kind == TypeKind::Vec &&
+             pure_integer_index(x.children[1], true);
+    }
     if (x.kind() == NodeKind::unary) {
       auto op = std::get<Unary>(x.data).op;
       return x.children.size() == 1 &&
              (op == UnaryOp::negate || op == UnaryOp::bit_not) &&
-             pure_integer_index(x.children[0]);
+             pure_integer_index(x.children[0], allow_vec_reads);
     }
     if (x.kind() != NodeKind::binary || x.children.size() != 2)
       return false;
@@ -802,8 +811,8 @@ class Analysis {
     case BinaryOp::bit_and:
     case BinaryOp::bit_or:
     case BinaryOp::bit_xor:
-      return pure_integer_index(x.children[0]) &&
-             pure_integer_index(x.children[1]);
+      return pure_integer_index(x.children[0], allow_vec_reads) &&
+             pure_integer_index(x.children[1], allow_vec_reads);
     default:
       return false;
     }
@@ -929,11 +938,18 @@ class Analysis {
     auto element = receiver_type.type_args[0];
     if (contains_type_parameter(m, element))
       return false;
-    if (owned(element) &&
+    const bool owns_element = owned(element);
+    if (owns_element &&
         !((reading || storing_vec) && ty(m, element).kind == TypeKind::Vec) &&
         !(reading && m.config.backend == Backend::native && field_borrow_type(element)))
       return false;
-    return pure_integer_index(index);
+    // A scalar Vec read can evaluate another checked Vec read without
+    // consuming its local receiver. Exclude programs with external callbacks.
+    const auto &project = *m.resolved->project;
+    const bool allow_vec_reads = reading && !field_path && !owns_element &&
+        m.config.backend == Backend::native && !project.hosted &&
+        project.c_bindings.empty() && project.c_libraries.empty();
+    return pure_integer_index(index, allow_vec_reads);
   }
 
   // The local still owns the descriptor until the full expression ends.

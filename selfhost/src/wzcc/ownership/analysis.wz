@@ -1131,7 +1131,7 @@ func integer_index_kind(kind model.TypeKind) bool {
            type_kind_is(kind, model.TypeKind.Usize);
 }
 
-func pure_integer_index(analysis Analysis, id usize) bool throws Problem {
+func pure_integer_index(analysis Analysis, id usize, allow_vec_reads bool) bool throws Problem {
     let node = node_at(analysis, id);
     let kind = kind_of(node);
     let value = type_at(analysis.module, node.type_id);
@@ -1141,6 +1141,14 @@ func pure_integer_index(analysis Analysis, id usize) bool throws Problem {
     if kind_is(kind, hir.NodeKind.IntegerLiteral) ||
        kind_is(kind, hir.NodeKind.Read) {
         return true;
+    }
+    if allow_vec_reads && kind_is(kind, hir.NodeKind.IndexRead) &&
+       vec.len(node.children) == 2 {
+        let receiver = node_at(analysis, child_at(node, 0));
+        let receiver_type = type_at(analysis.module, receiver.type_id);
+        return kind_is(kind_of(receiver), hir.NodeKind.Read) &&
+            type_kind_is(receiver_type.kind, model.TypeKind.Vec) &&
+            pure_integer_index(analysis, child_at(node, 1), true);
     }
     if kind_is(kind, hir.NodeKind.Unary) {
         var unary = hir.Unary(op: hir.UnaryOp.Negate);
@@ -1153,7 +1161,7 @@ func pure_integer_index(analysis Analysis, id usize) bool throws Problem {
         return vec.len(node.children) == 1 &&
                (unary_is(op, hir.UnaryOp.Negate) ||
                 unary_is(op, hir.UnaryOp.BitNot)) &&
-               pure_integer_index(analysis, node.children[0]);
+               pure_integer_index(analysis, node.children[0], allow_vec_reads);
     }
     if !kind_is(kind, hir.NodeKind.Binary) || vec.len(node.children) != 2 {
         return false;
@@ -1165,8 +1173,8 @@ func pure_integer_index(analysis Analysis, id usize) bool throws Problem {
             throw internal_problem("ownership binary payload missing");
     }
     if binary_pure(binary.op) {
-        return pure_integer_index(analysis, node.children[0]) &&
-               pure_integer_index(analysis, node.children[1]);
+        return pure_integer_index(analysis, node.children[0], allow_vec_reads) &&
+               pure_integer_index(analysis, node.children[1], allow_vec_reads);
     }
     return false;
 }
@@ -1393,7 +1401,7 @@ func local_index_borrow(analysis inout Analysis, receiver usize,
     }
     let receiver_type = type_at(analysis.module, receiver_node.type_id);
     if reading && !field_path && type_kind_is(receiver_type.kind, model.TypeKind.String) {
-        return pure_integer_index(analysis, index);
+        return pure_integer_index(analysis, index, false);
     }
     if reading && !field_path && type_kind_is(receiver_type.kind, model.TypeKind.Slice) &&
        vec.len(receiver_type.type_args) == 1 {
@@ -1405,7 +1413,7 @@ func local_index_borrow(analysis inout Analysis, receiver usize,
                 return !project.hosted && vec.len(project.c_bindings) == 0 &&
                     vec.len(project.c_libraries) == 0 &&
                     !contains_type_parameter(analysis.module, element) &&
-                    !owned(inout analysis, element) && pure_integer_index(analysis, index);
+                    !owned(inout analysis, element) && pure_integer_index(analysis, index, false);
             }
         }
     }
@@ -1418,7 +1426,8 @@ func local_index_borrow(analysis inout Analysis, receiver usize,
         return false;
     }
     let element_type = type_at(analysis.module, element);
-    if owned(inout analysis, element) &&
+    let owns_element = owned(inout analysis, element);
+    if owns_element &&
        !((reading || storing_vec) &&
          type_kind_is(element_type.kind, model.TypeKind.Vec)) {
         if !reading { return false; }
@@ -1428,7 +1437,12 @@ func local_index_borrow(analysis inout Analysis, receiver usize,
             }
         }
     }
-    return pure_integer_index(analysis, index);
+    // Checked scalar reads of Vec bindings cannot consume the local receiver.
+    let project = analysis.module.resolved.project;
+    let allow_vec_reads = reading && !field_path && !owns_element &&
+        !project.hosted && vec.len(project.c_bindings) == 0 &&
+        vec.len(project.c_libraries) == 0;
+    return pure_integer_index(analysis, index, allow_vec_reads);
 }
 
 func local_index_can_borrow(analysis inout Analysis, receiver usize,

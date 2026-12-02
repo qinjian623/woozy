@@ -1,0 +1,17 @@
+package app;
+
+struct Row {
+    value i32;
+}
+
+func set_row(index usize) {
+    let rows = [Row(value: 0)];
+    let values Vec[i32] = [11];
+    let positions Vec[usize] = [0];
+    rows[0].value = values[positions[index]];
+}
+
+func main() i32 {
+    set_row(1);
+    return 0;
+}
