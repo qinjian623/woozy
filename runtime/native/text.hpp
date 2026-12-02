@@ -59,6 +59,10 @@ uint64_t lang_text_find_rune_v1(const LangText *text, uint64_t start,
 // matches, return false and leave the output uninitialized.
 bool lang_text_classify_ascii_v1(const LangText *text, uint32_t markers,
                                   uint64_t *out) noexcept;
+// Same classification, with a checked append of the whole text on false.
+// A true result leaves the published destination bytes and length unchanged.
+bool lang_text_append_unmarked_ascii_v1(LangVec *destination, const LangText *text,
+                                       uint32_t markers, uint64_t *out) noexcept;
 // Package-private incremental slicing for std/unicode. cursor is a one-element
 // Vec[u64] holding an opaque backend offset (Native byte offset, Python
 // code-point offset). It advances by count code points and returns a retained

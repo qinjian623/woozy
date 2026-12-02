@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 257))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 258))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -288,6 +288,9 @@ def validate_registry_entries() -> None:
     expected_header[256] = (
         '{SystemOperation::vec_new_reserved, "__woozy_vec_new_reserved", '
         '"Vec[A]", {"usize"}, 1, "std/vec", 1},')
+    expected_header[257] = (
+        '{SystemOperation::text_append_unmarked_ascii, "__woozy_text_append_unmarked_ascii", '
+        '"Option[u64]", {"Vec[u8]", "string", "u32"}, 3, "std/text"},')
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
               'result: "Result[std/os.FileInfo,i32]", parameters: ["Vec[u8]"], '
@@ -419,6 +422,10 @@ def validate_registry_entries() -> None:
     expected_system[256] = (
         'OperationSpec(operation: 256, name: "__woozy_vec_new_reserved", '
         'result: "Vec[A]", parameters: ["usize"], owner: "std/vec", type_arity: 1)')
+    expected_system[257] = (
+        'OperationSpec(operation: 257, name: "__woozy_text_append_unmarked_ascii", '
+        'result: "Option[u64]", parameters: ["Vec[u8]", "string", "u32"], '
+        'owner: "std/text", type_arity: 0)')
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:
             fail(f"oracle: C++ registry entry for op.{operation} changed")

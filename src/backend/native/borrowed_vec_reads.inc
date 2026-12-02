@@ -524,7 +524,8 @@
           // These fixed signatures append bytes to a Vec[u8] and only read
           // the string. They cannot replace or run callbacks for a Vec[string].
           if (i.system == hir::SystemOperation::text_append_utf8_range ||
-              i.system == hir::SystemOperation::text_append_doubled_ascii)
+              i.system == hir::SystemOperation::text_append_doubled_ascii ||
+              i.system == hir::SystemOperation::text_append_unmarked_ascii)
             break;
           if (i.system == hir::SystemOperation::vec_push) {
             if (!vec_receiver(i) ||

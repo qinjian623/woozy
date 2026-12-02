@@ -101,7 +101,8 @@ enum class SystemOperation : uint16_t {
   map_swap_take = 253,
   text_classify_ascii = 254,
   text_append_doubled_ascii = 255,
-  vec_new_reserved = 256
+  vec_new_reserved = 256,
+  text_append_unmarked_ascii = 257
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -208,7 +209,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 85> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 86> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -231,6 +232,7 @@ inline constexpr std::array<SystemOperationSpec, 85> value_system_operations{{
   {SystemOperation::text_find_byte, "__woozy_text_find_byte", "usize", {"Vec[u8]", "usize", "u8"}, 3, "std/text"},
   {SystemOperation::text_append_utf8_range, "__woozy_text_append_utf8_range", "Unit", {"Vec[u8]", "string", "usize", "usize"}, 4, "std/text"},
   {SystemOperation::text_append_doubled_ascii, "__woozy_text_append_doubled_ascii", "Unit", {"Vec[u8]", "string", "usize", "u8"}, 4, "std/text"},
+  {SystemOperation::text_append_unmarked_ascii, "__woozy_text_append_unmarked_ascii", "Option[u64]", {"Vec[u8]", "string", "u32"}, 3, "std/text"},
   {SystemOperation::text_append_cursor_range, "__woozy_text_append_cursor_range", "Unit", {"Vec[u8]", "string", "u64", "u64"}, 4, "std/text"},
   {SystemOperation::text_join_ranges, "__woozy_text_join_ranges", "string", {"string", "Vec[u64]", "string"}, 3, "std/text"},
   {SystemOperation::vec_empty, "__woozy_vec_empty", "Vec[A]", {}, 0, "std/vec", 1},
@@ -506,6 +508,7 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
       (spec.operation == SystemOperation::text_classify_ascii ||
        spec.operation == SystemOperation::text_append_utf8_range ||
        spec.operation == SystemOperation::text_append_doubled_ascii ||
+       spec.operation == SystemOperation::text_append_unmarked_ascii ||
        spec.operation == SystemOperation::vec_new_reserved)) return true;
   // Internal balanced Vec pins shared by the callback algorithms.
   return (spec.operation == SystemOperation::vec_pin_begin ||

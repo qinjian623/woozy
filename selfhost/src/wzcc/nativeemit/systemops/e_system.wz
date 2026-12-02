@@ -1286,13 +1286,21 @@ func e_value_system_call(instruction nativeir.Instruction,
                     emitcore.runtime("lang_text_find_rune_v1", "i64",
                         [address, args[1], args[2]], inout state));
             }
-            if operation == 254 {
-                let receiver_type = emitcore.value_type(state, instruction.inputs[0]);
-                let address = emitvalues.value_address(receiver_type, args[0], inout state);
+            if operation == 254 || operation == 257 {
                 let offset = emitcore.storage("i64", inout state);
                 emitcore.start_lifetime(offset, inout state);
-                let present = emitcore.runtime("lang_text_classify_ascii_v1", "i1",
-                    [address, args[1], offset], inout state);
+                var present = emitcore.Value(type_name: "", reference: "");
+                if operation == 254 {
+                    let text_type = emitcore.value_type(state, instruction.inputs[0]);
+                    let address = emitvalues.value_address(text_type, args[0], inout state);
+                    present = emitcore.runtime("lang_text_classify_ascii_v1", "i1",
+                        [address, args[1], offset], inout state);
+                } else {
+                    let text_type = emitcore.value_type(state, instruction.inputs[1]);
+                    let address = emitvalues.value_address(text_type, args[1], inout state);
+                    present = emitcore.runtime("lang_text_append_unmarked_ascii_v1", "i1",
+                        [args[0], address, args[2], offset], inout state);
+                }
                 let join = emitvalues.e_stdlib_option_begin(instruction.type_id, present, inout state);
                 let payload = emitvalues.e_load("i64", offset, inout state);
                 let result = emitvalues.e_stdlib_finish(join, payload, inout state);

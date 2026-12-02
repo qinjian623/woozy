@@ -771,9 +771,8 @@ func encode_field(out Vec[u8], value string, markers u32, lone bool) {
         }
         return;
     }
-    switch __woozy_text_classify_ascii(value, markers) {
-        case option.Option[u64].None:
-            __woozy_text_append_utf8_range(out, value, 0, size);
+    switch __woozy_text_append_unmarked_ascii(out, value, markers) {
+        case option.Option[u64].None: return;
         case option.Option[u64].Some(first):
             vec.push(out, QUOTE);
             if first == u64(size) {

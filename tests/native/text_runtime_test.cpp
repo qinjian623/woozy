@@ -122,7 +122,54 @@ void search_guard_page() {
   }
   need(munmap(pages, page * 2) == 0, "could not release search guard");
 }
+void append_unmarked_ascii() {
+  constexpr uint32_t markers = 0x0d0a2c22;
+  constexpr uint64_t unset = ~uint64_t{0};
+  auto *out = lang_vec_new_reserved_v1(96, 1, nullptr, nullptr);
+  const uint8_t original = '!';
+  lang_vec_push_v1(out, &original);
+  std::vector<uint8_t> data(35, 'a');
+  data[0] = 0xce;
+  data[1] = 0xbb;
+  auto plain = text(data);
+  uint64_t first = unset;
+  need(!lang_text_append_unmarked_ascii_v1(out, &plain, markers, &first) &&
+           first == unset && out->length == 36 && out->initialized == 36,
+       "unmarked text append differs");
+  const auto capacity = out->capacity;
+  data[20] = ',';
+  auto secondary = text(data);
+  need(lang_text_append_unmarked_ascii_v1(out, &secondary, markers, &first) &&
+           first == secondary.bytes && out->length == 36 && out->capacity == capacity,
+       "secondary marker should preserve the destination");
+  data[34] = '"';
+  auto primary = text(data);
+  lang_vec_begin_v1(out);
+  need(lang_text_append_unmarked_ascii_v1(out, &primary, markers, &first) &&
+           first == 34 && out->length == 36 && out->initialized == 36,
+       "later primary marker should win while destination is pinned");
+  panic("active-iteration", [&] {
+    lang_text_append_unmarked_ascii_v1(out, &plain, markers, &first);
+  });
+  lang_vec_end_v1(out);
+  need(*static_cast<uint8_t *>(lang_vec_at_v1(out, 0)) == original,
+       "marked input overwrote the existing prefix");
+  for (uint64_t index = 0; index < plain.bytes; ++index)
+    need(*static_cast<uint8_t *>(lang_vec_at_v1(out, index + 1)) == plain.data[index],
+         "marked input overwrote previously appended bytes");
+  auto *grow = lang_vec_new_reserved_v1(0, 1, nullptr, nullptr);
+  need(!lang_text_append_unmarked_ascii_v1(grow, &plain, markers, &first) &&
+           grow->length == plain.bytes && grow->initialized == plain.bytes,
+       "unmarked text must grow a small destination");
+  lang_vec_release_v1(grow);
+  lang_vec_release_v1(out);
+  drop(primary);
+  drop(secondary);
+  drop(plain);
+}
+
 void values() {
+  append_unmarked_ascii();
   LangText empty{};
   need(empty.bytes == 0 && empty.length == 0 && !empty.owner, "invalid empty");
   need(lang_text_find_rune_v1(&empty, 0, 'a') == 0, "search empty differs");
