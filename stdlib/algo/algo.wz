@@ -156,15 +156,19 @@ pub func max_by[T](values Vec[T], less func(T, T) bool) option.Option[T] {
         return option.Option[T].None;
     }
     var best T = values[0];
-    var index usize = 0;
-    for value in values {
-        if index > 0 {
-            let candidate T = value;
-            if less(best, candidate) {
-                best = candidate;
+    {
+        __woozy_vec_pin_begin[T](values);
+        defer { __woozy_vec_pin_end[T](values); }
+        let length = vec.len(values);
+        for var index usize = 0; index < length; index += 1 {
+            let value = values[index];
+            if index > 0 {
+                let candidate T = value;
+                if less(best, candidate) {
+                    best = candidate;
+                }
             }
         }
-        index += 1;
     }
     return option.Option[T].Some(best);
 }
@@ -180,18 +184,22 @@ pub func min_max_by[T](values Vec[T], less func(T, T) bool) option.Option[MinMax
     }
     var minimum T = values[0];
     var maximum T = values[0];
-    var index usize = 0;
-    for value in values {
-        if index > 0 {
-            let candidate T = value;
-            if less(candidate, minimum) {
-                minimum = candidate;
-            }
-            if less(maximum, candidate) {
-                maximum = candidate;
+    {
+        __woozy_vec_pin_begin[T](values);
+        defer { __woozy_vec_pin_end[T](values); }
+        let length = vec.len(values);
+        for var index usize = 0; index < length; index += 1 {
+            let value = values[index];
+            if index > 0 {
+                let candidate T = value;
+                if less(candidate, minimum) {
+                    minimum = candidate;
+                }
+                if less(maximum, candidate) {
+                    maximum = candidate;
+                }
             }
         }
-        index += 1;
     }
     return option.Option[MinMax[T]].Some(MinMax[T](min: minimum, max: maximum));
 }
