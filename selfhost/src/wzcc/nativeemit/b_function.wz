@@ -419,6 +419,17 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
     let function = emitcore.b_native_function(state, native_index);
     let source = emitcore.b_source_by_native(state, native_index);
     b_reset_frame(native_index, inout state);
+    if state.options.optimization == 2 && !state.options.debug_info &&
+       !function.is_async && !emitcore.b_capturing(state,function.symbol) {
+        let signature = emitcore.type_of(state,function.signature);
+        switch constant_switch(function,signature,state) {
+            case option.Option.Some(plan): {
+                emit_constant_switch(plan,source,signature.result,inout state);
+                return;
+            }
+            case option.Option.None: {}
+        }
+    }
     if native_index < vec.len(state.vec_read_borrows) {
         state.frame.borrowed_vec_read = state.vec_read_borrows[native_index];
     }

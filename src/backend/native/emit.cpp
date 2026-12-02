@@ -77,6 +77,7 @@ class Emitter {
   std::map<TypeId, llvm::Type *> layouts;
   std::map<TypeId, std::vector<unsigned>> enum_payload_slots;
   bool merge_equal_enum_payloads = false;
+  bool optimize_constant_switches = false;
   llvm::LLVMContext context;
   llvm::Module module{"lang.native.scalars", context};
   // Keep guards and dangerous operations in their actual blocks at O0, even
@@ -2550,9 +2551,19 @@ class Emitter {
   std::map<size_t, llvm::Value *> iteration_lengths, iteration_indices;
   const ir::Function *current_function = nullptr;
   std::set<ValueId> gc_stack_addresses;
+#include "constant_switch.inc"
   void function(const ir::Function &f) {
     builder.SetCurrentDebugLocation({});
     current_function = &f;
+    if (optimize_constant_switches && !f.async) {
+      const auto source = hir_functions.find(f.symbol);
+      if (source != hir_functions.end() && source->second->captures.empty()) {
+        if (auto plan = constant_switch(f, type(f.signature))) {
+          emit_constant_switch(functions.at(f.symbol), *plan);
+          return;
+        }
+      }
+    }
     find_borrowed_vec_patterns(f);
     identify_borrowed_vec_reads(f);
     identify_projected_vec_reads(f);
@@ -3232,6 +3243,7 @@ public:
           aggregates, [this](TypeId id) { return lower_type(id); }, vec_type, handle_type);
   }
   Output run(SymbolId entry, const Options &options) {
+    optimize_constant_switches = options.optimization == 2 && !options.debug_info;
     const auto &layout_project = *input.hir.module().resolved->project;
     merge_equal_enum_payloads = options.standalone_executable && !package &&
         options.optimization == 2 && !options.debug_info &&

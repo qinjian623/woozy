@@ -1,0 +1,178 @@
+package nativeemit;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/values" as emitvalues;
+import "app/wzcc/nativeir" as nativeir;
+import "std/map" as map;
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+struct ConstantSwitch { first u64; values Vec[u64]; otherwise u64; }
+
+func lookup_width(state emitcore.Emitter, type_id usize) u32 throws emitcore.Error {
+    switch emitcore.type_of(state,type_id).kind {
+        case model.TypeKind.SignedInt: return emitcore.b_integer_width(state,type_id);
+        case model.TypeKind.UnsignedInt: return emitcore.b_integer_width(state,type_id);
+        case model.TypeKind.Isize: return emitcore.b_integer_width(state,type_id);
+        case model.TypeKind.Usize: return emitcore.b_integer_width(state,type_id);
+        default: return 0;
+    }
+}
+
+func lookup_return(block nativeir.BasicBlock, result_type usize) option.Option[u64] {
+    let exit = block.terminator;
+    if vec.len(block.parameters) != 0 || vec.len(block.instructions) != 1 ||
+       option.is_some(exit.exit) || vec.len(exit.inputs) != 1 {
+        return option.Option[u64].None;
+    }
+    switch exit.kind { case nativeir.Exit.Return: {} default: return option.Option[u64].None; }
+    let value = block.instructions[0];
+    switch value.op { case nativeir.Op.Constant: {} default: return option.Option[u64].None; }
+    if value.type_id == result_type && b_option_equal(value.result,exit.inputs[0]) {
+        return option.Option[u64].Some(value.bits);
+    }
+    return option.Option[u64].None;
+}
+
+// This is a read-only view of the verified comparisons and returns. Accept
+// only an entire non-owning function without a skipped effect or block.
+func constant_switch(function nativeir.Function, sig model.Type, state emitcore.Emitter)
+    option.Option[ConstantSwitch] throws emitcore.Error {
+    const minimum_cases usize = 4; // A few compares need no data load.
+    if vec.len(function.slots) != 1 || vec.len(function.blocks) < 2 * minimum_cases + 1 ||
+       vec.len(function.handlers) != 0 || option.is_some(sig.throws_type) ||
+       vec.len(sig.parameters) != 1 {
+        return option.Option[ConstantSwitch].None;
+    }
+    let parameter = sig.parameters[0];
+    switch parameter.mode {
+        case model.ParamMode.Ordinary: {}
+        default: return option.Option[ConstantSwitch].None;
+    }
+    let slot = function.slots[0];
+    let width = lookup_width(state,parameter.type_id);
+    let result_width = lookup_width(state,sig.result);
+    if width == 0 || width > 64 || result_width == 0 || result_width > 64 ||
+       option.unwrap_or(slot.parameter,u32(1)) != 0 || slot.is_inout ||
+       option.is_some(slot.owner) || slot.owning_parameter || slot.type_id != parameter.type_id {
+        return option.Option[ConstantSwitch].None;
+    }
+    let entry = function.blocks[0];
+    if vec.len(entry.instructions) != 3 { return option.Option[ConstantSwitch].None; }
+    let read = entry.instructions[0];
+    switch read.op { case nativeir.Op.Load: {} default: return option.Option[ConstantSwitch].None; }
+    if read.slot != 0 || read.type_id != parameter.type_id || !option.is_some(read.result) {
+        return option.Option[ConstantSwitch].None;
+    }
+    let subject = option.unwrap_or(read.result,0);
+    let mask u64 = 0xffffffffffffffff >> (64 - width);
+    let result_mask u64 = 0xffffffffffffffff >> (64 - result_width);
+    var bias u64 = 0;
+    if emitcore.b_signed(emitcore.type_of(state,parameter.type_id)) {
+        bias = u64(1) << (width - 1);
+    }
+    let visited = vec.make[bool](vec.len(function.blocks),false);
+    let cases = map.new[u64,u64]();
+    var smallest u64 = 0xffffffffffffffff;
+    var largest u64 = 0;
+    var block_index usize = 0;
+    for true {
+        if visited[block_index] { return option.Option[ConstantSwitch].None; }
+        visited[block_index] = true;
+        let block = function.blocks[block_index];
+        let exit = block.terminator;
+        var conditional = false;
+        switch exit.kind { case nativeir.Exit.Conditional: conditional = true; default: {} }
+        if !conditional { break; }
+
+        var prefix usize = 0;
+        if block_index == 0 { prefix = 1; }
+        if vec.len(block.parameters) != 0 || vec.len(exit.targets) != 2 ||
+           vec.len(exit.inputs) != 1 || vec.len(block.instructions) != prefix + 2 {
+            return option.Option[ConstantSwitch].None;
+        }
+        let key = block.instructions[prefix];
+        let compare = block.instructions[prefix+1];
+        switch key.op {
+            case nativeir.Op.Constant: {}
+            default: return option.Option[ConstantSwitch].None;
+        }
+        switch compare.op {
+            case nativeir.Op.Binary: {}
+            default: return option.Option[ConstantSwitch].None;
+        }
+        switch compare.binary {
+            case hir.BinaryOp.Equal: {}
+            default: return option.Option[ConstantSwitch].None;
+        }
+        if key.type_id != parameter.type_id || vec.len(compare.inputs) != 2 ||
+           compare.inputs[0] != subject || !b_option_equal(key.result,compare.inputs[1]) ||
+           !b_option_equal(compare.result,exit.inputs[0]) {
+            return option.Option[ConstantSwitch].None;
+        }
+        let hit = exit.targets[0];
+        if visited[hit] { return option.Option[ConstantSwitch].None; }
+        visited[hit] = true;
+        let order = (key.bits & mask) ^ bias;
+        if map.contains(cases,order) { return option.Option[ConstantSwitch].None; }
+        switch lookup_return(function.blocks[hit],sig.result) {
+            case option.Option.Some(value): map.insert(cases,order,value & result_mask);
+            case option.Option.None: return option.Option[ConstantSwitch].None;
+        }
+        if order < smallest { smallest = order; }
+        if order > largest { largest = order; }
+        block_index = exit.targets[1];
+    }
+
+    let count = map.len(cases);
+    let fallback = lookup_return(function.blocks[block_index],sig.result);
+    if !option.is_some(fallback) || count < minimum_cases ||
+       vec.len(function.blocks) != 2 * count + 1 || largest - smallest != u64(count-1) {
+        return option.Option[ConstantSwitch].None;
+    }
+    let rows = vec.empty[u64]();
+    for var i usize = 0; i < count; i += 1 {
+        switch map.get(cases,smallest + u64(i)) {
+            case option.Option.Some(value): vec.push(rows,value);
+            case option.Option.None: return option.Option[ConstantSwitch].None;
+        }
+    }
+    return option.Option[ConstantSwitch].Some(ConstantSwitch(first: smallest ^ bias,
+        values: rows, otherwise: option.unwrap_or(fallback,0) & result_mask));
+}
+
+func emit_constant_switch(plan ConstantSwitch, source emitcore.SourceFunction,
+    result_id usize, state inout emitcore.Emitter) throws emitcore.Error {
+    let result_type = emitcore.lower_type(result_id,inout state);
+    let layout = "[" + emitcore.number(vec.len(plan.values)) + " x " + result_type + "]";
+    let entries = vec.empty[string]();
+    for value in plan.values { vec.push(entries,result_type + " " + strconv.format_u64(value)); }
+    let table = emitcore.define_global("lang.constant.switch." + emitcore.number(source.symbol),
+        "private unnamed_addr constant " + layout + " [" + text.join(entries,", ") + "]",inout state);
+    let entry = emitcore.new_block(source.text_index,"entry",inout state);
+    let present = emitcore.new_block(source.text_index,"switch.lookup",inout state);
+    let other = emitcore.new_block(source.text_index,"switch.default",inout state);
+    emitcore.position(entry,inout state);
+    emitvalues.gc_poll(inout state);
+    let argument = emitcore.parameter(state,source.text_index,0);
+    var index = emitcore.result(argument.type_name,"sub " + emitcore.typed(argument) +
+        ", " + strconv.format_u64(plan.first),inout state);
+    if index.type_name != "i64" {
+        index = emitcore.result("i64","zext " + emitcore.typed(index) + " to i64",inout state);
+    }
+    let within = emitcore.result("i1","icmp ult " + emitcore.typed(index) + ", " +
+        emitcore.number(vec.len(plan.values)),inout state);
+    emitcore.terminate("br " + emitcore.typed(within) + ", label " + present.reference +
+        ", label " + other.reference,inout state);
+    emitcore.position(present,inout state);
+    let address = emitcore.result("ptr","getelementptr inbounds " + layout + ", ptr " +
+        table.reference + ", i64 0, " + emitcore.typed(index),inout state);
+    let value = emitcore.result(result_type,"load " + result_type + ", ptr " + address.reference,inout state);
+    emitcore.terminate("ret " + emitcore.typed(value),inout state);
+    emitcore.position(other,inout state);
+    emitcore.terminate("ret " + result_type + " " + strconv.format_u64(plan.otherwise),inout state);
+}
