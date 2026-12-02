@@ -48,7 +48,6 @@ pub func exp2(value0 f64) f64 { return __woozy_math_exp2(value0); }
 pub func expm1(value0 f64) f64 { return __woozy_math_expm1(value0); }
 pub func log(value0 f64) f64 { return __woozy_math_log(value0); }
 pub func log2(value0 f64) f64 { return __woozy_math_log2(value0); }
-pub func log10(value0 f64) f64 { return __woozy_math_log10(value0); }
 pub func copysign(value0 f64, value1 f64) f64 {
     return __woozy_math_f64_from_bits(
         (__woozy_num_f64_bits(value0) & 0x7fffffffffffffff) |

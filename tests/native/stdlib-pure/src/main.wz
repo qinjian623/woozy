@@ -225,6 +225,14 @@ func main() i32 throws strconv.Error {
        math.log1p(0.4142136573791504) != 0.3465736574593964 ||
        math.log1p(-0.292893648147583) != -0.34657419745030715 ||
        math.log1p(math.ldexp(1.0,54)) != 37.42994775023705 { return 53; }
+    if math.log10(0.0) != infinity || math.log10(-0.0) != infinity ||
+       math.log10(-infinity) != -infinity || !math.isnan(math.log10(infinity)) ||
+       !math.isnan(math.log10(-subnormal)) || !math.isnan(math.log10(negative_nan)) ||
+       math.log10(value0: 1.0) != 0.0 || math.signbit(math.log10(1.0)) ||
+       math.log10(0.1) != -1.0 || math.log10(100.0) != 2.0 || math.log10(1e22) != 22.0 ||
+       math.log10(subnormal) != -323.3062153431158 ||
+       math.log10(0.9999999999999999) != -4.821637332766436e-17 ||
+       math.log10(1.0000000000000002) != 9.64327466553287e-17 { return 54; }
     try {
         let value = strconv.parse_f64(long_non_ascii);
         return 27;

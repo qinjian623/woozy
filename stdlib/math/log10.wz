@@ -1,0 +1,57 @@
+/* origin: FreeBSD /usr/src/lib/msun/src/e_log10.c */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunSoft, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+package math;
+
+// Follows the vendored musl log10.c. See runtime/native/math/COPYRIGHT.
+pub func log10(value0 f64) f64 {
+    var bits = __woozy_num_f64_bits(value0);
+    var high = u32(bits >> 32);
+    var exponent i32 = 0;
+    if high < 0x00100000 || (high >> 31) != 0 {
+        // Check both words as integers to distinguish zero from a subnormal.
+        if (high & 0x7fffffff) == 0 && (bits & 0xffffffff) == 0 {
+            return -1.0 / (value0 * value0);
+        }
+        if (high >> 31) != 0 { return (value0 - value0) / 0.0; }
+        let scaled = value0 * 18014398509481984.0;
+        exponent = -54;
+        bits = __woozy_num_f64_bits(scaled);
+        high = u32(bits >> 32);
+    } else if high >= 0x7ff00000 {
+        return value0;
+    } else if bits == 0x3ff0000000000000 {
+        return 0.0;
+    }
+
+    // Reduce x to 2^k * (1+f), with 1+f between about sqrt(2)/2 and sqrt(2).
+    let adjusted = high + (0x3ff00000 - 0x3fe6a09e);
+    exponent += i32(adjusted >> 20) - 0x3ff;
+    let reduced_high = (adjusted & 0x000fffff) + 0x3fe6a09e;
+    let reduced = (u64(reduced_high) << 32) | (bits & 0xffffffff);
+    let f = __woozy_math_f64_from_bits(reduced) - 1.0;
+    let half_square = 0.5 * f * f;
+
+    // Split the reduced logarithm and the base conversion constants to preserve low bits.
+    let leading = __woozy_math_f64_from_bits(
+        __woozy_num_f64_bits(f - half_square) & 0xffffffff00000000);
+    let trailing = f - leading - half_square + log_reduced_tail(f,half_square);
+    let inverse_high = __woozy_math_f64_from_bits(0x3fdbcb7b15200000);
+    let inverse_low = __woozy_math_f64_from_bits(0x3dbb9438ca9aadd5);
+    let log2_high = __woozy_math_f64_from_bits(0x3fd34413509f6000);
+    let log2_low = __woozy_math_f64_from_bits(0x3d59fef311f12b36);
+    let k = f64(exponent);
+    let value_high = leading * inverse_high;
+    let y = k * log2_high;
+    let value_low = k * log2_low + (trailing + leading) * inverse_low + trailing * inverse_high;
+    let sum_high = y + value_high;
+    return value_low + ((y - sum_high) + value_high) + sum_high;
+}
