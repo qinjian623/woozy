@@ -203,22 +203,19 @@ func patch(c Compiler, outs Vec[Patch], target usize) {
 
 func empty_fragment(c Compiler, offset usize) Frag throws Error {
     let state = emit(c, KIND_JUMP, NO_STATE, NO_STATE, 0, 0, 0, offset);
-    let outs = vec.empty[Patch]();
-    vec.push(outs, Patch(state:state, alt:false));
+    let outs = [Patch(state:state, alt:false)];
     return Frag(start:state, outs:outs, repeatable:true);
 }
 
 func char_fragment(c Compiler, value u32, offset usize) Frag throws Error {
     let state = emit(c, KIND_CHAR, NO_STATE, NO_STATE, value, 0, 0, offset);
-    let outs = vec.empty[Patch]();
-    vec.push(outs, Patch(state:state, alt:false));
+    let outs = [Patch(state:state, alt:false)];
     return Frag(start:state, outs:outs, repeatable:true);
 }
 
 func simple_fragment(c Compiler, kind u32, offset usize) Frag throws Error {
     let state = emit(c, kind, NO_STATE, NO_STATE, 0, 0, 0, offset);
-    let outs = vec.empty[Patch]();
-    vec.push(outs, Patch(state:state, alt:false));
+    let outs = [Patch(state:state, alt:false)];
     return Frag(start:state, outs:outs, repeatable:true);
 }
 
@@ -346,8 +343,7 @@ func parse_atom(c Compiler, depth usize) Frag throws Error {
             u32(group * 2 + 1), 0, 0, offset);
         patch(c, inner.outs, close);
         c.states[open].next = inner.start;
-        let outs = vec.empty[Patch]();
-        vec.push(outs, Patch(state:close, alt:false));
+        let outs = [Patch(state:close, alt:false)];
         return Frag(start:open, outs:outs, repeatable:true);
     }
     if rune == 91 {
@@ -406,15 +402,13 @@ func parse_repetition(c Compiler, depth usize) Frag throws Error {
     if rune == 42 {
         let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
         patch(c, atom.outs, split);
-        let outs = vec.empty[Patch]();
-        vec.push(outs, Patch(state:split, alt:true));
+        let outs = [Patch(state:split, alt:true)];
         return Frag(start:split, outs:outs, repeatable:true);
     }
     if rune == 43 {
         let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
         patch(c, atom.outs, split);
-        let outs = vec.empty[Patch]();
-        vec.push(outs, Patch(state:split, alt:true));
+        let outs = [Patch(state:split, alt:true)];
         return Frag(start:atom.start, outs:outs, repeatable:true);
     }
     let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
