@@ -1,6 +1,7 @@
 #include "../../hir/foreign.hpp"
 #include "../../hir/ownership.hpp"
 #include "../../ir/layout.hpp"
+#include "../../../runtime/native/sync.hpp"
 #include "lang/backend/native.hpp"
 #include "lang/hir/identity.hpp"
 #include "c_ffi.hpp"
@@ -1468,7 +1469,7 @@ class Emitter {
     case SystemOperation::atomic_i64_new:
       return call("lang_atomic_i64_new_v1", builder.getPtrTy(), args);
     case SystemOperation::atomic_i64_load:
-      return call("lang_atomic_i64_load_v1", i64, args);
+      return atomic_i64_load(args[0]);
     case SystemOperation::atomic_i64_fetch_add:
       return call("lang_atomic_i64_fetch_add_v1", i64, args);
     case SystemOperation::atomic_i64_compare_exchange:

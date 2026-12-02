@@ -9,6 +9,11 @@
 // and invalid lock use Panic. wait returns with the mutex held. AtomicI64
 // operations are seq_cst; fetch_add wraps and strong CAS returns success.
 
+// The LLVM backends use this private v1 layout for checked AtomicI64 loads.
+inline constexpr uint64_t LANG_NATIVE_HANDLE_KIND_OFFSET_V1 = 8;
+inline constexpr uint64_t LANG_NATIVE_ATOMIC_I64_VALUE_OFFSET_V1 = 32;
+static_assert(static_cast<uint64_t>(LangHandleKind::atomic_i64) == 4);
+
 extern "C" {
 
 LangHandle *lang_mutex_new_v1() noexcept;

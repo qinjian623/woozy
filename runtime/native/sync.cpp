@@ -306,8 +306,9 @@ static_assert(offsetof(AtomicI64Object, handle) == 0,
               "handle must be the first AtomicI64Object member");
 static_assert(alignof(AtomicI64Object) >= alignof(int64_t),
               "AtomicI64 state must be naturally aligned");
-static_assert(offsetof(AtomicI64Object, state) % alignof(int64_t) == 0,
-              "AtomicI64 state offset must preserve 8-byte alignment");
+static_assert(offsetof(LangHandle, kind) == LANG_NATIVE_HANDLE_KIND_OFFSET_V1);
+static_assert(offsetof(AtomicI64Object, state) + offsetof(AtomicI64State, value) ==
+              LANG_NATIVE_ATOMIC_I64_VALUE_OFFSET_V1);
 
 template <typename Object>
 Object *allocate_object(LangHandleKind kind,

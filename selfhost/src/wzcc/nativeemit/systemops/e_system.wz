@@ -17,6 +17,48 @@ import "std/vec" as vec;
 // writes LLVM text; it never calls the C++ backend.
 
 
+// Match the private v1 layout checked in runtime/native/sync.cpp.
+const HANDLE_KIND_OFFSET usize = 8;
+const ATOMIC_I64_VALUE_OFFSET usize = 32;
+const ATOMIC_I64_HANDLE_KIND usize = 4;
+
+func e_atomic_i64_load(handle emitcore.Value, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let fn_index = emitcore.current_function(state);
+    let inspect = emitcore.new_block(fn_index, "atomic.inspect", inout state);
+    let read = emitcore.new_block(fn_index, "atomic.read", inout state);
+    let slow = emitcore.new_block(fn_index, "atomic.runtime", inout state);
+    let done = emitcore.new_block(fn_index, "atomic.done", inout state);
+    let present = emitcore.result("i1", "icmp ne ptr " + handle.reference + ", null", inout state);
+    emitvalues.c_cond_branch(present, inspect, slow, inout state);
+
+    emitcore.position(inspect, inout state);
+    let kind_address = emitcore.result("ptr", "getelementptr i8, ptr " + handle.reference +
+        ", i64 " + emitcore.number(HANDLE_KIND_OFFSET), inout state);
+    let kind = emitcore.result("i64", "load i64, ptr " + kind_address.reference + ", align 8",
+        inout state);
+    let known = emitcore.result("i1", "icmp eq i64 " + kind.reference + ", " +
+        emitcore.number(ATOMIC_I64_HANDLE_KIND), inout state);
+    emitvalues.c_cond_branch(known, read, slow, inout state);
+
+    emitcore.position(read, inout state);
+    let value_address = emitcore.result("ptr", "getelementptr i8, ptr " + handle.reference +
+        ", i64 " + emitcore.number(ATOMIC_I64_VALUE_OFFSET), inout state);
+    let value = emitcore.result("i64", "load atomic i64, ptr " + value_address.reference +
+        " seq_cst, align 8", inout state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(slow, inout state);
+    let fallback = emitcore.runtime("lang_atomic_i64_load_v1", "i64", [handle], inout state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(done, inout state);
+    let joined = emitvalues.c_phi_begin("i64", inout state);
+    emitvalues.c_phi_set(joined, [emitvalues.CPhiIncoming(value: value, block: read),
+        emitvalues.CPhiIncoming(value: fallback, block: slow)], inout state);
+    return joined.value;
+}
+
 func e_process_runtime_name(operation u32) string {
     switch operation {
         case 138: return "lang_process_args_v1";
@@ -1629,7 +1671,7 @@ func e_sync_system_call(operation u32, args Vec[emitcore.Value],
         return option.Option[emitcore.Value].Some(value);
     }
     if operation == 25 {
-        let value = emitcore.runtime("lang_atomic_i64_load_v1", "i64", args, inout state);
+        let value = e_atomic_i64_load(args[0], inout state);
         return option.Option[emitcore.Value].Some(value);
     }
     if operation == 26 || operation == 18 || operation == 19 ||
