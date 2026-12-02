@@ -1,0 +1,71 @@
+/* origin: FreeBSD /usr/src/lib/msun/src/s_log1p.c */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+package math;
+
+// The reduced-interval polynomial and constants follow the vendored musl
+// log1p.c. See runtime/native/math/COPYRIGHT.
+func log_reduced_tail(f f64, half_square f64) f64 {
+    let l1 = __woozy_math_f64_from_bits(0x3fe5555555555593);
+    let l2 = __woozy_math_f64_from_bits(0x3fd999999997fa04);
+    let l3 = __woozy_math_f64_from_bits(0x3fd2492494229359);
+    let l4 = __woozy_math_f64_from_bits(0x3fcc71c51d8e78af);
+    let l5 = __woozy_math_f64_from_bits(0x3fc7466496cb03de);
+    let l6 = __woozy_math_f64_from_bits(0x3fc39a09d078c69f);
+    let l7 = __woozy_math_f64_from_bits(0x3fc2f112df3e5244);
+    let s = f / (2.0 + f);
+    let z = s * s;
+    let w = z * z;
+    let even = w * (l2 + w * (l4 + w * l6));
+    let odd = z * (l1 + w * (l3 + w * (l5 + w * l7)));
+    return s * (half_square + (odd + even));
+}
+
+pub func log1p(value0 f64) f64 {
+    let high = u32(__woozy_num_f64_bits(value0) >> 32);
+    if (high & 0x7fffffff) < 0x3ca00000 { return value0; }
+    return log1p_non_tiny(value0,high);
+}
+
+func log1p_non_tiny(value f64, high u32) f64 {
+    if high < 0x3fda827a || (high >> 31) != 0 {
+        if high >= 0xbff00000 {
+            if value == -1.0 { return value / 0.0; }
+            return (value - value) / 0.0;
+        }
+        if high <= 0xbfd2bec4 {
+            let half_square = 0.5 * value * value;
+            return log_reduced_tail(value,half_square) - half_square + value;
+        }
+    } else if high >= 0x7ff00000 {
+        return value;
+    }
+
+    let u = 1.0 + value;
+    let bits = __woozy_num_f64_bits(u);
+    let adjusted = u32(bits >> 32) + (0x3ff00000 - 0x3fe6a09e);
+    let exponent = i32(adjusted >> 20) - 0x3ff;
+    var correction = 0.0;
+    if exponent < 54 {
+        // Recover the rounding error in 1+x before scaling it by u.
+        if exponent >= 2 { correction = 1.0 - (u - value); }
+        else { correction = value - (u - 1.0); }
+        correction /= u;
+    }
+    let reduced_high = (adjusted & 0x000fffff) + 0x3fe6a09e;
+    let reduced = (u64(reduced_high) << 32) | (bits & 0xffffffff);
+    let f = __woozy_math_f64_from_bits(reduced) - 1.0;
+    let half_square = 0.5 * f * f;
+    let k = f64(exponent);
+    let ln2_low = __woozy_math_f64_from_bits(0x3dea39ef35793c76);
+    let ln2_high = __woozy_math_f64_from_bits(0x3fe62e42fee00000);
+    return log_reduced_tail(f,half_square) + (k * ln2_low + correction) - half_square + f + k * ln2_high;
+}

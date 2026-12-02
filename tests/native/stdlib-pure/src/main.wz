@@ -216,6 +216,15 @@ func main() i32 throws strconv.Error {
     } catch error strconv.Error {
         switch error { case strconv.Error.InvalidSyntax: {} default: return 26; }
     }
+    if math.log1p(value0: -0.0) != 0.0 || !math.signbit(math.log1p(-0.0)) ||
+       math.log1p(subnormal) != subnormal || math.log1p(-subnormal) != -subnormal ||
+       math.log1p(-1.0) != infinity || math.log1p(-infinity) != -infinity ||
+       !math.isnan(math.log1p(-1.0000000000000002)) || !math.isnan(math.log1p(infinity)) ||
+       !math.isnan(math.log1p(negative_nan)) ||
+       math.log1p(-0.9999999999999999) != -36.7368005696771 ||
+       math.log1p(0.4142136573791504) != 0.3465736574593964 ||
+       math.log1p(-0.292893648147583) != -0.34657419745030715 ||
+       math.log1p(math.ldexp(1.0,54)) != 37.42994775023705 { return 53; }
     try {
         let value = strconv.parse_f64(long_non_ascii);
         return 27;
