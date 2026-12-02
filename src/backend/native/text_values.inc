@@ -331,14 +331,17 @@
     };
     switch (*i.system) {
     case SystemOperation::vec_empty:
-    case SystemOperation::vec_make: {
+    case SystemOperation::vec_make:
+    case SystemOperation::vec_new_reserved: {
       auto t = element();
       auto callback = [&](bool copy) -> llvm::Value * {
         return owning(t) ? static_cast<llvm::Value *>(value_op(t, copy))
                          : llvm::ConstantPointerNull::get(builder.getPtrTy());
       };
-      auto *value = runtime("lang_vec_new_v1", builder.getPtrTy(),
-                            {builder.getInt64(0), builder.getInt64(stride(t)), callback(true), callback(false)});
+      const bool reserved = *i.system == SystemOperation::vec_new_reserved;
+      auto *value = runtime(reserved ? "lang_vec_new_reserved_v1" : "lang_vec_new_v1",
+                            builder.getPtrTy(), {reserved ? args[0] : builder.getInt64(0),
+                                builder.getInt64(stride(t)), callback(true), callback(false)});
       if (*i.system == SystemOperation::vec_make)
         runtime("lang_vec_resize_v1", builder.getVoidTy(), {value, args[0], element_storage(t, args[1])});
       gc_register_vec(value, t);

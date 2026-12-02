@@ -447,6 +447,25 @@ extern "C" LangVec *lang_vec_new_v1(uint64_t length, uint64_t stride,
   observe(1, v, length);
   return v;
 }
+extern "C" LangVec *lang_vec_new_reserved_v1(
+    uint64_t minimum, uint64_t stride, LangValueOp copy, LangValueOp drop) noexcept {
+  if (minimum == 0) return lang_vec_new_v1(0, stride, copy, drop);
+  const uint64_t needed = checked_payload_bytes(minimum, stride);
+  const uint64_t inline_bytes =
+      lang_alloc_next_pool_payload(kVecHeaderBytes) - kVecHeaderBytes;
+  if (needed <= inline_bytes) {
+    const uint64_t capacity = inline_bytes / stride;
+    auto *v = try_inline_vec(0, capacity, stride, capacity * stride, copy, drop);
+    if (!v) vec_panic(5);
+    observe(1, v, 0);
+    return v;
+  }
+
+  auto *v = lang_vec_new_v1(0, stride, copy, drop);
+  lang_vec_reserve_v1(v, minimum);
+  return v;
+}
+
 extern "C" void lang_vec_retain_v1(LangVec *v) noexcept {
   // An existing live reference supplies ownership; this increment needs no acquire.
   uint64_t refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);

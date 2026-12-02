@@ -21,7 +21,7 @@ struct LangVec {
   void *data;
   LangValueOp copy, drop;
   // Private ABI extension. Appending capacity keeps every original field at
-  // its previous offset. New Vecs start with capacity == length.
+  // its previous offset.
   uint64_t capacity;
   // Canonical Weak slot, shared by every alias of this descriptor. It is null
   // until a downgrade installs the one control block, permanently tagged by
@@ -31,6 +31,9 @@ struct LangVec {
   LangWeakControl *weak_control;
 };
 LangVec *lang_vec_new_v1(uint64_t, uint64_t, LangValueOp, LangValueOp) noexcept;
+// Creates a logically empty Vec with space for at least minimum elements.
+LangVec *lang_vec_new_reserved_v1(uint64_t minimum, uint64_t stride,
+                               LangValueOp copy, LangValueOp drop) noexcept;
 void lang_vec_retain_v1(LangVec *) noexcept;
 void lang_vec_release_v1(LangVec *) noexcept;
 void lang_vec_init_v1(LangVec *, const void *) noexcept;

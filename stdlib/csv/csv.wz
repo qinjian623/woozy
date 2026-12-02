@@ -817,7 +817,7 @@ func encoded_text(out Vec[u8]) string {
 }
 
 func serialize_encoded(rows Vec[Vec[string]], state Encoder) string {
-    let out = vec.empty[u8]();
+    let out = __woozy_vec_new_reserved[u8](vec.len(rows));
     for row in rows {
         encode_row(state, out, row);
     }

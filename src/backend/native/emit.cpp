@@ -3588,10 +3588,12 @@ public:
       }
     if (debug) debug->finalize();
     // The runtime either panics or returns a live, 16-byte aligned descriptor.
-    if (auto *create_vec = module.getFunction("lang_vec_new_v1")) {
-      const auto bytes = module.getDataLayout().getTypeAllocSize(vec_type).getFixedValue();
-      create_vec->addRetAttr(llvm::Attribute::getWithAlignment(context, llvm::Align(16)));
-      create_vec->addRetAttr(llvm::Attribute::getWithDereferenceableBytes(context, bytes));
+    for (const char *name : {"lang_vec_new_v1", "lang_vec_new_reserved_v1"}) {
+      if (auto *create_vec = module.getFunction(name)) {
+        const auto bytes = module.getDataLayout().getTypeAllocSize(vec_type).getFixedValue();
+        create_vec->addRetAttr(llvm::Attribute::getWithAlignment(context, llvm::Align(16)));
+        create_vec->addRetAttr(llvm::Attribute::getWithDereferenceableBytes(context, bytes));
+      }
     }
     verify_llvm(module);
     Output out;

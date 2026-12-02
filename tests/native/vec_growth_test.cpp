@@ -175,12 +175,15 @@ void inner_drop(void *pointer) {
   lang_vec_release_v1(*static_cast<LangVec **>(pointer));
 }
 
+unsigned g_observed_new_vecs = 0;
+bool g_pin_new_vec = false;
 unsigned g_observed_element_drops = 0;
 unsigned g_observed_final_frees = 0;
 unsigned g_observed_indices[64] = {};
 unsigned g_observed_index_count = 0;
 
 void reset_observer() {
+  g_observed_new_vecs = 0;
   g_observed_element_drops = 0;
   g_observed_final_frees = 0;
   g_observed_index_count = 0;
@@ -229,6 +232,8 @@ enum ActionKind {
   act_clear,
   act_oom_reserve,
   act_overflow_reserve,
+  act_overflow_new_reserved,
+  act_pin_new_reserved,
   act_extend
 };
 
@@ -276,6 +281,13 @@ void child_perform(void *raw) {
     lang_vec_reserve_v1(vec, UINT64_MAX / 2);
     break;
   }
+  case act_overflow_new_reserved:
+    lang_vec_new_reserved_v1(UINT64_MAX, sizeof(int), nullptr, nullptr);
+    break;
+  case act_pin_new_reserved:
+    g_pin_new_vec = true;
+    lang_vec_new_reserved_v1(1000, sizeof(int), nullptr, nullptr);
+    break;
   case act_extend:
     (void)lang_vec_extend_trivial_v1(action->vec, action->vec);
     break;
@@ -377,6 +389,39 @@ void test_layout_and_new_capacity() {
   lang_vec_release_v1(vec);
   CHECK(free_count(vec) == 1);
   CHECK(live_allocations() == 0);
+}
+
+void test_empty_vec_with_capacity_hint() {
+  for (uint64_t minimum : {0, 2, 1000}) {
+    reset_tracking();
+    reset_observer();
+    g_copy_calls = 0;
+    g_drops.clear();
+    auto *vec = lang_vec_new_reserved_v1(minimum, sizeof(int), int_copy, int_drop);
+    CHECK(vec->length == 0 && vec->initialized == 0);
+    CHECK(vec->capacity >= minimum);
+    CHECK(reinterpret_cast<uintptr_t>(vec->data) % 16 == 0);
+    CHECK(g_observed_new_vecs == 1);
+    if (minimum == 0) {
+      CHECK(vec->capacity == 0 && vec->data == nullptr);
+    } else {
+      const bool inline_payload =
+          vec->data == reinterpret_cast<unsigned char *>(vec) + kVecHeaderBytes;
+      CHECK(inline_payload == (minimum == 2));
+    }
+    const uint64_t calls = minimum > 2 ? 2 : 1;
+    CHECK(g_allocation_calls == calls);
+    const int fill = 19;
+    lang_vec_resize_v1(vec, minimum, &fill);
+    CHECK(g_allocation_calls == calls);
+    CHECK(vec->length == minimum && vec->initialized == minimum);
+    CHECK(g_copy_calls == static_cast<int>(minimum));
+    if (minimum != 0)
+      CHECK(*static_cast<int *>(lang_vec_at_v1(vec, minimum - 1)) == fill);
+    lang_vec_release_v1(vec);
+    CHECK(g_drops.size() == minimum);
+    CHECK(live_allocations() == 0);
+  }
 }
 
 void test_repeated_geometric_growth_and_aliases() {
@@ -1032,6 +1077,14 @@ void test_terminal_panics() {
     CHECK(expect_panic(action, "allocation-size-overflow"));
   }
 
+  {
+    ChildAction action{};
+    action.kind = act_overflow_new_reserved;
+    CHECK(expect_panic(action, "allocation-size-overflow"));
+    action.kind = act_pin_new_reserved;
+    CHECK(expect_panic(action, "active-iteration"));
+  }
+
   CHECK(expect_iteration_panic_without_mutation(act_reserve,
                                                 "active-iteration"));
   CHECK(expect_iteration_panic_without_mutation(act_push,
@@ -1050,8 +1103,13 @@ void test_terminal_panics() {
 
 } // namespace
 
-extern "C" void lang_vec_observe_v1(uint32_t event, const void *, uint64_t detail) {
-  if (event == 1) return;
+extern "C" void lang_vec_observe_v1(uint32_t event, const void *vec, uint64_t detail) {
+  if (event == 1) {
+    ++g_observed_new_vecs;
+    if (g_pin_new_vec)
+      lang_vec_begin_v1(const_cast<LangVec *>(static_cast<const LangVec *>(vec)));
+    return;
+  }
   if (event == 4) {
     ++g_observed_element_drops;
     if (g_observed_index_count <
@@ -1064,6 +1122,7 @@ extern "C" void lang_vec_observe_v1(uint32_t event, const void *, uint64_t detai
 
 int main() {
   test_layout_and_new_capacity();
+  test_empty_vec_with_capacity_hint();
   test_repeated_geometric_growth_and_aliases();
   test_pool_slot_growth_preserves_logical_capacity();
   test_reserve_noop_growth_and_single_free();

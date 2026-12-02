@@ -453,6 +453,13 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   return reinterpret_cast<void *>(user_ptr);
 }
 
+uint64_t lang_alloc_next_pool_payload(uint64_t payload_bytes) noexcept {
+  if (payload_bytes >= kMaxSmallPayload) return payload_bytes;
+  const auto next = class_for(payload_bytes) + 1;
+  if (next >= kSmallClassCount) return payload_bytes;
+  return kSmallClassSizes[next] - sizeof(AllocHeader);
+}
+
 bool lang_alloc_fits_pool_slot(const void *ptr, uint64_t bytes) noexcept {
   if (bytes > kMaxSmallPayload) return false;
   const auto *header = static_cast<const AllocHeader *>(ptr) - 1;

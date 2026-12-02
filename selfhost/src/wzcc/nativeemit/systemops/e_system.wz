@@ -1352,10 +1352,11 @@ func e_value_system_call(instruction nativeir.Instruction,
                 return option.Option[emitcore.Value].Some(e_vec_swap_take(args[0], args[1],
                     instruction.type_id, instruction.source, inout state));
             }
-            if operation >= 34 && operation <= 42 {
+            if (operation >= 34 && operation <= 42) || operation == 256 {
+                let constructs_vec = operation == 34 || operation == 35 || operation == 256;
                 let declared = emitcore.type_of(state, instruction.type_id);
                 var element = instruction.type_id;
-                if operation == 34 || operation == 35 {
+                if constructs_vec {
                     element = declared.type_args[0];
                 } else {
                     let signature = emitcore.type_of(state, instruction.signature);
@@ -1363,7 +1364,7 @@ func e_value_system_call(instruction nativeir.Instruction,
                     let parameter_type = emitcore.type_of(state, parameter);
                     element = parameter_type.type_args[0];
                 }
-                if operation == 34 || operation == 35 {
+                if constructs_vec {
                     var copy = emitvalues.e_null();
                     if emitvalues.owning(element, inout state) {
                         copy = emitvalues.value_op(element, true, inout state);
@@ -1374,11 +1375,17 @@ func e_value_system_call(instruction nativeir.Instruction,
                     }
                     let element_stride = emitcore.stride(element, inout state);
                     var actual Vec[emitcore.Value] = [];
-                    vec.push(actual, emitvalues.e_i64(0));
+                    var name = "lang_vec_new_v1";
+                    var initial = emitvalues.e_i64(0);
+                    if operation == 256 {
+                        name = "lang_vec_new_reserved_v1";
+                        initial = args[0];
+                    }
+                    vec.push(actual, initial);
                     vec.push(actual, element_stride);
                     vec.push(actual, copy);
                     vec.push(actual, drop);
-                    let value = emitcore.runtime("lang_vec_new_v1", "ptr", actual, inout state);
+                    let value = emitcore.runtime(name, "ptr", actual, inout state);
                     if operation == 35 {
                         let fill = emitcore.element_storage(element, args[1], inout state);
                         var resize_args Vec[emitcore.Value] = [];

@@ -27,6 +27,7 @@ extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
 
 // The host heap never allocates Woozy pool slots.
 bool lang_alloc_fits_pool_slot(const void *, uint64_t) noexcept { return false; }
+uint64_t lang_alloc_next_pool_payload(uint64_t bytes) noexcept { return bytes; }
 
 extern "C" void lang_free_v1(void *ptr) noexcept {
   if (ptr) {

@@ -8,20 +8,26 @@ import "std/os" as os;
 import "std/strconv" as strconv;
 import "std/vec" as vec;
 
-func check_csv_text_access() bool {
-    let operations Vec[u32] = [248, 254, 255];
+func check_csv_access() bool {
+    let operations Vec[u32] = [248, 254, 255, 256];
     for operation in operations {
-        if !system.allows_module(operation, "std/text", "std/text") ||
-           !system.allows_module(operation, "std/text", "std/csv") { return false; }
-        for denied in ["app", "std/csv/child", "std/unicode", "std/io"] {
-            if system.allows_module(operation, "std/text", denied) { return false; }
+        var owner = "std/text";
+        var other = "std/vec";
+        if operation == 256 {
+            owner = "std/vec";
+            other = "std/text";
+        }
+        if !system.allows_module(operation, owner, owner) ||
+           !system.allows_module(operation, owner, "std/csv") { return false; }
+        for denied in ["app", "std/csv/child", "std/unicode", "std/io", other] {
+            if system.allows_module(operation, owner, denied) { return false; }
         }
     }
     return true;
 }
 
 func main() i32 throws os.Error {
-    if !check_csv_text_access() { return 1; }
+    if !check_csv_access() { return 1; }
     let specs = system.operations();
     io.println("operations " + strconv.format_u64(u64(vec.len(specs))));
     for spec in specs {
