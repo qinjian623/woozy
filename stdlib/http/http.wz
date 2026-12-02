@@ -656,11 +656,11 @@ func parse_request_line(data Vec[u8], end usize) RequestLine throws Error {
     return RequestLine(method:method,target:target,version:version);
 }
 
-func parse_status_code(value Vec[u8]) i32 throws Error {
-    if vec.len(value) != 3 { throw Error.InvalidStatusLine; }
-    let first = value[0];
-    let second = value[1];
-    let third = value[2];
+func parse_status_code(data Vec[u8], start usize, end usize) i32 throws Error {
+    if end - start != 3 { throw Error.InvalidStatusLine; }
+    let first = data[start];
+    let second = data[start+1];
+    let third = data[start+2];
     if first < 48 || first > 57 || second < 48 || second > 57 || third < 48 || third > 57 {
         throw Error.InvalidStatusLine;
     }
@@ -669,16 +669,16 @@ func parse_status_code(value Vec[u8]) i32 throws Error {
     return status;
 }
 
-func parse_status_line(line Vec[u8]) StatusLine throws Error {
-    let first = find_byte_from(line,32,0);
-    if !first.found || first.index == 0 { throw Error.InvalidStatusLine; }
-    let second = find_byte_from(line,32,first.index+1);
-    if !second.found || second.index == first.index+1 { throw Error.InvalidStatusLine; }
-    let version = parse_version(line,0,first.index);
-    let status = parse_status_code(line[first.index+1:second.index]);
-    let reason = line[second.index+1:];
-    if !valid_field_bytes(reason) { throw Error.InvalidReason; }
-    return StatusLine(version:version,status:status,reason:reason);
+func parse_status_line(data Vec[u8], end usize) StatusLine throws Error {
+    let first = find_byte_in(data,32,0,end);
+    if first == 0 || first == end { throw Error.InvalidStatusLine; }
+    let second = find_byte_in(data,32,first+1,end);
+    if second == first+1 || second == end { throw Error.InvalidStatusLine; }
+    let version = parse_version(data,0,first);
+    let status = parse_status_code(data,first+1,second);
+    let reason_start = second + 1;
+    if !valid_field_range(data,reason_start,end) { throw Error.InvalidReason; }
+    return StatusLine(version:version,status:status,reason:data[reason_start:end]);
 }
 
 func all_digits(value Vec[u8], start usize, end usize) bool {
@@ -818,7 +818,7 @@ func parse_request_head(data Vec[u8], head_end usize, limits Limits) RequestHead
 func parse_response_head(data Vec[u8], head_end usize, limits Limits) ResponseHead throws Error {
     let first = find_crlf(data,0);
     if !first.found || first.index + 2 > head_end { throw Error.InvalidStatusLine; }
-    let line = parse_status_line(data[:first.index]);
+    let line = parse_status_line(data,first.index);
     let block = parse_header_block(data,first.index+2,head_end,limits);
     return ResponseHead(
         version:line.version,

@@ -371,6 +371,15 @@ func codec_response() bool throws http.Error {
     }
     let response_headers = http.header_text_values(response.headers,"x-dup");
     if !check("response duplicate headers",vec.len(response_headers) == 2) { return false; }
+    let reason_wire = text.bytes("HTTP/1.1 204 雪\t\r\n\r\n");
+    let reason_response = http.parse_response(reason_wire,"GET");
+    reason_wire[13] = 90;
+    if !check("response reason owns its source bytes",
+        bytes_text(reason_response.reason,"雪\t")) { return false; }
+    reason_response.reason[0] = 88;
+    if !check("response reason mutation leaves input untouched",
+        reason_wire[13] == 90) { return false; }
+
     let duplicate_response = http.parse_response(text.bytes(
         "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc"),"GET");
     if !check("response duplicate equal content length",bytes_text(duplicate_response.body,"abc")) {
