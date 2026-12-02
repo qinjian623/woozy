@@ -1,5 +1,8 @@
 #include "slice.hpp"
 
+extern "C" const unsigned char lang_vec_single_thread_inline_v1 __attribute__((weak));
+extern "C" void lang_vec_observe_v1(uint32_t, const void *, uint64_t) __attribute__((weak));
+
 extern "C" [[noreturn]] void lang_native_panic_v1(uint32_t, uint64_t,
                                                  uint64_t, uint64_t) noexcept;
 
@@ -42,39 +45,66 @@ void validate_live(const LangSlice &slice, bool check_initialized) noexcept {
   validate_range(slice.owner, slice.start, slice.length, check_initialized);
 }
 
+// Called only by a compiler that has already ruled out other threads.
+bool use_ordinary_counters() noexcept {
+  return &lang_vec_single_thread_inline_v1 && !lang_vec_observe_v1;
+}
+
+template <bool Ordinary> void unpin_and_release(LangVec *owner) noexcept {
+  if constexpr (Ordinary) {
+    if (!owner->iterations) slice_panic(8);
+    --owner->iterations;
+    if (owner->refs > 1) {
+      --owner->refs;
+      return;
+    }
+  } else {
+    lang_vec_end_v1(owner);
+  }
+  // Preserve Weak detachment, collector hooks and element cleanup on final release.
+  lang_vec_release_v1(owner);
+}
+
 // Pin after the strong retain. The caller must already synchronize structural
 // Vec changes; rechecking against the pinned length makes an unsynchronized
 // structural change fail rather than silently relocate the slice's data.
-void retain_and_pin(LangVec *owner, uint64_t end, bool check_initialized) noexcept {
-  lang_vec_retain_v1(owner);
-  const uint64_t pinned_length = lang_vec_begin_v1(owner);
+template <bool Ordinary>
+void retain_and_pin(LangVec *owner, uint64_t end) noexcept {
+  uint64_t pinned_length;
+  if constexpr (Ordinary) {
+    if (owner->refs == kMaxU64) slice_panic(7);
+    ++owner->refs;
+    if (owner->iterations == kMaxU64) slice_panic(8);
+    ++owner->iterations;
+    pinned_length = owner->length;
+  } else {
+    lang_vec_retain_v1(owner);
+    pinned_length = lang_vec_begin_v1(owner);
+  }
   if (end > pinned_length) {
-    lang_vec_end_v1(owner);
-    lang_vec_release_v1(owner);
+    unpin_and_release<Ordinary>(owner);
     slice_panic(9);
   }
-  if (check_initialized && end > owner->initialized) {
-    lang_vec_end_v1(owner);
-    lang_vec_release_v1(owner);
+  if (end > owner->initialized) {
+    unpin_and_release<Ordinary>(owner);
     slice_panic(4);
   }
 }
 
-} // namespace
-
-extern "C" void lang_slice_new_v1(LangSlice *out, LangVec *owner,
-                                  uint64_t start, uint64_t end) noexcept {
+template <bool Ordinary>
+void slice_new(LangSlice *out, LangVec *owner, uint64_t start,
+               uint64_t end) noexcept {
   if (!out || !owner) slice_panic(10);
   if (start > end) slice_panic(9);
   const uint64_t length = end - start;
   validate_range(owner, start, length, true);
-  retain_and_pin(owner, end, true);
+  retain_and_pin<Ordinary>(owner, end);
   out->owner = owner;
   out->start = start;
   out->length = length;
 }
 
-extern "C" void lang_slice_copy_v1(void *storage) noexcept {
+template <bool Ordinary> void slice_copy(void *storage) noexcept {
   if (!storage) slice_panic(10);
   auto &slice = *static_cast<LangSlice *>(storage);
   require_blank_or_owner(slice);
@@ -83,10 +113,10 @@ extern "C" void lang_slice_copy_v1(void *storage) noexcept {
   const uint64_t start = slice.start;
   const uint64_t length = slice.length;
   validate_range(slice.owner, start, length, true);
-  retain_and_pin(slice.owner, start + length, true);
+  retain_and_pin<Ordinary>(slice.owner, start + length);
 }
 
-extern "C" void lang_slice_drop_v1(void *storage) noexcept {
+template <bool Ordinary> void slice_drop(void *storage) noexcept {
   if (!storage) slice_panic(10);
   auto &slice = *static_cast<LangSlice *>(storage);
   LangVec *owner = slice.owner;
@@ -101,10 +131,40 @@ extern "C" void lang_slice_drop_v1(void *storage) noexcept {
     return;
   }
   validate_range(owner, start, length, true);
-  // End the pin before the final release: final release rejects active
-  // iterations, and element drop callbacks must no longer see this pin.
-  lang_vec_end_v1(owner);
-  lang_vec_release_v1(owner);
+  // End the pin before final element cleanup can call back into Woozy.
+  unpin_and_release<Ordinary>(owner);
+}
+} // namespace
+
+extern "C" void lang_slice_new_v1(LangSlice *out, LangVec *owner,
+                                  uint64_t start, uint64_t end) noexcept {
+  slice_new<false>(out, owner, start, end);
+}
+
+extern "C" void lang_slice_copy_v1(void *storage) noexcept {
+  slice_copy<false>(storage);
+}
+
+extern "C" void lang_slice_drop_v1(void *storage) noexcept {
+  slice_drop<false>(storage);
+}
+
+// The compiler resolves these optional hooks only for proven single-threaded
+// executables. Keep observer links and runtimes without the marker atomic.
+extern "C" void lang_slice_new_single_thread_v1(
+    LangSlice *out, LangVec *owner, uint64_t start, uint64_t end) noexcept {
+  if (use_ordinary_counters()) slice_new<true>(out, owner, start, end);
+  else slice_new<false>(out, owner, start, end);
+}
+
+extern "C" void lang_slice_copy_single_thread_v1(void *storage) noexcept {
+  if (use_ordinary_counters()) slice_copy<true>(storage);
+  else slice_copy<false>(storage);
+}
+
+extern "C" void lang_slice_drop_single_thread_v1(void *storage) noexcept {
+  if (use_ordinary_counters()) slice_drop<true>(storage);
+  else slice_drop<false>(storage);
 }
 
 extern "C" void lang_slice_sub_v1(LangSlice *out, const LangSlice *source,

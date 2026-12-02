@@ -115,6 +115,13 @@ pub func define_global(name string, body string, state inout Emitter) Value thro
     return Value(type_name: "ptr", reference: global_reference(name));
 }
 pub func declare_function(name string, signature Signature, state inout Emitter) Value throws Error {
+    return declare_function_impl(name, signature, false, inout state);
+}
+pub func declare_weak_function(name string, signature Signature, state inout Emitter) Value throws Error {
+    return declare_function_impl(name, signature, true, inout state);
+}
+func declare_function_impl(name string, signature Signature, external_weak bool,
+                           state inout Emitter) Value throws Error {
     global_name_available(state, name);
     for item in state.functions {
         if item.name == name {
@@ -124,11 +131,14 @@ pub func declare_function(name string, signature Signature, state inout Emitter)
     }
     for item in state.declarations {
         if item.name == name {
-            if !same_signature(item.signature, signature) { throw invalid("conflicting LLVM declaration: " + name); }
+            if item.external_weak != external_weak || !same_signature(item.signature, signature) {
+                throw invalid("conflicting LLVM declaration: " + name);
+            }
             return Value(type_name: "ptr", reference: global_reference(name));
         }
     }
-    vec.push(state.declarations, Declaration(name: name, signature: copy_signature(signature)));
+    vec.push(state.declarations, Declaration(name: name, signature: copy_signature(signature),
+        external_weak: external_weak));
     return Value(type_name: "ptr", reference: global_reference(name));
 }
 pub func define_metadata(key string, body string, state inout Emitter) string throws Error {
@@ -283,7 +293,9 @@ pub func sections(state Emitter) Vec[string] throws Error {
             // The runtime returns a live LangVec, aligned to 16, with an 80-byte descriptor.
             result_type = "align 16 dereferenceable(80) " + result_type;
         }
-        vec.push(out, "declare " + result_type + " " + global_reference(item.name) +
+        var linkage = "";
+        if item.external_weak { linkage = "extern_weak "; }
+        vec.push(out, "declare " + linkage + result_type + " " + global_reference(item.name) +
             "(" + text.join(item.signature.parameters, ", ") + ")\n");
     }
     for function in state.functions {

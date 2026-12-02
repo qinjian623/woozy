@@ -391,6 +391,26 @@ func c_vec_observer_declaration(state inout emitcore.Emitter) emitcore.Value thr
     return emitcore.define_global("lang_vec_observe_v1", "extern_weak global i8", inout state);
 }
 
+// An older runtime has no optional Slice hook. The normal symbol stays a
+// strong reference, including in optimized freestanding executables.
+pub func c_slice_owner_call(action string, args Vec[emitcore.Value],
+                             state inout emitcore.Emitter) throws emitcore.Error {
+    let name = "lang_slice_" + action;
+    if !state.c.single_thread_vec_refs {
+        let ignored = emitcore.runtime(name + "_v1", "void", args, inout state);
+        return;
+    }
+    let types = vec.empty[string]();
+    for arg in args { vec.push(types, arg.type_name); }
+    let signature = emitcore.Signature(result: "void", parameters: types);
+    let slow = emitcore.declare_function(name + "_v1", signature, inout state);
+    let fast = emitcore.declare_weak_function(name + "_single_thread_v1", signature, inout state);
+    let available = c_icmp("ne", "ptr", fast.reference, "null", inout state);
+    let target = emitcore.result("ptr", "select " + emitcore.typed(available) +
+        ", " + emitcore.typed(fast) + ", " + emitcore.typed(slow), inout state);
+    let ignored = emitcore.call(signature, target, args, inout state);
+}
+
 func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     switch c_vec_rc_cached(retain, state) {
         case option.Option.Some(cached): return cached;
@@ -561,11 +581,9 @@ func c_value_op_body(type_id usize, copy bool, function_index usize,
             emitcore.position(done, inout state);
         }
         case model.TypeKind.Slice: {
-            var operation_name = "lang_slice_drop_v1";
-            if copy {
-                operation_name = "lang_slice_copy_v1";
-            }
-            let ignored = emitcore.runtime(operation_name, "void", [argument], inout state);
+            var action = "drop";
+            if copy { action = "copy"; }
+            c_slice_owner_call(action, [argument], inout state);
         }
         case model.TypeKind.String: {
             let layout = emitcore.lower_type(type_id, inout state);

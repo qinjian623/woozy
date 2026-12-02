@@ -1236,6 +1236,25 @@ class Emitter {
     return !size.isScalable() && size.getFixedValue() != 0 &&
            stride(element) == size.getFixedValue();
   }
+  void slice_owner_call(llvm::StringRef action,
+                        std::vector<llvm::Value *> arguments) {
+    const auto name = "lang_slice_" + action.str();
+    if (!single_thread_vec_refs) {
+      runtime((name + "_v1").c_str(), builder.getVoidTy(), std::move(arguments));
+      return;
+    }
+    std::vector<llvm::Type *> parameters;
+    for (auto *arg : arguments) parameters.push_back(arg->getType());
+    auto *signature = llvm::FunctionType::get(builder.getVoidTy(), parameters, false);
+    auto slow = module.getOrInsertFunction(name + "_v1", signature);
+    auto fast = module.getOrInsertFunction(name + "_single_thread_v1", signature);
+    auto *fast_function = llvm::cast<llvm::Function>(fast.getCallee());
+    fast_function->setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
+    auto *available = builder.CreateIsNotNull(fast_function);
+    auto *target = builder.CreateSelect(available, fast_function, slow.getCallee());
+    builder.CreateCall(signature, target, arguments);
+  }
+
   llvm::Value *slice_element(TypeId receiver_type, llvm::Value *slice,
                              llvm::Value *index, llvm::Value *storage = nullptr) {
     const auto element = type(receiver_type).type_args[0];
@@ -1342,8 +1361,7 @@ class Emitter {
       auto *source_address =
           value_address(type(i.signature).parameters[0].type, args[0]);
       if (*i.system == SystemOperation::slice_view)
-        runtime("lang_slice_new_v1", builder.getVoidTy(),
-                {out, args[0], args[1], args[2]});
+        slice_owner_call("new", {out, args[0], args[1], args[2]});
       else
         runtime("lang_slice_sub_v1", builder.getVoidTy(),
                 {out, source_address, args[1], args[2]});

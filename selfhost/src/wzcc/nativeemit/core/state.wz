@@ -38,7 +38,7 @@ pub struct Settings {
 pub struct Value { pub type_name string; pub reference string; }
 pub struct Signature { pub result string; pub parameters Vec[string]; }
 pub struct NamedText { pub name string; pub text string; }
-pub struct Declaration { pub name string; pub signature Signature; }
+pub struct Declaration { pub name string; pub signature Signature; pub external_weak bool; }
 pub struct MetadataText { pub key string; pub body string; }
 
 pub struct BlockText {
