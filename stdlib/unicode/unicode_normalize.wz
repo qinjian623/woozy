@@ -20,18 +20,14 @@ func wz_normalize(value string, form Form) string {
     }
 }
 
-// Decode directly into the decomposition buffer.  text.runes() would first
-// build a second Vec[u32] that this loop copies into the buffer, so using the
-// package-private utf8_rune/utf8_next helpers avoids that extra pass.
+// Decode directly into the decomposition buffer while iterating the string's
+// existing scalar cursor.  This keeps the same decode, mapping and Hangul
+// paths as before without first copying the complete UTF-8 into a Vec[u8].
 func wz_normalize_impl(value string, compat bool, compose bool) string {
     if wz_normalize_is_identity(value,compat,compose) { return value; }
-    let data = text.bytes(value);
     let buffer = vec.empty[u32]();
     vec.reserve(buffer,text.len(value));
-    let total = vec.len(data);
-    var offset usize = 0;
-    for offset < total {
-        let rune = utf8_rune(data,offset);
+    for rune in value {
         if rune >= 0xac00 && rune <= 0xd7a3 {
             wz_normalize_hangul(rune,buffer);
         } else if compat {
@@ -41,7 +37,6 @@ func wz_normalize_impl(value string, compat bool, compose bool) string {
             let page = wz_normalize_nfd_page(rune >> WZ_NORMALIZE_PAGE_SHIFT);
             wz_normalize_append_mapping(page,rune,buffer);
         }
-        offset = utf8_next(data,offset);
     }
     wz_normalize_reorder(buffer);
     if compose {
