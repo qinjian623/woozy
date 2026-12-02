@@ -1,4 +1,5 @@
 #include "start.hpp"
+#include "handle.hpp"
 #include <asm/prctl.h>
 #include <asm/unistd.h>
 #include <cstddef>
@@ -14,6 +15,11 @@ alignas(64) static uintptr_t initial_tcb[8];
 // This runtime does not introduce another thread that can access a Vec
 // without a Woozy thread spawn. The compiler uses the symbol's presence.
 extern "C" const unsigned char lang_vec_single_thread_inline_v1 = 1;
+
+// Separate capability for String owners. The compiler inlines a nonfinal
+// LangHandle refcount update only when this weak declaration resolves, and the
+// static assertions in handle.hpp pin the prefix that inline code reads.
+extern "C" const unsigned char lang_text_owner_single_thread_inline_v1 = 1;
 
 __attribute__((no_stack_protector, noreturn)) static void startup_failure() noexcept {
   static constexpr char message[] = "LANG_NATIVE_STARTUP_ERROR\n";

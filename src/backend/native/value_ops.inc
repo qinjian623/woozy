@@ -2,6 +2,7 @@
   std::map<std::pair<uint64_t, uint64_t>, llvm::GlobalVariable *> trait_vtables;
   std::map<uint64_t, llvm::Function *> trait_drop_fns, trait_clone_fns;
   llvm::Function *vec_retain_fast = nullptr, *vec_release_fast = nullptr;
+  llvm::Function *text_retain_fast = nullptr, *text_release_fast = nullptr;
   bool single_thread_vec_refs = false;
   std::vector<llvm::Value *> active;
   bool uses_thread_spawn() const {
@@ -156,6 +157,20 @@
           llvm::GlobalValue::ExternalWeakLinkage, nullptr, name);
     return supported;
   }
+  // The Vec marker only claims the LangVec descriptor layout. String owners are
+  // LangHandle objects, so their inline update needs a separate runtime
+  // capability marker. It stays a weak optional declaration: an unmarked
+  // runtime, including the hosted and threaded link modes, keeps the atomic
+  // entry points.
+  llvm::GlobalVariable *single_thread_text_owner_marker() {
+    constexpr auto name = "lang_text_owner_single_thread_inline_v1";
+    auto *supported = module.getNamedGlobal(name);
+    if (!supported)
+      supported = new llvm::GlobalVariable(
+          module, builder.getInt8Ty(), true,
+          llvm::GlobalValue::ExternalWeakLinkage, nullptr, name);
+    return supported;
+  }
   // The test-only Vec observer is a weak declaration. A null resolved address
   // means no observer is linked, so the common refcount updates can stay
   // inline. Any resolved observer, including a reentrant one, keeps the
@@ -241,6 +256,84 @@
     builder.CreateRetVoid();
     return fn;
   }
+  // String owners are LangHandle objects allocated by runtime/native/text.cpp
+  // with kind text and a nonnull destroy callback. Only a nonfinal refcount
+  // update may stay inline: zero, overflow, the final release and every
+  // invalid or foreign header still take the runtime entry point. That keeps
+  // the existing release fence, Weak detach and destroy order unchanged. The
+  // loads and stores below are plain, naturally aligned accesses and carry no
+  // Vec TBAA tag, because a LangHandle is not a LangVec descriptor.
+  //
+  // LangHandleKind::text from runtime/native/handle.hpp; the runtime static
+  // assertions pin sizeof, alignof and every used offset of that prefix.
+  static constexpr uint64_t text_owner_kind = 5;
+  llvm::Function *text_owner_rc(bool retain) {
+    auto *&cached = retain ? text_retain_fast : text_release_fast;
+    if (cached) return cached;
+    auto *fn = llvm::Function::Create(
+        llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()},
+                                false),
+        llvm::GlobalValue::InternalLinkage,
+        retain ? "lang.text.retain" : "lang.text.release", module);
+    cached = fn;
+    llvm::IRBuilderBase::InsertPointGuard debug_guard(builder);
+    builder.SetCurrentDebugLocation({});
+    builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", fn));
+    auto *owner = fn->getArg(0);
+    auto runtime_fn = module.getOrInsertFunction(
+        retain ? "lang_handle_retain_v1" : "lang_handle_release_v1",
+        llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()},
+                                false));
+    auto *done = llvm::BasicBlock::Create(context, "text.done", fn);
+    auto *null = llvm::ConstantPointerNull::get(builder.getPtrTy());
+    auto *validate = llvm::BasicBlock::Create(context, "text.validate", fn);
+    auto *inspect = llvm::BasicBlock::Create(context, "text.inspect", fn);
+    auto *update = llvm::BasicBlock::Create(context, "text.update", fn);
+    auto *slow = llvm::BasicBlock::Create(context, "text.runtime", fn);
+    // The caller has already proved the owner nonnull for the null literal
+    // no-op. A linked Vec observer or an unmarked runtime keeps the runtime
+    // path.
+    auto *blocked = builder.CreateOr(
+        builder.CreateICmpNE(vec_observer(), null),
+        builder.CreateICmpEQ(single_thread_text_owner_marker(), null));
+    builder.CreateCondBr(blocked, slow, validate);
+    builder.SetInsertPoint(validate);
+    // LangHandle prefix: refs, kind, destroy, weak_control. Check the text
+    // kind and destroy callback before touching the count.
+    auto *kind = builder.CreateLoad(
+        builder.getInt64Ty(), builder.CreateStructGEP(handle_type, owner, 1));
+    kind->setAlignment(llvm::Align(8));
+    auto *destroy = builder.CreateLoad(
+        builder.getPtrTy(), builder.CreateStructGEP(handle_type, owner, 2));
+    auto *well_formed = builder.CreateAnd(
+        builder.CreateICmpEQ(kind, builder.getInt64(text_owner_kind)),
+        builder.CreateICmpNE(destroy, null));
+    builder.CreateCondBr(well_formed, inspect, slow);
+    builder.SetInsertPoint(inspect);
+    auto *address = builder.CreateStructGEP(handle_type, owner, 0);
+    auto *refs = builder.CreateLoad(builder.getInt64Ty(), address);
+    refs->setAlignment(llvm::Align(8));
+    // Retain accepts 1..UINT64_MAX-1 and release accepts 2..UINT64_MAX. The
+    // runtime keeps its panic on zero and its final-release work.
+    auto *defer = retain
+        ? builder.CreateICmpUGE(
+              builder.CreateSub(refs, builder.getInt64(1)),
+              builder.getInt64(UINT64_MAX - 1))
+        : builder.CreateICmpULT(refs, builder.getInt64(2));
+    builder.CreateCondBr(defer, slow, update);
+    builder.SetInsertPoint(update);
+    auto *next = retain ? builder.CreateAdd(refs, builder.getInt64(1))
+                        : builder.CreateSub(refs, builder.getInt64(1));
+    auto *store = builder.CreateStore(next, address);
+    store->setAlignment(llvm::Align(8));
+    builder.CreateBr(done);
+    builder.SetInsertPoint(slow);
+    builder.CreateCall(runtime_fn, {owner});
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    builder.CreateRetVoid();
+    return fn;
+  }
   llvm::Function *value_op(TypeId id, bool copy) {
     auto key = std::pair{id, copy};
     if (auto it = value_ops.find(key); it != value_ops.end()) return it->second;
@@ -307,7 +400,11 @@
       builder.CreateCondBr(builder.CreateICmpNE(owner,
           llvm::ConstantPointerNull::get(builder.getPtrTy())), present, done);
       builder.SetInsertPoint(present);
-      runtime(copy ? "lang_handle_retain_v1" : "lang_handle_release_v1", builder.getVoidTy(), {owner});
+      if (single_thread_vec_refs)
+        builder.CreateCall(text_owner_rc(copy), {owner});
+      else
+        runtime(copy ? "lang_handle_retain_v1" : "lang_handle_release_v1",
+                builder.getVoidTy(), {owner});
       builder.CreateBr(done);
       builder.SetInsertPoint(done);
     } else if (t.kind == hir::TypeKind::ThreadHandle ||

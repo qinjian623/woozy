@@ -21,9 +21,9 @@ import "std/vec" as vec;
 // Ownership of state is fixed by SELFHOST_NATIVEEMIT.md: this file writes only
 // the C caches (c.value_ops/thunks/environment_types/environment_ops/
 // bound_adapters/trait_vtables/trait_drop/trait_clone/thread_bridges/
-// vec_retain_fast/vec_release_fast) and frame.function_values.  Aggregate
-// layout stays in the nativelayout worker behind B's thin wrappers, and
-// FrameGcOps/runtime registration stays in D.
+// vec_retain_fast/vec_release_fast/text_retain_fast/text_release_fast) and
+// frame.function_values.  Aggregate layout stays in the nativelayout worker
+// behind B's thin wrappers, and FrameGcOps/runtime registration stays in D.
 //
 // Every local helper is prefixed c_; only the function names published by the
 // contract are unprefixed and owned here.
@@ -381,6 +381,30 @@ func c_vec_rc_remember(retain bool, value emitcore.Value, state inout emitcore.E
     }
 }
 
+func c_text_owner_rc_cached(retain bool, state emitcore.Emitter) option.Option[emitcore.Value] {
+    if retain {
+        return state.c.text_retain_fast;
+    }
+    return state.c.text_release_fast;
+}
+
+func c_text_owner_rc_remember(retain bool, value emitcore.Value, state inout emitcore.Emitter) {
+    if retain {
+        state.c.text_retain_fast = option.Option[emitcore.Value].Some(value);
+    } else {
+        state.c.text_release_fast = option.Option[emitcore.Value].Some(value);
+    }
+}
+
+// The Vec marker only claims the LangVec descriptor layout.  String owners are
+// LangHandle objects, so their inline update needs a separate runtime
+// capability marker.  It stays an optional symbol: an unmarked runtime,
+// including the hosted and threaded link modes, keeps the atomic entry points.
+func c_text_owner_marker(state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    return emitcore.define_global("lang_text_owner_single_thread_inline_v1",
+        "extern_weak constant i8", inout state);
+}
+
 // The test-only Vec observer is a weak declaration in C++.  The text API has
 // no way to spell extern_weak on a function, so the same address probe is
 // emitted as an extern_weak object reference: a linked observer (including a
@@ -584,6 +608,105 @@ func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws e
     return value;
 }
 
+// String owners are LangHandle objects allocated by runtime/native/text.cpp
+// with kind text and a nonnull destroy callback.  Only a nonfinal refcount
+// update may stay inline: zero, overflow, the final release and every invalid
+// or foreign header still take the runtime entry point.  That keeps the
+// existing release fence, Weak detach and destroy order unchanged.  The loads
+// and stores below are plain, naturally aligned accesses and carry no Vec TBAA
+// tag, because a LangHandle is not a LangVec descriptor.
+//
+// LangHandleKind::text from runtime/native/handle.hpp; the runtime static
+// assertions pin sizeof, alignof and every used offset of that prefix.
+func c_text_owner_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    switch c_text_owner_rc_cached(retain, state) {
+        case option.Option.Some(cached): return cached;
+        case option.Option.None: {}
+    }
+    var name = "lang.text.release";
+    if retain {
+        name = "lang.text.retain";
+    }
+    let signature = emitcore.Signature(result: "void", parameters: ["ptr"]);
+    let function_index = emitcore.new_function(name, signature, "internal", "", inout state);
+    let value = emitcore.function_reference(state, function_index);
+    c_text_owner_rc_remember(retain, value, inout state);
+    let saved = emitcore.save_cursor(state);
+    let entry = emitcore.new_block(function_index, "entry", inout state);
+    let done = emitcore.new_block(function_index, "text.done", inout state);
+    let validate = emitcore.new_block(function_index, "text.validate", inout state);
+    let inspect = emitcore.new_block(function_index, "text.inspect", inout state);
+    let update = emitcore.new_block(function_index, "text.update", inout state);
+    let slow = emitcore.new_block(function_index, "text.runtime", inout state);
+
+    emitcore.position(entry, inout state);
+    // The caller has already proved the owner nonnull for the null literal
+    // no-op.  A linked Vec observer or an unmarked runtime keeps the runtime
+    // path.
+    let observer = c_vec_observer_declaration(inout state);
+    let marker = c_text_owner_marker(inout state);
+    let observed = c_icmp("ne", "ptr", observer.reference, "null", inout state);
+    let missing = c_icmp("eq", "ptr", marker.reference, "null", inout state);
+    let blocked = c_binop("or", "i1", observed.reference, missing.reference, inout state);
+    c_cond_branch(blocked, slow, validate, inout state);
+
+    emitcore.position(validate, inout state);
+    // LangHandle prefix: refs, kind, destroy, weak_control.  Check the text
+    // kind and destroy callback before touching the count.
+    let argument = emitcore.parameter(state, function_index, 0);
+    let kind_address = c_gep(emitcore.HANDLE_TYPE, argument, 1, inout state);
+    let kind = emitcore.result("i64", "load i64, ptr " + kind_address.reference +
+        ", align 8", inout state);
+    let destroy_address = c_gep(emitcore.HANDLE_TYPE, argument, 2, inout state);
+    let destroy = c_load("ptr", destroy_address, inout state);
+    let is_text = c_icmp("eq", "i64", kind.reference, "5", inout state);
+    let has_destroy = c_icmp("ne", "ptr", destroy.reference, "null", inout state);
+    let well_formed = c_binop("and", "i1", is_text.reference,
+        has_destroy.reference, inout state);
+    c_cond_branch(well_formed, inspect, slow, inout state);
+
+    emitcore.position(inspect, inout state);
+    let address = c_gep(emitcore.HANDLE_TYPE, argument, 0, inout state);
+    let refs = emitcore.result("i64", "load i64, ptr " + address.reference +
+        ", align 8", inout state);
+    // Retain accepts 1..UINT64_MAX-1 and release accepts 2..UINT64_MAX.  The
+    // runtime keeps its panic on zero and its final-release work.
+    var defer_expression = "";
+    if retain {
+        let adjusted = c_binop("sub", "i64", refs.reference, "1", inout state);
+        defer_expression = c_icmp("uge", "i64", adjusted.reference, "-2",
+            inout state).reference;
+    } else {
+        defer_expression = c_icmp("ult", "i64", refs.reference, "2",
+            inout state).reference;
+    }
+    c_cond_branch(emitcore.Value(type_name: "i1", reference: defer_expression),
+        slow, update, inout state);
+
+    emitcore.position(update, inout state);
+    var operation = "sub";
+    if retain {
+        operation = "add";
+    }
+    let next = c_binop(operation, "i64", refs.reference, "1", inout state);
+    emitcore.append("store i64 " + next.reference + ", ptr " + address.reference +
+        ", align 8", inout state);
+    c_branch(done, inout state);
+
+    emitcore.position(slow, inout state);
+    var runtime_name = "lang_handle_release_v1";
+    if retain {
+        runtime_name = "lang_handle_retain_v1";
+    }
+    let ignored = emitcore.runtime(runtime_name, "void", [argument], inout state);
+    c_branch(done, inout state);
+
+    emitcore.position(done, inout state);
+    c_ret_void(inout state);
+    emitcore.restore_cursor(saved, inout state);
+    return value;
+}
+
 // ---- value operations -------------------------------------------------------
 
 func c_resource_registration(c_type u32, state emitcore.Emitter) option.Option[model.CRegistrationDecl] throws emitcore.Error {
@@ -658,11 +781,16 @@ func c_value_op_body(type_id usize, copy bool, function_index usize,
             let alive = c_icmp("ne", "ptr", owner.reference, "null", inout state);
             c_cond_branch(alive, present, done, inout state);
             emitcore.position(present, inout state);
-            var operation_name = "lang_handle_release_v1";
-            if copy {
-                operation_name = "lang_handle_retain_v1";
+            if state.c.single_thread_vec_refs {
+                let operation = c_text_owner_rc(copy, inout state);
+                let ignored = c_call(operation, [owner], "void", inout state);
+            } else {
+                var operation_name = "lang_handle_release_v1";
+                if copy {
+                    operation_name = "lang_handle_retain_v1";
+                }
+                let ignored = emitcore.runtime(operation_name, "void", [owner], inout state);
             }
-            let ignored = emitcore.runtime(operation_name, "void", [owner], inout state);
             c_branch(done, inout state);
             emitcore.position(done, inout state);
         }
