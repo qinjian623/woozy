@@ -1,0 +1,47 @@
+/*
+ * Algorithms from FreeBSD lib/msun/src/s_sin.c, s_cos.c, k_sin.c and k_cos.c.
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro and SunSoft, Sun Microsystems, Inc. businesses.
+ * Permission to use, copy, modify, and distribute this software is freely
+ * granted, provided that this notice is preserved.
+ */
+package math;
+
+// The short kernel accepts an unreduced argument in musl's pi/4 range.
+// Larger and nonfinite inputs still use the existing range reducer.
+pub func sin(value0 f64) f64 {
+    let high = (__woozy_num_f64_bits(value0) >> 32) & 0x7fffffff;
+    if high > 0x3fe921fb { return __woozy_math_sin(value0); }
+    if high < 0x3e500000 { return value0; }
+
+    let s1 = __woozy_math_f64_from_bits(0xbfc5555555555549);
+    let s2 = __woozy_math_f64_from_bits(0x3f8111111110f8a6);
+    let s3 = __woozy_math_f64_from_bits(0xbf2a01a019c161d5);
+    let s4 = __woozy_math_f64_from_bits(0x3ec71de357b1fe7d);
+    let s5 = __woozy_math_f64_from_bits(0xbe5ae5e68a2b9ceb);
+    let s6 = __woozy_math_f64_from_bits(0x3de5d93a5acfd57c);
+    let z = value0 * value0;
+    let w = z * z;
+    let r = s2 + z * (s3 + z * s4) + z * w * (s5 + z * s6);
+    return value0 + (z * value0) * (s1 + z * r);
+}
+
+pub func cos(value0 f64) f64 {
+    let high = (__woozy_num_f64_bits(value0) >> 32) & 0x7fffffff;
+    if high > 0x3fe921fb { return __woozy_math_cos(value0); }
+    if high < 0x3e46a09e { return 1.0; }
+
+    let c1 = __woozy_math_f64_from_bits(0x3fa555555555554c);
+    let c2 = __woozy_math_f64_from_bits(0xbf56c16c16c15177);
+    let c3 = __woozy_math_f64_from_bits(0x3efa01a019cb1590);
+    let c4 = __woozy_math_f64_from_bits(0xbe927e4f809c52ad);
+    let c5 = __woozy_math_f64_from_bits(0x3e21ee9ebdb4b1c4);
+    let c6 = __woozy_math_f64_from_bits(0xbda8fae9be8838d4);
+    let z = value0 * value0;
+    let w = z * z;
+    let r = z * (c1 + z * (c2 + z * c3)) + w * w * (c4 + z * (c5 + z * c6));
+    let half = 0.5 * z;
+    let leading = 1.0 - half;
+    return leading + (((1.0 - leading) - half) + z * r);
+}

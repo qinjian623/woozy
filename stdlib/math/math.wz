@@ -40,8 +40,6 @@ pub func ceil(value0 f64) f64 { return integral_round(value0,1); }
 pub func trunc(value0 f64) f64 { return integral_round(value0,0); }
 pub func round(value0 f64) f64 { return integral_round(value0,2); }
 pub func sqrt(value0 f64) f64 { return __woozy_math_sqrt(value0); }
-pub func sin(value0 f64) f64 { return __woozy_math_sin(value0); }
-pub func cos(value0 f64) f64 { return __woozy_math_cos(value0); }
 pub func tan(value0 f64) f64 { return __woozy_math_tan(value0); }
 pub func exp(value0 f64) f64 { return __woozy_math_exp(value0); }
 pub func log(value0 f64) f64 { return __woozy_math_log(value0); }

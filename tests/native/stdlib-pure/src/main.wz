@@ -31,6 +31,9 @@ func main() i32 throws strconv.Error {
     if math.fma(max,2.0,-max) != max || math.ldexp(0.5,4) != 8.0 ||
        normal.fraction != 0.5 || normal.exponent != 4 { return 13; }
     if math.sin(0.0) != 0.0 || math.cos(0.0) != 1.0 || math.pow(2.0,8.0) != 256.0 { return 14; }
+    if math.sin(0.5) != 0.479425538604203 || math.sin(-0.5) != -0.479425538604203 ||
+       math.cos(0.5) != 0.8775825618903728 || math.cos(-0.5) != 0.8775825618903728 ||
+       !math.signbit(math.sin(-0.0)) { return 76; }
     if !math.signbit(math.min(-0.0,0.0)) || math.signbit(math.max(-0.0,0.0)) { return 15; }
     var caught = false;
     try { let value = strconv.parse_u64("-1"); } catch error strconv.Error { caught = true; }
