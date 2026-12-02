@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 258))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -39,13 +39,15 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256})
+                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256, 258, 259})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
     219: ("std/os", 0), 220: ("std/os", 0), 221: ("std/os", 0),
     222: ("std/async", 2), 223: ("std/async", 4), 224: ("std/async", 2),
     225: ("std/async", 0), 226: ("std/async", 2),
+    258: ("std/heap", 1), 259: ("std/hash", 0),
+    260: ("std/net", 0), 261: ("std/net", 0), 262: ("std/net", 0),
 }
 
 
@@ -291,6 +293,21 @@ def validate_registry_entries() -> None:
     expected_header[257] = (
         '{SystemOperation::text_append_unmarked_ascii, "__woozy_text_append_unmarked_ascii", '
         '"Option[u64]", {"Vec[u8]", "string", "u32"}, 3, "std/text"},')
+    expected_header[258] = (
+        '{SystemOperation::vec_empty_reserved_exact, "__woozy_vec_empty_reserved_exact", '
+        '"Vec[A]", {"usize"}, 1, "std/heap", 1},')
+    expected_header[259] = (
+        '{SystemOperation::text_byte_at, "__woozy_text_byte_at", '
+        '"u8", {"string", "usize"}, 2, "std/hash"},')
+    expected_header[260] = (
+        '{SystemOperation::net_prepare_lookup, "__woozy_net_prepare_lookup", '
+        '"Result[std/net.DnsLookupPlan,i32]", {"string", "u16", "i32"}, 3, "std/net"},')
+    expected_header[261] = (
+        '{SystemOperation::net_dns_buffer, "__woozy_net_dns_buffer", '
+        '"Result[Vec[u8],i32]", {}, 0, "std/net"},')
+    expected_header[262] = (
+        '{SystemOperation::net_dns_transfer, "__woozy_net_dns_transfer", '
+        '"Result[usize,i32]", {"std/net.Address", "Vec[u8]", "Vec[u8]", "i64", "i32"}, 5, "std/net"},')
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
               'result: "Result[std/os.FileInfo,i32]", parameters: ["Vec[u8]"], '
@@ -426,6 +443,31 @@ def validate_registry_entries() -> None:
         'OperationSpec(operation: 257, name: "__woozy_text_append_unmarked_ascii", '
         'result: "Option[u64]", parameters: ["Vec[u8]", "string", "u32"], '
         'owner: "std/text", type_arity: 0)')
+    expected_system[258] = (
+        'OperationSpec(operation: 258, name: "__woozy_vec_empty_reserved_exact", '
+        'result: "Vec[A]", parameters: ["usize"], owner: "std/heap", type_arity: 1)')
+    expected_system[259] = (
+        'OperationSpec(operation: 259, name: "__woozy_text_byte_at", '
+        'result: "u8", parameters: ["string", "usize"], '
+        'owner: "std/hash", type_arity: 0)')
+    expected_system[260] = (
+        'OperationSpec(operation: 260, name: "__woozy_net_prepare_lookup", '
+        'result: "Result[std/net.DnsLookupPlan,i32]", parameters: ["string", "u16", "i32"], '
+        'owner: "std/net", type_arity: 0)')
+    expected_system[261] = (
+        'OperationSpec(operation: 261, name: "__woozy_net_dns_buffer", '
+        'result: "Result[Vec[u8],i32]", parameters: [], owner: "std/net", type_arity: 0)')
+    expected_system[262] = (
+        'OperationSpec(operation: 262, name: "__woozy_net_dns_transfer", '
+        'result: "Result[usize,i32]", parameters: ["std/net.Address", "Vec[u8]", '
+        '"Vec[u8]", "i64", "i32"], owner: "std/net", type_arity: 0)')
+    header_lines = {line.strip().rstrip(",") for line in header.splitlines()}
+    for operation, name in {
+        258: "vec_empty_reserved_exact", 259: "text_byte_at",
+        260: "net_prepare_lookup", 261: "net_dns_buffer", 262: "net_dns_transfer",
+    }.items():
+        if f"{name} = {operation}" not in header_lines:
+            fail(f"oracle: C++ enum ID for {name} changed")
     for operation in NEW_OPERATIONS:
         if expected_header[operation] not in header:
             fail(f"oracle: C++ registry entry for op.{operation} changed")

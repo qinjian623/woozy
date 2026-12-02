@@ -653,6 +653,11 @@ TypeId fixture_field_type(TypeContext &context, const std::string &name,
     return fixture_named(context, TypeKind::NominalStruct, symbols[13].id.value);
   if (name == "std/net.Address")
     return fixture_named(context, TypeKind::NominalStruct, symbols[14].id.value);
+  if (name == "Vec[std/net.Address]") {
+    TypeId element = fixture_named(context, TypeKind::NominalStruct,
+                                   symbols[14].id.value);
+    return fixture_vec(context, element);
+  }
   return TypeId{0};
 }
 
@@ -721,6 +726,7 @@ HirModule build_std_module(TypeContext &context) {
   fixture_symbol(symbols, "Fraction", SymbolKind::type, 4, true);
   fixture_symbol(symbols, "WaitStatus", SymbolKind::type, 5, true);
   fixture_symbol(symbols, "Info", SymbolKind::type, 6, true);
+  fixture_symbol(symbols, "DnsLookupPlan", SymbolKind::type, 3, true);
   TypeId a_type = fixture_type_parameter(context, result_a);
   TypeId b_type = fixture_type_parameter(context, result_b);
   TypeId option_a_type = fixture_type_parameter(context, option_a);
@@ -784,6 +790,11 @@ HirModule build_std_module(TypeContext &context) {
   push_struct(context, symbols, nominals, "Info", 6,
               {"number", "code", "pid", "uid", "status", "reserved", "value"},
               {"i32", "i32", "i32", "u32", "i32", "u32", "i64"});
+
+  push_struct(context, symbols, nominals, "DnsLookupPlan", 3,
+              {"addresses", "names", "servers", "attempts", "timeout_ms"},
+              {"Vec[std/net.Address]", "Vec[u8]", "Vec[std/net.Address]",
+               "u32", "i32"});
 
   HirModule module;
   module.resolved = resolved;
@@ -941,7 +952,8 @@ void run_system_phase() {
                    operation, arguments);
     case_operation("op." + num(operation) + ".none", context, std::nullopt,
                    operation, arguments);
-    if (operation >= 213 && operation <= 226) {
+    if ((operation >= 213 && operation <= 226) ||
+        (operation >= 258 && operation <= 262)) {
       emit("registry op." + num(operation) + " owner=" +
            std::string(spec.owner) + " arity=" + num(spec.type_arity));
     }

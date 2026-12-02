@@ -202,6 +202,13 @@
       return runtime("lang_unicode_grapheme_boundaries_v1", builder.getPtrTy(), {pointer(0)});
     case SystemOperation::text_len: return builder.CreateExtractValue(args[0], {2});
     case SystemOperation::text_byte_len: return builder.CreateExtractValue(args[0], {1});
+    case SystemOperation::text_byte_at: {
+      auto *bytes = builder.CreateExtractValue(args[0], {1});
+      guard(builder.CreateICmpUGE(args[1], bytes), 4, i.source);
+      auto *data = builder.CreateExtractValue(args[0], {0});
+      auto *address = builder.CreateGEP(builder.getInt8Ty(), data, args[1]);
+      return builder.CreateLoad(builder.getInt8Ty(), address);
+    }
     case SystemOperation::text_cursor_at: {
       // Valid UTF-8 has one byte per scalar exactly when it is ASCII.
       // Endpoints also need no decoding. Keep all other cases, including an

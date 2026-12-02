@@ -682,6 +682,11 @@ func fixture_field_type(context inout types.Context, name string,
         return fixture_named(inout context, model.TypeKind.NominalStruct,
             symbols[14].id);
     }
+    if name == "Vec[std/net.Address]" {
+        let element = fixture_named(inout context, model.TypeKind.NominalStruct,
+            symbols[14].id);
+        return fixture_vec(inout context, element);
+    }
     return 0;
 }
 
@@ -745,6 +750,7 @@ func build_std_module(context inout types.Context) hir.HirModule {
     let fraction_symbol = fixture_symbol(symbols, "Fraction", model.SymbolKind.Type, 4, true);
     let waitstatus_symbol = fixture_symbol(symbols, "WaitStatus", model.SymbolKind.Type, 5, true);
     let info_symbol = fixture_symbol(symbols, "Info", model.SymbolKind.Type, 6, true);
+    fixture_symbol(symbols, "DnsLookupPlan", model.SymbolKind.Type, 3, true);
     let a_type = fixture_type_parameter(inout context, result_a);
     let b_type = fixture_type_parameter(inout context, result_b);
     let option_a_type = fixture_type_parameter(inout context, option_a);
@@ -819,6 +825,10 @@ func build_std_module(context inout types.Context) hir.HirModule {
     push_struct(inout context, symbols, nominals, "Info", 6, info_fields,
         ["number", "code", "pid", "uid", "status", "reserved", "value"],
         ["i32", "i32", "i32", "u32", "i32", "u32", "i64"]);
+    let dns_plan_fields = vec.empty[hir.FieldDecl]();
+    push_struct(inout context, symbols, nominals, "DnsLookupPlan", 3,
+        dns_plan_fields, ["addresses", "names", "servers", "attempts", "timeout_ms"],
+        ["Vec[std/net.Address]", "Vec[u8]", "Vec[std/net.Address]", "u32", "i32"]);
     var resolved = model.ResolvedProject(project: project, symbols: symbols,
         occurrences: [], deferred_members: [], self_parameters: []);
     return hir.HirModule(resolved: resolved, identity: 0, types: context,
@@ -1022,7 +1032,8 @@ func run_system_phase() throws os.Error {
             some_module(base), spec.operation, arguments);
         case_operation("op." + num32(spec.operation) + ".none", inout context,
             no_module(), spec.operation, arguments);
-        if spec.operation >= 213 && spec.operation <= 226 {
+        if (spec.operation >= 213 && spec.operation <= 226) ||
+           (spec.operation >= 258 && spec.operation <= 262) {
             emit("registry op." + num32(spec.operation) + " owner=" +
                 spec.owner + " arity=" + num32(spec.type_arity));
         }

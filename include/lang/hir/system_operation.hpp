@@ -104,7 +104,7 @@ enum class SystemOperation : uint16_t {
   vec_new_reserved = 256,
   text_append_unmarked_ascii = 257,
   vec_empty_reserved_exact = 258,
-  // 259 is reserved for the private hash byte-reading operation.
+  text_byte_at = 259,
   net_prepare_lookup = 260,
   net_dns_buffer = 261,
   net_dns_transfer = 262
@@ -214,13 +214,14 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 87> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 88> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_text_take, "__woozy_unicode_text_take", "string", {"string", "Vec[u64]", "usize"}, 3, "std/unicode"},
   {SystemOperation::text_len, "__woozy_text_len", "usize", {"string"}, 1, "std/text"},
   {SystemOperation::text_byte_len, "__woozy_text_byte_len", "usize", {"string"}, 1, "std/text"},
+  {SystemOperation::text_byte_at, "__woozy_text_byte_at", "u8", {"string", "usize"}, 2, "std/hash"},
   {SystemOperation::text_from_bytes, "__woozy_text_from_bytes", "Result[string,i32]", {"Vec[u8]"}, 1, "std/text"},
   {SystemOperation::text_from_rune, "__woozy_text_from_rune", "Result[string,i32]", {"u32"}, 1, "std/text"},
   {SystemOperation::text_bytes, "__woozy_text_bytes", "Vec[u8]", {"string"}, 1, "std/text"},

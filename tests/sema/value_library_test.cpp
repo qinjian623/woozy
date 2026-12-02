@@ -236,7 +236,12 @@ pub func fixture_classify_ascii(value string, markers u32) option.Option[u64] {
   deny(root/"stdlib","package app; func main() i32 { let n=__woozy_text_len(\"a\"); return 0; }","E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib", "package app; func main() i32 { let bytes Vec[u8] = [10]; let n = __woozy_text_find_byte(bytes,0,10); return 0; }",
        "E_CAPABILITY_UNAVAILABLE");
+  deny(root/"stdlib", "package app; func main() i32 { let byte = __woozy_text_byte_at(\"é\",1); return 0; }",
+       "E_CAPABILITY_UNAVAILABLE");
   Fixture restricted;
+  restricted.write("stdlib/path/path.wz", "package path; pub func no_byte_access() u8 { return __woozy_text_byte_at(\"é\",1); }");
+  deny(restricted.path/"stdlib", "package app; import \"std/path\" as path; func main() i32 { path.no_byte_access(); return 0; }",
+       "E_CAPABILITY_UNAVAILABLE");
   restricted.write("stdlib/path/path.wz", "package path; pub func bad() usize { let bytes Vec[u8] = [10]; return __woozy_text_find_byte(bytes,0,10); }");
   deny(restricted.path/"stdlib", "package app; import \"std/path\" as path; func main() i32 { path.bad(); return 0; }",
        "E_CAPABILITY_UNAVAILABLE");

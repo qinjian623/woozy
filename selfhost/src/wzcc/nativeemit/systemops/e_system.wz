@@ -1343,6 +1343,15 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let length = emitvalues.e_extract(args[0], 1, "i64", inout state);
                 return option.Option[emitcore.Value].Some(length);
             }
+            if operation == 259 {
+                let bytes = emitvalues.e_extract(args[0], 1, "i64", inout state);
+                let bad = emitvalues.c_icmp("uge", "i64", args[1].reference, bytes.reference, inout state);
+                emitcore.guard(bad, 4, instruction.source, inout state);
+                let data = emitvalues.e_extract(args[0], 0, "ptr", inout state);
+                let address = emitcore.result("ptr", "getelementptr i8, ptr " + data.reference +
+                    ", i64 " + args[1].reference, inout state);
+                return option.Option[emitcore.Value].Some(emitvalues.c_load("i8", address, inout state));
+            }
             if operation == 234 {
                 return option.Option[emitcore.Value].Some(
                     e_text_cursor_read(instruction, args, inout state));

@@ -54,9 +54,8 @@ func main() i32 {
     if hash.avalanche(0) == hash.avalanche(1) { return 26; }
 
     // Expected values pin the exact rune sequence and rune count, including
-    // embedded NUL, distinct normalization forms, and keys on both sides of
-    // the string-hash short-key threshold. The oracle is an independent
-    // implementation of the documented FNV-1a-style rune fold and avalanche.
+    // embedded NUL, distinct normalization forms, and several byte lengths.
+    // The oracle independently implements the FNV-1a-style fold and avalanche.
     let keys Vec[string] = [
         "", "a", "abc", "\0", "a\0b", "键\0😀",
         "e\u{301}", "\u{e9}", "\u{10FFFF}",
@@ -94,6 +93,11 @@ func main() i32 {
     if "键\0😀".hash() != ("键" + "\0" + "😀").hash() { return 29; }
     if "e\u{301}".hash() == "\u{e9}".hash() { return 30; }
     if "e\u{301}" == "\u{e9}" { return 31; }
+    // A nonzero-offset view ends at its own final UTF-8 byte, not its owner's end.
+    let edge = "A\0\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}";
+    let owner = "😀|" + edge + "|🏁";
+    let view = owner[2:2+text.len(edge)];
+    if view.hash() != u64(2027772301322196952) { return 32; }
 
     return 0;
 }

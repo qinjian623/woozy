@@ -53,33 +53,27 @@ func from_signed(value i64) u64 {
     return u64(value);
 }
 
-// Indexing non-ASCII text scans from the start of the string. Short keys use
-// the indexed loop to avoid scratch allocation. ASCII indexing is constant
-// time and uses that loop at every length.
-const SHORT_KEY_BYTES usize = 32;
-
-// Decode the byte copy from a valid UTF-8 string and fold each rune immediately.
-// This avoids allocating and traversing a second Vec containing the runes.
+// Strings contain valid UTF-8. Read the immutable byte storage directly and
+// fold each decoded scalar, preserving the historical hash and scalar count.
 func hash_string_sequential(value string, bytes usize, count usize) u64 {
-    let data = text.bytes(value);
     var state = OFFSET_BASIS;
     var offset usize = 0;
     for offset < bytes {
-        let first = u32(data[offset]);
+        let first = u32(__woozy_text_byte_at(value, offset));
         var rune = first;
         offset += 1;
         if first >= 0x80 {
-            rune = u32(data[offset]) & 0x3f;
+            rune = u32(__woozy_text_byte_at(value, offset)) & 0x3f;
             offset += 1;
             if first < 0xe0 {
                 rune |= (first & 0x1f) << 6;
             } else {
-                rune = (rune << 6) | (u32(data[offset]) & 0x3f);
+                rune = (rune << 6) | (u32(__woozy_text_byte_at(value, offset)) & 0x3f);
                 offset += 1;
                 if first < 0xf0 {
                     rune |= (first & 0x0f) << 12;
                 } else {
-                    rune = (rune << 6) | (u32(data[offset]) & 0x3f);
+                    rune = (rune << 6) | (u32(__woozy_text_byte_at(value, offset)) & 0x3f);
                     offset += 1;
                     rune |= (first & 0x07) << 18;
                 }
@@ -106,18 +100,7 @@ impl Hash for string {
             state = (state ^ u64(length)) * FNV_PRIME;
             return avalanche(state);
         }
-        if bytes > SHORT_KEY_BYTES {
-            return hash_string_sequential(value, bytes, length);
-        }
-        var state = OFFSET_BASIS;
-        let end = text.cursor_end(value);
-        var cursor u64 = 0;
-        for cursor < end {
-            let rune = text.cursor_next(value, inout cursor);
-            state = (state ^ u64(rune)) * FNV_PRIME;
-        }
-        state = (state ^ u64(length)) * FNV_PRIME;
-        return avalanche(state);
+        return hash_string_sequential(value, bytes, length);
     }
     func equals(left Self, right Self) bool { return left == right; }
 }

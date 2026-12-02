@@ -516,6 +516,7 @@
         case Op::system_call:
           if (i.system == hir::SystemOperation::text_len ||
               i.system == hir::SystemOperation::text_byte_len ||
+              i.system == hir::SystemOperation::text_byte_at ||
               i.system == hir::SystemOperation::text_cursor_at ||
               i.system == hir::SystemOperation::text_cursor_read ||
               i.system == hir::SystemOperation::text_bytes ||
