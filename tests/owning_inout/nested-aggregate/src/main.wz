@@ -11,6 +11,17 @@ func bump(slot inout i32) {
     slot = slot + 1;
 }
 
+func read_tag(wrap inout Wrap) i32 { return wrap.tag; }
+
+func reset(wrap inout Wrap) i32 {
+    wrap = Wrap(pair: Pair(left: [9], right: [10]), tag: 11);
+    return 100;
+}
+
+func read_before_reset(wrap inout Wrap) i32 {
+    return wrap.tag + reset(inout wrap);
+}
+
 func main() i32 {
     var rows Vec[Wrap] = [Wrap(pair: Pair(left: [1], right: [2]), tag: 1),
                           Wrap(pair: Pair(left: [3], right: [4]), tag: 2)];
@@ -27,5 +38,8 @@ func main() i32 {
     // POD field nested in an element keeps its siblings.
     bump(inout rows[1].tag);
     if rows[1].tag != 3 || rows[1].pair.left[0] != 3 { return 5; }
+    let original = wrap.pair.left;
+    if read_tag(inout wrap) != 3 || read_before_reset(inout wrap) != 103 { return 6; }
+    if read_tag(inout wrap) != 11 || original[0] != 8 || wrap.pair.left[0] != 9 { return 7; }
     return 0;
 }

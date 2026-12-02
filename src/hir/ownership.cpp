@@ -827,6 +827,7 @@ class Analysis {
 
   // Reuse the receiver and its intermediate projections through the full
   // expression for ordinary parameters and immutable local declarations.
+  // An inout receiver may be borrowed only for a non-owning final field.
   // value_field_read_root already requires every traversed
   // intermediate to be an owning concrete NominalStruct, so trivial aggregate
   // legs stay on the copy path. The final projection is still evaluated
@@ -869,10 +870,13 @@ class Analysis {
         return false;
     }
     auto local = locals.find(read->symbol.value);
-    const auto mode = parameter ? ParamMode::ordinary : ParamMode::move;
-    if (local == locals.end() || local->second.mode != mode ||
-        local->second.read_only_capture ||
+    if (local == locals.end() || local->second.read_only_capture ||
         m.scopes.at(local->second.scope.value).function != fun->symbol)
+      return false;
+    const auto mode = local->second.mode;
+    const auto expected = parameter ? ParamMode::ordinary : ParamMode::move;
+    if (mode != expected &&
+        !(parameter && mode == ParamMode::inout && !owned(n(field).type)))
       return false;
     if (ty(m, n(*root).type).kind != TypeKind::NominalStruct ||
         !field_borrow_type(n(*root).type))

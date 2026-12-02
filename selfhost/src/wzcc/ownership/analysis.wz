@@ -1318,10 +1318,15 @@ func field_receiver_borrow(analysis inout Analysis, field usize)
         return false;
     }
     let local = analysis.locals[usize(found)].value;
-    if !mode_is(local.mode, mode) ||
-       local.read_only_capture ||
+    if local.read_only_capture ||
        scope_at(analysis, local.scope).function != analysis.function.symbol {
         return false;
+    }
+    // An inout receiver may be borrowed only for a non-owning final field.
+    if !mode_is(local.mode, mode) {
+        if !parameter || !mode_is(local.mode, model.ParamMode.Inout) { return false; }
+        let result_type = node_at(analysis, field).type_id;
+        if owned(inout analysis, result_type) { return false; }
     }
     let root_type = type_at(analysis.module, root_node.type_id);
     if !type_kind_is(root_type.kind, model.TypeKind.NominalStruct) ||
