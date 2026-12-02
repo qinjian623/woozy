@@ -75,6 +75,15 @@ func main() i32 throws strconv.Error {
        math.round(0.5) != 1.0 || math.round(2.5) != 3.0 || math.round(-2.5) != -3.0 ||
        math.round(last_fraction) != rounded_limit || math.round(-last_fraction) != -rounded_limit ||
        math.round(infinity) != infinity || !math.isnan(math.round(negative_nan)) { return 48; }
+    if math.atan2(-0.0,0.0) != 0.0 || !math.signbit(math.atan2(-0.0,0.0)) ||
+       math.atan2(0.0,-0.0) != math.PI || math.atan2(-0.0,-0.0) != -math.PI ||
+       math.atan2(1.0,-0.0) != math.PI * 0.5 || math.atan2(-1.0,0.0) != -math.PI * 0.5 ||
+       math.atan2(-infinity,-infinity) != math.PI * 0.25 ||
+       math.atan2(infinity,infinity) != (-3.0 * math.PI) * 0.25 ||
+       math.atan2(value1: -1.0, value0: 1.0) != (3.0 * math.PI) * 0.25 ||
+       math.atan2(subnormal,1.0) != subnormal || math.atan2(subnormal,-1.0) != math.PI ||
+       !math.isnan(math.atan2(negative_nan,0.0)) ||
+       !math.isnan(math.atan2(0.0,negative_nan)) { return 51; }
     if math.floor(-subnormal) != -1.0 || math.ceil(subnormal) != 1.0 ||
        math.floor(subnormal) != 0.0 || math.signbit(math.floor(subnormal)) ||
        math.ceil(-subnormal) != 0.0 || !math.signbit(math.ceil(-subnormal)) ||

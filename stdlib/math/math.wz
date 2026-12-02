@@ -106,7 +106,6 @@ pub func hypot(value0 f64, value1 f64) f64 {
     // Keep the original sum order and the existing correctly rounded sqrt.
     return scale * sqrt(ys.low + xs.low + ys.high + xs.high);
 }
-pub func atan2(value0 f64, value1 f64) f64 { return __woozy_math_atan2(value0, value1); }
 pub func pow(value0 f64, value1 f64) f64 { return __woozy_math_pow(value0, value1); }
 // Reduce in radix 2^chunk. The caller leaves enough high bits in each
 // residue (and in the original numerator) for a u64 left shift.

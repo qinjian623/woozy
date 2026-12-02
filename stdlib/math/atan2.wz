@@ -1,0 +1,61 @@
+/* origin: FreeBSD /usr/src/lib/msun/src/e_atan2.c */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunSoft, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ *
+ */
+package math;
+
+// The quadrant and exponent checks follow the vendored musl atan2.c.
+// See runtime/native/math/COPYRIGHT.
+pub func atan2(value0 f64, value1 f64) f64 {
+    let y = value0;
+    let x = value1;
+    const sign_mask u64 = 0x8000000000000000;
+    const infinity u64 = 0x7ff0000000000000;
+    let x_bits = __woozy_num_f64_bits(x);
+    let y_bits = __woozy_num_f64_bits(y);
+    let x_magnitude = x_bits & ~sign_mask;
+    let y_magnitude = y_bits & ~sign_mask;
+    if x_magnitude > infinity || y_magnitude > infinity { return x + y; }
+    if x_bits == 0x3ff0000000000000 { return atan(y); }
+    let x_negative = (x_bits & sign_mask) != 0;
+    if y_magnitude == 0 {
+        if x_negative { return copysign(PI, y); }
+        return y;
+    }
+    if x_magnitude == 0 { return copysign(PI * 0.5, y); }
+
+    if x_magnitude == infinity {
+        if y_magnitude == infinity {
+            if x_negative { return copysign((3.0 * PI) * 0.25, y); }
+            return copysign(PI * 0.25, y);
+        }
+        if x_negative { return copysign(PI, y); }
+        return copysign(0.0, y);
+    }
+
+    let x_high = u32(x_magnitude >> 32);
+    let y_high = u32(y_magnitude >> 32);
+    const exponent_gap u32 = 64 << 20;
+    if x_high + exponent_gap < y_high || y_magnitude == infinity {
+        return copysign(PI * 0.5, y);
+    }
+
+    var angle = 0.0;
+    if !x_negative || y_high + exponent_gap >= x_high {
+        angle = atan(fabs(y / x));
+    }
+    if !x_negative { return copysign(angle, y); }
+
+    let pi_low = __woozy_math_f64_from_bits(0x3ca1a62633145c07);
+    let correction = angle - pi_low;
+    if (y_bits & sign_mask) != 0 { return correction - PI; }
+    return PI - correction;
+}
