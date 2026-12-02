@@ -347,6 +347,7 @@ static inline uint32_t empty_page_limit(uint32_t class_index) noexcept {
 
 // Caller holds the pool lock: both the mapping and the class bookkeeping are
 // shared-state updates, and the empty-page budget is checked under the lock.
+[[gnu::cold, gnu::noinline]]
 static PoolPage *new_pool_page(uint32_t class_index) noexcept {
   const uint64_t slot_size = kSmallClassSizes[class_index];
   void *base = map_private_pages(kPoolPageSize);
