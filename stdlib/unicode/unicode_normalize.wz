@@ -14,9 +14,13 @@ import "std/vec" as vec;
 func wz_normalize(value string, form Form) string {
     switch form {
         case Form.NFC: return wz_normalize_impl(value,false,true);
-        case Form.NFD: return wz_normalize_impl(value,false,false);
+        case Form.NFD:
+            if text.len(value) == 1 { return wz_normalize_single_scalar(value,false); }
+            return wz_normalize_impl(value,false,false);
         case Form.NFKC: return wz_normalize_impl(value,true,true);
-        case Form.NFKD: return wz_normalize_impl(value,true,false);
+        case Form.NFKD:
+            if text.len(value) == 1 { return wz_normalize_single_scalar(value,true); }
+            return wz_normalize_impl(value,true,false);
     }
 }
 
@@ -99,6 +103,42 @@ func wz_normalize_page_value(data string, index usize) u32 {
     value = (value << 6) | (u32(data[index + 2]) - 32);
     value = (value << 6) | (u32(data[index + 3]) - 32);
     return value;
+}
+
+// Return the shared immutable UTF-8 row for one non-Hangul scalar, or "" when
+// the separate sparse page index has no mapping for it.  The index stores one
+// 64-byte slot metadata block per occupied page outside the generic page
+// literals: each slot has an 18-bit byte offset into the shared pool followed
+// by a 6-bit byte length.  The pool is generated from rows that the
+// generator's canonical-order check accepted, so this view is already the
+// complete NFD/NFKD result.  Native cursor positions are byte offsets at
+// scalar boundaries; cursor_slice returns a borrowed view of static literal
+// storage.
+func wz_normalize_single_row_value(data string, index usize) u32 {
+    let high = wz_normalize_row_index_value(data,index);
+    return (high << 6) | (u32(data[index + 3]) - 32);
+}
+
+func wz_normalize_single_row_nfd(rune u32) string {
+    let block = wz_normalize_nfd_row_offset(rune >> WZ_NORMALIZE_PAGE_SHIFT);
+    if block == 0 { return ""; }
+    let packed = wz_normalize_single_row_value(WZ_NORMALIZE_NFD_ROW_META,
+                                         usize(block) + usize(rune & WZ_NORMALIZE_PAGE_MASK) * 4);
+    let length = packed & 63;
+    if length == 0 { return ""; }
+    let start = u64(packed >> 6);
+    return text.cursor_slice(WZ_NORMALIZE_DECOMP_POOL,start,start + u64(length));
+}
+
+func wz_normalize_single_row_nfkd(rune u32) string {
+    let block = wz_normalize_nfkd_row_offset(rune >> WZ_NORMALIZE_PAGE_SHIFT);
+    if block == 0 { return ""; }
+    let packed = wz_normalize_single_row_value(WZ_NORMALIZE_NFKD_ROW_META,
+                                         usize(block) + usize(rune & WZ_NORMALIZE_PAGE_MASK) * 4);
+    let length = packed & 63;
+    if length == 0 { return ""; }
+    let start = u64(packed >> 6);
+    return text.cursor_slice(WZ_NORMALIZE_DECOMP_POOL,start,start + u64(length));
 }
 
 // Append one table page entry.  An empty page or a zero header offset means
@@ -332,4 +372,21 @@ func wz_normalize_string_from_bytes(data Vec[u8]) string {
         // All input and table scalars are valid Unicode scalar values.
         return "";
     }
+}
+
+// Each non-Hangul scalar with a decomposition is represented by exactly one
+// sparse row. An absent row is an identity for a single scalar. The ordinary
+// loop still handles Hangul and strings requiring canonical ordering.
+func wz_normalize_single_scalar(value string, compat bool) string {
+    var cursor u64 = 0;
+    let rune = text.cursor_next(value,inout cursor);
+    if rune >= 0xac00 && rune <= 0xd7a3 { return wz_normalize_impl(value,compat,false); }
+    var row string = "";
+    if compat {
+        row = wz_normalize_single_row_nfkd(rune);
+    } else {
+        row = wz_normalize_single_row_nfd(rune);
+    }
+    if row == "" { return value; }
+    return row;
 }

@@ -38,14 +38,21 @@ TABLES = (
 # 32-byte header holding two 6-bit offset digits per slot, high digit first,
 # all biased by 32.  Offset zero means no decomposition.  A nonzero offset
 # points from the page start to a record containing one 6-bit target count
-# followed by four 6-bit digits per target.  Records are packed after the
-# header; offsets must fit in 12 bits.  Pages are small enough that direct
-# string indexing stays cheap, while the generated source has only a few
+# followed by four 6-bit digits per target.  Records are packed immediately
+# after the header; offsets must fit in 12 bits.  Pages are small enough that
+# direct string indexing stays cheap, while the generated source has only a few
 # hundred string literals.
 #
-# Page fields are printable ASCII so native string indexing is constant time
-# instead of scanning preceding UTF-8.  JSON string escaping quotes and
-# backslashes for the generated literals.
+# The single-scalar row index is kept out of every page.  Each occupied page
+# gets one separate 64-byte slot metadata block: four 6-bit digits per slot
+# holding an 18-bit byte offset into the shared UTF-8 decomposition pool and a
+# 6-bit byte length; zero length means no row.  A sparse generated page -> block
+# offset selector locates the block.  This leaves the page bytes and record
+# offsets exactly as before, so the generic path never touches index data.
+#
+# Page fields and metadata are printable ASCII so native string indexing is
+# constant time instead of scanning preceding UTF-8.  The literal emitter
+# escapes quotes, backslashes and non-ASCII pool scalars.
 PAGE_SHIFT = 4
 PAGE_SIZE = 1 << PAGE_SHIFT
 PAGE_BIAS = 32
@@ -55,6 +62,12 @@ PAGE_DIGIT_MASK = (1 << PAGE_DIGIT_BITS) - 1
 PAGE_HEADER_BYTES = PAGE_SIZE * 2
 PAGE_OFFSET_BITS = 12
 PAGE_OFFSET_LIMIT = 1 << PAGE_OFFSET_BITS
+ROW_BLOCK_BYTES = PAGE_SIZE * PAGE_DIGITS
+ROW_BLOCK_OFFSET_BITS = PAGE_DIGIT_BITS * 3
+ROW_BLOCK_OFFSET_LIMIT = 1 << ROW_BLOCK_OFFSET_BITS
+PAGE_POOL_OFFSET_BITS = PAGE_DIGIT_BITS * PAGE_DIGITS - PAGE_DIGIT_BITS
+PAGE_POOL_LIMIT = 1 << PAGE_POOL_OFFSET_BITS
+PAGE_LENGTH_LIMIT = 1 << PAGE_DIGIT_BITS
 
 
 def hangul_decompose(cp):
@@ -164,6 +177,53 @@ def emit_bad_ranges(lines, ranges, name):
     emit_range_selector(lines, records, name)
 
 
+def encode_row(targets):
+    return "".join(chr(value) for value in targets).encode("utf-8")
+
+
+def validate_row_order(mapping, ccc):
+    # The scalar fast path returns rows directly, so it cannot reorder here.
+    # Check each non-starter run within the already-decomposed input data.
+    for cp, targets in mapping.items():
+        previous = 0
+        for target in targets:
+            current = ccc.get(target, 0)
+            if current and current < previous:
+                raise RuntimeError("decomposition row U+%04X is not canonically ordered" % cp)
+            previous = current
+
+
+def build_pool(row_sets):
+    """Return one deduplicated UTF-8 blob and byte-offset metadata per row."""
+    rows = sorted({encode_row(targets)
+                   for mapping in row_sets
+                   for targets in mapping.values()})
+    data = bytearray()
+    offsets = {}
+    for row in rows:
+        if len(row) >= PAGE_LENGTH_LIMIT:
+            raise RuntimeError("decomposition row does not fit in 6-bit length")
+        if len(data) >= PAGE_POOL_LIMIT:
+            raise RuntimeError("decomposition pool does not fit in 18-bit offset")
+        offsets[row] = (len(data), len(row))
+        data.extend(row)
+    return bytes(data), offsets
+
+
+def wz_string_literal(data):
+    """Emit a Wz string literal that decodes to exactly these UTF-8 bytes."""
+    parts = []
+    for char in data.decode("utf-8"):
+        value = ord(char)
+        if char == '"' or char == "\\":
+            parts.append("\\" + char)
+        elif 0x20 <= value <= 0x7e:
+            parts.append(char)
+        else:
+            parts.append("\\u{%x}" % value)
+    return '"' + "".join(parts) + '"'
+
+
 def encode_page(slots, width):
     offsets = [0] * PAGE_SIZE
     records = []
@@ -203,6 +263,47 @@ def page_literals(rows, width):
         pages.setdefault(page, {})[slot] = targets
     return {page: encode_page(slots, width)
             for page, slots in pages.items()}
+
+
+def build_row_index(rows, pool_offsets):
+    """Return metadata blocks plus a compact sorted page -> offset index."""
+    pages = {}
+    for cp, targets in rows.items():
+        page = cp >> PAGE_SHIFT
+        slot = cp & (PAGE_SIZE - 1)
+        pages.setdefault(page, {})[slot] = targets
+    blocks = [chr(PAGE_BIAS) * ROW_BLOCK_BYTES]  # offset zero means no block
+    entries = []
+    for page in sorted(pages):
+        metadata = [chr(PAGE_BIAS)] * ROW_BLOCK_BYTES
+        for slot, targets in pages[page].items():
+            row = encode_row(targets)
+            try:
+                pool_offset, byte_length = pool_offsets[row]
+            except KeyError:
+                raise RuntimeError("row index row is missing from the pool")
+            if pool_offset >= PAGE_POOL_LIMIT:
+                raise RuntimeError("row index pool offset does not fit in 18 bits")
+            packed = (pool_offset << PAGE_DIGIT_BITS) | byte_length
+            if packed >= (1 << (PAGE_DIGIT_BITS * PAGE_DIGITS)):
+                raise RuntimeError("row index entry does not fit in four 6-bit digits")
+            for digit in range(PAGE_DIGITS):
+                shift = PAGE_DIGIT_BITS * (PAGE_DIGITS - 1 - digit)
+                metadata[slot * PAGE_DIGITS + digit] = chr(
+                    PAGE_BIAS + ((packed >> shift) & PAGE_DIGIT_MASK))
+        offset = len(blocks) * ROW_BLOCK_BYTES
+        if offset >= ROW_BLOCK_OFFSET_LIMIT:
+            raise RuntimeError("row index block offset does not fit in 18 bits")
+        entries.append((page, offset))
+        blocks.append("".join(metadata))
+    index = []
+    for page, offset in entries:
+        for value in (page, offset):
+            if not 0 <= value < ROW_BLOCK_OFFSET_LIMIT:
+                raise RuntimeError("row index key does not fit in 18 bits")
+            for shift in (12, 6, 0):
+                index.append(chr(PAGE_BIAS + ((value >> shift) & PAGE_DIGIT_MASK)))
+    return "".join(blocks), "".join(index), len(entries)
 
 
 # Large generated selectors are emitted as bounded named helpers.  The
@@ -358,6 +459,37 @@ def emit_compose_selector(lines, pairs, name):
     lines.append("}")
 
 
+def emit_row_index(lines, label, row_meta, index, count):
+    upper = label.upper()
+    lines.append("// Sparse sorted page -> metadata-block index: %d entries, "
+                 "six 6-bit digits per entry (18-bit page, 18-bit byte offset)."
+                 % count)
+    lines.append("const WZ_NORMALIZE_%s_ROW_INDEX_COUNT u32 = %d;" %
+                 (upper, count))
+    lines.append("const WZ_NORMALIZE_%s_ROW_INDEX string = %s;" %
+                 (upper, wz_string_literal(index.encode("utf-8"))))
+    lines.append("const WZ_NORMALIZE_%s_ROW_META string = %s;" %
+                 (upper, wz_string_literal(row_meta.encode("utf-8"))))
+    lines.append("")
+    lines.append("func wz_normalize_%s_row_offset(page u32) u32 {" % label)
+    lines.append("    var low usize = 0;")
+    lines.append("    var high usize = usize(WZ_NORMALIZE_%s_ROW_INDEX_COUNT);" % upper)
+    lines.append("    for low < high {")
+    lines.append("        let middle = (low + high) / 2;")
+    lines.append("        let base = middle * 6;")
+    lines.append("        let key = wz_normalize_row_index_value(WZ_NORMALIZE_%s_ROW_INDEX,base);" % upper)
+    lines.append("        if page < key {")
+    lines.append("            high = middle;")
+    lines.append("        } else if page > key {")
+    lines.append("            low = middle + 1;")
+    lines.append("        } else {")
+    lines.append("            return wz_normalize_row_index_value(WZ_NORMALIZE_%s_ROW_INDEX,base + 3);" % upper)
+    lines.append("        }")
+    lines.append("    }")
+    lines.append("    return 0;")
+    lines.append("}")
+
+
 def license_notice():
     data = LICENSE_PATH.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
@@ -375,7 +507,7 @@ def license_notice():
 
 
 def render(source_digest, nfd, nfkd, ccc, composition,
-           nfc_bad, nfkc_bad):
+           nfc_bad, nfkc_bad, pool, pool_offsets):
     lines = [
         "// Generated by tools/generate_unicode_normalize_wz.py. Do not edit by hand.",
         "//",
@@ -398,14 +530,33 @@ def render(source_digest, nfd, nfkd, ccc, composition,
         "const WZ_NORMALIZE_PAGE_SHIFT u32 = %d;" % PAGE_SHIFT,
         "const WZ_NORMALIZE_PAGE_MASK u32 = %d;" % (PAGE_SIZE - 1),
         "",
+        "func wz_normalize_row_index_value(data string, index usize) u32 {",
+        "    var value u32 = u32(data[index]) - 32;",
+        "    value = (value << 6) | (u32(data[index + 1]) - 32);",
+        "    value = (value << 6) | (u32(data[index + 2]) - 32);",
+        "    return value;",
+        "}",
+        "",
     ])
+
+    lines.append("// Shared immutable UTF-8 decomposition pool: %d unique "
+                 "rows, %d bytes." % (len(pool_offsets), len(pool)))
+    lines.append("const WZ_NORMALIZE_DECOMP_POOL string = %s;" %
+                 wz_string_literal(pool))
+    lines.append("")
 
     for label, attr, max_length, title in TABLES:
         rows = {"nfd": nfd, "nfkd": nfkd}[attr]
         width = max_length + 1
         pages = page_literals(rows, width)
+        row_meta, row_index, row_count = build_row_index(rows, pool_offsets)
         lines.append("// %s: %d non-Hangul entries, %d occupied %d-scalar pages."
                      % (title, len(rows), len(pages), PAGE_SIZE))
+        lines.append("// Separate row index: %d occupied pages each have a "
+                     "64-byte slot metadata block; the page bytes below are "
+                     "unchanged from the base layout." % row_count)
+        emit_row_index(lines, label, row_meta, row_index, row_count)
+        lines.append("")
         lines.append("// Each page has a 32-byte ASCII header of two 6-bit "
                      "record-offset digits per slot; records hold one 6-bit "
                      "count and four 6-bit digits per target, all biased by 32.")
@@ -449,13 +600,17 @@ def main(argv=None):
 
     nfd = normalize_rows(nfd_raw)
     nfkd = normalize_rows(nfkd_raw)
+    validate_row_order(nfd, ccc)
+    validate_row_order(nfkd, ccc)
+    pool, pool_offsets = build_pool((nfd, nfkd))
     if len(nfd) != 2081 or len(nfkd) != 5982:
         raise RuntimeError("unexpected non-Hangul entry counts")
     ranges = ccc_ranges(ccc)
     nfc_bad = quick_check_ranges(data["nfc_changed"], nfd_raw, composition)
     nfkc_bad = quick_check_ranges(data["nfkc_changed"], nfkd_raw, composition)
     text = render(data_sha256(),
-                  nfd, nfkd, ranges, composition, nfc_bad, nfkc_bad)
+                  nfd, nfkd, ranges, composition, nfc_bad, nfkc_bad,
+                  pool, pool_offsets)
 
     if args.check:
         current = args.output.read_text(encoding="utf-8")
