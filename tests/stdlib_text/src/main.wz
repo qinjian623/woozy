@@ -575,6 +575,15 @@ func check_count() i32 {
     if text.count(sparse,"😀") != 0 || text.count(sparse,"é") != 1 { return 319; }
     let equal_width = prefix + "中";
     if text.count(equal_width,"中") != 1 || text.count(equal_width,"串") != 0 { return 320; }
+    if !none_u(text.find_from(sparse, "a中", 16)) ||
+       !none_u(text.find_last(sparse, "a中")) || text.count(sparse, "a中") != 0 ||
+       text.replace(sparse, "a中", "z") != sparse ||
+       !same_strings(text.split_n_compact(sparse, "a中", 2), [sparse]) { return 321; }
+    // Equal byte totals can still match. The reported index counts scalars.
+    if !some_u(text.find_from(sparse, "aé", 16), 127) ||
+       !some_u(text.find_last(sparse, "aé"), 127) ||
+       text.count(sparse, "aé") != 1 || text.replace(sparse, "aé", "z") !=
+       text.repeat("a",127) + "z" { return 322; }
     return 0;
 }
 

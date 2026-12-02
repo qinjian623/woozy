@@ -161,6 +161,12 @@ func scan_matches(value string, table Vec[SearchStep],
     return total;
 }
 
+// A substring cannot use more extra UTF-8 bytes than its entire source.
+func exceeds_utf8_budget(value string, length usize, needle string, needle_length usize) bool {
+    let bytes = byte_len(needle);
+    return bytes > needle_length && bytes-needle_length > byte_len(value)-length;
+}
+
 pub func find_from(value string, needle string, start usize) option.Option[usize] {
     let value_length = len(value);
     let needle_length = len(needle);
@@ -168,6 +174,9 @@ pub func find_from(value string, needle string, start usize) option.Option[usize
         return option.Option[usize].None;
     }
     if needle_length == 0 { return option.Option[usize].Some(start); }
+    if exceeds_utf8_budget(value,value_length,needle,needle_length) {
+        return option.Option[usize].None;
+    }
     if needle_length == 1 {
         let found = __woozy_text_find_rune(value,start,needle[0]);
         if found == value_length { return option.Option[usize].None; }
@@ -399,6 +408,7 @@ pub func replace(value string, old string, replacement string) string {
         }
         return value;
     }
+    if exceeds_utf8_budget(value,value_length,old,length) { return value; }
     let needle = old[0];
     let first = __woozy_text_find_rune(value,0,needle);
     if first == value_length { return value; }
@@ -466,7 +476,9 @@ pub func find_last(value string, needle string) option.Option[usize] {
     let length = len(value);
     let needle_length = len(needle);
     if needle_length == 0 { return option.Option[usize].Some(length); }
-    if needle_length > length { return option.Option[usize].None; }
+    if needle_length > length || exceeds_utf8_budget(value,length,needle,needle_length) {
+        return option.Option[usize].None;
+    }
     var offset = __woozy_text_cursor_at(value,length);
     var index = length;
     var needle_cursor = __woozy_text_cursor_at(needle,needle_length);
@@ -505,14 +517,9 @@ pub func count(value string, needle string) usize {
     let length = len(value);
     let needle_length = len(needle);
     if needle_length == 0 { return length+1; }
-    if needle_length > length { return 0; }
+    if needle_length > length || exceeds_utf8_budget(value,length,needle,needle_length) { return 0; }
     // A single scalar has no prefix or overlap state to maintain.
-    if needle_length == 1 {
-        let width = byte_len(needle);
-        // Each non-ASCII scalar consumes part of the input's extra UTF-8 bytes.
-        if width > 1 && width-1 > byte_len(value)-length { return 0; }
-        return __woozy_text_count_rune(value,needle[0]);
-    }
+    if needle_length == 1 { return __woozy_text_count_rune(value,needle[0]); }
     let table = match_table(needle,false);
     var cursor = SearchCursor(offset:0,index:0);
     return scan_matches(value,table,inout cursor,~usize(0),0);
@@ -537,7 +544,8 @@ func split_pieces(value string, separator string, limit usize, compact bool) Vec
     if limit == 0 { return out; }
     let length = len(value);
     let separator_length = len(separator);
-    if limit == 1 || separator_length > length {
+    if limit == 1 || separator_length > length ||
+       exceeds_utf8_budget(value,length,separator,separator_length) {
         if compact { vec.push(out, compact_cursor_slice(value, 0, cursor_end(value))); }
         else { vec.push(out,value); }
         return out;
