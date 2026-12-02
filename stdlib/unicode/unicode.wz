@@ -38,14 +38,21 @@ pub func casefold(value string) string {
 
     let data = text.bytes(value);
     let out = vec.empty[u8]();
-    vec.reserve(out,total);
+    var started = false;
     var offset usize = 0;
     for offset < total {
         let first = data[offset];
         if first < 0x80 {
             if first >= 0x41 && first <= 0x5a {
+                if !started {
+                    vec.reserve(out,total);
+                    for var prefix usize = 0; prefix < offset; prefix += 1 {
+                        vec.push(out,data[prefix]);
+                    }
+                    started = true;
+                }
                 vec.push(out,first+0x20);
-            } else {
+            } else if started {
                 vec.push(out,first);
             }
             offset += 1;
@@ -55,11 +62,22 @@ pub func casefold(value string) string {
         let next = utf8_next(data,offset);
         var mapped = casefold_mapping(rune);
         if mapped == 0 {
-            for offset < next {
-                vec.push(out,data[offset]);
-                offset += 1;
+            if started {
+                for offset < next {
+                    vec.push(out,data[offset]);
+                    offset += 1;
+                }
+            } else {
+                offset = next;
             }
         } else {
+            if !started {
+                vec.reserve(out,total);
+                for var prefix usize = 0; prefix < offset; prefix += 1 {
+                    vec.push(out,data[prefix]);
+                }
+                started = true;
+            }
             for mapped != 0 {
                 case_append_rune(out,u32(mapped & 0x1fffff));
                 mapped = mapped >> 21;
@@ -67,6 +85,7 @@ pub func casefold(value string) string {
             offset = next;
         }
     }
+    if !started { return value; }
     return string_from_bytes(out);
 }
 
