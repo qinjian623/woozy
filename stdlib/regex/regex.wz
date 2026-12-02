@@ -638,22 +638,19 @@ func append_byte_range(out Vec[u8], data Vec[u8], start usize, end usize) {
     }
 }
 
-// search_runner searches input[from:] for the earliest start and, for that
-// start, the longest end.  A fresh or reused runner is accepted; the caller's
-// input is already in code points.  ^ is tested against position zero of the
-// whole input, never against from.  A single search gets a private Scratch,
-// while repeated-search callers use search_runner_with_scratch below.
-func search_runner(runner Runner, from usize) option.Option[Match] {
-    if from > vec.len(runner.input) { return option.Option[Match].None; }
-    return search_runner_with_scratch(runner, from, make_scratch());
+// At the final boundary, neither search consumes any code points.
+// Keep the source count for end assertions without decoding its prefix.
+func find_input(value string, from usize, count usize) Vec[u32] {
+    if from == count { return []; }
+    return text.runes(value);
 }
 
+// Find the earliest start at or after from, then its longest end.
 // add_thread drains the stack. Each completed scan step clears both seed
 // vectors before advancing, so searches always return with empty scratch.
-func search_runner_with_scratch(runner Runner, from usize,
+func search_runner_with_scratch(runner Runner, from usize, count usize,
     scratch Scratch) option.Option[Match] {
     reset_runner(runner);
-    let count = vec.len(runner.input);
     if from > count {
         return option.Option[Match].None;
     }
@@ -740,9 +737,10 @@ pub func find_from(compiled Pattern, value string, from usize) option.Option[Mat
             }
         case option.Option.None: {}
     }
-    if from > text.len(value) { return option.Option[Match].None; }
-    let runner = runner_for(compiled, value);
-    return search_runner(runner, from);
+    let count = text.len(value);
+    if from > count { return option.Option[Match].None; }
+    let runner = make_runner(compiled.nfa, find_input(value,from,count));
+    return search_runner_with_scratch(runner, from, count, make_scratch());
 }
 
 pub func is_match(compiled Pattern, value string) bool {
@@ -781,7 +779,7 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
     var search usize = 0;
     var done = false;
     for !done {
-        switch search_runner_with_scratch(runner, search, scratch) {
+        switch search_runner_with_scratch(runner, search, count, scratch) {
             case option.Option.Some(found): {
                 vec.push(out, found);
                 if found.start == found.end {
@@ -844,7 +842,7 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
         if bounded && vec.len(out) + 1 >= limit {
             done = true;
         } else {
-            switch search_runner_with_scratch(runner, search, scratch) {
+            switch search_runner_with_scratch(runner, search, count, scratch) {
                 case option.Option.Some(found): {
                     advance_split_cursor(value,found.start-decoded,inout cursor);
                     vec.push(out, text.compact_cursor_slice(value,piece_start,cursor));
@@ -909,7 +907,7 @@ func replace_core(compiled Pattern, value string, replacement string,
         if bounded && replaced >= limit {
             done = true;
         } else {
-            switch search_runner_with_scratch(runner, search, scratch) {
+            switch search_runner_with_scratch(runner, search, count, scratch) {
                 case option.Option.Some(found): {
                     append_byte_range(out, data, offsets[piece_start],
                         offsets[found.start]);
@@ -983,9 +981,8 @@ func copy_tags(tags Vec[usize]) Vec[usize] {
 // branches can share the old vector safely.  The seen map deduplicates both
 // epsilon states and consuming states; the first thread in priority order wins.
 func add_capture_thread(runner CaptureRunner, stack Vec[CaptureFrame],
-    seed usize, start usize, position usize, tags Vec[usize]) {
+    seed usize, start usize, position usize, count usize, tags Vec[usize]) {
     vec.push(stack, CaptureFrame(state:seed, tags:tags));
-    let count = vec.len(runner.input);
     for vec.len(stack) != 0 {
         let frame = stack[vec.len(stack) - 1];
         let discarded = vec.pop(stack);
@@ -1055,10 +1052,9 @@ func capture_can_extend(runner CaptureRunner, best_start usize) bool {
 // match exists, later starts are discarded and not spawned; if no live thread
 // with the best start (or an earlier one) can consume another code point, the
 // remaining suffix cannot change the result.
-func search_captures(runner CaptureRunner, from usize,
+func search_captures(runner CaptureRunner, from usize, count usize,
     source string) option.Option[Captures] {
     reset_capture_runner(runner);
-    let count = vec.len(runner.input);
     if from > count {
         return option.Option[Captures].None;
     }
@@ -1072,7 +1068,7 @@ func search_captures(runner CaptureRunner, from usize,
     let stack = vec.empty[CaptureFrame]();
     let seeds = vec.empty[CaptureThread]();
     add_capture_thread(runner, stack, runner.compiled.start, position, position,
-        initial_tags);
+        count, initial_tags);
     for true {
         for var index usize = 0; index < vec.len(runner.active); index += 1 {
             let thread = runner.active[index];
@@ -1116,12 +1112,12 @@ func search_captures(runner CaptureRunner, from usize,
         reset_capture_runner(runner);
         for seed in seeds {
             add_capture_thread(runner, stack, seed.state, seed.start,
-                position + 1, seed.tags);
+                position + 1, count, seed.tags);
         }
         vec.clear(seeds);
         if best_start == NO_STATE {
             add_capture_thread(runner, stack, runner.compiled.start, position + 1,
-                position + 1, initial_tags);
+                position + 1, count, initial_tags);
         }
         position += 1;
     }
@@ -1150,9 +1146,10 @@ pub func find_captures_from(compiled Pattern, value string,
     if !nfa.captures_available {
         throw CaptureError.Unavailable;
     }
-    if from > text.len(value) { return option.Option[Captures].None; }
-    let runner = make_capture_runner(nfa, text.runes(value));
-    return search_captures(runner, from, value);
+    let count = text.len(value);
+    if from > count { return option.Option[Captures].None; }
+    let runner = make_capture_runner(nfa, find_input(value,from,count));
+    return search_captures(runner, from, count, value);
 }
 
 // group_count returns the number of capture groups in a result.  A Pattern

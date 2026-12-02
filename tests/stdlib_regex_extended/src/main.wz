@@ -147,6 +147,7 @@ func check_find_from() bool throws regex.Error {
     let end_only = regex.compile("$");
     if !some_find(regex.find_from(end_only, "é😀", 2), 2, 2) { return false; }
     if !none_find(regex.find_from(end_only, "é😀", 3)) { return false; }
+    if !none_find(regex.find_from(regex.compile("^"), "é😀", 2)) { return false; }
     if !some_find(regex.find_from(regex.compile("^"), "abc", 0), 0, 0) { return false; }
     if !none_find(regex.find_from(regex.compile("^"), "abc", 1)) { return false; }
     if !some_find(regex.find_from(regex.compile("^"), "", 0), 0, 0) { return false; }
@@ -411,10 +412,13 @@ func check_capture_span_agreement() bool throws regex.Error {
 }
 
 func check_captures() bool throws regex.Error {
-    let end_only = regex.compile_captures("(中)|$");
+    let end_only = regex.compile_captures("(中)|($)");
     switch capture_supported_from(end_only, "é😀", 2) {
         case option.Option.Some(found): {
             if found.start != 2 || found.end != 2 { return false; }
+            if !none_span(regex.group(found, 1)) { return false; }
+            if !some_span(regex.group(found, 2), 2, 2) { return false; }
+            if !some_text(regex.group_text(found, 2), "") { return false; }
         }
         case option.Option.None: return false;
     }
