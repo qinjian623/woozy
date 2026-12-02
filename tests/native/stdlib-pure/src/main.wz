@@ -52,6 +52,14 @@ func main() i32 throws strconv.Error {
        !math.isnan(negative_nan) || !math.signbit(negative_nan) { return 22; }
     let infinity = strconv.parse_f64("-inf");
     let subnormal = strconv.parse_f64("4.9406564584124654e-324");
+    if math.atan(-0.0) != 0.0 || !math.signbit(math.atan(-0.0)) ||
+       math.atan(subnormal) != subnormal || math.atan(-subnormal) != -subnormal ||
+       math.atan(1.0) != math.PI * 0.25 || math.atan(infinity) != -math.PI * 0.5 ||
+       math.atan(-infinity) != math.PI * 0.5 || !math.isnan(math.atan(negative_nan)) ||
+       math.atan(0.4375) != 0.4124104415973873 ||
+       math.atan(0.6875) != 0.6022873461349642 ||
+       math.atan(1.1875) != 0.870903457075653 ||
+       math.atan(2.4375) != 1.1814796049617557 { return 50; }
     if math.sqrt(-0.0) != 0.0 || !math.signbit(math.sqrt(-0.0)) ||
        math.sqrt(subnormal) != math.ldexp(1.0,-537) ||
        math.sqrt(max) != math.ldexp(1.9999999999999998,511) ||

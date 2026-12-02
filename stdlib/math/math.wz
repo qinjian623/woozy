@@ -45,7 +45,6 @@ pub func cos(value0 f64) f64 { return __woozy_math_cos(value0); }
 pub func tan(value0 f64) f64 { return __woozy_math_tan(value0); }
 pub func asin(value0 f64) f64 { return __woozy_math_asin(value0); }
 pub func acos(value0 f64) f64 { return __woozy_math_acos(value0); }
-pub func atan(value0 f64) f64 { return __woozy_math_atan(value0); }
 pub func exp(value0 f64) f64 { return __woozy_math_exp(value0); }
 pub func exp2(value0 f64) f64 { return __woozy_math_exp2(value0); }
 pub func expm1(value0 f64) f64 { return __woozy_math_expm1(value0); }

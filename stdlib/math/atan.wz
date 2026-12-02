@@ -1,0 +1,69 @@
+/* origin: FreeBSD /usr/src/lib/msun/src/s_atan.c */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+package math;
+
+// The coefficients and argument reductions below follow the vendored musl
+// atan.c in runtime/native/math/vendor. See runtime/native/math/COPYRIGHT.
+func atan_polynomial(value f64) f64 {
+    let a0 = __woozy_math_f64_from_bits(0x3fd555555555550d);
+    let a1 = __woozy_math_f64_from_bits(0xbfc999999998ebc4);
+    let a2 = __woozy_math_f64_from_bits(0x3fc24924920083ff);
+    let a3 = __woozy_math_f64_from_bits(0xbfbc71c6fe231671);
+    let a4 = __woozy_math_f64_from_bits(0x3fb745cdc54c206e);
+    let a5 = __woozy_math_f64_from_bits(0xbfb3b0f2af749a6d);
+    let a6 = __woozy_math_f64_from_bits(0x3fb10d66a0d03d51);
+    let a7 = __woozy_math_f64_from_bits(0xbfadde2d52defd9a);
+    let a8 = __woozy_math_f64_from_bits(0x3fa97b4b24760deb);
+    let a9 = __woozy_math_f64_from_bits(0xbfa2b4442c6a6c2f);
+    let a10 = __woozy_math_f64_from_bits(0x3f90ad3ae322da11);
+    let z = value * value;
+    let w = z * z;
+    let odd = z * (a0 + w * (a2 + w * (a4 + w * (a6 + w * (a8 + w * a10)))));
+    let even = w * (a1 + w * (a3 + w * (a5 + w * (a7 + w * a9))));
+    return odd + even;
+}
+
+pub func atan(value0 f64) f64 {
+    let magnitude = u32(__woozy_num_f64_bits(value0) >> 32) & 0x7fffffff;
+    if magnitude >= 0x44100000 {
+        if isnan(value0) { return value0; }
+        return copysign(PI * 0.5, value0);
+    }
+    if magnitude < 0x3e400000 { return value0; }
+    if magnitude < 0x3fdc0000 {
+        return value0 - value0 * atan_polynomial(value0);
+    }
+
+    let value = fabs(value0);
+    var reduced f64 = 0.0;
+    var high f64 = 0.0;
+    var low f64 = 0.0;
+    if magnitude < 0x3fe60000 {
+        reduced = (2.0 * value - 1.0) / (2.0 + value);
+        high = __woozy_math_f64_from_bits(0x3fddac670561bb4f);
+        low = __woozy_math_f64_from_bits(0x3c7a2b7f222f65e2);
+    } else if magnitude < 0x3ff30000 {
+        reduced = (value - 1.0) / (value + 1.0);
+        high = __woozy_math_f64_from_bits(0x3fe921fb54442d18);
+        low = __woozy_math_f64_from_bits(0x3c81a62633145c07);
+    } else if magnitude < 0x40038000 {
+        reduced = (value - 1.5) / (1.0 + 1.5 * value);
+        high = __woozy_math_f64_from_bits(0x3fef730bd281f69b);
+        low = __woozy_math_f64_from_bits(0x3c7007887af0cbbd);
+    } else {
+        reduced = -1.0 / value;
+        high = PI * 0.5;
+        low = __woozy_math_f64_from_bits(0x3c91a62633145c07);
+    }
+    let correction = reduced * atan_polynomial(reduced);
+    return copysign(high - (correction - low - reduced), value0);
+}
