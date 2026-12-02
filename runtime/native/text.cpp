@@ -602,14 +602,29 @@ extern "C" void lang_text_join_ranges_v1(
   if (gaps && separator->bytes > kMax / gaps) panic(6);
   uint64_t bytes = gaps * separator->bytes;
   uint64_t points = gaps * separator->length;
+  // Count consecutive ranges as a single span. Still validate every cut:
+  // a separator may only be inserted between complete UTF-8 scalars.
+  uint64_t run_start = ends[0], run_end = run_start;
+  if (!cursor_boundary(*source, run_start)) panic(9);
+  auto run_points = [&]() {
+    // LangText already records the scalar count of the complete source.
+    if (run_start == 0 && run_end == source->bytes) return source->length;
+    return cursor_span_length(*source, run_start, run_end);
+  };
   for (uint64_t i = 0; i < ranges->length; i += 2) {
     const auto start = ends[i], end = ends[i + 1];
-    const auto length = cursor_span_length(*source, start, end);
+    if (start > end || !cursor_boundary(*source, end)) panic(9);
+    if (start != run_end) {
+      if (!cursor_boundary(*source, start)) panic(9);
+      points += run_points();
+      run_start = start;
+    }
+    run_end = end;
     const auto width = end - start;
     if (width > kMax - bytes) panic(6);
     bytes += width;
-    points += length;
   }
+  points += run_points();
   auto result = allocate(bytes, points);
   if (bytes) {
     auto *dest = const_cast<uint8_t *>(result.data);

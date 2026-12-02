@@ -559,6 +559,43 @@ void join_ranges() {
     ranges.length = ranges.initialized = 3;
     lang_text_join_ranges_v1(&out, &source, &ranges, &separator);
   });
+  // Try all pairs of valid spans, including complete partitions, gaps,
+  // overlaps, reversed order and empty spans.
+  constexpr uint64_t boundaries[] = {0, 1, 4, 8, 9, 11, 12, 13};
+  constexpr uint64_t count = sizeof(boundaries) / sizeof(boundaries[0]);
+  uint64_t pairs[4];
+  LangVec pair_ranges{};
+  pair_ranges.length = pair_ranges.initialized = 4;
+  pair_ranges.stride = sizeof(uint64_t);
+  pair_ranges.data = pairs;
+  for (uint64_t a = 0; a < count; ++a) {
+    for (uint64_t b = a; b < count; ++b) {
+      for (uint64_t c = 0; c < count; ++c) {
+        for (uint64_t d = c; d < count; ++d) {
+          pairs[0] = boundaries[a];
+          pairs[1] = boundaries[b];
+          pairs[2] = boundaries[c];
+          pairs[3] = boundaries[d];
+          std::vector<uint8_t> expected(mixed + pairs[0], mixed + pairs[1]);
+          expected.insert(expected.end(), {0xc3, 0xb8});
+          expected.insert(expected.end(), mixed + pairs[2], mixed + pairs[3]);
+          LangText out;
+          lang_text_join_ranges_v1(&out, &source, &pair_ranges, &separator);
+          equal_bytes(out, expected);
+          need(out.length == b - a + d - c + 1, "joined code-point count differs");
+          drop(out);
+        }
+      }
+    }
+  }
+  // The intermediate cut in a complete partition must be a scalar boundary.
+  panic("vec-slice", [&]{
+    LangText out;
+    pairs[0] = 0;
+    pairs[1] = pairs[2] = 2;
+    pairs[3] = source.bytes;
+    lang_text_join_ranges_v1(&out, &source, &pair_ranges, &separator);
+  });
   lang_text_join_ranges_v1(&source, &source, &ranges, &separator);
   drop(separator);
   need(source.length == 6, "joined code-point count differs");
