@@ -1,0 +1,90 @@
+/*
+ * Double-precision log(x) function.
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+package math;
+
+// Follows the non-FMA path in vendored musl log.c. See runtime/native/math/COPYRIGHT.
+pub func log(value0 f64) f64 {
+    const near_low u64 = 0x3fee000000000000;
+    const near_high u64 = 0x3ff1090000000000;
+    const offset u64 = 0x3fe6000000000000;
+    var bits = __woozy_num_f64_bits(value0);
+    if bits - near_low < near_high - near_low {
+        if bits == 0x3ff0000000000000 { return 0.0; }
+        return log_near_one(value0 - 1.0);
+    }
+
+    let high_word = u32(bits >> 32);
+    let top = high_word >> 16;
+    if top - 0x0010 >= 0x7ff0 - 0x0010 {
+        // Separate integer word tests keep a flushed subnormal distinct from zero.
+        if (high_word & 0x7fffffff) == 0 && (bits & 0xffffffff) == 0 {
+            return -1.0 / (value0 * value0);
+        }
+        if bits == 0x7ff0000000000000 { return value0; }
+        if (top & 0x8000) != 0 || (top & 0x7ff0) == 0x7ff0 {
+            let difference = value0 - value0;
+            return difference / difference;
+        }
+        // Normalization is exact for positive subnormal inputs.
+        bits = __woozy_num_f64_bits(value0 * 4503599627370496.0) - (u64(52) << 52);
+    }
+
+    // x = 2^k * z with exact z. The seven mantissa bits index its subinterval.
+    let relative = bits - offset;
+    let index = (relative >> 45) & 127;
+    // Sign-extend the twelve high bits by flipping the sign bit and subtracting its weight.
+    let exponent = i32((relative >> 52) ^ 0x800) - 0x800;
+    let reduced = __woozy_math_f64_from_bits(bits - (relative & 0xfff0000000000000));
+    let inverse = __woozy_math_f64_from_bits(log_table_inverse(index));
+    let log_center = __woozy_math_f64_from_bits(log_table_log_center(index));
+    let center_high = __woozy_math_f64_from_bits(log_table_center_high(index));
+    let center_low = __woozy_math_f64_from_bits(log_table_center_low(index));
+
+    let residual = (reduced - center_high - center_low) * inverse;
+    let power = f64(exponent);
+    let ln2_high = __woozy_math_f64_from_bits(0x3fe62e42fefa3800);
+    let ln2_low = __woozy_math_f64_from_bits(0x3d2ef35793c76730);
+    let leading = power * ln2_high + log_center;
+    let high = leading + residual;
+    let low = leading - high + residual + power * ln2_low;
+
+    let square = residual * residual;
+    let a0 = __woozy_math_f64_from_bits(0xbfe0000000000001);
+    let a1 = __woozy_math_f64_from_bits(0x3fd555555551305b);
+    let a2 = __woozy_math_f64_from_bits(0xbfcfffffffeb4590);
+    let a3 = __woozy_math_f64_from_bits(0x3fc999b324f10111);
+    let a4 = __woozy_math_f64_from_bits(0xbfc55575e506c89f);
+    let polynomial = a1 + residual * a2 + square * (a3 + residual * a4);
+    return low + square * a0 + residual * square * polynomial + high;
+}
+
+func log_near_one(residual f64) f64 {
+    let square = residual * residual;
+    let cube = residual * square;
+    let b0 = -0.5;
+    let b1 = __woozy_math_f64_from_bits(0x3fd5555555555577);
+    let b2 = __woozy_math_f64_from_bits(0xbfcffffffffffdcb);
+    let b3 = __woozy_math_f64_from_bits(0x3fc999999995dd0c);
+    let b4 = __woozy_math_f64_from_bits(0xbfc55555556745a7);
+    let b5 = __woozy_math_f64_from_bits(0x3fc24924a344de30);
+    let b6 = __woozy_math_f64_from_bits(0xbfbfffffa4423d65);
+    let b7 = __woozy_math_f64_from_bits(0x3fbc7184282ad6ca);
+    let b8 = __woozy_math_f64_from_bits(0xbfb999eb43b068ff);
+    let b9 = __woozy_math_f64_from_bits(0x3fb78182f7afd085);
+    let b10 = __woozy_math_f64_from_bits(0xbfb5521375d145cd);
+    let correction = cube * (b1 + residual * b2 + square * b3 +
+        cube * (b4 + residual * b5 + square * b6 +
+        cube * (b7 + residual * b8 + square * b9 + cube * b10)));
+
+    // Keep the part of the squared residual that would otherwise be lost.
+    let scaled = residual * 134217728.0;
+    let residual_high = residual + scaled - scaled;
+    let residual_low = residual - residual_high;
+    let quadratic = residual_high * residual_high * b0;
+    let high = residual + quadratic;
+    let low = residual - high + quadratic + b0 * residual_low * (residual_high + residual);
+    return correction + low + high;
+}
