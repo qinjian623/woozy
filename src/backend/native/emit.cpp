@@ -2242,7 +2242,19 @@ class Emitter {
           auto *matching_stride = builder.CreateICmpEQ(
               vec_field(vec, 3, builder.getInt64Ty()),
               builder.getInt64(stride(element_type)));
-          blocks = gc_free_vec_begin(builder.CreateAnd(matching_drop, matching_stride));
+          auto *eligible =
+              builder.CreateAnd(matching_drop, matching_stride);
+          // A graph-free built-in element publishes no traced edge, so its
+          // typed replacement needs neither the whole-program acyclic proof
+          // nor the runtime setter's critical region. Restrict that extension
+          // to the single-thread proof: the drop is still an ordinary
+          // built-in callback, and no other thread can request a stop while
+          // this slot changes. Graph-carrying, foreign, unknown, and threaded
+          // cases keep the existing whole-program decision.
+          const bool local_graph_free =
+              single_thread_vec_refs &&
+              gc_builtin_drop_without_graph(element_type);
+          blocks = gc_free_vec_begin(eligible, !local_graph_free);
           // The runtime attributes a late bounds failure to the default span.
           emit_vec_check(vec, index, SourceSpan{SourceSnapshotId{0}, 0, 0});
           auto *data = vec_field(vec, 5, builder.getPtrTy());

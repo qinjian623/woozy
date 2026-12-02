@@ -47,8 +47,10 @@
     return builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_move);
   }
 
-  GcFreeVecBlocks gc_free_vec_begin(llvm::Value *eligible = nullptr) {
-    auto *allowed = gc_free_vec_allowed();
+  GcFreeVecBlocks gc_free_vec_begin(llvm::Value *eligible = nullptr,
+                                    bool whole_program = true) {
+    auto *allowed =
+        whole_program ? gc_free_vec_allowed() : builder.getTrue();
     auto *function = builder.GetInsertBlock()->getParent();
     auto *fast = llvm::BasicBlock::Create(context, "vec.move.typed", function);
     auto *fallback = llvm::BasicBlock::Create(context, "vec.move.runtime", function);
@@ -194,6 +196,73 @@
     default:
       return false;
     }
+  }
+  // True only for a type whose complete drop is generated from the backend's
+  // built-in scalar, String, Weak, and handle operations. Graph-carrying
+  // kinds, C foreign resources, unknown kinds, depth overflow, and type cycles
+  // are all rejected. This is the positive domain proof paired with the
+  // existing has_strong_edge predicate; it is never used as a negated
+  // "unknown means graph-free" test.
+  bool gc_builtin_drop_without_graph(TypeId id) {
+    if (!aggregates.types.find(id)) return false;
+    if (has_strong_edge(id)) return false;
+    std::set<uint64_t> active;
+    return gc_builtin_drop_without_graph(id, active, 0);
+  }
+  bool gc_builtin_drop_without_graph(TypeId id,
+                                     std::set<uint64_t> &active,
+                                     unsigned depth) {
+    if (depth > 64 || !active.insert(id.value).second) return false;
+    const auto *found = aggregates.types.find(id);
+    if (!found) {
+      active.erase(id.value);
+      return false;
+    }
+    bool builtin = false;
+    switch (found->kind) {
+    case hir::TypeKind::Unit:
+    case hir::TypeKind::Bool:
+    case hir::TypeKind::SignedInt:
+    case hir::TypeKind::UnsignedInt:
+    case hir::TypeKind::Float:
+    case hir::TypeKind::String:
+    case hir::TypeKind::Isize:
+    case hir::TypeKind::Usize:
+    case hir::TypeKind::Weak:
+    case hir::TypeKind::ThreadHandle:
+    case hir::TypeKind::MutexHandle:
+    case hir::TypeKind::CondvarHandle:
+    case hir::TypeKind::AtomicI64Handle:
+    case hir::TypeKind::IpcHandle:
+      builtin = true;
+      break;
+    case hir::TypeKind::NominalStruct:
+    case hir::TypeKind::NominalEnum: {
+      builtin = true;
+      if (found->kind == hir::TypeKind::NominalStruct) {
+        for (auto field : aggregates.fields(id))
+          if (!gc_builtin_drop_without_graph(field.type, active, depth + 1)) {
+            builtin = false;
+            break;
+          }
+      } else {
+        for (const auto &variant : aggregates.declaration(id).variants) {
+          if (!builtin) break;
+          for (auto field : aggregates.fields(id, variant.symbol))
+            if (!gc_builtin_drop_without_graph(field.type, active, depth + 1)) {
+              builtin = false;
+              break;
+            }
+        }
+      }
+      break;
+    }
+    default:
+      builtin = false;
+      break;
+    }
+    active.erase(id.value);
+    return builtin;
   }
   llvm::FunctionType *gc_trace_type() {
     return llvm::FunctionType::get(

@@ -1,0 +1,66 @@
+package app;
+
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/weak" as weak;
+
+enum Label {
+    Empty;
+    Key(value string);
+}
+
+struct Node {
+    marker i32;
+    children Vec[Node];
+}
+
+func make_ring(marker i32) Vec[Node] {
+    let ring = [Node(marker: 0, children: [])];
+    ring[0] = Node(marker: marker, children: ring);
+    return ring;
+}
+
+func replaces_label(labels Vec[Label], number i32) bool {
+    labels[0] = Label.Key("owned-" + strconv.format_i64(i64(number)));
+    switch labels[0] {
+        case Label.Key(value): return value == "owned-17";
+        case Label.Empty: return false;
+    }
+}
+
+func main() i32 {
+    let labels Vec[Label] = [Label.Key("before-" + strconv.format_i64(5))];
+    let alias = labels;
+    let old = labels[0];
+    let tracked = make_ring(41);
+    if !replaces_label(alias, tracked[0].marker - 24) { return 1; }
+    if tracked[0].children[0].marker != 41 { return 2; }
+    switch old {
+        case Label.Key(value): if value != "before-5" { return 3; }
+        case Label.Empty: return 4;
+    }
+    labels[0] = Label.Empty;
+    switch alias[0] {
+        case Label.Key(value): return 5;
+        case Label.Empty: {}
+    }
+
+    // Replace a GC-visible pointer and keep a Weak to the unreachable ring.
+    var link Weak[Vec[Node]] = weak.empty[Vec[Node]]();
+    {
+        let ring = make_ring(43);
+        link = weak.downgrade(ring);
+        tracked[0] = Node(marker: 42, children: ring);
+        if tracked[0].children[0].marker != 43 { return 6; }
+    }
+    tracked[0] = Node(marker: 44, children: tracked);
+    for var i i32 = 0; i < 512; i += 1 {
+        if make_ring(i)[0].marker != i { return 7; }
+    }
+    switch weak.upgrade(link) {
+        case option.Option.Some(live): return 8;
+        case option.Option.None: {}
+    }
+    if tracked[0].children[0].marker != 44 { return 9; }
+    return 0;
+}

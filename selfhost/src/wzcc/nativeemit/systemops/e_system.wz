@@ -782,6 +782,71 @@ func e_vec_pop_value_layout(type_id usize, owners bool, state inout emitcore.Emi
     }
 }
 
+// True only for a type whose complete drop is generated from the backend's
+// built-in scalar, String, Weak, and handle operations. Graph-carrying kinds,
+// C foreign resources, unknown kinds, depth overflow, and type cycles are
+// rejected. has_strong_edge supplies the existing graph-free proof; this
+// positive domain walk proves that no field hides a foreign drop.
+func e_builtin_drop_without_graph(type_id usize,
+                                   state inout emitcore.Emitter) bool throws emitcore.Error {
+    if emitvalues.has_strong_edge(type_id, inout state) { return false; }
+    var active = vec.empty[usize]();
+    return e_builtin_drop_known(type_id, active, 0, inout state);
+}
+
+func e_builtin_drop_known(type_id usize, active Vec[usize], depth u32,
+                          state inout emitcore.Emitter) bool throws emitcore.Error {
+    if depth > 64 { return false; }
+    for ancestor in active {
+        if ancestor == type_id { return false; }
+    }
+    let value = emitcore.type_of(state, type_id);
+    switch value.kind {
+        case model.TypeKind.Unit: return true;
+        case model.TypeKind.Bool: return true;
+        case model.TypeKind.SignedInt: return true;
+        case model.TypeKind.UnsignedInt: return true;
+        case model.TypeKind.Float: return true;
+        case model.TypeKind.String: return true;
+        case model.TypeKind.Isize: return true;
+        case model.TypeKind.Usize: return true;
+        case model.TypeKind.Weak: return true;
+        case model.TypeKind.ThreadHandle: return true;
+        case model.TypeKind.MutexHandle: return true;
+        case model.TypeKind.CondvarHandle: return true;
+        case model.TypeKind.AtomicI64Handle: return true;
+        case model.TypeKind.IpcHandle: return true;
+        case model.TypeKind.NominalStruct: {
+            vec.push(active, type_id);
+            let fields = emitcore.aggregate_fields(type_id, option.Option[usize].None,
+                inout state);
+            for field in fields {
+                if !e_builtin_drop_known(field.type_id, active, depth + 1, inout state) {
+                    return false;
+                }
+            }
+            vec.pop(active);
+            return true;
+        }
+        case model.TypeKind.NominalEnum: {
+            vec.push(active, type_id);
+            let declaration = emitcore.aggregate_declaration(state, type_id);
+            for variant in declaration.variants {
+                let fields = emitcore.aggregate_fields(type_id,
+                    option.Option[usize].Some(variant.symbol), inout state);
+                for field in fields {
+                    if !e_builtin_drop_known(field.type_id, active, depth + 1, inout state) {
+                        return false;
+                    }
+                }
+            }
+            vec.pop(active);
+            return true;
+        }
+        default: return false;
+    }
+}
+
 // lang_vec_pop_v1 rejects an empty pop before the pin check, acquire-loads
 // iterations and panics when pinned, moves the original last slot's bytes, and
 // publishes the shorter length and initialized=min(original initialized,last).
@@ -929,17 +994,21 @@ struct VecMoveBlocks {
     done emitcore.BlockRef;
 }
 
-func e_vec_move_begin(eligible emitcore.Value, state inout emitcore.Emitter) VecMoveBlocks throws emitcore.Error {
-    // Set this constant after every potential GC graph registration is emitted.
-    state.d.gc_free_vec_move = true;
-    let enabled = emitcore.result("i1", "load i1, ptr " +
-        emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+func e_vec_move_begin(eligible emitcore.Value, whole_program bool,
+                     state inout emitcore.Emitter) VecMoveBlocks throws emitcore.Error {
+    var allowed = eligible;
+    if whole_program {
+        // Set this constant after every potential GC graph registration is emitted.
+        state.d.gc_free_vec_move = true;
+        let enabled = emitcore.result("i1", "load i1, ptr " +
+            emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+        allowed = emitvalues.c_binop("and", "i1", enabled.reference, eligible.reference,
+            inout state);
+    }
     let fn_index = emitcore.current_function(state);
     let fast = emitcore.new_block(fn_index, "vec.move.typed", inout state);
     let fallback = emitcore.new_block(fn_index, "vec.move.runtime", inout state);
     let done = emitcore.new_block(fn_index, "vec.move.done", inout state);
-    let allowed = emitvalues.c_binop("and", "i1", enabled.reference, eligible.reference,
-        inout state);
     emitvalues.c_cond_branch(allowed, fast, fallback, inout state);
     emitcore.position(fast, inout state);
     return VecMoveBlocks(fallback: fallback, done: done);
@@ -994,7 +1063,7 @@ func e_vec_empty_reserved_exact(minimum emitcore.Value, element usize,
     // Later functions may require GC. The finalized module flag makes the
     // ordinary path win in that case. Zero capacity uses ordinary Vec creation.
     let nonzero = emitvalues.c_icmp("ne", "i64", minimum.reference, "0", inout state);
-    let blocks = e_vec_move_begin(nonzero, inout state);
+    let blocks = e_vec_move_begin(nonzero, true, inout state);
     let value = emitcore.runtime("lang_vec_new_exact_reserved_unmanaged_v1", "ptr",
         [minimum, stride], inout state);
     let fast_end = emitcore.here(state);
@@ -1022,7 +1091,14 @@ pub func vec_set_owned(value emitcore.Value, index emitcore.Value, element usize
             inout state);
         let eligible = emitvalues.c_binop("and", "i1", same_drop.reference, same_layout.reference,
             inout state);
-        let blocks = e_vec_move_begin(eligible, inout state);
+        // A graph-free built-in element publishes no traced edge, so its typed
+        // replacement needs neither the whole-program acyclic proof nor the
+        // runtime setter's critical region. Restrict that extension to the
+        // single-thread proof; graph-carrying, foreign, unknown, and threaded
+        // cases keep the existing whole-program decision.
+        let local_graph_free = state.c.single_thread_vec_refs &&
+            e_builtin_drop_without_graph(element, inout state);
+        let blocks = e_vec_move_begin(eligible, !local_graph_free, inout state);
         let length = emitcore.vec_field(value, 1, "i64", inout state);
         let initialized = emitcore.vec_field(value, 2, "i64", inout state);
         let past_length = emitvalues.c_icmp("uge", "i64", index.reference, length.reference,
@@ -1061,7 +1137,7 @@ func e_vec_pop(value emitcore.Value, element usize, result_type usize, span mode
        emitcore.b_empty_size_id(element, inout state) {
         return e_vec_pop_runtime(value, element, result_type, inout state);
     }
-    let blocks = e_vec_move_begin(emitvalues.e_true(), inout state);
+    let blocks = e_vec_move_begin(emitvalues.e_true(), true, inout state);
     let raw_span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
     let typed_value = e_vec_pop_typed(value, element, result_type, raw_span, inout state);
     let typed_end = emitcore.here(state);
@@ -1101,7 +1177,7 @@ func e_vec_swap_take(value emitcore.Value, index emitcore.Value, element usize, 
        emitcore.b_empty_size_id(element, inout state) {
         return e_vec_swap_take_runtime(value, index, element, layout, span, inout state);
     }
-    let blocks = e_vec_move_begin(emitvalues.e_true(), inout state);
+    let blocks = e_vec_move_begin(emitvalues.e_true(), true, inout state);
     let typed_value = e_vec_swap_take_typed(value, index, layout, span, inout state);
     let typed_end = emitcore.here(state);
     emitvalues.c_branch(blocks.done, inout state);
