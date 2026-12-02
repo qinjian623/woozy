@@ -2585,12 +2585,17 @@ class Emitter {
           fail("direct call targets a capturing lambda entry");
         const auto transferred = transferred_vec_pushes.find(&i);
         if (transferred != transferred_vec_pushes.end()) {
-          // Preserve the replaced wrapper's entry safepoint. The runtime
-          // still checks pinning, capacity and aliased storage, then consumes
-          // the pre-owned bytes on success.
+          // Preserve the replaced wrapper's entry safepoint. The runtime still
+          // checks pinning, capacity and aliased storage, then consumes the
+          // pre-owned bytes on success. A reserved slot consumes those bytes
+          // directly instead; the temporary's active bit is released only
+          // after the append succeeded on either arm.
           gc_poll();
-          auto *element = element_storage(value_types.at(i.inputs[2]), args[2]);
-          runtime("lang_vec_push_v1", builder.getVoidTy(), {args[1], element});
+          const auto element = value_types.at(i.inputs[2]);
+          if (!reserved_vec_push(args[1], args[2], element,
+                                 SourceSpan{SourceSnapshotId{0}, 0, 0}))
+            runtime("lang_vec_push_v1", builder.getVoidTy(),
+                    {args[1], element_storage(element, args[2])});
           builder.CreateStore(builder.getFalse(), active.at(transferred->second.value));
           v = builder.getInt8(0);
         } else if (auto getter = borrowed_getter_calls.find(&i);

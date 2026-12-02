@@ -21,7 +21,15 @@ func main() i32 {
     if scalars[0].left != 1 || scalars[0].right != 2.5 {
         return 3;
     }
-    let strings Vec[string] = [text, text + "de"];
+    let strings = vec.empty[string]();
+    vec.reserve(strings, 2);
+    {
+        let held = text + "xy";
+        vec.push(strings, held);
+        if held != "abcxy" { return 6; }
+    }
+    vec.push(strings, text + "de");
+    if strings[0] != "abcxy" { return 7; }
     switch vec.pop(strings) {
         case option.Option.Some(value): {
             if value != "abcde" || vec.len(strings) != 1 { return 4; }

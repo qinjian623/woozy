@@ -722,12 +722,20 @@ func b_call_instruction(i nativeir.Instruction, args Vec[emitcore.Value],
                             switch map.get(transfers, read_id(i.result)) {
                                 case option.Option.Some(slot): {
                                     // The temporary remains live through the wrapper's entry
-                                    // safepoint and runtime append. Clear its active bit only
-                                    // after the Vec has consumed the pre-owned element.
+                                    // safepoint and append. A reserved slot consumes the
+                                    // pre-owned bytes directly; a full slot, or an element
+                                    // whose ownership graph cannot be proven graph-free,
+                                    // keeps the runtime growth and alias handling. Clear the
+                                    // temporary's active bit only after the append succeeded.
                                     emitvalues.gc_poll(inout state);
                                     let type_id = emitcore.value_type(state, i.inputs[2]);
-                                    let address = emitcore.element_storage(type_id, args[2], inout state);
-                                    emitcore.runtime("lang_vec_push_v1", "void", [args[1], address], inout state);
+                                    let default_span = model.Span(snapshot: 0,
+                                        begin_byte: 0, end_byte: 0);
+                                    if !emitops.vec_push_reserved(args[1], args[2], type_id,
+                                                                  default_span, inout state) {
+                                        let address = emitcore.element_storage(type_id, args[2], inout state);
+                                        emitcore.runtime("lang_vec_push_v1", "void", [args[1], address], inout state);
+                                    }
                                     let local = b_slot(state, slot);
                                     switch local.active {
                                         case option.Option.Some(active):

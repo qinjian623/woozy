@@ -1,3 +1,97 @@
+  // One reserved Vec slot append shared by the public vec_push operation and
+  // by the replaced transferred-push call path. Returns false, leaving the
+  // builder untouched, when the slot shape or the ownership proof is not
+  // matched; the caller then keeps the runtime ABI call.
+  //
+  // lang_vec_push_v1 rejects an active iteration pin before its overflow
+  // check, then either grows storage or copies one element slot and publishes
+  // max(initialized,new_length) before the new length. With room already
+  // reserved that becomes one typed store: allocation size equal to the
+  // published stride, no zero-sized slot, and ABI alignment within the
+  // 16-byte Vec payload guarantee. Growth keeps the runtime's own pin,
+  // overflow and alias handling, so a full slot (including length == max(u64))
+  // still panics where the runtime does.
+  //
+  // A non-owning slot publishes no ownership edge. An owning slot takes the
+  // same arm only in a closed standalone single-thread executable whose element
+  // has a complete built-in drop and no reachable ownership graph edge. Such a
+  // Vec is never registered with the collector, so the element bits are the
+  // whole transfer and the runtime's critical region has no traced publication
+  // to protect; the value word was already retained by the caller or is the
+  // moved original owner. Graph-carrying, foreign, threaded, unknown,
+  // open-world and unmatched-layout cases keep the runtime call.
+  bool reserved_vec_push(llvm::Value *vec, llvm::Value *value, TypeId element,
+                         SourceSpan span) {
+    auto *layout = lower_type(element);
+    const auto &data_layout = module.getDataLayout();
+    const uint64_t bytes = data_layout.getTypeAllocSize(layout).getFixedValue();
+    if (bytes == 0 || bytes != stride(element) ||
+        data_layout.getABITypeAlign(layout).value() > 16)
+      return false;
+    if (owning(element) &&
+        !(closed_gc_world && single_thread_vec_refs &&
+          gc_builtin_drop_without_graph(element)))
+      return false;
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto block = [&](const char *name) {
+      return llvm::BasicBlock::Create(context, name, function);
+    };
+    auto *fast = block("vec.push.reserved");
+    auto *grow = block("vec.push.grow_storage");
+    auto *done = block("vec.push.done");
+    auto *length = vec_field(vec, 1, builder.getInt64Ty());
+    auto *capacity = vec_field(vec, 8, builder.getInt64Ty());
+    auto *room = builder.CreateICmpULT(length, capacity);
+    if (owning(element)) {
+      // The graph-free proof describes the canonical descriptor only. Match
+      // the runtime set helper's stride and payload callback and take the
+      // runtime entry whenever an observer, an unmarked runtime, or a
+      // non-canonical descriptor could require the original critical region.
+      auto *matching_drop = builder.CreateICmpEQ(
+          vec_field(vec, 7, builder.getPtrTy()), value_op(element, false));
+      auto *matching_stride = builder.CreateICmpEQ(
+          vec_field(vec, 3, builder.getInt64Ty()),
+          builder.getInt64(stride(element)));
+      auto *eligible = builder.CreateAnd(
+          builder.CreateNot(vec_rc_requires_runtime()),
+          builder.CreateAnd(matching_drop, matching_stride));
+      room = builder.CreateAnd(room, eligible);
+    }
+    builder.CreateCondBr(room, fast, grow);
+
+    builder.SetInsertPoint(grow);
+    runtime("lang_vec_push_v1", builder.getVoidTy(),
+            {vec, element_storage(element, value)});
+    builder.CreateBr(done);
+
+    builder.SetInsertPoint(fast);
+    // Same acquire pin check as the runtime; it runs before any element or
+    // header byte changes. length < capacity means length + 1 cannot wrap.
+    auto *iterations = builder.CreateLoad(
+        builder.getInt64Ty(), builder.CreateStructGEP(vec_type, vec, 4));
+    iterations->setAtomic(llvm::AtomicOrdering::Acquire);
+    iterations->setAlignment(llvm::Align(8));
+    vec_memory(iterations, true);
+    guard(builder.CreateICmpNE(iterations, builder.getInt64(0)), 8, span);
+    auto *data = vec_field(vec, 5, builder.getPtrTy());
+    auto *address = builder.CreateGEP(layout, data, length);
+    vec_memory(builder.CreateStore(value, address), false);
+    // Publish the appended element before extending the initialized prefix and
+    // then the length, exactly as append_value does.
+    auto *next = builder.CreateAdd(length, builder.getInt64(1));
+    auto *initialized = vec_field(vec, 2, builder.getInt64Ty());
+    auto *kept = builder.CreateSelect(
+        builder.CreateICmpULT(initialized, next), next, initialized);
+    vec_memory(builder.CreateStore(
+                   kept, builder.CreateStructGEP(vec_type, vec, 2)),
+               true);
+    vec_memory(builder.CreateStore(
+                   next, builder.CreateStructGEP(vec_type, vec, 1)),
+               true);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    return true;
+  }
   llvm::Value *value_address(TypeId id, llvm::Value *value) {
     auto *address = storage(lower_type(id));
     builder.CreateStore(value, address);
@@ -455,68 +549,15 @@
     case SystemOperation::vec_push: {
       auto t = element();
       auto *copy = copy_value(t, args[1]);
-      auto *layout = lower_type(t);
-      const auto &slot_layout = module.getDataLayout();
-      const uint64_t bytes = slot_layout.getTypeAllocSize(layout).getFixedValue();
-      // lang_vec_push_v1 rejects an active iteration pin before its overflow
-      // check, then either grows storage or copies one element slot and
-      // publishes max(initialized,new_length) before the new length. With room
-      // already reserved that becomes one typed store when the slot is a single
-      // non-owning scalar: allocation size equal to the published stride, no
-      // zero-sized slot, and ABI alignment within the 16-byte Vec payload
-      // guarantee. Empty, owning and every other shape keep the runtime ABI
-      // call, including its alias staging, growth and overflow Panic.
-      if (!owning(t) && bytes != 0 && bytes == stride(t) &&
-          slot_layout.getABITypeAlign(layout).value() <= 16) {
-        auto *function = builder.GetInsertBlock()->getParent();
-        auto block = [&](const char *name) {
-          return llvm::BasicBlock::Create(context, name, function);
-        };
-        auto *fast = block("vec.push.reserved");
-        auto *grow = block("vec.push.grow_storage");
-        auto *done = block("vec.push.done");
-        auto *length = vec_field(args[0], 1, builder.getInt64Ty());
-        auto *capacity = vec_field(args[0], 8, builder.getInt64Ty());
-        builder.CreateCondBr(builder.CreateICmpULT(length, capacity), fast,
-                             grow);
-
-        // Growth keeps the runtime's own pin, overflow and alias handling.
-        // A full slot never reaches the inline store, so length == max(u64)
-        // still panics where the runtime does.
-        builder.SetInsertPoint(grow);
-        runtime("lang_vec_push_v1", builder.getVoidTy(),
-                {args[0], element_storage(t, copy)});
-        builder.CreateBr(done);
-
-        builder.SetInsertPoint(fast);
-        // Same acquire pin check as the runtime; it runs before any element or
-        // header byte changes. length < capacity means length + 1 cannot wrap.
-        auto *iterations = builder.CreateLoad(
-            builder.getInt64Ty(), builder.CreateStructGEP(vec_type, args[0], 4));
-        iterations->setAtomic(llvm::AtomicOrdering::Acquire);
-        iterations->setAlignment(llvm::Align(8));
-        vec_memory(iterations, true);
-        guard(builder.CreateICmpNE(iterations, builder.getInt64(0)), 8,
-              i.source);
-        auto *data = vec_field(args[0], 5, builder.getPtrTy());
-        auto *address = builder.CreateGEP(layout, data, length);
-        vec_memory(builder.CreateStore(copy, address), false);
-        // Publish the appended element before extending the initialized
-        // prefix and then the length, exactly as append_value does.
-        auto *next = builder.CreateAdd(length, builder.getInt64(1));
-        auto *initialized = vec_field(args[0], 2, builder.getInt64Ty());
-        auto *kept = builder.CreateSelect(
-            builder.CreateICmpULT(initialized, next), next, initialized);
-        vec_memory(builder.CreateStore(
-                       kept, builder.CreateStructGEP(vec_type, args[0], 2)),
-                   true);
-        vec_memory(builder.CreateStore(
-                       next, builder.CreateStructGEP(vec_type, args[0], 1)),
-                   true);
-        builder.CreateBr(done);
-        builder.SetInsertPoint(done);
+      // The borrowed argument is retained exactly once above, and that single
+      // reference is what the append publishes. The reserved arm below reuses
+      // the span this operation's inline slot path has always reported; the
+      // owning arm keeps the default span the runtime ABI call it replaces
+      // attributes a pin Panic to.
+      if (reserved_vec_push(args[0], copy, t,
+                            owning(t) ? SourceSpan{SourceSnapshotId{0}, 0, 0}
+                                      : i.source))
         break;
-      }
       runtime("lang_vec_push_v1", builder.getVoidTy(),
               {args[0], element_storage(t, copy)});
       break;
