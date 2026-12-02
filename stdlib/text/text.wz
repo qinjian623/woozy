@@ -434,6 +434,31 @@ pub func replace(value string, old string, replacement string) string {
     return replace_multi(value,old,replacement);
 }
 pub func repeat(value string, count usize) string {
+    if count == 0 { return ""; }
+    if count == 1 { return value; }
+    let size = byte_len(value);
+    if size == 0 { return ""; }
+    // At most two concatenations are needed for these counts. Use the
+    // previous path for non-ASCII strings to avoid decoding known text
+    // again. Leave room for the Vec's rounded capacity and its header.
+    if count <= 4 || size != len(value) || count > (~usize(0) >> 2) / size {
+        return repeat_concatenated(value,count);
+    }
+    let out = vec.empty[u8]();
+    vec.reserve(out,count * size);
+    var bit usize = 1;
+    for bit <= count / 2 { bit <<= 1; }
+    __woozy_text_append_utf8_range(out,value,0,size);
+    for bit > 1 {
+        bit >>= 1;
+        vec.extend(out,out);
+        if (count & bit) != 0 {
+            __woozy_text_append_utf8_range(out,value,0,size);
+        }
+    }
+    return text_from_buffer(out);
+}
+func repeat_concatenated(value string, count usize) string {
     var out = "";
     var block = value;
     var remaining = count;

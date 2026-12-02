@@ -51,6 +51,12 @@ func check_legacy() i32 {
     if text.join(["a","","中"], ",") != "a,,中" { return 107; }
     if text.replace("a中a", "a", "😀") != "😀中😀" { return 108; }
     if text.repeat("中", 3) != "中中中" { return 109; }
+    if text.repeat("a", 0) != "" || text.repeat("", ~usize(0)) != "" ||
+       text.repeat("中😀", 1) != "中😀" { return 109; }
+    let interior = "_a\0b_"[1:4];
+    if text.repeat(interior, 7) != "a\0ba\0ba\0ba\0ba\0ba\0ba\0b" {
+        return 109;
+    }
     if text.trim(" \u{3000}中😀\r\n") != "中😀" { return 110; }
     if !text.starts_with("中😀", "中") || !text.ends_with("中😀", "😀") { return 111; }
     if !some_u(text.find("中😀中", "😀"), 1) { return 112; }
