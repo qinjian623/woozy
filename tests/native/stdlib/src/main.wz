@@ -198,6 +198,15 @@ func packed_ipv4() bool throws os.Error {
     return true;
 }
 func networking() bool throws os.Error {
+    try { let ignored = net.inet_pton(net.AF_UNIX,""); return false; }
+    catch error os.Error {
+        switch error {
+            case os.Error.System(code,completed): {
+                if code != 97 || completed != 0 { return false; }
+            }
+            default: return false;
+        }
+    }
     if !packed_ipv4() { return false; }
     if !numeric_lookup() { return false; }
     if !numeric_ipv6() { return false; }
