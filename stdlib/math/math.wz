@@ -41,7 +41,6 @@ pub func trunc(value0 f64) f64 { return integral_round(value0,0); }
 pub func round(value0 f64) f64 { return integral_round(value0,2); }
 pub func sqrt(value0 f64) f64 { return __woozy_math_sqrt(value0); }
 pub func tan(value0 f64) f64 { return __woozy_math_tan(value0); }
-pub func exp(value0 f64) f64 { return __woozy_math_exp(value0); }
 pub func copysign(value0 f64, value1 f64) f64 {
     return __woozy_math_f64_from_bits(
         (__woozy_num_f64_bits(value0) & 0x7fffffffffffffff) |

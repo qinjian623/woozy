@@ -1,0 +1,64 @@
+/*
+ * Double-precision e^x function.
+ * Copyright (c) 2018, Arm Limited.
+ * SPDX-License-Identifier: MIT
+ */
+package math;
+
+// Follows the vendored musl exp.c. The 2^(k/128) table is shared with exp2.
+pub func exp(value0 f64) f64 {
+    let bits = __woozy_num_f64_bits(value0);
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 0x3c9 { return 1.0 + value0; }
+    if exponent >= 0x409 {
+        if bits == 0xfff0000000000000 { return 0.0; }
+        if exponent == 0x7ff { return 1.0 + value0; }
+        if (bits >> 63) == 0 {
+            return value0 * __woozy_math_f64_from_bits(0x7fe0000000000000);
+        }
+        // Keep the product positive and tiny under every rounding direction.
+        let tiny = __woozy_math_f64_from_bits(0x0010000000000000 | (bits & 0x000fffffffffffff));
+        return tiny * tiny;
+    }
+
+    // x = k*ln(2)/128 + r. Keep the low part of ln(2)/128 in the reduction.
+    let inv = __woozy_math_f64_from_bits(0x40671547652b82fe);
+    let shift = __woozy_math_f64_from_bits(0x4338000000000000);
+    let shifted = inv * value0 + shift;
+    let k = __woozy_num_f64_bits(shifted);
+    let rounded = shifted - shift;
+    let hi = __woozy_math_f64_from_bits(0xbf762e42fefa0000);
+    let lo = __woozy_math_f64_from_bits(0xbd0cf79abc9e3b3a);
+    let r = value0 + rounded * hi + rounded * lo;
+    let index = k & 127;
+    let tail = __woozy_math_f64_from_bits(exp2_table_tail(index));
+    let scale_bits = exp2_table_scale(index) + (k << 45);
+    let c2 = __woozy_math_f64_from_bits(0x3fdffffffffffdbd);
+    let c3 = __woozy_math_f64_from_bits(0x3fc555555555543c);
+    let c4 = __woozy_math_f64_from_bits(0x3fa55555cf172b91);
+    let c5 = __woozy_math_f64_from_bits(0x3f81111167a4d017);
+    let r2 = r * r;
+    let correction = tail + r + r2 * (c2 + r * c3) + r2 * r2 * (c4 + r * c5);
+    if exponent >= 0x408 { return exp_extreme(correction, scale_bits, k); }
+    let scale = __woozy_math_f64_from_bits(scale_bits);
+    return scale + scale * correction;
+}
+
+func exp_extreme(correction f64, scale_bits u64, k u64) f64 {
+    if (k & 0x80000000) == 0 {
+        let scale = __woozy_math_f64_from_bits(scale_bits - (u64(1009) << 52));
+        let up = __woozy_math_f64_from_bits(0x7f00000000000000);
+        return up * (scale + scale * correction);
+    }
+    let scale = __woozy_math_f64_from_bits(scale_bits + (u64(1022) << 52));
+    var value = scale + scale * correction;
+    if value < 1.0 {
+        // Preserve low bits before scaling into the subnormal range.
+        let error = scale - value + scale * correction;
+        let leading = 1.0 + value;
+        let trailing = 1.0 - leading + value + error;
+        value = (leading + trailing) - 1.0;
+        if value == 0.0 { value = 0.0; }
+    }
+    return __woozy_math_f64_from_bits(0x0010000000000000) * value;
+}

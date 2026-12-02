@@ -285,5 +285,9 @@ func main() i32 throws strconv.Error {
        math.log2(-0.0) != infinity || math.log2(-infinity) != -infinity ||
        !math.isnan(math.log2(infinity)) || !math.isnan(math.log2(-subnormal)) ||
        !math.isnan(math.log2(negative_nan)) { return 58; }
+    if math.exp(value0: 1.0) != 2.718281828459045 || math.exp(-1.0) != 0.36787944117144233 ||
+       math.exp(-0.0) != 1.0 || math.exp(-1000.0) != 0.0 ||
+       math.exp(1000.0) != -infinity || math.exp(infinity) != 0.0 ||
+       math.exp(-infinity) != -infinity || !math.isnan(math.exp(negative_nan)) { return 77; }
     return 0;
 }
