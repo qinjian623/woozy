@@ -1,11 +1,11 @@
   struct VecReadBorrowPlan {
     std::set<ValueId> reads;
     std::set<LocalSlotId> bindings;
-    bool preserves_string_elements = true;
   };
   struct LocalVecReadProof {
     VecReadBorrowPlan plan;
     std::vector<SymbolId> callees;
+    bool preserves_string_elements = true;
   };
 
   bool vec_read_proofs_ready = false;
@@ -24,6 +24,7 @@
     SymbolId callee;
   };
   std::map<SymbolId, std::vector<StringReadArgument>> string_read_arguments;
+  std::set<SymbolId> string_read_callees;
 
   bool string_vec(TypeId id) {
     const auto &t = type(id);
@@ -131,8 +132,7 @@
       for (auto input : block.terminator.inputs) ++uses[input];
     }
     for (const auto &item : entries->second) {
-      const auto callee = read_only_plans.find(item.callee);
-      if (callee == read_only_plans.end() || !callee->second.preserves_string_elements ||
+      if (!string_read_callees.contains(item.callee) ||
           (borrowed_vec_reads && borrowed_vec_reads->bindings.contains(item.owner)) ||
           borrowed_pattern_slots.contains(item.owner) ||
           uses[item.value] != 3 || slot_accesses[item.temporary] != 2)
@@ -496,7 +496,7 @@
           break;
         case Op::vec_set:
           if (!leaf_vec_receiver(i)) return std::nullopt;
-          if (string_vec(define(i.inputs[0])->type)) plan.preserves_string_elements = false;
+          if (string_vec(define(i.inputs[0])->type)) result.preserves_string_elements = false;
           break;
         case Op::store:
           if (!local(i.slot) && !snapshot_stores.contains(&i)) return std::nullopt;
@@ -537,7 +537,7 @@
           if (i.system == hir::SystemOperation::vec_pop ||
               i.system == hir::SystemOperation::map_swap_take) {
             if (!leaf_vec_receiver(i)) return std::nullopt;
-            if (string_vec(define(i.inputs[0])->type)) plan.preserves_string_elements = false;
+            if (string_vec(define(i.inputs[0])->type)) result.preserves_string_elements = false;
             break;
           }
           if (i.system != hir::SystemOperation::map_probe_requires_copy &&
@@ -588,6 +588,7 @@
     if (!closed_gc_world) return;
     struct Node {
       bool discovered = false;
+      bool string_reads_blocked = false;
       std::optional<LocalVecReadProof> checked;
       size_t remaining = 0;
       std::vector<size_t> callers;
@@ -624,7 +625,10 @@
       node.remaining = node.checked->callees.size();
       for (auto symbol : node.checked->callees) {
         auto found = by_symbol.find(symbol);
-        if (found == by_symbol.end()) continue;
+        if (found == by_symbol.end()) {
+          node.string_reads_blocked = true;
+          continue;
+        }
         const auto callee = found->second;
         graph[callee].callers.push_back(i);
         discover(callee);
@@ -632,18 +636,36 @@
       if (node.remaining == 0) ready.push_back(i);
     }
 
+    // Keeping String elements alive is an effect of each checked body.
+    // Propagate rejection to callers, including through recursive edges.
+    std::vector<size_t> blocked;
+    for (auto i : search) {
+      auto &node = graph[i];
+      if (node.checked && node.checked->preserves_string_elements &&
+          !node.string_reads_blocked)
+        continue;
+      node.string_reads_blocked = true;
+      blocked.push_back(i);
+    }
+    for (size_t cursor = 0; cursor < blocked.size(); ++cursor) {
+      for (auto caller : graph[blocked[cursor]].callers) {
+        if (graph[caller].string_reads_blocked) continue;
+        graph[caller].string_reads_blocked = true;
+        blocked.push_back(caller);
+      }
+    }
+    for (auto i : search)
+      if (!graph[i].string_reads_blocked)
+        string_read_callees.insert(input.functions[i].symbol);
+
     // An unknown, rejected or recursive callee never reaches this queue.
     // Every recorded edge is decremented once, including repeated calls.
     for (size_t cursor = 0; cursor < ready.size(); ++cursor) {
       const auto i = ready[cursor];
       auto &node = graph[i];
-      const auto preserves_strings = node.checked->plan.preserves_string_elements;
       read_only_plans.emplace(input.functions[i].symbol, std::move(node.checked->plan));
-      for (auto caller : node.callers) {
-        if (!preserves_strings)
-          graph[caller].checked->plan.preserves_string_elements = false;
+      for (auto caller : node.callers)
         if (--graph[caller].remaining == 0) ready.push_back(caller);
-      }
     }
   }
 

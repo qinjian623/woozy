@@ -136,5 +136,5 @@ func main() i32 {
     }
     let owner_push Vec[func(Vec[string]) bool] = [refused_owning_push];
     if !owner_push[0](source) || !read_key(source[0]) || source[1] != "new" { return 19; }
-    return 0;
+    return check_recursive_string_arguments();
 }

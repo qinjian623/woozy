@@ -940,7 +940,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter) ReadPlans throws emitco
         map.insert(by_symbol, body.symbol, f);
         let root = has_owned_vec_read(body, state);
         vec.push(graph, ReadGraphNode(discovered: root, draft: option.Option[ReadDraft].None,
-            remaining: 0, preserves_string_elements: true, callers: []));
+            remaining: 0, preserves_string_elements: false, callers: []));
         if root { vec.push(search, f); }
     }
     var scratch = vec.empty[StringReadArgument]();
@@ -977,7 +977,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter) ReadPlans throws emitco
                                 vec.push(search, callee);
                             }
                         }
-                        case option.Option.None: {}
+                        case option.Option.None: { graph[f].preserves_string_elements = false; }
                     }
                 }
                 if graph[f].remaining == 0 { vec.push(ready, f); }
@@ -985,20 +985,36 @@ func vec_read_borrow_plans(state inout emitcore.Emitter) ReadPlans throws emitco
             case option.Option.None: {}
         }
     }
+    // String argument borrowing relies on a safety property of every finite
+    // execution prefix: no reachable function can replace a String element.
+    // Reject unsafe or unresolved callees and their callers. A recursive edge
+    // between locally checked functions does not invalidate that property.
+    let rejected = vec.empty[usize]();
+    for f in search {
+        if !graph[f].preserves_string_elements { vec.push(rejected, f); }
+    }
+    for var cursor usize = 0; cursor < vec.len(rejected); cursor += 1 {
+        for caller in graph[rejected[cursor]].callers {
+            if graph[caller].preserves_string_elements {
+                graph[caller].preserves_string_elements = false;
+                vec.push(rejected, caller);
+            }
+        }
+    }
+    for f in search {
+        if graph[f].preserves_string_elements { map.insert(callees, functions[f].symbol, true); }
+    }
+
     let plans = vec.make[option.Option[emitcore.VecReadBorrowPlan]](vec.len(functions),
         option.Option[emitcore.VecReadBorrowPlan].None);
-    // Unresolved, rejected and recursively dependent functions never enter
-    // this queue. Count duplicate call edges consistently on both sides.
+    // Nested Vec snapshots still require the existing acyclic proof.
     for var cursor usize = 0; cursor < vec.len(ready); cursor += 1 {
         let f = ready[cursor];
         switch graph[f].draft {
             case option.Option.Some(draft): { plans[f] = option.Option[emitcore.VecReadBorrowPlan].Some(draft.plan); }
             case option.Option.None: {}
         }
-        let preserves_strings = graph[f].preserves_string_elements;
-        if preserves_strings { map.insert(callees, functions[f].symbol, true); }
         for caller in graph[f].callers {
-            if !preserves_strings { graph[caller].preserves_string_elements = false; }
             graph[caller].remaining -= 1;
             if graph[caller].remaining == 0 { vec.push(ready, caller); }
         }

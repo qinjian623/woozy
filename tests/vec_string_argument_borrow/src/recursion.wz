@@ -1,0 +1,53 @@
+package app;
+
+func recursive_read(value string, depth usize) bool {
+    if depth == 0 { return value[0] == 111; }
+    return recursive_read(value, depth - 1);
+}
+
+func mutual_read_left(value string, depth usize) bool {
+    if depth == 0 { return value[0] == 111; }
+    return mutual_read_right(value, depth - 1);
+}
+
+func mutual_read_right(value string, depth usize) bool {
+    if depth == 0 { return value[0] == 111; }
+    return mutual_read_left(value, depth - 1);
+}
+
+func positive_recursive(keys Vec[string], depth usize) bool {
+    return recursive_read(keys[0], depth);
+}
+
+func positive_mutual_recursive(keys Vec[string], depth usize) bool {
+    return mutual_read_left(keys[0], depth);
+}
+
+func mutate_left(keys Vec[string], value string, depth usize) bool {
+    if depth == 0 { return value[0] == 111; }
+    return mutate_right(keys, value, depth - 1);
+}
+
+func mutate_right(keys Vec[string], value string, depth usize) bool {
+    if depth == 0 {
+        replace(keys);
+        return value[0] == 111;
+    }
+    return mutate_left(keys, value, depth - 1);
+}
+
+func refused_recursive_mutator(keys Vec[string], depth usize) bool {
+    return mutate_left(keys, keys[0], depth);
+}
+
+func check_recursive_string_arguments() i32 {
+    let reads Vec[func(Vec[string], usize) bool] =
+        [positive_recursive, positive_mutual_recursive, refused_recursive_mutator];
+    let keys = [sample_key()];
+    if !reads[0](keys, 4) || !reads[1](keys, 5) { return 20; }
+    if keys[0] != "original-2026" { return 21; }
+    // The final recursive leaf replaces the only owner in the source Vec.
+    // Its argument must still refer to the old string.
+    if !reads[2](keys, 5) || keys[0] != "replaced" { return 22; }
+    return 0;
+}
