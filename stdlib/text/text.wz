@@ -712,14 +712,33 @@ pub func strip_suffix(value string, suffix string) option.Option[string] {
 }
 func pad_with(value string, width usize, fill u32, mode u32) string throws PaddingError {
     if width > MAX_PADDING_WIDTH { throw PaddingError.WidthTooLarge(width); }
-    let fill_text = pad_fill(fill);
     let length = len(value);
-    if width <= length { return value; }
+    if width <= length {
+        if fill > 0x10ffff || (fill >= 0xd800 && fill <= 0xdfff) {
+            throw PaddingError.InvalidScalar(fill);
+        }
+        return value;
+    }
     let total = width - length;
+    if fill < 0x80 && byte_len(value) == length {
+        var prefix usize = 0;
+        if mode == PAD_LEFT { prefix = total; }
+        if mode == PAD_CENTER { prefix = total / 2; }
+        let out = vec.empty[u8]();
+        vec.reserve(out,width);
+        vec.resize(out,prefix,u8(fill));
+        append_text(out,value);
+        vec.resize(out,width,u8(fill));
+        return text_from_buffer(out);
+    }
+    let fill_text = pad_fill(fill);
     if mode == PAD_LEFT { return repeat(fill_text,total) + value; }
     if mode == PAD_RIGHT { return value + repeat(fill_text,total); }
     let left = total / 2;
-    return repeat(fill_text,left) + value + repeat(fill_text,total-left);
+    if length == 0 { return repeat(fill_text,total); }
+    let prefix = repeat(fill_text,left);
+    if (total & 1) == 0 { return prefix + value + prefix; }
+    return prefix + value + (prefix + fill_text);
 }
 func pad_fill(fill u32) string throws PaddingError {
     try {
