@@ -92,21 +92,24 @@ func find_lf(buffer Vec[u8], start usize, limit usize) usize {
     for index < limit && buffer[index] != 10 { index += 1; }
     return index;
 }
-// A line excludes LF and a preceding CR; EOF after data still returns a line.
-pub func read_line_bytes(input Reader) option.Option[Vec[u8]] throws os.Error {
-    if input.cursor[0] == input.cursor[1] && !refill(input) {
-        return option.Option[Vec[u8]].None;
-    }
+enum LineScan {
+    Eof;
+    Complete(start usize, end usize);
+    Partial(start usize, end usize);
+}
+func scan_line(input Reader) LineScan throws os.Error {
+    if input.cursor[0] == input.cursor[1] && !refill(input) { return LineScan.Eof; }
     let start = input.cursor[0];
     let limit = input.cursor[1];
     let newline = find_lf(input.buffer,start,limit);
-    if newline < limit {
-        input.cursor[0] = newline + 1;
-        var end = newline;
-        if end > start && input.buffer[end-1] == 13 { end -= 1; }
-        return option.Option[Vec[u8]].Some(input.buffer[start:end]);
-    }
+    if newline == limit { return LineScan.Partial(start,limit); }
+    input.cursor[0] = newline + 1;
+    var end = newline;
+    if end > start && input.buffer[end-1] == 13 { end -= 1; }
+    return LineScan.Complete(start,end);
+}
 
+func read_line_tail(input Reader, start usize, limit usize) Vec[u8] throws os.Error {
     let out = input.buffer[start:limit];
     input.cursor[0] = limit;
     try {
@@ -119,7 +122,7 @@ pub func read_line_bytes(input Reader) option.Option[Vec[u8]] throws os.Error {
                 input.cursor[0] = index + 1;
                 let length = vec.len(out);
                 if length > 0 && out[length-1] == 13 { let removed=vec.pop(out); }
-                return option.Option[Vec[u8]].Some(out);
+                return move out;
             }
             input.cursor[0] = end;
         }
@@ -134,12 +137,29 @@ pub func read_line_bytes(input Reader) option.Option[Vec[u8]] throws os.Error {
         }
         throw error;
     }
-    return option.Option[Vec[u8]].Some(out);
+    return move out;
+}
+// A line excludes LF and a preceding CR; EOF after data still returns a line.
+pub func read_line_bytes(input Reader) option.Option[Vec[u8]] throws os.Error {
+    switch scan_line(input) {
+        case LineScan.Eof: return option.Option[Vec[u8]].None;
+        case LineScan.Complete(start,end):
+            return option.Option[Vec[u8]].Some(input.buffer[start:end]);
+        case LineScan.Partial(start,end):
+            return option.Option[Vec[u8]].Some(read_line_tail(input,start,end));
+    }
 }
 pub func read_line(input Reader) option.Option[string] throws os.Error {
-    switch read_line_bytes(input) {
-        case option.Option.None: return option.Option[string].None;
-        case option.Option.Some(data): return option.Option[string].Some(decode(data));
+    switch scan_line(input) {
+        case LineScan.Eof: return option.Option[string].None;
+        case LineScan.Complete(start,end): {
+            // The string conversion copies from the current buffer before the
+            // next refill can overwrite those bytes.
+            try { return option.Option[string].Some(text.from_bytes_range(input.buffer,start,end)); }
+            catch error text.Error { throw os.Error.System(84,0); }
+        }
+        case LineScan.Partial(start,end):
+            return option.Option[string].Some(decode(read_line_tail(input,start,end)));
     }
 }
 

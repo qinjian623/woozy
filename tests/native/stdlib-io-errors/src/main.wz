@@ -110,6 +110,39 @@ func boundary_lines() i32 throws os.Error {
         case option.Option.None: return 41;
     }
     if option.is_some(io.read_line_bytes(partial)) { return 42; }
+
+    let data = os.open("text-lines",os.O_CREAT|os.O_TRUNC|os.O_WRONLY|os.O_CLOEXEC,0o600);
+    os.write_all_text(data,"first中\n");
+    let invalid_utf8 Vec[u8] = [255,10];
+    os.write_all(data,invalid_utf8);
+    os.write_all_text(data,"\r\n"+text.repeat("z",4096)+"\n");
+    os.close(data);
+    let text_file = os.open("text-lines",os.O_RDONLY|os.O_CLOEXEC,0);
+    defer { try { os.close(text_file); } catch error os.Error {} }
+    let text_input = io.reader(text_file);
+    var saved = "";
+    switch io.read_line(text_input) {
+        case option.Option.Some(line): saved = line;
+        case option.Option.None: return 43;
+    }
+    var invalid = false;
+    try { let ignored = io.read_line(text_input); }
+    catch error os.Error {
+        switch error {
+            case os.Error.System(code,completed): invalid = code == 84 && completed == 0;
+            default: throw error;
+        }
+    }
+    if !invalid { return 44; }
+    switch io.read_line(text_input) {
+        case option.Option.Some(line): if line != "" { return 45; }
+        case option.Option.None: return 46;
+    }
+    switch io.read_line(text_input) {
+        case option.Option.Some(line): if line != text.repeat("z",4096) { return 47; }
+        case option.Option.None: return 48;
+    }
+    if saved != "first中" || option.is_some(io.read_line(text_input)) { return 49; }
     return 0;
 }
 func boundary_writes() i32 throws os.Error {
