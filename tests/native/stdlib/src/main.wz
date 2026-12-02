@@ -121,6 +121,16 @@ func server(listener net.Socket) i64 {
         return 0;
     } catch error os.Error { return 2; }
 }
+func rejects_numeric_format(address net.Address, wanted i32) bool {
+    try { let formatted = net.inet_ntop(address); }
+    catch error os.Error {
+        switch error {
+            case os.Error.System(code,completed): return code == wanted && completed == 0;
+            default: return false;
+        }
+    }
+    return false;
+}
 func numeric_ipv6() bool throws os.Error {
     let mapped = net.ip("::FFFF:192.0.2.128",443);
     let expected Vec[u8] = [0,0,0,0,0,0,0,0,0,0,255,255,192,0,2,128];
@@ -131,6 +141,19 @@ func numeric_ipv6() bool throws os.Error {
     }
     let compressed = net.inet_pton(net.AF_INET6,"1:2:3:4:5::6:7");
     if net.inet_ntop(compressed) != "1:2:3:4:5:0:6:7" { return false; }
+    if net.inet_ntop(mapped) != "::ffff:192.0.2.128" ||
+       net.inet_ntop(net.ip("::192.0.2.1",80)) != "::c000:201" ||
+       net.inet_ntop(net.ip("1:0:0:2:0:0:3:4",0)) != "1::2:0:0:3:4" ||
+       net.inet_ntop(net.ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",0)) !=
+           "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" { return false; }
+    var invalid = net.ip("127.0.0.1",0);
+    invalid.data = [127,0,0];
+    if !rejects_numeric_format(invalid,22) { return false; }
+    invalid.data = [127,0,0,1];
+    invalid.flags = 1;
+    if !rejects_numeric_format(invalid,22) { return false; }
+    invalid.family = net.AF_UNIX;
+    if !rejects_numeric_format(invalid,97) { return false; }
     for malformed in ["1:2:3:4:5:6:7::8","::ffff:01.2.3.4","1::2::3","::1%eth0","::1\0"] {
         var rejected = false;
         try { let address = net.inet_pton(net.AF_INET6,malformed); }

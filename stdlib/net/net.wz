@@ -93,9 +93,6 @@ pub func inet_pton(family i32, value string) Address throws os.Error {
     // Woozy's normalized EAFNOSUPPORT is shared by both Native targets.
     throw os.Error.System(97,0);
 }
-pub func inet_ntop(address Address) string throws os.Error {
-    return os.check(__woozy_net_inet_ntop(address));
-}
 pub func ip(value string, port u16) Address throws os.Error {
     var family = AF_INET;
     let length = text.len(value);

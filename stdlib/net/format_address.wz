@@ -1,0 +1,110 @@
+package net;
+
+import "std/os" as os;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func write_octets(data Vec[u8], start usize, out Vec[u8], first usize) usize {
+    var position = first;
+    for var i usize = 0; i < 4; i += 1 {
+        if i != 0 {
+            out[position] = 46;
+            position += 1;
+        }
+        let value = u32(data[start+i]);
+        if value >= 100 {
+            out[position] = u8(value/100 + 48);
+            position += 1;
+        }
+        if value >= 10 {
+            out[position] = u8((value/10)%10 + 48);
+            position += 1;
+        }
+        out[position] = u8(value%10 + 48);
+        position += 1;
+    }
+    return position;
+}
+
+func address_group(data Vec[u8], index usize) u32 {
+    let first = index*2;
+    return (u32(data[first]) << 8) | u32(data[first+1]);
+}
+
+func write_hex_group(value u32, out Vec[u8], start usize) usize {
+    var shift u32 = 12;
+    for shift > 0 && (value >> shift) == 0 { shift -= 4; }
+    var position = start;
+    for {
+        let digit = (value >> shift) & 15;
+        if digit < 10 { out[position] = u8(48+digit); }
+        else { out[position] = u8(87+digit); }
+        position += 1;
+        if shift == 0 { break; }
+        shift -= 4;
+    }
+    return position;
+}
+
+func write_ipv6(data Vec[u8], out Vec[u8]) usize {
+    var best_start usize = 8;
+    var best_length usize = 1;
+    var run_length usize = 0;
+    for var index usize = 0; index < 8; index += 1 {
+        if address_group(data,index) == 0 {
+            run_length += 1;
+            // Update only for a strictly longer run so ties keep the first one.
+            if run_length > best_length {
+                best_start = index + 1 - run_length;
+                best_length = run_length;
+            }
+        } else { run_length = 0; }
+    }
+    if best_start == 0 && best_length == 5 && address_group(data,5) == 65535 {
+        out[0] = 58;
+        out[1] = 58;
+        for var i usize = 2; i < 6; i += 1 { out[i] = 102; }
+        out[6] = 58;
+        return write_octets(data,12,out,7);
+    }
+
+    var position usize = 0;
+    var index usize = 0;
+    for index < 8 {
+        if index == best_start {
+            out[position] = 58;
+            out[position+1] = 58;
+            position += 2;
+            index += best_length;
+        } else {
+            if position > 0 && index != best_start + best_length {
+                out[position] = 58;
+                position += 1;
+            }
+            position = write_hex_group(address_group(data,index),out,position);
+            index += 1;
+        }
+    }
+    return position;
+}
+
+pub func inet_ntop(address Address) string throws os.Error {
+    let family = address.family;
+    if family != AF_INET && family != AF_INET6 { throw os.Error.System(97,0); }
+    if address.flags != 0 || address.reserved != 0 { throw os.Error.System(22,0); }
+
+    let data = address.data;
+    let size = vec.len(data);
+    var capacity usize = 39; // Eight hexadecimal groups and seven colons.
+    if family == AF_INET {
+        if size != 4 { throw os.Error.System(22,0); }
+        capacity = 15; // Four decimal octets and three dots.
+    } else if size != 16 { throw os.Error.System(22,0); }
+
+    let out = vec.make[u8](capacity,0);
+    var length usize = 0;
+    if family == AF_INET { length = write_octets(data,0,out,0); }
+    else { length = write_ipv6(data,out); }
+    try { return text.from_bytes_range(out,0,length); }
+    catch error text.Error { throw os.Error.System(22,0); }
+}
