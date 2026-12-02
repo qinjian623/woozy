@@ -2244,17 +2244,32 @@ class Emitter {
               builder.getInt64(stride(element_type)));
           auto *eligible =
               builder.CreateAnd(matching_drop, matching_stride);
-          // A graph-free built-in element publishes no traced edge, so its
-          // typed replacement needs neither the whole-program acyclic proof
-          // nor the runtime setter's critical region. Restrict that extension
-          // to the single-thread proof: the drop is still an ordinary
-          // built-in callback, and no other thread can request a stop while
-          // this slot changes. Graph-carrying, foreign, unknown, and threaded
-          // cases keep the existing whole-program decision.
+          // A graph-free built-in element keeps its original local
+          // permission unchanged: its typed replacement needs neither the
+          // whole-program acyclic proof nor the runtime setter's critical
+          // region. The single-thread proof is still required, and the drop is
+          // the ordinary generated callback.
           const bool local_graph_free =
               single_thread_vec_refs &&
               gc_builtin_drop_without_graph(element_type);
-          blocks = gc_free_vec_begin(eligible, !local_graph_free);
+          if (local_graph_free) {
+            blocks = gc_free_vec_begin(eligible, false);
+          } else if (single_thread_vec_refs &&
+                     gc_type_graph_acyclic(element_type)) {
+            // An additional acyclic (not necessarily graph-free) element also
+            // cannot place this Vec in a collected cycle through the replaced
+            // slot. Keep both dynamic permissions: the existing whole-program
+            // decision and the local single-thread proof, which additionally
+            // requires the linked runtime marker and no strong Vec observer.
+            auto *whole = builder.CreateAnd(eligible, gc_free_vec_allowed());
+            auto *local =
+                builder.CreateAnd(eligible, gc_free_vec_local_allowed());
+            blocks = gc_free_vec_begin(builder.CreateOr(whole, local), false);
+          } else {
+            // Threaded, foreign, unknown, and cyclic cases keep the existing
+            // whole-program decision.
+            blocks = gc_free_vec_begin(eligible);
+          }
           // The runtime attributes a late bounds failure to the default span.
           emit_vec_check(vec, index, SourceSpan{SourceSnapshotId{0}, 0, 0});
           auto *data = vec_field(vec, 5, builder.getPtrTy());

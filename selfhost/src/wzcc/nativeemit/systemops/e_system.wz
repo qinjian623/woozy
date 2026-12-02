@@ -1014,6 +1014,16 @@ func e_vec_move_begin(eligible emitcore.Value, whole_program bool,
     return VecMoveBlocks(fallback: fallback, done: done);
 }
 
+// The local arm of the typed move gate needs the linked runtime's proven
+// single-thread Vec layout and must not be observable by the test-only weak
+// observer. vec_rc_requires_runtime is the existing positive proof of both;
+// negate it rather than adding a second marker.
+func e_gc_free_vec_local_allowed(state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let runtime_required = emitvalues.vec_rc_requires_runtime(inout state);
+    return emitvalues.c_binop("xor", "i1", runtime_required.reference, "true",
+        inout state);
+}
+
 func e_vec_move_finish(done emitcore.BlockRef, typed_value emitcore.Value,
                        typed_end emitcore.BlockRef, fallback_value emitcore.Value,
                        state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
@@ -1091,14 +1101,36 @@ pub func vec_set_owned(value emitcore.Value, index emitcore.Value, element usize
             inout state);
         let eligible = emitvalues.c_binop("and", "i1", same_drop.reference, same_layout.reference,
             inout state);
-        // A graph-free built-in element publishes no traced edge, so its typed
-        // replacement needs neither the whole-program acyclic proof nor the
-        // runtime setter's critical region. Restrict that extension to the
-        // single-thread proof; graph-carrying, foreign, unknown, and threaded
-        // cases keep the existing whole-program decision.
+        // A graph-free built-in element keeps its original local permission
+        // unchanged: its typed replacement needs neither the whole-program
+        // acyclic proof nor the runtime setter's critical region. The drop is
+        // still the ordinary generated callback.
         let local_graph_free = state.c.single_thread_vec_refs &&
             e_builtin_drop_without_graph(element, inout state);
-        let blocks = e_vec_move_begin(eligible, !local_graph_free, inout state);
+        var allowed = eligible;
+        var whole_program = true;
+        if local_graph_free {
+            whole_program = false;
+        } else if state.c.single_thread_vec_refs &&
+                  emitvalues.gc_type_graph_acyclic(element, inout state) {
+            // An additional acyclic (not necessarily graph-free) element also
+            // cannot place this Vec in a collected cycle through the replaced
+            // slot. Keep both dynamic permissions: the existing whole-program
+            // decision and the local single-thread proof, which additionally
+            // requires the linked runtime marker and no strong Vec observer.
+            state.d.gc_free_vec_move = true;
+            let enabled = emitcore.result("i1", "load i1, ptr " +
+                emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+            let whole = emitvalues.c_binop("and", "i1",
+                enabled.reference, eligible.reference, inout state);
+            let local_dynamic = e_gc_free_vec_local_allowed(inout state);
+            let local = emitvalues.c_binop("and", "i1",
+                local_dynamic.reference, eligible.reference, inout state);
+            allowed = emitvalues.c_binop("or", "i1", whole.reference,
+                local.reference, inout state);
+            whole_program = false;
+        }
+        let blocks = e_vec_move_begin(allowed, whole_program, inout state);
         let length = emitcore.vec_field(value, 1, "i64", inout state);
         let initialized = emitcore.vec_field(value, 2, "i64", inout state);
         let past_length = emitvalues.c_icmp("uge", "i64", index.reference, length.reference,
@@ -1137,7 +1169,24 @@ func e_vec_pop(value emitcore.Value, element usize, result_type usize, span mode
        emitcore.b_empty_size_id(element, inout state) {
         return e_vec_pop_runtime(value, element, result_type, inout state);
     }
-    let blocks = e_vec_move_begin(emitvalues.e_true(), true, inout state);
+    // Publishing a shorter owning prefix normally requires a critical section.
+    // A concrete element graph with no type cycle cannot place this Vec in a
+    // collected cycle through the moved element, so the proven single-thread
+    // world may publish the adjacent typed prefix stores directly. Keep the
+    // existing whole-program permission; the local arm additionally requires
+    // the linked runtime marker and no strong Vec observer. Every registration,
+    // pressure update, safepoint and callback stays in place.
+    state.d.gc_free_vec_move = true;
+    let enabled = emitcore.result("i1", "load i1, ptr " +
+        emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+    var allowed = enabled;
+    if state.c.single_thread_vec_refs &&
+       emitvalues.gc_type_graph_acyclic(element, inout state) {
+        let local = e_gc_free_vec_local_allowed(inout state);
+        allowed = emitvalues.c_binop("or", "i1", enabled.reference,
+            local.reference, inout state);
+    }
+    let blocks = e_vec_move_begin(allowed, false, inout state);
     let raw_span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
     let typed_value = e_vec_pop_typed(value, element, result_type, raw_span, inout state);
     let typed_end = emitcore.here(state);

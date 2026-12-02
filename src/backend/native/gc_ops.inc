@@ -47,6 +47,14 @@
     return builder.CreateLoad(builder.getInt1Ty(), gc_free_vec_move);
   }
 
+  llvm::Value *gc_free_vec_local_allowed() {
+    // A local typed publication needs the linked runtime's proven single-thread
+    // Vec layout and must not be observable by the test-only weak observer.
+    // vec_rc_requires_runtime() is the existing positive proof of both
+    // conditions; reuse it rather than adding a second marker.
+    return builder.CreateNot(vec_rc_requires_runtime());
+  }
+
   GcFreeVecBlocks gc_free_vec_begin(llvm::Value *eligible = nullptr,
                                     bool whole_program = true) {
     auto *allowed =
@@ -63,8 +71,9 @@
 
   template <typename Fast, typename Fallback>
   llvm::Value *emit_gc_free_vec_move(Fast fast_path, Fallback fallback_path,
-                                    llvm::Value *eligible = nullptr) {
-    const auto blocks = gc_free_vec_begin(eligible);
+                                    llvm::Value *eligible = nullptr,
+                                    bool whole_program = true) {
+    const auto blocks = gc_free_vec_begin(eligible, whole_program);
     auto *typed_value = fast_path();
     auto *typed_end = builder.GetInsertBlock();
     builder.CreateBr(blocks.done);

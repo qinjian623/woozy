@@ -642,8 +642,18 @@
       };
       if (!closed_gc_world || !typed) return runtime_pop();
 
-      // Publishing a shorter owning prefix normally requires a critical section.
-      return emit_gc_free_vec_move(inline_pop, runtime_pop);
+      // Publishing a shorter owning prefix normally requires a critical
+      // section. A concrete element graph with no type cycle cannot place this
+      // Vec in a collected cycle through the moved element, so the proven
+      // single-thread world may publish the adjacent typed prefix stores
+      // directly. Keep the existing whole-program permission; the local arm
+      // additionally requires the linked runtime marker and no strong Vec
+      // observer. Every registration, pressure update, safepoint and callback
+      // stays in place.
+      auto *allowed = gc_free_vec_allowed();
+      if (single_thread_vec_refs && gc_type_graph_acyclic(t))
+        allowed = builder.CreateOr(allowed, gc_free_vec_local_allowed());
+      return emit_gc_free_vec_move(inline_pop, runtime_pop, allowed, false);
     }
     case SystemOperation::vec_resize: {
       auto t = element();

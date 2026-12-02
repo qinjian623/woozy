@@ -66,9 +66,17 @@ func main() i32 {
     let popped = vec.empty[Vec[i32]]();
     var observer = weak.empty[Vec[i32]]();
     {
-        let payload Vec[i32] = [17, 29];
+        let payload Vec[i32] = [3, 5];
         vec.push(popped, payload);
         observer = weak.downgrade(payload);
+    }
+    {
+        // Replace an acyclic owner while the program still needs collection
+        // for the unrelated enum cycle.
+        let replacement Vec[i32] = [17, 29];
+        popped[0] = replacement;
+        if vec.len(popped) != 1 || option.is_some(weak.upgrade(observer)) { return 13; }
+        observer = weak.downgrade(replacement);
     }
     if read_last(popped, 1) != 29 { return 6; }
     if option.is_some(weak.upgrade(observer)) { return 7; }

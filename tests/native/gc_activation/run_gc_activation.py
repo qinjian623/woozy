@@ -158,9 +158,9 @@ def main() -> int:
                 assert facts["init_calls"] == 0, (label, opt, facts)
                 assert facts["register_calls"] == 0, (label, opt, facts)
                 assert facts["world_register_calls"] == 0, (label, opt, facts)
-            # The controller poll placement stays the same. Only graph field
-            # writes need generated guards; whole Vec element assignment uses
-            # its runtime setter and the setter's own guard.
+            # The controller poll placement stays the same. The guard count
+            # covers graph field writes. The setter count also includes any
+            # runtime fallback for a typed Vec element replacement.
             assert facts["finish_calls"] > 0, (label, opt, facts)
             assert facts["poll_sites"] > 0, (label, opt, facts)
             assert facts["poll_positions_exact"], (label, opt, facts)
@@ -181,7 +181,7 @@ def main() -> int:
     inspect(fixtures / "graph-mixed-pressure" / "lang.toml",
             "graph-mixed-pressure", True, 0, 1)
     inspect(fixtures / "graph-enum-cycle-pressure" / "lang.toml",
-            "graph-enum-cycle-pressure", True, 0, 1)
+            "graph-enum-cycle-pressure", True, 0, 2)
     inspect(args.root / NO_GRAPH_THREAD, "no-graph-thread", False, 0, 0)
     scalar_fixture = fixtures / "no-graph-string-vec"
     inspect(scalar_fixture / "lang.toml", "no-graph-debug", False, 0, 0,

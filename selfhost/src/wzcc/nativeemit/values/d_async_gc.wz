@@ -875,7 +875,7 @@ pub func gc_controller_unneeded(state emitcore.Emitter) bool {
     return state.d.closed_gc_world && state.d.gc_only_acyclic_vecs;
 }
 
-func d_gc_type_graph_acyclic(type_id usize,
+pub func gc_type_graph_acyclic(type_id usize,
                              state inout emitcore.Emitter) bool throws emitcore.Error {
     var aggregates = nativelayout.AggregateTypes(module: state.input.hir,
         context: state.storage_types);
@@ -909,7 +909,7 @@ pub func gc_register_vec(object emitcore.Value, element_type usize, plain_vec bo
         // The element's reachable Vec/struct/enum ownership graph must be a
         // DAG. Unknown types and traced non-Vec edges are never proven. Every
         // registration in the program must pass the same check.
-        acyclic = d_gc_type_graph_acyclic(element_type, inout state);
+        acyclic = gc_type_graph_acyclic(element_type, inout state);
     }
     let ops = d_gc_ops_for_vec(element_type, inout state);
     d_gc_register_object(object, ops, acyclic, inout state);
