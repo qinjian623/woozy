@@ -13,8 +13,9 @@ package strconv;
 import "std/vec" as vec;
 
 const FP_BIG_MASK u64 = 4294967295;
-const FP_BIG_BASE u64 = 4294967296;
-const FP_BIG_DECIMAL_CHUNK u64 = 1000000000;
+// 5^13 is the largest power of five that fits in a u32 limb.
+const FP_BIG_POW5_DIGITS u64 = 13;
+const FP_BIG_POW5_CHUNK u64 = 1220703125;
 
 func fp_big_zero() Vec[u32] {
     return vec.empty[u32]();
@@ -69,6 +70,14 @@ func fp_big_compare(left Vec[u32], right Vec[u32]) i32 {
     return 0;
 }
 
+func fp_big_shifted_limb(values Vec[u32], index usize, offset u32) u32 {
+    let low = fp_big_limb_at(values, index) << offset;
+    if offset == 0 || index == 0 {
+        return low;
+    }
+    return low | (fp_big_limb_at(values, index - 1) >> (32 - offset));
+}
+
 // Compare left to right * 2^bits without allocating the shifted value.
 // The low whole limbs of the shifted value are zero. Each remaining limb
 // combines two adjacent input limbs when the shift is not word-aligned.
@@ -95,11 +104,7 @@ func fp_big_compare_shifted(left Vec[u32], right Vec[u32], bits u64) i32 {
         index -= 1;
         var shifted u32 = 0;
         if index >= words {
-            let limb = index - words;
-            shifted = fp_big_limb_at(right, limb) << offset;
-            if offset != 0 && limb > 0 {
-                shifted = shifted | (right[limb - 1] >> (32 - offset));
-            }
+            shifted = fp_big_shifted_limb(right, index - words, offset);
         }
         let actual = left[index];
         if actual < shifted {
@@ -130,19 +135,21 @@ func fp_big_bit_length(values Vec[u32]) u64 {
     return u64(length - 1) * 32 + bits;
 }
 
-// Requires left >= right. The caller supplies a private working vector.
-func fp_big_sub_inplace(left Vec[u32], right Vec[u32]) {
+// Requires left >= right * 2^bits and a private working vector for left.
+// No subtraction is needed in the low zero limbs of the shifted value.
+func fp_big_sub_shifted(left Vec[u32], right Vec[u32], bits u64) {
+    let words = usize(bits / 32);
+    let offset = u32(bits % 32);
+    let length = vec.len(left);
     var borrow u64 = 0;
-    for var index usize = 0; index < vec.len(left); index += 1 {
-        let left_limb = u64(left[index]);
-        let right_limb = u64(fp_big_limb_at(right, index)) + borrow;
-        if left_limb >= right_limb {
-            left[index] = u32(left_limb - right_limb);
-            borrow = 0;
-        } else {
-            left[index] = u32(left_limb + FP_BIG_BASE - right_limb);
-            borrow = 1;
-        }
+    var carry u64 = 0;
+    for var index = words; index < length; index += 1 {
+        let shifted = (u64(fp_big_limb_at(right, index - words)) << u64(offset)) | carry;
+        let difference = u64(left[index]) - (shifted & FP_BIG_MASK) - borrow;
+        left[index] = u32(difference & FP_BIG_MASK);
+        // A limb difference lies in [-2^32, 2^32). A set high bit is a borrow.
+        borrow = difference >> 63;
+        carry = shifted >> 32;
     }
 }
 
@@ -169,7 +176,7 @@ func fp_big_multiply(left Vec[u32], right Vec[u32]) Vec[u32] {
     return out;
 }
 
-// values = values * factor + add. factor is at most 10^9 and add is smaller
+// values = values * factor + add. factor fits in a u32 and add is smaller
 // than factor, so one u64 accumulator is enough for every limb step.
 func fp_big_multiply_add_small(values Vec[u32], factor u64, add u64) {
     var carry = add;
@@ -206,55 +213,39 @@ func fp_big_shift_left(values Vec[u32], bits u64) Vec[u32] {
     return out;
 }
 
-func fp_big_shift_right_one_inplace(values Vec[u32]) {
-    var carry u32 = 0;
-    var index = vec.len(values);
-    for index > 0 {
-        index -= 1;
-        let current = values[index];
-        values[index] = (current >> 1) | (carry << 31);
-        carry = current & 1;
-    }
-    fp_big_trim(values);
-}
-
 // Long division by repeated shifted subtraction. The divisor must be nonzero
-// and canonical. fp_round_ratio scales the inputs so the unrounded quotient
-// has at most 53 bits, and the initial trial shift is at most 53.
-func fp_big_divrem_inplace(remainder Vec[u32], divisor Vec[u32]) u64 {
-    if fp_big_compare(remainder, divisor) < 0 {
+// and canonical. highest_bit is floor(log2(dividend/divisor)); fp_round_ratio
+// already knows it from its exponent calculation. It is at most 52.
+func fp_big_divrem_inplace(remainder Vec[u32], divisor Vec[u32], highest_bit i64) u64 {
+    if highest_bit < 0 {
         return 0;
     }
-    let shift = fp_big_bit_length(remainder) - fp_big_bit_length(divisor);
-    let scaled = fp_big_shift_left(divisor, shift);
     var quotient u64 = 0;
-    var position = shift + 1;
+    var position = u64(highest_bit) + 1;
     for position > 0 {
         position -= 1;
-        if fp_big_compare(remainder, scaled) >= 0 {
-            fp_big_sub_inplace(remainder, scaled);
+        if fp_big_compare_shifted(remainder, divisor, position) >= 0 {
+            fp_big_sub_shifted(remainder, divisor, position);
             fp_big_trim(remainder);
             quotient = quotient | (u64(1) << position);
         }
-        fp_big_shift_right_one_inplace(scaled);
     }
     return quotient;
 }
 
-// 10^exponent built from exact small multiplications. The parser only calls
-// this after the decimal magnitude check, so exponent stays near the range in
-// which a float can be finite, not the much larger exponent field itself.
-func fp_big_pow10(exponent u64) Vec[u32] {
-    var result = fp_big_from_u64(1);
+// 5^exponent built from exact small multiplications. The separate power of
+// two in the decimal exponent is applied when the ratio is rounded.
+func fp_big_pow5(exponent u64) Vec[u32] {
+    let result = fp_big_from_u64(1);
     var remaining = exponent;
-    for remaining >= 9 {
-        fp_big_multiply_add_small(result, FP_BIG_DECIMAL_CHUNK, 0);
-        remaining -= 9;
+    for remaining >= FP_BIG_POW5_DIGITS {
+        fp_big_multiply_add_small(result, FP_BIG_POW5_CHUNK, 0);
+        remaining -= FP_BIG_POW5_DIGITS;
     }
     if remaining > 0 {
         var factor u64 = 1;
         for var index u64 = 0; index < remaining; index += 1 {
-            factor = factor * 10;
+            factor = factor * 5;
         }
         fp_big_multiply_add_small(result, factor, 0);
     }
