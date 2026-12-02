@@ -214,7 +214,7 @@ if(BUILD_TESTING)
   foreach(fixture IN ITEMS bounds-insert bounds-remove-at bounds-swap-remove)
     lang_add_stdlib_panic_fixture(vec.${fixture} stdlib_vec_sort_helpers/fixtures/${fixture} vec-index)
   endforeach()
-  foreach(fixture IN ITEMS pin-insert pin-remove-at pin-swap-remove pin-extend)
+  foreach(fixture IN ITEMS pin-insert pin-remove-at pin-tail-remove pin-swap-remove pin-extend)
     lang_add_stdlib_panic_fixture(vec.${fixture} stdlib_vec_sort_helpers/fixtures/${fixture} active-iteration)
   endforeach()
   foreach(path IN ITEMS stdlib_algo/panic-pin stdlib_sort/panic-pin

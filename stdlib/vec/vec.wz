@@ -72,14 +72,15 @@ pub func remove_at[T](values Vec[T], index usize) T {
     // active pin before any write. Trivial elements, unsupported initialization
     // and a temporary carry-allocation failure decline before writing, so the
     // pure source fallback below still runs.
-    if index + 1 < length &&
-       __woozy_vec_rotate_right_one[T](values, length - 1, index) {
+    let final_index = length - 1;
+    if index == final_index {
+        let last = pop_last(values);
+        return last;
+    }
+    if __woozy_vec_rotate_right_one[T](values, final_index, index) {
         return pop_last(values);
     }
     let last = pop_last(values);
-    if index == length - 1 {
-        return last;
-    }
     let removed = values[index];
     let count = length - index - 2;
     if count != 0 && !__woozy_vec_try_move_trivial[T](values, index, index + 1, count) {
