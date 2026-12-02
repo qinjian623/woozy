@@ -8,6 +8,7 @@ import "app/wzcc/nativeemit/systemops" as emitops;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
 import "app/wzcc/types" as types;
+import "std/map" as map;
 import "std/option" as option;
 import "std/strconv" as strconv;
 import "std/text" as text;
@@ -638,6 +639,31 @@ func b_call_instruction(i nativeir.Instruction, args Vec[emitcore.Value],
                     let target = emitcore.call_target(state, symbol);
                     let sig = emitcore.signature(i.signature, false, false,
                         inout state);
+                    switch state.frame.transferred_pushes {
+                        case option.Option.Some(transfers): {
+                            switch map.get(transfers, read_id(i.result)) {
+                                case option.Option.Some(slot): {
+                                    // The temporary remains live through the wrapper's entry
+                                    // safepoint and runtime append. Clear its active bit only
+                                    // after the Vec has consumed the pre-owned element.
+                                    emitvalues.gc_poll(inout state);
+                                    let type_id = emitcore.value_type(state, i.inputs[2]);
+                                    let address = emitcore.element_storage(type_id, args[2], inout state);
+                                    emitcore.runtime("lang_vec_push_v1", "void", [args[1], address], inout state);
+                                    let local = b_slot(state, slot);
+                                    switch local.active {
+                                        case option.Option.Some(active):
+                                            emitvalues.c_store(emitvalues.c_false(), active, inout state);
+                                        case option.Option.None:
+                                            throw emitcore.invalid("transferred Vec element has no active flag");
+                                    }
+                                    return emitcore.Value(type_name: "i8", reference: "0");
+                                }
+                                case option.Option.None: {}
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
                     return emitcore.call(sig, target, actual, inout state);
                 }
                 case option.Option.None: {

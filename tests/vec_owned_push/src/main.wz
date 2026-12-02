@@ -1,0 +1,133 @@
+package app;
+import "std/option" as option;
+import "std/vec" as vec;
+import "std/weak" as weak;
+
+struct Cell { value Vec[i32]; }
+struct Packet { inner Cell; }
+enum Variant { Saved(packet Packet); Empty; }
+
+func put(values Vec[Packet]) Weak[Vec[i32]] {
+    let owned Vec[i32] = [17];
+    let link = weak.downgrade[Vec[i32]](owned);
+    vec.push(values, Packet(inner: Cell(value: owned)));
+    return link;
+}
+
+func duplicate(values Vec[Packet]) {
+    let alias = values;
+    // Push through an alias, grow from one slot, and reuse a child from that slot.
+    vec.push(alias, Packet(inner: Cell(value: values[0].inner.value)));
+}
+
+func put_variant(values Vec[Variant]) Weak[Vec[i32]] {
+    let owned Vec[i32] = [30];
+    let link = weak.downgrade[Vec[i32]](owned);
+    vec.push(values, Variant.Saved(Packet(inner: Cell(value: owned))));
+    return link;
+}
+
+func check_owned() i32 {
+    let values = vec.empty[Packet]();
+    let link = put(values);
+    if !option.is_some(weak.upgrade(link)) { return 11; }
+    duplicate(values);
+    if vec.len(values) != 2 { return 12; }
+    {
+        let nested = values[1].inner.value;
+        nested[0] = 29;
+        if values[0].inner.value[0] != 29 { return 13; }
+    }
+    // The owning VecRead form must keep its existing copy.
+    vec.push(values, values[0]);
+    if vec.len(values) != 3 || values[2].inner.value[0] != 29 { return 14; }
+    vec.clear(values);
+    if option.is_some(weak.upgrade(link)) { return 15; }
+
+    let variants = vec.empty[Variant]();
+    let later = put_variant(variants);
+    if !option.is_some(weak.upgrade(later)) { return 16; }
+    switch vec.pop(variants) {
+        case option.Option.Some(item): {
+            switch item {
+                case Variant.Saved(packet):
+                    if packet.inner.value[0] != 30 { return 17; }
+                case Variant.Empty: return 18;
+            }
+        }
+        case option.Option.None: return 19;
+    }
+    if option.is_some(weak.upgrade(later)) { return 20; }
+
+    let nested = vec.empty[Vec[i32]]();
+    vec.push(nested, [33, 34]);
+    if nested[0][1] != 34 { return 21; }
+    return 0;
+}
+
+struct Payload { item Vec[i32]; }
+
+func clear_then_push(values Vec[Payload], incoming Payload) {
+    vec.clear(values);
+    vec.push(values, incoming);
+}
+
+func check_effectful_wrapper() i32 {
+    let data Vec[i32] = [3, 5];
+    let values Vec[Payload] = [Payload(item: data), Payload(item: data)];
+    let alias = values;
+    clear_then_push(alias, Payload(item: values[0].item));
+    if vec.len(values) != 1 || values[0].item[1] != 5 { return 1; }
+    values[0].item[0] = 19;
+    if data[0] != 19 { return 2; }
+    return 0;
+}
+
+// Weak is not a strong edge. The cycle becomes garbage, pressure from the
+// junk rounds reclaims it, and the canonical Weak slot must already be closed
+// before the next successful upgrade could observe it.
+struct Node {
+    value i32;
+    children Vec[Node];
+}
+
+func check_cycle() i32 {
+    var link Weak[Vec[Node]] = weak.empty[Vec[Node]]();
+    {
+        let cycle = vec.empty[Node]();
+        let alias = cycle;
+        vec.push(alias, Node(value: 2, children: cycle));
+        link = weak.downgrade[Vec[Node]](cycle);
+        switch weak.upgrade(link) {
+        case option.Option.Some(strong):
+            if strong[0].value != 2 {
+                return 1;
+            }
+        case option.Option.None:
+            return 2;
+        }
+    }
+    for var i i32 = 0; i < 512; i += 1 {
+        let junk = vec.empty[Node]();
+        vec.push(junk, Node(value: i + 1, children: junk));
+        if junk[0].children[0].value != i + 1 {
+            return 3;
+        }
+    }
+    switch weak.upgrade(link) {
+    case option.Option.Some(ignored):
+        return 4;
+    case option.Option.None:
+        return 0;
+    }
+}
+
+func main() i32 {
+    let owned = check_owned();
+    if owned != 0 { return owned; }
+    let refused = check_effectful_wrapper();
+    if refused != 0 { return 30 + refused; }
+    let cycle = check_cycle();
+    if cycle != 0 { return 40 + cycle; }
+    return 0;
+}

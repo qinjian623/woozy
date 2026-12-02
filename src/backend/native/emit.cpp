@@ -1881,6 +1881,7 @@ class Emitter {
 
 #include "borrowed_vec_pattern.inc"
 #include "borrowed_vec_reads.inc"
+#include "owned_vec_push.inc"
 
   void instruction(const ir::Instruction &i) {
     std::vector<llvm::Value *> args;
@@ -2459,7 +2460,19 @@ class Emitter {
         const auto hf = hir_functions.find(*call.direct_symbol);
         if (hf != hir_functions.end() && !hf->second->captures.empty())
           fail("direct call targets a capturing lambda entry");
-        v = builder.CreateCall(target, actual);
+        const auto transferred = transferred_vec_pushes.find(&i);
+        if (transferred != transferred_vec_pushes.end()) {
+          // Preserve the replaced wrapper's entry safepoint. The runtime
+          // still checks pinning, capacity and aliased storage, then consumes
+          // the pre-owned bytes on success.
+          gc_poll();
+          auto *element = element_storage(value_types.at(i.inputs[2]), args[2]);
+          runtime("lang_vec_push_v1", builder.getVoidTy(), {args[1], element});
+          builder.CreateStore(builder.getFalse(), active.at(transferred->second.value));
+          v = builder.getInt8(0);
+        } else {
+          v = builder.CreateCall(target, actual);
+        }
       } else if (call.kind == hir::CalleeKind::function_value) {
         v = indirect_call_operand(args[0], actual, i.signature, i.source);
       } else {
@@ -2487,6 +2500,7 @@ class Emitter {
     identify_borrowed_vec_reads(f);
     identify_projected_vec_reads(f);
     identify_string_read_arguments(f);
+    identify_transferred_vec_pushes(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];

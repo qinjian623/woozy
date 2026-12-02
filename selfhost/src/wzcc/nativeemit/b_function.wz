@@ -414,7 +414,8 @@ func b_rpo(function nativeir.Function) Vec[usize] {
 // functions.  Entry loop-exit collection is emitted here, so selecting it only
 // from emit_main would be too late.  emit_main still validates and records it.
 func emit_function(native_index usize, comparisons option.Option[map.Map[usize, bool]],
-    string_reads option.Option[StringReadProof], state inout emitcore.Emitter) throws emitcore.Error {
+    string_reads option.Option[StringReadProof], push_wrappers option.Option[map.Map[usize, bool]],
+    state inout emitcore.Emitter) throws emitcore.Error {
     let function = emitcore.b_native_function(state, native_index);
     let source = emitcore.b_source_by_native(state, native_index);
     b_reset_frame(native_index, inout state);
@@ -422,6 +423,11 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
         state.frame.borrowed_vec_read = state.vec_read_borrows[native_index];
     }
     if state.d.closed_gc_world {
+        switch push_wrappers {
+            case option.Option.Some(wrappers):
+                state.frame.transferred_pushes = transferred_vec_pushes(function, wrappers, inout state);
+            case option.Option.None: {}
+        }
         let plan = patternborrow.plan(function, state.input.hir);
         state.frame.borrowed_pattern_copies = plan.copies;
         state.frame.borrowed_pattern_slots = plan.slots;

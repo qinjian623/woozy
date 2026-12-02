@@ -1,0 +1,150 @@
+package nativeemit;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/values" as emitvalues;
+import "app/wzcc/nativeir" as ir;
+import "std/map" as map;
+import "std/option" as option;
+import "std/vec" as vec;
+
+struct TransferredPush { call_value usize; value usize; slot usize; }
+
+// The function must forward both ordinary parameters, in order, to the
+// verified vec_push operation. Borrow markers have no native effect.
+func is_vec_push_wrapper(body ir.Function, state emitcore.Emitter) bool throws emitcore.Error {
+    let signature = emitcore.type_of(state, body.signature);
+    if body.is_async || vec.len(body.handlers) != 0 || vec.len(body.blocks) != 1 ||
+       vec.len(body.slots) != 2 || option.is_some(signature.throws_type) ||
+       vec.len(signature.parameters) != 2 ||
+       !emitcore.b_kind_is(emitcore.type_of(state, signature.result).kind, model.TypeKind.Unit) {
+        return false;
+    }
+    for parameter in signature.parameters {
+        switch parameter.mode {
+            case model.ParamMode.Ordinary: {}
+            default: return false;
+        }
+    }
+    let block = body.blocks[0];
+    if vec.len(block.parameters) != 0 { return false; }
+    switch block.terminator.kind {
+        case ir.Exit.Return: {}
+        default: return false;
+    }
+    let forwarded = map.new[usize, u32]();
+    var pushed = false;
+    for i in block.instructions {
+        switch i.op {
+            case ir.Op.Load: {
+                let slot = body.slots[i.slot];
+                if slot.is_inout || slot.owning_parameter || option.is_none(slot.parameter) ||
+                   option.is_none(i.result) { return false; }
+                map.insert(forwarded, read_id(i.result), option.unwrap_or(slot.parameter, u32(2)));
+            }
+            case ir.Op.Borrow: {
+                let argument = map.get(forwarded, i.inputs[0]);
+                if option.is_none(argument) || option.is_none(i.result) { return false; }
+                map.insert(forwarded, read_id(i.result), option.unwrap_or(argument, u32(2)));
+            }
+            case ir.Op.SystemCall: {
+                // Operation 39 is __woozy_vec_push in the typed registry.
+                if pushed || option.unwrap_or(i.system, u32(0)) != 39 || vec.len(i.inputs) != 2 {
+                    return false;
+                }
+                if option.unwrap_or(map.get(forwarded, i.inputs[0]), u32(2)) != 0 ||
+                   option.unwrap_or(map.get(forwarded, i.inputs[1]), u32(2)) != 1 { return false; }
+                pushed = true;
+            }
+            case ir.Op.Constant: {
+                if !emitcore.b_kind_is(emitcore.type_of(state, i.type_id).kind, model.TypeKind.Unit) {
+                    return false;
+                }
+            }
+            case ir.Op.BeginBorrow: {}
+            case ir.Op.EndBorrow: {}
+            case ir.Op.OwnershipBegin: {}
+            case ir.Op.OwnershipEnd: {}
+            default: return false;
+        }
+    }
+    return pushed;
+}
+
+func vec_push_wrappers(state emitcore.Emitter) map.Map[usize, bool] throws emitcore.Error {
+    let wrappers = map.new[usize, bool]();
+    for body in state.input.functions {
+        if is_vec_push_wrapper(body, state) { map.insert(wrappers, body.symbol, true); }
+    }
+    return wrappers;
+}
+
+func transferred_vec_pushes(body ir.Function, wrappers map.Map[usize, bool],
+    state inout emitcore.Emitter) option.Option[map.Map[usize, usize]] throws emitcore.Error {
+    if body.is_async { return option.Option[map.Map[usize, usize]].None; }
+    let candidates = vec.empty[TransferredPush]();
+    for block in body.blocks {
+        let row = block.instructions;
+        for var pos usize = 3; pos < vec.len(row); pos += 1 {
+            let call = row[pos];
+            if !read_op(call.op, ir.Op.Call) || option.is_none(call.origin) ||
+               option.is_none(call.result) || vec.len(call.inputs) != 3 { continue; }
+            let create = row[pos - 3];
+            switch create.op {
+                case ir.Op.StructInit: {}
+                case ir.Op.EnumInit: {}
+                case ir.Op.VecInit: {}
+                default: continue;
+            }
+            let store = row[pos - 2];
+            let borrow = row[pos - 1];
+            let value = read_id(create.result);
+            if !read_op(store.op, ir.Op.Store) || !read_op(borrow.op, ir.Op.BeginBorrow) ||
+               store.inputs[0] != value || borrow.inputs[0] != value ||
+               borrow.slot != store.slot || call.inputs[2] != value { continue; }
+            let slot = body.slots[store.slot];
+            if option.is_some(slot.parameter) || slot.is_inout ||
+               !read_owner(slot, hir.OwnerKind.Temporary) || !emitvalues.owning(slot.type_id, inout state) {
+                continue;
+            }
+            let origin = b_call_origin(state, call.origin, call.source);
+            switch origin.kind {
+                case hir.CalleeKind.Direct: {
+                    switch origin.direct_symbol {
+                        case option.Option.Some(symbol): {
+                            if map.contains(wrappers, symbol) {
+                                vec.push(candidates, TransferredPush(call_value: read_id(call.result),
+                                    value: value, slot: store.slot));
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
+                }
+                default: {}
+            }
+        }
+    }
+
+    if vec.len(candidates) == 0 { return option.Option[map.Map[usize, usize]].None; }
+    let uses = map.new[usize, usize]();
+    let accesses = vec.make[usize](vec.len(body.slots), 0);
+    let destroys = vec.make[usize](vec.len(body.slots), 0);
+    for item in candidates { map.insert(uses, item.value, 0); }
+    for block in body.blocks {
+        for i in block.instructions {
+            for operand in i.inputs { projected_count_use(uses, operand); }
+            if projected_slot_access(i.op) { accesses[i.slot] = accesses[i.slot] + 1; }
+            if read_op(i.op, ir.Op.Destroy) { destroys[i.slot] = destroys[i.slot] + 1; }
+        }
+        for operand in block.terminator.inputs { projected_count_use(uses, operand); }
+    }
+    let transfers = map.new[usize, usize]();
+    for item in candidates {
+        if option.unwrap_or(map.get(uses, item.value), usize(0)) == 3 &&
+           accesses[item.slot] == 2 && destroys[item.slot] == 1 {
+            map.insert(transfers, item.call_value, item.slot);
+        }
+    }
+    return option.Option[map.Map[usize, usize]].Some(transfers);
+}

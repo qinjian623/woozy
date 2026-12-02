@@ -61,7 +61,9 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
         !project.hosted && vec.len(project.c_bindings) == 0;
     var comparisons = option.Option[map.Map[usize, bool]].None;
     var string_reads = option.Option[StringReadProof].None;
+    var push_wrappers = option.Option[map.Map[usize, bool]].None;
     if state.d.closed_gc_world {
+        push_wrappers = option.Option[map.Map[usize, bool]].Some(vec_push_wrappers(state));
         comparisons = option.Option[map.Map[usize, bool]].Some(projected_string_comparisons(state));
         try {
             let plans = vec_read_borrow_plans(inout state);
@@ -71,7 +73,7 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
     }
     for index in state.source_order {
         if emitcore.owns_function(state, input.functions[index].symbol) {
-            emit_function(index, comparisons, string_reads, inout state);
+            emit_function(index, comparisons, string_reads, push_wrappers, inout state);
         }
     }
     if emitcore.owns_function(state, entry) { emit_main(entry, inout state); }

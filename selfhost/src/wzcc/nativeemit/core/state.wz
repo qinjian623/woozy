@@ -4,6 +4,7 @@ import "app/wzcc/interface" as interface;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeir" as nativeir;
 import "app/wzcc/types" as types;
+import "std/map" as map;
 import "std/option" as option;
 import "std/vec" as vec;
 
@@ -252,6 +253,7 @@ pub struct FunctionFrame {
     pub projected_vec_reads Vec[bool];
     pub projected_vec_temporaries Vec[bool];
     pub projected_vec_copies Vec[bool];
+    pub transferred_pushes option.Option[map.Map[usize, usize]];
     pub blocks Vec[BlockRef];
     pub try_outputs Vec[TryOutput];
     pub incoming Vec[IncomingValue];
@@ -295,7 +297,8 @@ pub func empty_frame() FunctionFrame {
         borrowed_pattern_copies: [], borrowed_pattern_slots: [],
         borrowed_vec_read: option.Option[VecReadBorrowPlan].None,
         projected_vec_reads: [], projected_vec_temporaries: [],
-        projected_vec_copies: [], blocks: [],
+        projected_vec_copies: [], transferred_pushes: option.Option[map.Map[usize, usize]].None,
+        blocks: [],
         try_outputs: [], incoming: [], debug_slots: [], debug_scopes: [],
         debug_frame: option.Option[DebugFrame].None, async_state: option.Option[AsyncState].None);
 }
