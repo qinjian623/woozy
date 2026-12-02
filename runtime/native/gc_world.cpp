@@ -865,60 +865,48 @@ extern "C" void lang_gc_world_leave_fork_stable_v1(void) noexcept {
 
 extern "C" void lang_gc_world_enter_critical_v1(void) noexcept {
   const ThreadId tid = current_tid();
-  // Find, pin and validate the node under the same registry lock that publishes
-  // the new depth. The pin keeps the node alive after the unlock; no other
-  // transition can be interleaved with this critical entry.
+  // The registry owns the node throughout the lookup and depth update. Entry
+  // never uses the node after unlocking.
   registry_lock();
   Node *node = find_locked(tid);
   if (!node) {
     registry_unlock();
     gc_panic("critical-unregistered");
   }
-  __atomic_add_fetch(&node->refs, 1u, __ATOMIC_RELAXED);
-
   if (node->safe_depth != 0 || node->state == kStateSafe) {
     registry_unlock();
-    node_release(node);
     gc_panic("critical-in-safe");
   }
   if (node->state == kStateParked) {
     registry_unlock();
-    node_release(node);
     gc_panic("critical-while-parked");
   }
   if (node->state != kStateActive) {
     registry_unlock();
-    node_release(node);
     gc_panic("state-corruption");
   }
   if (node->critical_depth == kCriticalDepthMax) {
     registry_unlock();
-    node_release(node);
     gc_panic("critical-depth-overflow");
   }
   ++node->critical_depth;
   registry_unlock();
-  node_release(node);
 }
 
 extern "C" void lang_gc_world_leave_critical_v1(void) noexcept {
   const ThreadId tid = current_tid();
   // The depth decrement and the ACTIVE/PARKED decision happen under the same
-  // registry lock that finds and pins the node. If the outermost leave parks,
-  // the pin is held across notify/wait and released after the wakeup.
+  // registry lock that finds the node. Only a PARKED leave uses the node after
+  // unlocking, so only that path needs a reference across notify/wait.
   registry_lock();
   Node *node = find_locked(tid);
   if (!node) {
     registry_unlock();
     gc_panic("critical-unregistered");
   }
-  __atomic_add_fetch(&node->refs, 1u, __ATOMIC_RELAXED);
-
   bool park = false;
-  bool notify = false;
   if (node->critical_depth == 0) {
     registry_unlock();
-    node_release(node);
     gc_panic("leave-critical-without-enter");
   }
   --node->critical_depth;
@@ -926,33 +914,30 @@ extern "C" void lang_gc_world_leave_critical_v1(void) noexcept {
     // Still inside the graph-stable fork interval; defer a pending stop.
     if (node->state != kStateActive) {
       registry_unlock();
-      node_release(node);
       gc_panic("state-corruption");
     }
   } else if (node->critical_depth == 0) {
     if (request_active_locked() && !is_active_collector_locked(tid)) {
       if (node->state != kStateActive) {
         registry_unlock();
-        node_release(node);
         gc_panic("state-corruption");
       }
       node->state = kStateParked;
+      __atomic_add_fetch(&node->refs, 1u, __ATOMIC_RELAXED);
       park = true;
-      notify = true;
     } else {
       node->state = kStateActive;
     }
   } else if (node->state != kStateActive) {
     registry_unlock();
-    node_release(node);
     gc_panic("state-corruption");
   }
   registry_unlock();
 
-  if (notify)
-    notify_waiters();
-  if (park)
-    wait_until_resumed(node);
+  if (!park)
+    return;
+  notify_waiters();
+  wait_until_resumed(node);
   node_release(node);
 }
 
