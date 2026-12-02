@@ -1,5 +1,6 @@
 #include "alloc.hpp"
 
+#include <array>
 #include <new>
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -308,12 +309,34 @@ static inline void remove_nonfull(PoolPage *page) noexcept {
   page->prev_free = nullptr;
 }
 
+// A payload rounded to the slot alignment always has the same class as the
+// original request. Derive the lookup once from the allocator's size classes.
+static_assert(sizeof(AllocHeader) % kSmallAlignMax == 0);
+static_assert(kSmallClassCount <= 256);
+static_assert([] {
+  uint64_t previous = sizeof(AllocHeader);
+  for (uint64_t size : kSmallClassSizes) {
+    if (size <= previous || size % kSmallAlignMax != 0) return false;
+    previous = size;
+  }
+  return true;
+}(), "pool classes must be increasing and aligned");
+
+constexpr auto kPoolClassForUnits = [] {
+  std::array<uint8_t, kMaxSmallPayload / kSmallAlignMax + 1> classes{};
+  uint32_t index = 0;
+  for (uint64_t units = 0; units < classes.size(); ++units) {
+    const uint64_t needed = units * kSmallAlignMax + sizeof(AllocHeader);
+    while (needed > kSmallClassSizes[index])
+      ++index;
+    classes[units] = static_cast<uint8_t>(index);
+  }
+  return classes;
+}();
+
+// Both callers check the pool size limit before reaching this lookup.
 static inline uint32_t class_for(uint64_t size) noexcept {
-  const uint64_t needed = size + sizeof(AllocHeader);
-  for (uint32_t index = 0; index < kSmallClassCount; ++index)
-    if (needed <= kSmallClassSizes[index])
-      return index;
-  return kSmallClassCount;
+  return kPoolClassForUnits[(size + kSmallAlignMax - 1) / kSmallAlignMax];
 }
 
 static inline uint32_t empty_page_limit(uint32_t class_index) noexcept {
@@ -351,8 +374,6 @@ static PoolPage *new_pool_page(uint32_t class_index) noexcept {
 
 static void *small_alloc(uint64_t size) noexcept {
   const uint32_t class_index = class_for(size);
-  if (class_index == kSmallClassCount)
-    return nullptr;
 
   PoolLockGuard guard;
   ClassState &state = g_classes[class_index];

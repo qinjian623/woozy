@@ -87,6 +87,30 @@ static int test_boundaries() {
   return 0;
 }
 
+static int test_pool_class_lookup() {
+  constexpr uint64_t payloads[] = {
+      16, 32, 48, 80, 112, 176, 240, 368, 496, 1008, 2032, 4080, 8176, 16368};
+  constexpr auto count = sizeof(payloads) / sizeof(payloads[0]);
+  uint64_t size = 0;
+  for (std::size_t index = 0; index < count; ++index) {
+    const auto capacity = payloads[index];
+    for (; size <= capacity; ++size) {
+      void *pointer = lang_alloc_v1(size, 16);
+      if (!pointer)
+        return 23;
+      const bool fits = lang_alloc_fits_pool_slot(pointer, capacity) &&
+                        !lang_alloc_fits_pool_slot(pointer, capacity + 1);
+      lang_free_v1(pointer);
+      if (!fits)
+        return 24;
+      const auto next = index + 1 < count ? payloads[index + 1] : size;
+      if (lang_alloc_next_pool_payload(size) != next)
+        return 25;
+    }
+  }
+  return 0;
+}
+
 struct Block {
   void *pointer;
   uint64_t size;
@@ -472,6 +496,8 @@ int main(int argc, char **argv) {
   int result = test_invalid_requests();
   if (!result)
     result = test_boundaries();
+  if (!result)
+    result = test_pool_class_lookup();
   if (!result)
     result = test_many_live_and_out_of_order();
   if (!result)
