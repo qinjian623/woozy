@@ -186,6 +186,13 @@ template <typename Word>
 void fill_words(void *destination, const void *source, uint64_t count) noexcept {
   Word bits;
   __builtin_memcpy(&bits, source, sizeof(bits));
+#if defined(__x86_64__)
+  // The freestanding x86 memset uses rep stosb for this fill.
+  if (count > 1 && bits == 0) {
+    __builtin_memset(destination, 0, count * sizeof(bits));
+    return;
+  }
+#endif
   auto *out = static_cast<unsigned char *>(destination);
   for (uint64_t index = 0; index < count; ++index)
     __builtin_memcpy(out + index * sizeof(bits), &bits, sizeof(bits));
