@@ -647,7 +647,7 @@ func split_ascii_lines(out Vec[string], value string, length usize) {
         }
         var rune u32 = 0;
         for offset < limit {
-            rune = u32(__woozy_text_cursor_read(value,u64(offset)) >> 32);
+            rune = value[offset];
             if rune == 10 || rune == 13 { break; }
             offset += 1;
         }
@@ -664,8 +664,7 @@ func split_ascii_lines(out Vec[string], value string, length usize) {
         vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(offset)));
         start = offset + 1;
         if rune == 13 && start < length {
-            let following = __woozy_text_cursor_read(value,u64(start));
-            if u32(following >> 32) == 10 { start += 1; }
+            if value[start] == 10 { start += 1; }
         }
     }
     if start < length {
