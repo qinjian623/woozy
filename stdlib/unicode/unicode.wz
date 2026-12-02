@@ -214,18 +214,25 @@ pub func graphemes(value string) Vec[string] {
     return wz_grapheme_slices(value);
 }
 
-// Pure-ASCII scan: one code point per cluster except CR LF; direct slices, adjacency reload.
-// Reserve exactly one slot per cluster, including one slot per CR LF pair.
+// ASCII clusters are single bytes or CR LF. Use immutable ASCII literals
+// for those complete clusters instead of retaining the input for each slot.
 func graphemes_ascii(value string,total usize) Vec[string] {
     let out = vec.empty[string]();
     vec.reserve(out,count_ascii_graphemes(value,total));
-    var start usize = 0;
-    for var index usize = 1; index < total; index += 1 {
-        if !(value[index-1] == 0x0d && value[index] == 0x0a) {
-            vec.push(out,value[start:index]);
-            start = index;
+    var index usize = 0;
+    for index < total {
+        let current = value[index];
+        if current == 0x0d && index + 1 < total && value[index+1] == 0x0a {
+            vec.push(out,"\r\n");
+            index += 2;
+        } else {
+            try {
+                vec.push(out,text.from_rune(current));
+            } catch error text.Error {
+                vec.push(out,value[index:index+1]);
+            }
+            index += 1;
         }
     }
-    vec.push(out,value[start:total]);
     return out;
 }
