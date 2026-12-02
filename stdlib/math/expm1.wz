@@ -1,0 +1,92 @@
+/* origin: FreeBSD /usr/src/lib/msun/src/s_expm1.c */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+package math;
+
+// Follows the vendored musl expm1.c. See runtime/native/math/COPYRIGHT.
+pub func expm1(value0 f64) f64 {
+    let bits = __woozy_num_f64_bits(value0);
+    let magnitude = bits & 0x7fffffffffffffff;
+    let high = u32(magnitude >> 32);
+    let negative = (bits >> 63) != 0;
+    if high < 0x3c900000 {
+        // Keep signed zero and subnormals; C's f32 cast only sets exception flags.
+        return value0;
+    }
+    let power_max = __woozy_math_f64_from_bits(0x7fe0000000000000);
+    if high >= 0x4043687a {
+        if magnitude > 0x7ff0000000000000 { return value0; }
+        if negative { return -1.0; }
+        let overflow = __woozy_math_f64_from_bits(0x40862e42fefa39ef);
+        if value0 > overflow { return value0 * power_max; }
+    }
+
+    var x = value0;
+    var correction = 0.0;
+    var exponent i32 = 0;
+    if high > 0x3fd62e42 {
+        let ln2_high = __woozy_math_f64_from_bits(0x3fe62e42fee00000);
+        let ln2_low = __woozy_math_f64_from_bits(0x3dea39ef35793c76);
+        var leading f64 = 0.0;
+        var trailing f64 = 0.0;
+        if high < 0x3ff0a2b2 {
+            if negative {
+                leading = x + ln2_high;
+                trailing = -ln2_low;
+                exponent = -1;
+            } else {
+                leading = x - ln2_high;
+                trailing = ln2_low;
+                exponent = 1;
+            }
+        } else {
+            // Above this high word, finite unsaturated x always reduces with k=1024.
+            if high >= 0x40862b7e { exponent = 1024; }
+            else {
+                let inverse_ln2 = __woozy_math_f64_from_bits(0x3ff71547652b82fe);
+                var offset = 0.5;
+                if negative { offset = -0.5; }
+                exponent = i32(inverse_ln2 * x + offset);
+            }
+            let k = f64(exponent);
+            leading = x - k * ln2_high;
+            trailing = k * ln2_low;
+        }
+        x = leading - trailing;
+        correction = (leading - x) - trailing;
+    }
+
+    let q1 = __woozy_math_f64_from_bits(0xbfa11111111110f4);
+    let q2 = __woozy_math_f64_from_bits(0x3f5a01a019fe5585);
+    let q3 = __woozy_math_f64_from_bits(0xbf14ce199eaadbb7);
+    let q4 = __woozy_math_f64_from_bits(0x3ed0cfca86e65239);
+    let q5 = __woozy_math_f64_from_bits(0xbe8afdb76e09c32d);
+    let half_x = 0.5 * x;
+    let half_square = x * half_x;
+    let r = 1.0 + half_square * (q1 + half_square * (q2 + half_square * (q3 + half_square * (q4 + half_square * q5))));
+    let t = 3.0 - r * half_x;
+    let e = half_square * ((r - t) / (6.0 - x * t));
+    if exponent == 0 { return x - (x * e - half_square); }
+    let error = (x * (e - correction) - correction) - half_square;
+    if exponent == -1 { return 0.5 * (x - error) - 0.5; }
+    if exponent == 1 {
+        if x < -0.25 { return -2.0 * (error - (x + 0.5)); }
+        return 1.0 + 2.0 * (x - error);
+    }
+
+    // Restore the power of two, keeping the small term on the side where it is exact.
+    if exponent == 1024 { return ((x - error + 1.0) * 2.0) * power_max - 1.0; }
+    let scale = __woozy_math_f64_from_bits(u64(1023 + exponent) << 52);
+    if exponent < 0 || exponent > 56 { return (x - error + 1.0) * scale - 1.0; }
+    let inverse_scale = __woozy_math_f64_from_bits(u64(1023 - exponent) << 52);
+    if exponent < 20 { return (x - error + (1.0 - inverse_scale)) * scale; }
+    return (x - (error + inverse_scale) + 1.0) * scale;
+}

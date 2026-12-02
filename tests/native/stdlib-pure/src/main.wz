@@ -233,6 +233,17 @@ func main() i32 throws strconv.Error {
        math.log10(subnormal) != -323.3062153431158 ||
        math.log10(0.9999999999999999) != -4.821637332766436e-17 ||
        math.log10(1.0000000000000002) != 9.64327466553287e-17 { return 54; }
+    if math.expm1(value0: -0.0) != 0.0 || !math.signbit(math.expm1(-0.0)) ||
+       math.expm1(0.0) != 0.0 || math.signbit(math.expm1(0.0)) ||
+       math.expm1(subnormal) != subnormal || math.expm1(-subnormal) != -subnormal ||
+       math.expm1(1.0) != 1.718281828459045 || math.expm1(-1.0) != -0.6321205588285577 ||
+       math.expm1(0.3465735902799727) != 0.41421356237309515 ||
+       math.expm1(13.516370020918933) != 741454.2001894645 ||
+       math.expm1(709.436139303104) != 1.271161006153651e308 ||
+       math.expm1(709.782712893384) != 1.7976931348622732e308 ||
+       math.expm1(709.7827128933841) != -infinity || math.expm1(-infinity) != -infinity ||
+       math.expm1(infinity) != -1.0 || math.expm1(-39.0) != -1.0 ||
+       !math.isnan(math.expm1(negative_nan)) { return 55; }
     try {
         let value = strconv.parse_f64(long_non_ascii);
         return 27;
