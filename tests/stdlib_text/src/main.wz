@@ -64,6 +64,14 @@ func check_legacy() i32 {
     if !text.contains("a\0b", "\0") { return 114; }
     if text.ascii_lower("AZ中") != "az中" { return 115; }
     if text.ascii_upper("az中") != "AZ中" { return 116; }
+    var case_source = "x" + text.repeat("Eé\0Zß🧪x",2) + "y";
+    let case_view = case_source[1:text.len(case_source)-1];
+    let lowered_case = text.ascii_lower(case_view);
+    let uppered_case = text.ascii_upper(case_view);
+    if case_source != "xEé\0Zß🧪xEé\0Zß🧪xy" { return 116; }
+    case_source = "replaced";
+    if lowered_case != "eé\0zß🧪xeé\0zß🧪x" ||
+       uppered_case != "Eé\0Zß🧪XEé\0Zß🧪X" { return 116; }
     let bytes = text.bytes("中\0😀");
     try {
         if text.from_bytes(bytes) != "中\0😀" { return 117; }

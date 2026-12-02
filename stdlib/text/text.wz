@@ -820,28 +820,30 @@ func ascii_shift(value string, source_first u8, source_last u8,
         if rune < u32(source_first) || rune > u32(source_last) {
             return value;
         }
+        let offset = u64(target_first) + u64(rune - u32(source_first));
+        return __woozy_text_cursor_slice(ASCII_SCALARS,offset,offset+1);
     }
-    // There is no zero-copy byte view in the public text API. Detecting that a
-    // longer string has no byte in this range therefore costs one O(n)
-    // bytes(value) scratch copy. The output buffer is only allocated after a
-    // matching ASCII byte is found.
+    var first usize = 0;
+    if length == byte_len(value) {
+        for first < length {
+            let rune = value[first];
+            if rune >= u32(source_first) && rune <= u32(source_last) { break; }
+            first += 1;
+        }
+        if first == length { return value; }
+    }
     let data = bytes(value);
+    let size = vec.len(data);
     var changed = false;
-    for byte in data {
+    for var index = first; index < size; index += 1 {
+        let byte = data[index];
         if byte >= source_first && byte <= source_last {
+            data[index] = target_first + (byte-source_first);
             changed = true;
-            break;
         }
     }
     if !changed { return value; }
-    let out = vec.empty[u8]();
-    vec.reserve(out,vec.len(data));
-    for byte in data {
-        if byte >= source_first && byte <= source_last {
-            vec.push(out,target_first + (byte-source_first));
-        } else { vec.push(out,byte); }
-    }
-    return text_from_buffer(out);
+    return text_from_buffer(data);
 }
 func append_bytes(out Vec[u8], source Vec[u8]) {
     vec.extend(out,source);
