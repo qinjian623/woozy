@@ -93,9 +93,11 @@ pub func casefold(value string) string {
 // specified by UnicodeData.txt plus the unconditional SpecialCasing.txt
 // mappings. The result is not locale-sensitive.
 pub func upper(value string) string {
+    let total = text.byte_len(value);
+    if total == 0 { return value; }
+    if total == 1 { return text.ascii_upper(value); }
     let data = text.bytes(value);
-    if text.byte_len(value) == text.len(value) { return ascii_case(value,data,false); }
-    let total = vec.len(data);
+    if total == text.len(value) { return ascii_case(value,data,false); }
     let out = vec.empty[u8]();
     vec.reserve(out,total);
     var offset usize = 0;
@@ -119,9 +121,11 @@ pub func upper(value string) string {
 // Full default Unicode lowercase conversion, including the Final_Sigma
 // context rule. Locale-specific mappings (for example Turkic) are not used.
 pub func lower(value string) string {
+    let total = text.byte_len(value);
+    if total == 0 { return value; }
+    if total == 1 { return text.ascii_lower(value); }
     let data = text.bytes(value);
-    if text.byte_len(value) == text.len(value) { return ascii_case(value,data,true); }
-    let total = vec.len(data);
+    if total == text.len(value) { return ascii_case(value,data,true); }
     let out = vec.empty[u8]();
     vec.reserve(out,total);
     var offset usize = 0;

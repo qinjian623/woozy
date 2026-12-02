@@ -10,6 +10,10 @@ func check_basic() i32 {
     if unicode.lower("") != "" { return 102; }
     if unicode.upper("Hello, World!") != "HELLO, WORLD!" { return 103; }
     if unicode.lower("Hello, World!") != "hello, world!" { return 104; }
+    if unicode.upper("a") != "A" || unicode.upper("z") != "Z" ||
+       unicode.upper("Z") != "Z" || unicode.upper("[") != "[" { return 111; }
+    if unicode.lower("A") != "a" || unicode.lower("Z") != "z" ||
+       unicode.lower("a") != "a" || unicode.lower("{") != "{" { return 112; }
     if unicode.upper("abcXYZ") != "ABCXYZ" { return 107; }
     if unicode.lower("abcXYZ") != "abcxyz" { return 108; }
     if text.byte_len(unicode.upper("ß")) != 2 { return 109; }
