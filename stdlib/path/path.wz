@@ -117,12 +117,62 @@ pub func join(left string, right string) string {
     if left == "" || is_absolute(right) { return clean(right); }
     return clean(left+"/"+right);
 }
-pub func base(value string) string {
-    let normalized = normalize(value);
-    let start = text.len(normalized.value)-normalized.last_width;
-    if start == 0 { return normalized.value; }
-    return normalized.value[start:];
+// Scan only far enough to find the surviving final component. A parent
+// marker can cancel only a component to its left, so the remaining prefix
+// cannot affect the result.
+func last_piece(value string, want_extension bool) string {
+    let length = text.len(value);
+    let ascii = length == text.byte_len(value);
+    var position = length;
+    var cursor = text.cursor_end(value);
+    var parents usize = 0;
+    for position != 0 {
+        let end = position;
+        var start = end;
+        var dot = end;
+        var first u32 = 0;
+        var last u32 = 0;
+        for position != 0 {
+            position -= 1;
+            var rune u32 = 0;
+            if ascii { rune = value[position]; }
+            else { rune = text.cursor_previous(value,inout cursor); }
+            if rune == 47 { break; }
+            if start == end { last = rune; }
+            first = rune;
+            start = position;
+            if want_extension && dot == end && rune == 46 { dot = position; }
+        }
+        let count = end-start;
+        if count == 0 || (count == 1 && first == 46) { continue; }
+        if count == 2 && first == 46 && last == 46 {
+            parents += 1;
+            continue;
+        }
+        if parents != 0 {
+            parents -= 1;
+            continue;
+        }
+        if want_extension {
+            if dot == start || dot == end { return ""; }
+            return value[dot:end];
+        }
+        if start == 0 && end == length { return value; }
+        return value[start:end];
+    }
+    if is_absolute(value) {
+        if want_extension { return ""; }
+        return "/";
+    }
+    if parents != 0 {
+        if want_extension { return "."; }
+        return "..";
+    }
+    if want_extension { return ""; }
+    return ".";
 }
+
+pub func base(value string) string { return last_piece(value,false); }
 pub func dir(value string) string {
     let normalized = normalize(value);
     let start = text.len(normalized.value)-normalized.last_width;
@@ -133,13 +183,4 @@ pub func dir(value string) string {
     if start == 1 { return "/"; }
     return normalized.value[:start-1];
 }
-pub func extension(value string) string {
-    let name = base(value);
-    switch text.find_last(name,".") {
-        case option.Option.Some(index): {
-            if index == 0 { return ""; }
-            return name[index:];
-        }
-        case option.Option.None: return "";
-    }
-}
+pub func extension(value string) string { return last_piece(value,true); }
