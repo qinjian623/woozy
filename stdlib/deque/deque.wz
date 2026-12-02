@@ -44,7 +44,7 @@ pub func with_capacity[T](minimum usize) Deque[T] {
     if minimum > capacity { capacity = minimum; }
     let slots = vec.make[option.Option[T]](capacity, option.Option[T].None);
     return Deque[T](slots:slots,
-                    cursor:vec.make[Cursor](1,Cursor(head:0,length:0,capacity:capacity)));
+                    cursor:[Cursor(head:0,length:0,capacity:capacity)]);
 }
 
 // len returns the number of stored elements.
