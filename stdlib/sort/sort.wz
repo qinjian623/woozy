@@ -22,15 +22,24 @@ func merge[T](values Vec[T], scratch Vec[T], left usize, middle usize,
     var lower usize = left;
     var upper usize = middle;
     var out usize = left;
-    for lower < middle && upper < right {
-        if less(values[upper], values[lower]) {
-            scratch[out] = values[upper];
+    // The caller's comparator cannot modify values. Read a new head only
+    // when its run advances, and publish nothing to values during comparisons.
+    var high = values[upper];
+    var low = values[lower];
+    for true {
+        if less(high, low) {
+            scratch[out] = move high;
             upper += 1;
+            out += 1;
+            if upper == right { break; }
+            high = values[upper];
         } else {
-            scratch[out] = values[lower];
+            scratch[out] = move low;
             lower += 1;
+            out += 1;
+            if lower == middle { break; }
+            low = values[lower];
         }
-        out += 1;
     }
     for lower < middle {
         scratch[out] = values[lower];
@@ -49,10 +58,19 @@ func merge[T](values Vec[T], scratch Vec[T], left usize, middle usize,
 
 func sort_range[T](values Vec[T], scratch inout Vec[T], left usize,
     right usize, less func(T, T) bool) {
-    if right - left <= 1 {
+    let length = right - left;
+    if length <= 1 { return; }
+    let middle = left + length / 2;
+    if length == 2 {
+        // A pair needs one comparison and a stable swap, with no scratch.
+        let high = values[middle];
+        let low = values[left];
+        if less(high, low) {
+            values[left] = move high;
+            values[middle] = move low;
+        }
         return;
     }
-    let middle = left + (right - left) / 2;
     sort_range(values, inout scratch, left, middle, less);
     sort_range(values, inout scratch, middle, right, less);
     // Adjacent runs that already order correctly need no merge, which keeps
