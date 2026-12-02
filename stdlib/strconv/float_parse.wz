@@ -107,9 +107,8 @@ struct FpU128 {
     hi u64;
 }
 
-// Result of the Eisel-Lemire path. ok is false when the exact integer kernel
-// must decide the value (more than 19 significant digits, or a rounding
-// ambiguity the approximation cannot resolve).
+// Result of the Eisel-Lemire path. ok is false when the rounded bounds
+// disagree and the exact integer kernel must decide the value.
 struct FpEl {
     ok bool;
     number FpNumber;
@@ -127,10 +126,8 @@ struct FpScan {
     first_ordinal usize;
     last_ordinal usize;
     exponent i64;
-    // The scanner also accumulates up to FP_FAST_DECIMAL_DIGITS significant
-    // digits for the Clinger path. Extra digits are allowed only when they
-    // are trailing zeros; otherwise fast_ok is false and the exact kernel
-    // consumes the same scan without another pass over the mantissa.
+    // The scan retains up to 19 significant digits. fast_ok means the
+    // retained prefix includes every nonzero digit.
     fast_mantissa u64;
     fast_ok bool;
 }
@@ -218,9 +215,8 @@ func fp_scan_float(data string) FpScan {
     var found_nonzero = false;
     var first_ordinal usize = 0;
     var last_ordinal usize = 0;
-    // Scans digits, the optional dot, and the significant-digit prefix in one
-    // pass. The prefix is enough for the Clinger path; if any later digit is
-    // nonzero, fast_ok stays false and the exact kernel is used.
+    // Read the digit span, decimal point and significant-digit prefix
+    // together. A nonzero digit after the prefix clears fast_ok.
     var fast_digits usize = 0;
     var fast_mantissa u64 = 0;
     var fast_ok = true;
@@ -637,27 +633,10 @@ func fp_el_product(exponent i64, value u64, precision u32) FpU128 {
     return product;
 }
 
-// Eisel-Lemire conversion for at most 19 exactly accumulated significant
-// digits. This covers the common short spellings whose decimal exponent is
-// outside Clinger's exact power-of-ten window, and mantissas wider than the
-// destination precision. A negative power2 marks an approximation that the
-// exact integer kernel must re-decide; callers never observe a partial value.
-func fp_try_eisel_lemire(scanned FpScan, width u32) FpEl {
-    let empty = fp_exact_number(FP_KIND_FINITE, scanned.negative, 0, 0);
-    if !scanned.fast_ok {
-        return FpEl(ok: false, number: empty);
-    }
-    let decimal_exponent = scanned.exponent +
-    i64(scanned.dot_digits) - i64(scanned.last_ordinal);
-    var mantissa = scanned.fast_mantissa;
-    // Trailing zeros are not part of the significant span used by the
-    // exponent formula, so remove them without changing the exponent.
-    for mantissa % 10 == 0 && mantissa != 0 {
-        mantissa = mantissa / 10;
-    }
-    if mantissa == 0 {
-        return FpEl(ok: false, number: empty);
-    }
+// Eisel-Lemire conversion of mantissa * 10^decimal_exponent. The mantissa
+// is in 1..10^19, including the upper endpoint of a truncated prefix.
+func fp_el_decimal(mantissa u64, decimal_exponent i64, negative bool,
+    width u32) FpNumber {
     var explicit_bits u32 = 52;
     var minimum_exponent i64 = -1023;
     var infinite_power i64 = 2047;
@@ -678,12 +657,12 @@ func fp_try_eisel_lemire(scanned FpScan, width u32) FpEl {
     }
     if decimal_exponent < smallest_exponent {
         // Every value below this bound rounds to a signed zero.
-        return FpEl(ok: true, number: fp_exact_number(FP_KIND_FINITE,
-                scanned.negative, 0, 0));
+        return fp_exact_number(FP_KIND_FINITE,
+                negative, 0, 0);
     }
     if decimal_exponent > largest_exponent {
-        return FpEl(ok: true, number: fp_exact_number(FP_KIND_INFINITY,
-                scanned.negative, 0, 0));
+        return fp_exact_number(FP_KIND_INFINITY,
+                negative, 0, 0);
     }
     let leading = fp_clz64(mantissa);
     let normalized = mantissa << u64(leading);
@@ -696,8 +675,8 @@ func fp_try_eisel_lemire(scanned FpScan, width u32) FpEl {
     i64(leading) - minimum_exponent;
     if power2 <= 0 {
         if -power2 + 1 >= 64 {
-            return FpEl(ok: true, number: fp_exact_number(FP_KIND_FINITE,
-                    scanned.negative, 0, 0));
+            return fp_exact_number(FP_KIND_FINITE,
+                    negative, 0, 0);
         }
         let subnormal_shift = -power2 + 1;
         answer_mantissa = answer_mantissa >> u64(subnormal_shift);
@@ -706,9 +685,9 @@ func fp_try_eisel_lemire(scanned FpScan, width u32) FpEl {
         // Whether the rounded mantissa reaches the minimum normal or stays
         // subnormal, the effective exponent is 1-bias. The stored significand
         // already carries the implicit bit when it crosses that boundary.
-        return FpEl(ok: true, number: fp_exact_number(FP_KIND_FINITE,
-                scanned.negative, answer_mantissa,
-                1 - bias - i64(explicit_bits)));
+        return fp_exact_number(FP_KIND_FINITE,
+                negative, answer_mantissa,
+                1 - bias - i64(explicit_bits));
     }
     // A product ending in ...FFF can hide a carry from the second table word;
     // the approximation above added it. When the discarded bits are exactly
@@ -732,12 +711,42 @@ func fp_try_eisel_lemire(scanned FpScan, width u32) FpEl {
     // exactly that bit, so OR is a no-op there.
     answer_mantissa |= u64(1) << u64(explicit_bits);
     if power2 >= infinite_power {
-        return FpEl(ok: true, number: fp_exact_number(FP_KIND_INFINITY,
-                scanned.negative, 0, 0));
+        return fp_exact_number(FP_KIND_INFINITY,
+                negative, 0, 0);
     }
-    return FpEl(ok: true, number: fp_exact_number(FP_KIND_FINITE,
-            scanned.negative, answer_mantissa,
-            power2 - bias - i64(explicit_bits)));
+    return fp_exact_number(FP_KIND_FINITE,
+            negative, answer_mantissa,
+            power2 - bias - i64(explicit_bits));
+}
+
+func fp_try_eisel_lemire(scanned FpScan, width u32) FpEl {
+    if !scanned.fast_ok {
+        // The first 19 significant digits are a lower bound. At least one
+        // nonzero digit was discarded, so incrementing that prefix gives an
+        // upper bound at the same decimal scale. IEEE rounding is monotone.
+        let exponent = scanned.exponent + i64(scanned.dot_digits) -
+            i64(scanned.first_ordinal) - i64(FP_FAST_DECIMAL_DIGITS);
+        let mantissa = scanned.fast_mantissa;
+        let lower = fp_el_decimal(mantissa, exponent, scanned.negative, width);
+        let upper = fp_el_decimal(mantissa + 1, exponent, scanned.negative, width);
+        let same = lower.kind == upper.kind &&
+            lower.significand == upper.significand && lower.exponent == upper.exponent;
+        return FpEl(ok: same, number: lower);
+    }
+    let decimal_exponent = scanned.exponent +
+        i64(scanned.dot_digits) - i64(scanned.last_ordinal);
+    var mantissa = scanned.fast_mantissa;
+    // Trailing zeros are not part of the significant span used by the
+    // exponent formula, so remove them without changing the exponent.
+    for mantissa % 10 == 0 && mantissa != 0 {
+        mantissa = mantissa / 10;
+    }
+    if mantissa == 0 {
+        return FpEl(ok: false, number: fp_exact_number(
+            FP_KIND_FINITE, scanned.negative, 0, 0));
+    }
+    return FpEl(ok: true, number: fp_el_decimal(
+        mantissa, decimal_exponent, scanned.negative, width));
 }
 
 func fp_exact_from_scan(data Vec[u8], scanned FpScan,

@@ -93,6 +93,11 @@ func main() i32 throws strconv.Error {
        18446744073709549568.0 {
         return 89;
     }
+    // Both bounds round to 1. The upper bound carries out of the 19-digit prefix.
+    let long_prefix = "0.0009999999999999999999999992e+3";
+    if strconv.parse_f32(long_prefix) != 1.0 || strconv.parse_f64(long_prefix) != 1.0 {
+        return 91;
+    }
     let midpoint = "1.00000000000000011102230246251565404236316680908203125";
     if strconv.parse_f64(midpoint) != 1.0 ||
        strconv.parse_f64(midpoint + text.repeat("0", 800) + "1") != 1.0000000000000002 {
