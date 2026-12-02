@@ -48,10 +48,9 @@ pub func close(socket Socket) throws os.Error { os.close(file(socket)); }
 const INVALID_IPV4_BITS u64 = 0x100000000;
 
 // Dotted decimal has four components of one to three ASCII digits.
-func ipv4_bits(value string, start usize) u64 {
-    let end = text.len(value);
+func ipv4_bits(value string, start usize, end usize) u64 {
     let length = end-start;
-    if length < 7 || length > 15 || text.byte_len(value) != end {
+    if length < 7 || length > 15 || text.byte_len(value) != text.len(value) {
         return INVALID_IPV4_BITS;
     }
     var combined u32 = 0;
@@ -78,12 +77,15 @@ func ipv4_bits(value string, start usize) u64 {
     if separators != 3 || !has_digit { return INVALID_IPV4_BITS; }
     return u64((combined << 8) | number);
 }
-func ipv4(value string) Address throws os.Error {
-    let combined = ipv4_bits(value,0);
-    if combined == INVALID_IPV4_BITS { throw os.Error.System(22,0); }
-    return Address(family:AF_INET,port:0,flags:0,scope:0,reserved:0,
+func ipv4_address(combined u64, port u16) Address {
+    return Address(family:AF_INET,port:port,flags:0,scope:0,reserved:0,
         data:[u8(combined >> 24),u8((combined >> 16) & 255),
               u8((combined >> 8) & 255),u8(combined & 255)]);
+}
+func ipv4(value string) Address throws os.Error {
+    let combined = ipv4_bits(value,0,text.len(value));
+    if combined == INVALID_IPV4_BITS { throw os.Error.System(22,0); }
+    return ipv4_address(combined,0);
 }
 pub func inet_pton(family i32, value string) Address throws os.Error {
     if family == AF_INET { return ipv4(value); }
@@ -176,6 +178,10 @@ pub func poll(rows Vec[PollFd], timeout_ms i32) i32 throws os.Error {
 
 pub const AF_UNSPEC i32 = 0;
 pub func getaddrinfo(hostname string, port u16, family i32) Vec[Address] throws os.Error {
+    if family == AF_INET || family == AF_UNSPEC {
+        let combined = ipv4_literal_bits(hostname);
+        if combined != INVALID_IPV4_BITS { return [ipv4_address(combined,port)]; }
+    }
     if family == AF_INET6 || family == AF_UNSPEC {
         let end = ipv6_literal_end(hostname);
         if end != 0 {

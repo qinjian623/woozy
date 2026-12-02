@@ -161,6 +161,12 @@ func numeric_lookup() bool throws os.Error {
     vec.clear(rows);
     if address.family != net.AF_INET6 || address.port != 65535 || address.flags != 0 ||
        address.scope != 0 || net.inet_ntop(address) != "2001:db8::1" { return false; }
+    let dotted = net.getaddrinfo("255.255.255.255.",65535,net.AF_UNSPEC);
+    if vec.len(dotted) != 1 { return false; }
+    let broadcast = dotted[0];
+    vec.clear(dotted);
+    if broadcast.family != net.AF_INET || broadcast.port != 65535 || broadcast.flags != 0 ||
+       broadcast.scope != 0 || net.inet_ntop(broadcast) != "255.255.255.255" { return false; }
     let loopback = net.getaddrinfo("LOCALHOST.",0,net.AF_INET6);
     if vec.len(loopback) != 1 || net.inet_ntop(loopback[0]) != "::1" { return false; }
     return lookup_error("::1.",net.AF_INET,2) &&

@@ -55,7 +55,7 @@ func ipv6(value string) Address throws os.Error {
         }
         if dotted {
             if groups > 6 { throw os.Error.System(22,0); }
-            let packed = ipv4_bits(value,start);
+            let packed = ipv4_bits(value,start,length);
             if packed == INVALID_IPV4_BITS { throw os.Error.System(22,0); }
             push_ipv6(inout words,packed,32);
             groups += 2;

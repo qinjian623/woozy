@@ -2,6 +2,16 @@ package net;
 
 import "std/text" as text;
 
+func ipv4_literal_bits(hostname string) u64 {
+    let length = text.len(hostname);
+    if length < 7 || length > 16 || text.byte_len(hostname) != length {
+        return INVALID_IPV4_BITS;
+    }
+    var end = length;
+    if hostname[end-1] == 46 { end -= 1; }
+    return ipv4_bits(hostname,0,end);
+}
+
 func ipv6_literal_end(hostname string) usize {
     let length = text.len(hostname);
     // A numeric address fits in 45 bytes before the optional final dot.
