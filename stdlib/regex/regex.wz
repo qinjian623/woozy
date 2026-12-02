@@ -638,11 +638,12 @@ func append_byte_range(out Vec[u8], data Vec[u8], start usize, end usize) {
     }
 }
 
-// At the final boundary, neither search consumes any code points.
-// Keep the source count for end assertions without decoding its prefix.
+// A one-shot search reads only the requested suffix. Its decoded input
+// starts at from, while assertions and match spans use the original indexes.
 func find_input(value string, from usize, count usize) Vec[u32] {
     if from == count { return []; }
-    return text.runes(value);
+    if from == 0 { return text.runes(value); }
+    return text.runes(value[from:]);
 }
 
 // Find the earliest start at or after from, then its longest end.
@@ -656,6 +657,7 @@ func search_runner_with_scratch(runner Runner, from usize, count usize,
     }
     var best_start = NO_STATE;
     var best_end usize = 0;
+    let input_start = count - vec.len(runner.input);
     var position usize = from;
     // compile_pattern appends the sole MATCH instruction after all others.
     let match_state = vec.len(runner.compiled.states) - 1;
@@ -676,7 +678,7 @@ func search_runner_with_scratch(runner Runner, from usize, count usize,
            (vec.len(runner.active) == 0 || runner.starts[runner.active[0]] > best_start) {
             break;
         }
-        let rune = runner.input[position];
+        let rune = runner.input[position - input_start];
         let active = vec.len(runner.active);
         for var index usize = 0; index < active; index += 1 {
             let state = runner.active[index];
@@ -1068,6 +1070,7 @@ func search_captures(runner CaptureRunner, from usize, count usize,
     var best_start = NO_STATE;
     var best_end usize = 0;
     var best_tags = vec.empty[usize]();
+    let input_start = count - vec.len(runner.input);
     var position usize = from;
     // Tags are immutable outside the clone made on a tag write.
     let initial_tags = vec.make[usize](groups * 2, NO_STATE);
@@ -1096,7 +1099,7 @@ func search_captures(runner CaptureRunner, from usize, count usize,
         if best_start != NO_STATE && !capture_can_extend(runner, best_start) {
             break;
         }
-        let rune = runner.input[position];
+        let rune = runner.input[position - input_start];
         for thread in runner.active {
             if best_start != NO_STATE && thread.start > best_start {
                 continue;
