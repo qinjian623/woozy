@@ -559,7 +559,7 @@ func add_thread(runner Runner, stack Vec[usize], seed usize, start usize,
                 if position != count { break; }
             } else if inst.kind != KIND_JUMP && inst.kind != KIND_TAG_START &&
                       inst.kind != KIND_TAG_END {
-                if inst.kind != KIND_MATCH {
+                if inst.kind != KIND_MATCH && position < count {
                     vec.push(runner.active, state);
                 }
                 break;
@@ -740,6 +740,12 @@ pub func find_from(compiled Pattern, value string, from usize) option.Option[Mat
     let count = text.len(value);
     if from > count { return option.Option[Match].None; }
     let runner = make_runner(compiled.nfa, find_input(value,from,count));
+    if from == count {
+        add_thread(runner, vec.empty[usize](), compiled.nfa.start, count, count, count);
+        let match_state = vec.len(compiled.nfa.states) - 1;
+        if runner.starts[match_state] == NO_STATE { return option.Option[Match].None; }
+        return option.Option[Match].Some(Match(start:count, end:count));
+    }
     return search_runner_with_scratch(runner, from, count, make_scratch());
 }
 
@@ -1010,7 +1016,7 @@ func add_capture_thread(runner CaptureRunner, stack Vec[CaptureFrame],
             if position == count {
                 vec.push(stack, CaptureFrame(state:inst.next, tags:frame.tags));
             }
-        } else {
+        } else if inst.kind == KIND_MATCH || position < count {
             vec.push(runner.active, CaptureThread(state:state, start:start,
                 tags:frame.tags));
         }
