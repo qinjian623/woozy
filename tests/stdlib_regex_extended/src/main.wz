@@ -144,6 +144,9 @@ func check_find_from() bool throws regex.Error {
     if !some_find(regex.find_from(regex.compile(""), "", 0), 0, 0) { return false; }
     if !some_find(regex.find_from(regex.compile("$"), "abc", 3), 3, 3) { return false; }
     if !some_find(regex.find_from(regex.compile("$"), "abc", 2), 3, 3) { return false; }
+    let end_only = regex.compile("$");
+    if !some_find(regex.find_from(end_only, "é😀", 2), 2, 2) { return false; }
+    if !none_find(regex.find_from(end_only, "é😀", 3)) { return false; }
     if !some_find(regex.find_from(regex.compile("^"), "abc", 0), 0, 0) { return false; }
     if !none_find(regex.find_from(regex.compile("^"), "abc", 1)) { return false; }
     if !some_find(regex.find_from(regex.compile("^"), "", 0), 0, 0) { return false; }
@@ -261,6 +264,11 @@ func check_split() bool throws regex.Error {
         ["a", "😀", "b"]) { return false; }
     if !same_strings(regex.split(regex.compile("[0-9]+"), "a12b3"),
         ["a", "b", ""]) { return false; }
+    let unicode_runs = regex.compile("[中😀]+");
+    if !same_strings(regex.split_n(unicode_runs, "é中😀\0𐀀中tail", 2),
+        ["é", "\0𐀀中tail"]) { return false; }
+    if !same_strings(regex.split(unicode_runs, "é中😀\0𐀀中tail"),
+        ["é", "\0𐀀", "tail"]) { return false; }
 
     // Zero-width separators are real boundaries.  The piece before the first
     // boundary and the piece after the last boundary are kept.
@@ -403,6 +411,17 @@ func check_capture_span_agreement() bool throws regex.Error {
 }
 
 func check_captures() bool throws regex.Error {
+    let end_only = regex.compile_captures("(中)|$");
+    switch capture_supported_from(end_only, "é😀", 2) {
+        case option.Option.Some(found): {
+            if found.start != 2 || found.end != 2 { return false; }
+        }
+        case option.Option.None: return false;
+    }
+    switch capture_supported_from(end_only, "é😀", 3) {
+        case option.Option.Some(found): return false;
+        case option.Option.None: {}
+    }
     let two = regex.compile_captures("(a+)(b+)");
     switch capture_supported(two, "xaabbbz") {
         case option.Option.Some(found): {

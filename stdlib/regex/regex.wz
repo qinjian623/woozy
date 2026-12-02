@@ -612,7 +612,7 @@ func rune_byte_len(rune u32) usize {
 }
 
 // byte_offsets maps every code point boundary to its UTF-8 byte offset.  It
-// lets split/replace copy byte ranges without calling a code-point slice,
+// lets replace copy byte ranges without calling a code-point slice,
 // whose runtime implementation rescans from the start of the string.
 func byte_offsets(input Vec[u32]) Vec[usize] {
     let offsets = vec.make[usize](vec.len(input) + 1, 0);
@@ -622,16 +622,6 @@ func byte_offsets(input Vec[u32]) Vec[usize] {
         offsets[index + 1] = offset;
     }
     return offsets;
-}
-
-// These slices are always on valid code point boundaries, so the error arm is
-// unreachable for strings received from the language runtime.
-func text_from_byte_range(data Vec[u8], start usize, end usize) string {
-    try {
-        return text.from_bytes_range(data, start, end);
-    } catch error text.Error {
-        return "";
-    }
 }
 
 func text_from_byte_vec(data Vec[u8]) string {
@@ -750,6 +740,7 @@ pub func find_from(compiled Pattern, value string, from usize) option.Option[Mat
             }
         case option.Option.None: {}
     }
+    if from > text.len(value) { return option.Option[Match].None; }
     let runner = runner_for(compiled, value);
     return search_runner(runner, from);
 }
@@ -816,6 +807,13 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
 // empty pieces.  split_n mirrors std/text.split_n: limit 0 returns an empty
 // Vec, limit 1 returns [value], and otherwise at most limit pieces are
 // returned with the last piece holding the remaining text.
+// Successive non-overlapping matches can advance the same source cursor.
+func advance_split_cursor(value string, count usize, cursor inout u64) {
+    for var index usize = 0; index < count; index += 1 {
+        let skipped = text.cursor_next(value,inout cursor);
+    }
+}
+
 func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[string] {
     if bounded && limit == 0 {
         return vec.empty[string]();
@@ -837,9 +835,9 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
     let runner = runner_for(compiled, value);
     let scratch = make_scratch();
     let count = vec.len(runner.input);
-    let data = text.bytes(value);
-    let offsets = byte_offsets(runner.input);
-    var piece_start usize = 0;
+    var cursor u64 = 0;
+    var decoded usize = 0;
+    var piece_start u64 = 0;
     var search usize = 0;
     var done = false;
     for !done {
@@ -848,17 +846,18 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
         } else {
             switch search_runner_with_scratch(runner, search, scratch) {
                 case option.Option.Some(found): {
-                    vec.push(out, text_from_byte_range(data,
-                        offsets[piece_start], offsets[found.start]));
+                    advance_split_cursor(value,found.start-decoded,inout cursor);
+                    vec.push(out, text.compact_cursor_slice(value,piece_start,cursor));
+                    advance_split_cursor(value,found.end-found.start,inout cursor);
+                    decoded = found.end;
+                    piece_start = cursor;
                     if found.start == found.end {
-                        piece_start = found.start;
                         if found.start >= count {
                             done = true;
                         } else {
                             search = found.start + 1;
                         }
                     } else {
-                        piece_start = found.end;
                         search = found.end;
                     }
                 }
@@ -866,9 +865,8 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
             }
         }
     }
-    vec.push(out, text_from_byte_range(data, offsets[piece_start],
-        offsets[count]));
-    return out;
+    vec.push(out, text.compact_cursor_slice(value,piece_start,text.cursor_end(value)));
+    return move out;
 }
 
 pub func split(compiled Pattern, value string) Vec[string] {
@@ -1152,6 +1150,7 @@ pub func find_captures_from(compiled Pattern, value string,
     if !nfa.captures_available {
         throw CaptureError.Unavailable;
     }
+    if from > text.len(value) { return option.Option[Captures].None; }
     let runner = make_capture_runner(nfa, text.runes(value));
     return search_captures(runner, from, value);
 }
