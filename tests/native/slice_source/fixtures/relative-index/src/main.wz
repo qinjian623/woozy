@@ -1,0 +1,10 @@
+package app;
+
+import "std/slice" as slice;
+
+func main() i32 {
+    let values Vec[i32] = [10, 20, 30];
+    let view = slice.view(values, 1, 2);
+    // Absolute index 2 is inside values, but relative index 1 is outside view.
+    return view[1];
+}

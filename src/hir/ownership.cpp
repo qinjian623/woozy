@@ -910,6 +910,15 @@ class Analysis {
     const auto &receiver_type = ty(m, n(receiver).type);
     if (reading && !field_path && receiver_type.kind == TypeKind::String)
       return pure_integer_index(index);
+    if (reading && !field_path && receiver_type.kind == TypeKind::Slice &&
+        receiver_type.type_args.size() == 1 && m.config.backend == Backend::native) {
+      // The binding already pins its owner through this pure element read.
+      const auto &project = *m.resolved->project;
+      auto element = receiver_type.type_args[0];
+      return !project.hosted && project.c_bindings.empty() &&
+             project.c_libraries.empty() && !contains_type_parameter(m, element) &&
+             !owned(element) && pure_integer_index(index);
+    }
     if (receiver_type.kind != TypeKind::Vec ||
         receiver_type.type_args.size() != 1)
       return false;

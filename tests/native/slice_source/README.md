@@ -16,9 +16,10 @@ python3 tests/native/slice_source/run_slice_source.py \
   --root . --fresh --out fresh-results
 ```
 
-Reference mode uses `--cli` for the 35 public builds, `--helper` for the 10
+Reference mode uses `--cli` for the 37 public builds, `--helper` for the 10
 private Source IR emissions, and the original two observers for the 10
-observer links/runs.  The original 107 top-level commands are retained.
+observer links/runs. The relative-index regression brings the total to 111
+top-level commands.
 
 Candidate mode is selected by `--wz-native-helper` (alias `--driver`) and uses
 the real Wz observation entry instead of the C++ helper for the 10 private
@@ -45,7 +46,7 @@ python3 tests/native/slice_source/run_slice_source.py \
 
 Candidate mode runs the Wz driver (`load -> resolve -> check -> lower ->
 snapshot -> dump -> emit`) and then the fixed LLVM `verify -> opt -> verify ->
-llc` steps.  It counts **147** top-level commands: the original 107 commands plus
+llc` steps. It counts **151** top-level commands: the 111 reference commands plus
 40 fixed LLVM commands (10 verify-before, 10 opt, 10 verify-after, 10 llc).
 The Wz entry build is a separate one-command build with a 1800s budget.
 
@@ -79,7 +80,7 @@ timeout instead of `status:running` with `process:null`.
   `tests/native/vec_observer.cpp`, `alloc_observer.cpp`, and matching runtime.
   The original seven-event counts, ALLOC==FREE, and zero live heap/Vec are
   asserted.
-- 11 Panic fixtures at O0/O2: normal exit 101, original cause
+- 12 Panic fixtures at O0/O2: normal exit 101, original cause
   (`active-iteration`, `vec-index`, `vec-slice`), empty stdout.
 - 3 Native type rejections: normal integer exit 1, strict JSON
   `status:error`, original `E_TYPE_MISMATCH`, and no program.  Strict parsing

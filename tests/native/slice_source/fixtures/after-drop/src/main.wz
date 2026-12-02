@@ -6,9 +6,11 @@ func main() i32 {
     let v Vec[i32] = [1, 2, 3];
     {
         let s Slice[i32] = slice.view[i32](v, 0, 2);
+        // An explicit descriptor copy owns a second pin until this scope exits.
+        let copied = s;
         vec.reserve[i32](v, 3);
         vec.resize[i32](v, 3, 0);
-        if s[0] != 1 || s[1] != 2 { return 1; }
+        if s[0] != 1 || copied[1] != 2 { return 1; }
     }
     vec.push[i32](v, 4);
     vec.pop[i32](v);

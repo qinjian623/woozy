@@ -4,6 +4,11 @@ import "std/slice" as slice;
 struct Text { value string; n i32; }
 enum Node { Leaf(value string); Empty; }
 
+func read_owned_element() Vec[i32] {
+    let only_view = slice.view[Vec[i32]]([[13, 14]], 0, 1);
+    return only_view[0];
+}
+
 func main() i32 {
     let texts Vec[string] = ["a", "bb", "ccc"];
     let ts Slice[string] = slice.view[string](texts, 0, 2);
@@ -40,5 +45,7 @@ func main() i32 {
     case Node.Leaf(value): if value != "y" { return 7; }
     case Node.Empty: return 8;
     }
+    let escaped = read_owned_element();
+    if escaped[0] != 13 || escaped[1] != 14 { return 22; }
     return 0;
 }

@@ -51,6 +51,7 @@ PANIC = {
     "empty-still-pins": "active-iteration",
     "negative-index": "vec-index",
     "huge-index": "vec-index",
+    "relative-index": "vec-index",
     "bounds-order": "vec-slice",
     "bounds-high": "vec-slice",
     "sub-bounds": "vec-slice",
@@ -630,9 +631,9 @@ def main(argv=None):
             str(args.component_source_map.resolve())
             if args.component_source_map is not None else None)
     expected_counts = {
-        "public_build": 35,
+        "public_build": 37,
         "private_source_ir": 10,
-        "program": 32,
+        "program": 34,
         "readelf": 10,
         "observer_link": 10,
         "observer_run": 10,
