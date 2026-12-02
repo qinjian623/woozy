@@ -246,22 +246,31 @@ pub func get[T](values Deque[T], index usize) option.Option[T] {
     return values.slots[position];
 }
 
-// copy_range appends count live slots starting at start to out. It is shared
-// by the two contiguous pieces of a possibly wrapped live range.
-func copy_range[T](out Vec[T], slots Vec[option.Option[T]], ring usize, start usize, count usize) {
-    let end = start + count;
-    for var position = start; position < end; position += 1 {
-        let stored = slots[position];
-        switch stored {
-            case option.Option.Some(value): vec.push(out, value);
-            case option.Option.None: {
-                // The live range never contains None. If the private ring
-                // invariant is ever broken, Panic through the checked Vec
-                // index instead of silently returning a shorter snapshot.
-                let rejected = slots[ring];
-                return;
+// Copy the live ring in at most two contiguous pieces. Both pieces use
+// the same element loop, preserving the order of the ordinary copies.
+func copy_slots[T](out Vec[T], slots Vec[option.Option[T]], ring usize, head usize, length usize) {
+    var begin = head;
+    var remaining = length;
+    for remaining != 0 {
+        var count = ring - begin;
+        if remaining < count { count = remaining; }
+        let end = begin + count;
+        for var position = begin; position < end; position += 1 {
+            let stored = slots[position];
+            switch stored {
+                case option.Option.Some(value): vec.push(out, value);
+                case option.Option.None: {
+                    // The live range never contains None. Keep the checked
+                    // Vec index Panic if the private ring invariant is broken.
+                    let rejected = slots[ring];
+                    // A reentrant callback may have grown the ring, making
+                    // the checked old index valid. Stop only this portion.
+                    position = end - 1;
+                }
             }
         }
+        remaining -= count;
+        begin = 0;
     }
 }
 
@@ -276,15 +285,7 @@ pub func to_vec[T](values Deque[T]) Vec[T] {
     let out = vec.empty[T]();
     if state.length == 0 { return move out; }
     vec.reserve(out, state.length);
-    let ring = state.capacity;
-    // The live range is at most two contiguous pieces: from head to the end
-    // of the ring, then from slot zero for whatever remains.
-    var first = ring - state.head;
-    if state.length < first { first = state.length; }
-    copy_range(out, slots, ring, state.head, first);
-    if first != state.length {
-        copy_range(out, slots, ring, 0, state.length - first);
-    }
+    copy_slots(out, slots, state.capacity, state.head, state.length);
     return move out;
 }
 
