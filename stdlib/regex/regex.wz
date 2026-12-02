@@ -112,7 +112,8 @@ struct Patch {
 
 struct Frag {
     start usize;
-    outs Vec[Patch];
+    first Patch;
+    rest option.Option[Vec[Patch]];
     repeatable bool;
 }
 
@@ -191,37 +192,97 @@ func add_range(c Compiler, low u32, high u32, offset usize) throws Error {
     vec.push(c.ranges, Range(low:low, high:high));
 }
 
-func patch(c Compiler, outs Vec[Patch], target usize) {
-    for item in outs {
-        if item.alt {
-            c.states[item.state].alt = target;
-        } else {
-            c.states[item.state].next = target;
+func single_fragment(start usize, state usize, alt bool, repeatable bool) Frag {
+    return Frag(start:start, first:Patch(state:state, alt:alt),
+        rest:option.Option[Vec[Patch]].None, repeatable:repeatable);
+}
+
+func patch_one(c Compiler, item Patch, target usize) {
+    if item.alt {
+        c.states[item.state].alt = target;
+    } else {
+        c.states[item.state].next = target;
+    }
+}
+
+func patch(c Compiler, fragment Frag, target usize) {
+    patch_one(c, fragment.first, target);
+    switch fragment.rest {
+        case option.Option.Some(items): {
+            for item in items { patch_one(c, item, target); }
+        }
+        case option.Option.None: {}
+    }
+}
+
+// append_pending adds one edge after the fragment's existing pending edges.
+// A single-edge fragment stays allocation-free until the first branch.
+func append_pending(fragment Frag, item Patch) Frag {
+    switch fragment.rest {
+        case option.Option.Some(items): {
+            vec.push(items, item);
+            return Frag(start:fragment.start, first:fragment.first,
+                rest:option.Option[Vec[Patch]].Some(items),
+                repeatable:fragment.repeatable);
+        }
+        case option.Option.None: {
+            return Frag(start:fragment.start, first:fragment.first,
+                rest:option.Option[Vec[Patch]].Some([item]),
+                repeatable:fragment.repeatable);
+        }
+    }
+}
+
+// combine_pending appends right after left while preserving the source order:
+// left.first, left.rest, right.first, right.rest. The left fallback list is
+// extended in place so a long alternation stays linear.
+func combine_pending(left Frag, right Frag, start usize) Frag {
+    switch left.rest {
+        case option.Option.Some(items): {
+            vec.push(items, right.first);
+            switch right.rest {
+                case option.Option.Some(values): {
+                    for item in values { vec.push(items, item); }
+                }
+                case option.Option.None: {}
+            }
+            return Frag(start:start, first:left.first,
+                rest:option.Option[Vec[Patch]].Some(items), repeatable:true);
+        }
+        case option.Option.None: {
+            let items = vec.empty[Patch]();
+            vec.push(items, right.first);
+            switch right.rest {
+                case option.Option.Some(values): {
+                    for item in values { vec.push(items, item); }
+                }
+                case option.Option.None: {}
+            }
+            return Frag(start:start, first:left.first,
+                rest:option.Option[Vec[Patch]].Some(items), repeatable:true);
         }
     }
 }
 
 func empty_fragment(c Compiler, offset usize) Frag throws Error {
     let state = emit(c, KIND_JUMP, NO_STATE, NO_STATE, 0, 0, 0, offset);
-    let outs = [Patch(state:state, alt:false)];
-    return Frag(start:state, outs:outs, repeatable:true);
+    return single_fragment(state, state, false, true);
 }
 
 func char_fragment(c Compiler, value u32, offset usize) Frag throws Error {
     let state = emit(c, KIND_CHAR, NO_STATE, NO_STATE, value, 0, 0, offset);
-    let outs = [Patch(state:state, alt:false)];
-    return Frag(start:state, outs:outs, repeatable:true);
+    return single_fragment(state, state, false, true);
 }
 
 func simple_fragment(c Compiler, kind u32, offset usize) Frag throws Error {
     let state = emit(c, kind, NO_STATE, NO_STATE, 0, 0, 0, offset);
-    let outs = [Patch(state:state, alt:false)];
-    return Frag(start:state, outs:outs, repeatable:true);
+    return single_fragment(state, state, false, true);
 }
 
 func concat_fragments(c Compiler, left Frag, right Frag) Frag {
-    patch(c, left.outs, right.start);
-    return Frag(start:left.start, outs:right.outs, repeatable:true);
+    patch(c, left, right.start);
+    return Frag(start:left.start, first:right.first, rest:right.rest,
+        repeatable:true);
 }
 
 func escaped_rune(c Compiler) u32 throws Error {
@@ -245,7 +306,7 @@ func escaped_rune(c Compiler) u32 throws Error {
     throw Error.Syntax(offset);
 }
 
-func parse_class(c Compiler) Frag throws Error {
+func parse_class(c Compiler) usize throws Error {
     let open = c.cursor[0] - 1;
     var negated = false;
     if peek(c) == 94 {
@@ -305,10 +366,7 @@ func parse_class(c Compiler) Frag throws Error {
     let range_end = vec.len(c.ranges);
     var kind = KIND_CLASS;
     if negated { kind = KIND_NEG_CLASS; }
-    let state = emit(c, kind, NO_STATE, NO_STATE, 0, range_start, range_end, open);
-    let outs = vec.empty[Patch]();
-    vec.push(outs, Patch(state:state, alt:false));
-    return Frag(start:state, outs:outs, repeatable:true);
+    return emit(c, kind, NO_STATE, NO_STATE, 0, range_start, range_end, open);
 }
 
 func parse_atom(c Compiler, depth usize) Frag throws Error {
@@ -325,7 +383,8 @@ func parse_atom(c Compiler, depth usize) Frag throws Error {
                 throw Error.Syntax(c.cursor[0]);
             }
             advance(c);
-            return Frag(start:inner.start, outs:inner.outs, repeatable:true);
+            return Frag(start:inner.start, first:inner.first, rest:inner.rest,
+                repeatable:true);
         }
         if c.groups[0] >= MAX_CAPTURE_GROUPS {
             throw Error.PatternTooLarge(offset);
@@ -341,14 +400,14 @@ func parse_atom(c Compiler, depth usize) Frag throws Error {
         advance(c);
         let close = emit(c, KIND_TAG_END, NO_STATE, NO_STATE,
             u32(group * 2 + 1), 0, 0, offset);
-        patch(c, inner.outs, close);
+        patch(c, inner, close);
         c.states[open].next = inner.start;
-        let outs = [Patch(state:close, alt:false)];
-        return Frag(start:open, outs:outs, repeatable:true);
+        return single_fragment(open, close, false, true);
     }
     if rune == 91 {
         advance(c);
-        return parse_class(c);
+        let state = parse_class(c);
+        return single_fragment(state, state, false, true);
     }
     if rune == 46 {
         advance(c);
@@ -357,12 +416,14 @@ func parse_atom(c Compiler, depth usize) Frag throws Error {
     if rune == 94 {
         advance(c);
         let result = simple_fragment(c, KIND_START, offset);
-        return Frag(start:result.start, outs:result.outs, repeatable:false);
+        return Frag(start:result.start, first:result.first, rest:result.rest,
+            repeatable:false);
     }
     if rune == 36 {
         advance(c);
         let result = simple_fragment(c, KIND_END, offset);
-        return Frag(start:result.start, outs:result.outs, repeatable:false);
+        return Frag(start:result.start, first:result.first, rest:result.rest,
+            repeatable:false);
     }
     if rune == 92 {
         let value = escaped_rune(c);
@@ -401,19 +462,18 @@ func parse_repetition(c Compiler, depth usize) Frag throws Error {
     }
     if rune == 42 {
         let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
-        patch(c, atom.outs, split);
-        let outs = [Patch(state:split, alt:true)];
-        return Frag(start:split, outs:outs, repeatable:true);
+        patch(c, atom, split);
+        return single_fragment(split, split, true, true);
     }
     if rune == 43 {
         let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
-        patch(c, atom.outs, split);
-        let outs = [Patch(state:split, alt:true)];
-        return Frag(start:atom.start, outs:outs, repeatable:true);
+        patch(c, atom, split);
+        return single_fragment(atom.start, split, true, true);
     }
     let split = emit(c, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
-    vec.push(atom.outs, Patch(state:split, alt:true));
-    return Frag(start:split, outs:atom.outs, repeatable:true);
+    let pending = append_pending(atom, Patch(state:split, alt:true));
+    return Frag(start:split, first:pending.first, rest:pending.rest,
+        repeatable:true);
 }
 
 func parse_concat(c Compiler, depth usize) Frag throws Error {
@@ -432,10 +492,7 @@ func parse_alternation(c Compiler, depth usize) Frag throws Error {
         advance(c);
         let right = parse_concat(c, depth);
         let split = emit(c, KIND_SPLIT, result.start, right.start, 0, 0, 0, offset);
-        for item in right.outs {
-            vec.push(result.outs, item);
-        }
-        result = Frag(start:split, outs:result.outs, repeatable:true);
+        result = combine_pending(result, right, split);
     }
     return result;
 }
@@ -488,7 +545,7 @@ func compile_pattern(pattern string, capture bool) Pattern throws Error {
         throw Error.Syntax(c.cursor[0]);
     }
     let match_state = emit(c, KIND_MATCH, NO_STATE, NO_STATE, 0, 0, 0, c.cursor[0]);
-    patch(c, root.outs, match_state);
+    patch(c, root, match_state);
     let nfa = Nfa(states:c.states, ranges:c.ranges, start:root.start,
         groups:c.groups[0], captures_available:capture);
     return Pattern(nfa:nfa,literal:as_literal(pattern,runes,c.states,root.start));
