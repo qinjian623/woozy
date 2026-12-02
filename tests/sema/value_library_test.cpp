@@ -238,6 +238,19 @@ pub func fixture_classify_ascii(value string, markers u32) option.Option[u64] {
        "E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib", "package app; func main() i32 { let byte = __woozy_text_byte_at(\"é\",1); return 0; }",
        "E_CAPABILITY_UNAVAILABLE");
+  Fixture text_access;
+  fs::copy(root/"stdlib",text_access.path/"stdlib",fs::copy_options::recursive);
+  text_access.write("stdlib/text/access_probe.wz",R"wz(package text;
+pub func probe() u8 { return __woozy_text_byte_at("é",1); }
+)wz");
+  auto text_owner=text_access.check(
+      "package app; import \"std/text\" as text; func main() i32 { let b=text.probe(); return 0; }",
+      text_access.path/"stdlib");
+  need(text_owner.success(),"std/text text_byte_at owner access was rejected\n"+diagnostics(text_owner));
+  auto text_public=text_access.check(
+      "package app; import \"std/text\" as text; func main() i32 { let b=text.byte_at(\"é\",1); return 0; }",
+      text_access.path/"stdlib");
+  need(text_public.success(),"public text.byte_at was rejected\n"+diagnostics(text_public));
   Fixture restricted;
   restricted.write("stdlib/path/path.wz", "package path; pub func no_byte_access() u8 { return __woozy_text_byte_at(\"é\",1); }");
   deny(restricted.path/"stdlib", "package app; import \"std/path\" as path; func main() i32 { path.no_byte_access(); return 0; }",

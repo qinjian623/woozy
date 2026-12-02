@@ -63,6 +63,10 @@ func main() i32 throws strconv.Error {
     if option.is_none(present) || !option.is_none(option.Option[Vec[i32]].None) { return 31; }
     if result.unwrap_or(result.map[i32,i32,string](result.Result[i32,string].Ok(4),twice),0) != 8 { return 4; }
     if path.clean("a/../b//./c") != "b/c" || path.dir("/a/中.wz") != "/a" { return 5; }
+    if text.byte_at("A",0) != 65 || text.byte_at("é",0) != 0xc3 ||
+       text.byte_at("é",1) != 0xa9 || text.byte_at("😀",3) != 0x80 { return 95; }
+    let byte_path = "/a/élan/../中文///😀/./";
+    if path.clean(byte_path) != "/a/中文/😀" || path.dir(byte_path) != "/a/中文" { return 96; }
     let separated = "gone/../../a/.//é日/skip/../Ω//";
     if path.clean(separated) != "../a/é日/Ω" || path.dir(separated) != "../a/é日" ||
        path.clean("a\0/b/../é/c/../天") != "a\0/é/天" { return 94; }

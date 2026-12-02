@@ -26,8 +26,18 @@ func check_csv_access() bool {
     return true;
 }
 
+func check_text_byte_at_access() bool {
+    if !system.allows_module(259, "std/hash", "std/hash") ||
+       !system.allows_module(259, "std/hash", "std/text") { return false; }
+    for denied in ["std/path", "std/hash/child", "app"] {
+        if system.allows_module(259, "std/hash", denied) { return false; }
+    }
+    return true;
+}
+
 func main() i32 throws os.Error {
     if !check_csv_access() { return 1; }
+    if !check_text_byte_at_access() { return 2; }
     let specs = system.operations();
     io.println("operations " + strconv.format_u64(u64(vec.len(specs))));
     for spec in specs {

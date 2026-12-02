@@ -164,6 +164,23 @@ void validate_csv_access() {
   }
 }
 
+void validate_text_byte_at_access() {
+  using enum lang::hir::SystemOperation;
+  const auto *spec = lang::hir::system_operation_spec(text_byte_at);
+  if (!spec || spec->owner != "std/hash")
+    die("text_byte_at owner changed");
+  for (const std::string_view allowed : {std::string_view("std/hash"),
+                                         std::string_view("std/text")})
+    if (!lang::hir::system_operation_allows_module(*spec, allowed))
+      die("missing text_byte_at source access");
+  for (const std::string_view denied : {std::string_view("app"),
+                                        std::string_view("std/path"),
+                                        std::string_view("std/hash/child"),
+                                        std::string_view("std/text/child")})
+    if (lang::hir::system_operation_allows_module(*spec, denied))
+      die("unexpected text_byte_at source access");
+}
+
 void emit_dump(const std::vector<const SystemOperationSpec *> &specs) {
   std::printf("operations %zu\n", specs.size());
   for (const auto *spec : specs) {
@@ -184,6 +201,7 @@ void emit_dump(const std::vector<const SystemOperationSpec *> &specs) {
 int main(int argc, char **argv) {
   auto specs = ordered();
   validate_csv_access();
+  validate_text_byte_at_access();
   if (argc != 2) die("usage: oracle --emit-wz|--dump");
   std::string_view mode = argv[1];
   if (mode == "--emit-wz")

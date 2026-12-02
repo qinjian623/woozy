@@ -197,6 +197,7 @@ func main() throws os.Error {
 | --- | --- |
 | `len(value string) usize` | Unicode 码点数 |
 | `byte_len(value string) usize` | UTF-8 字节数 |
+| `byte_at(value string, offset usize) u8` | 返回指定字节偏移处的原始 UTF-8 存储字节，包括多字节码点的续字节；不按码点解码。`offset >= byte_len(value)` 时 Panic |
 | `bytes(value string) Vec[u8]` | 取得字节容器；修改它不改变字符串 |
 | `from_bytes(value Vec[u8]) string throws Error` | 严格按 UTF-8 建立字符串 |
 | `from_bytes_range(value Vec[u8], start usize, end usize) string throws Error` | 严格按 UTF-8 从字节区间建立字符串；区间不满足 `0 <= start <= end <= len(value)` 时 Panic，不保留输入 Vec 视图 |
@@ -838,7 +839,7 @@ macOS arm64 上用生成的 Darwin 绑定，将 `stdc++` 换成 `c++`，并把 O
 | `dir(value string) string` | 去掉最后一段 |
 | `extension(value string) string` | 扩展名，包含点；没有时返回空字符串 |
 
-这些函数只处理字符串，不检查路径是否存在。
+这些函数只处理字符串，不检查路径是否存在。`clean` 和 `dir` 按 UTF-8 字节定位组件边界，但不解释或正规化其中的 Unicode 码点，返回内容仍是原文的 UTF-8 字节。
 
 ## std/thread 和 std/sync
 

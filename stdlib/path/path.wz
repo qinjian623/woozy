@@ -13,80 +13,75 @@ struct Normalized {
 }
 
 pub func clean(value string) string {
-    return normalize(value).value;
+    return normalize(value,false).value;
 }
 
-func normalize(value string) Normalized {
-    let length = text.len(value);
-    if length == 0 { return Normalized(value:".",last_width:1); }
-    let absolute = value[0] == 47;
-    let ascii = length == text.byte_len(value);
-    let source_end = text.cursor_end(value);
-    var cursor = source_end;
+// Scan the immutable UTF-8 bytes backwards. '/' and '.' are ASCII and cannot
+// occur inside a multibyte sequence, so component boundaries are byte offsets
+// at valid UTF-8 cursors. Only the first retained component needs a scalar
+// count, and only dir asks for it.
+func normalize(value string, need_width bool) Normalized {
+    let bytes = text.byte_len(value);
+    if bytes == 0 { return Normalized(value:".",last_width:1); }
+    let absolute = text.byte_at(value,0) == 47;
+    var position = bytes;
     var parents usize = 0;
     var last_width usize = 0;
-    var run_start u64 = 0;
-    var run_end u64 = 0;
+    var run_start usize = 0;
+    var run_end usize = 0;
     var ranges = option.Option[Vec[u64]].None;
     var suffix_start u64 = 0;
     var suffix_end u64 = 0;
     var suffix_count usize = 0;
     // Walk backwards so ".." can cancel a component before we copy it.
-    for cursor != 0 {
-        let end = cursor;
+    for position != 0 {
+        let end = position;
         var start = end;
-        var count usize = 0;
-        var first u32 = 0;
-        var last u32 = 0;
-        if ascii {
-            // ASCII offsets are also code-point indices.
-            for cursor != 0 {
-                let rune = value[usize(cursor-1)];
-                if rune == 47 { break; }
-                first = rune;
-                cursor -= 1;
-            }
-            start = cursor;
-            if cursor != 0 { cursor -= 1; }
-            count = usize(end-start);
-            if count == 2 && first == 46 { last = value[usize(start+1)]; }
-        } else {
-            for cursor != 0 {
-                let rune = text.cursor_previous(value,inout cursor);
-                if rune == 47 { break; }
-                if count == 0 { last = rune; }
-                first = rune;
-                start = cursor;
-                count += 1;
+        for start != 0 {
+            if text.byte_at(value,start-1) == 47 { break; }
+            start -= 1;
+        }
+        let count = end-start;
+        var special = false;
+        if count == 0 {
+            special = true;
+        } else if count == 1 {
+            if text.byte_at(value,start) == 46 { special = true; }
+        } else if count == 2 {
+            if text.byte_at(value,start) == 46 && text.byte_at(value,start+1) == 46 {
+                parents += 1;
+                special = true;
             }
         }
-        if count == 0 || (count == 1 && first == 46) { continue; }
-        if count == 2 && first == 46 && last == 46 {
-            parents += 1;
-            continue;
-        }
-        if parents != 0 {
+        if !special && parents != 0 {
             parents -= 1;
+            special = true;
+        }
+        if special {
+            if start != 0 { position = start-1; } else { position = 0; }
             continue;
         }
         if run_end == 0 {
             run_end = end;
-            last_width = count;
+            if need_width {
+                // dir needs the true scalar width of the surviving last part.
+                last_width = text.len(text.cursor_slice(value,u64(start),u64(end)));
+            }
         } else if end+1 != run_start {
             // Keep a slash with each later run. Consecutive components
             // already have the right separators inside their shared span.
             let range_start = run_start-1;
             if suffix_count == 0 {
-                suffix_start = range_start;
-                suffix_end = run_end;
+                suffix_start = u64(range_start);
+                suffix_end = u64(run_end);
             } else {
                 if suffix_count == 1 {
                     ranges = option.Option[Vec[u64]].Some([suffix_start,suffix_end]);
                 }
                 switch ranges {
                     case option.Option.Some(pairs): {
-                        vec.push(pairs,range_start);
-                        vec.push(pairs,run_end);
+                        vec.push(pairs,u64(range_start));
+                        vec.push(pairs,u64(run_end));
                     }
                     case option.Option.None: {}
                 }
@@ -95,6 +90,7 @@ func normalize(value string) Normalized {
             run_end = end;
         }
         run_start = start;
+        if start != 0 { position = start-1; } else { position = 0; }
     }
     if run_end == 0 {
         if absolute { return Normalized(value:"/",last_width:1); }
@@ -102,7 +98,7 @@ func normalize(value string) Normalized {
         return Normalized(value:text.repeat("../",parents-1)+"..",last_width:2);
     }
 
-    if run_end == source_end && (run_start == 0 || (absolute && run_start == 1)) && parents == 0 {
+    if run_end == bytes && (run_start == 0 || (absolute && run_start == 1)) && parents == 0 {
         return Normalized(value:value,last_width:last_width);
     }
 
@@ -111,10 +107,10 @@ func normalize(value string) Normalized {
         case option.Option.Some(pairs): {
             // Pairs were discovered from right to left. Add the leftmost run
             // and reverse whole pairs so the runtime copies source order.
-            var main_start = run_start;
+            var main_start = u64(run_start);
             if absolute && run_start == 1 { main_start = 0; }
             vec.push(pairs,main_start);
-            vec.push(pairs,run_end);
+            vec.push(pairs,u64(run_end));
             reverse_ranges(pairs);
             result = text.join_cursor_ranges(value,pairs,"");
             if absolute && run_start != 1 { result = "/"+result; }
@@ -122,9 +118,9 @@ func normalize(value string) Normalized {
         }
         case option.Option.None: {
             if absolute && run_start == 1 {
-                result = text.cursor_slice(value,0,run_end);
+                result = text.cursor_slice(value,0,u64(run_end));
             } else {
-                result = text.cursor_slice(value,run_start,run_end);
+                result = text.cursor_slice(value,u64(run_start),u64(run_end));
                 if absolute { result = "/"+result; }
                 else if parents != 0 { result = text.repeat("../",parents)+result; }
             }
@@ -238,7 +234,7 @@ func last_piece(value string, want_extension bool) string {
 
 pub func base(value string) string { return last_piece(value,false); }
 pub func dir(value string) string {
-    let normalized = normalize(value);
+    let normalized = normalize(value,true);
     let start = text.len(normalized.value)-normalized.last_width;
     if start == 0 {
         if normalized.value == "/" { return "/"; }

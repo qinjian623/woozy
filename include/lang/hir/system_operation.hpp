@@ -512,6 +512,11 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
        spec.operation == SystemOperation::text_cursor_slice)) return true;
   if (spec.operation == SystemOperation::text_find_byte &&
       logical_path == "std/io") return true;
+  // std/text exposes the raw UTF-8 byte read as its public byte_at API. The
+  // operation stays owned by std/hash so its number, width, ABI and emitter
+  // are unchanged; this grants only the additional std/text source identity.
+  if (spec.operation == SystemOperation::text_byte_at &&
+      logical_path == "std/text") return true;
   if (spec.operation == SystemOperation::vec_try_move_trivial &&
       logical_path == "std/deque") return true;
   if (spec.operation == SystemOperation::text_append_utf8_range &&
