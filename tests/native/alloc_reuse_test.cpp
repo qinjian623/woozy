@@ -261,6 +261,28 @@ static int test_reuse_without_mmap() {
   if (!deny_mmap())
     return 77;
 
+  // The 80-byte slot is warm and the 8 KiB request needs a cold class.
+  // A failed second allocation must return the first slot and publish neither.
+  void *paired = nullptr;
+  if (lang_try_alloc_pool_pair(80, 8192, paired) || paired)
+    return 63;
+  void *rolled_back = lang_alloc_v1(80, 16);
+  if (rolled_back != warm[2])
+    return 64;
+  lang_free_v1(rolled_back);
+
+  // Two independent slots from one warm class can be freed in either order.
+  void *other = nullptr;
+  void *left = lang_try_alloc_pool_pair(80, 80, other);
+  if (!left || !other || left == other)
+    return 65;
+  fill(left, 80, 0x11);
+  fill(other, 80, 0x22);
+  lang_free_v1(left);
+  if (!matches(other, 80, 0x22))
+    return 66;
+  lang_free_v1(other);
+
   // Each size must be available without mmap.
   for (uint32_t index = 0; index < kDirectCount; ++index) {
     const uint64_t size = kDirectSizes[index];

@@ -481,6 +481,36 @@ extern "C" LangVec *lang_vec_new_reserved_v1(
   return v;
 }
 
+extern "C" LangVec *lang_vec_new_exact_reserved_unmanaged_v1(
+    uint64_t minimum, uint64_t stride) noexcept {
+  if (!minimum) return lang_vec_new_v1(0, stride, nullptr, nullptr);
+
+  const auto capacity = grown_capacity(0, minimum);
+  if (lang_vec_observe_v1 || !stride || capacity > kMaxU64 / stride) {
+    // The observer sees the original empty object. Keep the descriptor
+    // allocation and its failure ahead of the payload check.
+    auto *v = lang_vec_new_v1(0, stride, nullptr, nullptr);
+    lang_vec_reserve_v1(v, minimum);
+    return v;
+  }
+
+  const auto bytes = capacity * stride;
+  void *data;
+  auto *v = static_cast<LangVec *>(
+      lang_try_alloc_pool_pair(kVecHeaderBytes, bytes, data));
+  if (!v) {
+    // Keep the existing direct-map and pressure recovery paths. In the
+    // absence of a callback or GC registration, no observer has access
+    // to this Vec until both allocations finish.
+    v = static_cast<LangVec *>(lang_alloc_v1(kVecHeaderBytes, 16));
+    if (!v) vec_panic(5);
+    data = lang_alloc_v1(bytes, 16);
+    if (!data) vec_panic(5);
+  }
+  *v = {1, 0, 0, stride, 0, data, nullptr, nullptr, capacity, nullptr};
+  return v;
+}
+
 extern "C" void lang_vec_retain_v1(LangVec *v) noexcept {
   // An existing live reference supplies ownership; this increment needs no acquire.
   uint64_t refs = __atomic_load_n(&v->refs, __ATOMIC_RELAXED);

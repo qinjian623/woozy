@@ -351,6 +351,42 @@
       gc_register_vec(value, t);
       return value;
     }
+    case SystemOperation::vec_empty_reserved_exact: {
+      const auto t = element();
+      auto *size = builder.getInt64(stride(t));
+      auto *minimum = args[0];
+      auto fallback = [&] {
+        auto callback = [&](bool copy) -> llvm::Value * {
+          return owning(t) ? static_cast<llvm::Value *>(value_op(t, copy))
+                           : null_pointer();
+        };
+        gc_poll();
+        auto *value = runtime("lang_vec_new_v1", builder.getPtrTy(),
+                              {builder.getInt64(0), size, callback(true), callback(false)});
+        gc_register_vec(value, t);
+        auto *function = builder.GetInsertBlock()->getParent();
+        auto *reserve = llvm::BasicBlock::Create(context, "vec.reserve", function);
+        auto *done = llvm::BasicBlock::Create(context, "vec.reserve.done", function);
+        builder.CreateCondBr(builder.CreateICmpNE(minimum, builder.getInt64(0)),
+                             reserve, done);
+        builder.SetInsertPoint(reserve);
+        gc_poll();
+        runtime("lang_vec_reserve_v1", builder.getVoidTy(), {value, minimum});
+        builder.CreateBr(done);
+        builder.SetInsertPoint(done);
+        return value;
+      };
+      // Keep the two original wrapper polls and their registration order in
+      // programs that can activate the collector. Decide the fast arm only
+      // after all functions have been checked for possible GC registration.
+      if (owning(t) || has_strong_edge(t) || !gc_controller_unneeded())
+        return fallback();
+      auto *nonempty_reserve = builder.CreateICmpNE(minimum, builder.getInt64(0));
+      return emit_gc_free_vec_move([&] {
+        return runtime("lang_vec_new_exact_reserved_unmanaged_v1",
+                       builder.getPtrTy(), {minimum, size});
+      }, fallback, nonempty_reserve);
+    }
     case SystemOperation::vec_len: return vec_field(args[0], 1, builder.getInt64Ty());
     case SystemOperation::vec_capacity: return vec_field(args[0], 8, builder.getInt64Ty());
     case SystemOperation::vec_reserve:

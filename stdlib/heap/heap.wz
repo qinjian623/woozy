@@ -47,8 +47,7 @@ pub func new[T](before func(T, T) bool) Heap[T] {
 // and stores before as its comparator. The ordering callback comes first, like
 // new, so callers cannot accidentally pass the two in the other order.
 pub func with_capacity[T](before func(T, T) bool, minimum usize) Heap[T] {
-    let items = vec.empty[T]();
-    if minimum != 0 { vec.reserve(items, minimum); }
+    let items = __woozy_vec_empty_reserved_exact[T](minimum);
     return Heap[T](items: items, before: before);
 }
 

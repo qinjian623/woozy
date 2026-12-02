@@ -34,6 +34,10 @@ LangVec *lang_vec_new_v1(uint64_t, uint64_t, LangValueOp, LangValueOp) noexcept;
 // Creates a logically empty Vec with space for at least minimum elements.
 LangVec *lang_vec_new_reserved_v1(uint64_t minimum, uint64_t stride,
                                LangValueOp copy, LangValueOp drop) noexcept;
+// Exact capacity from an empty Vec followed by reserve. Used only for
+// unowned elements in compiler-proven programs that do not activate GC.
+LangVec *lang_vec_new_exact_reserved_unmanaged_v1(uint64_t minimum,
+                                                  uint64_t stride) noexcept;
 void lang_vec_retain_v1(LangVec *) noexcept;
 void lang_vec_release_v1(LangVec *) noexcept;
 void lang_vec_init_v1(LangVec *, const void *) noexcept;

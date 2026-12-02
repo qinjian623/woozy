@@ -176,6 +176,7 @@ void inner_drop(void *pointer) {
 }
 
 unsigned g_observed_new_vecs = 0;
+uint64_t g_observed_new_capacity = 0;
 bool g_pin_new_vec = false;
 unsigned g_observed_element_drops = 0;
 unsigned g_observed_final_frees = 0;
@@ -184,6 +185,7 @@ unsigned g_observed_index_count = 0;
 
 void reset_observer() {
   g_observed_new_vecs = 0;
+  g_observed_new_capacity = 0;
   g_observed_element_drops = 0;
   g_observed_final_frees = 0;
   g_observed_index_count = 0;
@@ -433,6 +435,22 @@ void test_reserve_rounding_from_empty() {
     lang_vec_reserve_v1(vec, requests[i]);
     CHECK(vec->capacity == capacities[i] && vec->length == 0 && vec->initialized == 0);
     lang_vec_release_v1(vec);
+    CHECK(live_allocations() == 0);
+  }
+}
+
+void test_exact_reserve_observes_empty_vec() {
+  constexpr struct { uint64_t request, capacity, allocations; } examples[] = {
+      {0, 0, 1}, {17, 32, 2}, {4097, 8192, 2}};
+  for (const auto &example : examples) {
+    reset_tracking();
+    reset_observer();
+    auto *v = lang_vec_new_exact_reserved_unmanaged_v1(example.request, sizeof(int));
+    CHECK(g_observed_new_vecs == 1 && g_observed_new_capacity == 0);
+    CHECK(v->length == 0 && v->initialized == 0 && v->refs == 1);
+    CHECK(v->capacity == example.capacity);
+    CHECK(g_allocation_calls == example.allocations);
+    lang_vec_release_v1(v);
     CHECK(live_allocations() == 0);
   }
 }
@@ -1119,6 +1137,7 @@ void test_terminal_panics() {
 extern "C" void lang_vec_observe_v1(uint32_t event, const void *vec, uint64_t detail) {
   if (event == 1) {
     ++g_observed_new_vecs;
+    g_observed_new_capacity = static_cast<const LangVec *>(vec)->capacity;
     if (g_pin_new_vec)
       lang_vec_begin_v1(const_cast<LangVec *>(static_cast<const LangVec *>(vec)));
     return;
@@ -1137,6 +1156,7 @@ int main() {
   test_layout_and_new_capacity();
   test_empty_vec_with_capacity_hint();
   test_reserve_rounding_from_empty();
+  test_exact_reserve_observes_empty_vec();
   test_repeated_geometric_growth_and_aliases();
   test_pool_slot_growth_preserves_logical_capacity();
   test_reserve_noop_growth_and_single_free();

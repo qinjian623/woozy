@@ -538,7 +538,8 @@ func test_heap_growth_reuse() i32 {
 
 func test_heap_release_on_pop() i32 {
     var link Weak[box.Box[i32]] = weak.empty[box.Box[i32]]();
-    let priority = heap.new[box.Box[i32]](before_box);
+    let priority = heap.with_capacity[box.Box[i32]](before_box, 3);
+    if heap.capacity(priority) != 4 { return 499; }
     {
         let cell = box.new[i32](9);
         link = weak.downgrade[box.Box[i32]](cell);
@@ -616,8 +617,8 @@ func test_capacity_helpers() i32 {
     }
 
     if heap.capacity(heap.with_capacity[i32](before_i32, 0)) != 0 { return 198; }
-    let priority = heap.with_capacity[i32](before_i32, 32);
-    if heap.capacity(priority) < 32 { return 193; }
+    let priority = heap.with_capacity[i32](before_i32, 17);
+    if heap.capacity(priority) != 32 || !heap.is_empty(priority) { return 193; }
     heap.reserve(priority, 64);
     if heap.capacity(priority) < 64 { return 194; }
     for var index i32 = 0; index < 4; index += 1 {
@@ -642,7 +643,8 @@ func test_string_elements() i32 {
         case option.Option.None: return 213;
     }
 
-    let ranked = heap.new[string](before_string);
+    let ranked = heap.with_capacity[string](before_string, 3);
+    if heap.capacity(ranked) != 4 || !heap.is_empty(ranked) { return 216; }
     heap.push(ranked, "b");
     heap.push(ranked, "c");
     heap.push(ranked, "a");

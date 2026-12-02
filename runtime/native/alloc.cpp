@@ -378,10 +378,7 @@ static PoolPage *new_pool_page(uint32_t class_index) noexcept {
   return page;
 }
 
-static void *small_alloc(uint64_t size) noexcept {
-  const uint32_t class_index = class_for(size);
-
-  PoolLockGuard guard;
+static void *small_alloc_locked(uint32_t class_index) noexcept {
   ClassState &state = g_classes[class_index];
   PoolPage *page = state.nonfull;
   if (!page) {
@@ -418,7 +415,62 @@ static void *small_alloc(uint64_t size) noexcept {
   return reinterpret_cast<unsigned char *>(slot) + sizeof(AllocHeader);
 }
 
+static void *small_alloc(uint64_t size) noexcept {
+  const uint32_t class_index = class_for(size);
+  PoolLockGuard guard;
+  return small_alloc_locked(class_index);
+}
+
+// Return the detached page if its class has no room to keep it mapped.
+static inline PoolPage *return_pool_slot_locked(AllocHeader *slot) noexcept {
+  auto *page = reinterpret_cast<PoolPage *>(slot->owner & ~uintptr_t{1});
+  ClassState &state = g_classes[page->class_index];
+  const bool was_full = page->active == page->slot_count;
+  --page->active;
+
+  slot->size = reinterpret_cast<uintptr_t>(page->free_list);
+  page->free_list = slot;
+  if (was_full)
+    add_nonfull(page);
+
+  if (page->active != 0)
+    return nullptr;
+  if (state.empty_count < empty_page_limit(page->class_index)) {
+    ++state.empty_count;
+    return nullptr;
+  }
+  remove_nonfull(page);
+  return page;
+}
+
 } // namespace
+
+void *lang_try_alloc_pool_pair(uint64_t first, uint64_t second,
+                              void *&other) noexcept {
+  if (first > kMaxSmallPayload || second > kMaxSmallPayload)
+    return nullptr;
+  const auto first_class = class_for(first);
+  const auto second_class = class_for(second);
+  PoolPage *retired;
+  {
+    PoolLockGuard guard;
+    void *left = small_alloc_locked(first_class);
+    if (!left) return nullptr;
+    if (void *right = small_alloc_locked(second_class)) {
+      other = right;
+      return left;
+    }
+    // Neither allocation has been published. Undo the first reservation
+    // before falling back to the ordinary two allocations.
+    auto *slot = static_cast<AllocHeader *>(left) - 1;
+    retired = return_pool_slot_locked(slot);
+    if (!retired) return nullptr;
+    begin_unmap_locked();
+  }
+  sys_munmap(retired, kPoolPageSize);
+  end_unmap();
+  return nullptr;
+}
 
 extern "C" void *lang_alloc_v1(uint64_t size, uint64_t align) noexcept {
   // Check power of two alignment
@@ -502,25 +554,11 @@ extern "C" void lang_free_v1(void *ptr) noexcept {
   auto *hdr = reinterpret_cast<AllocHeader *>(ptr) - 1;
   const uintptr_t owner = hdr->owner;
   if (owner & 1) {
-    auto *page = reinterpret_cast<PoolPage *>(owner & ~static_cast<uintptr_t>(1));
+    PoolPage *page;
     {
       PoolLockGuard guard;
-      ClassState &state = g_classes[page->class_index];
-      const bool was_full = page->active == page->slot_count;
-      --page->active;
-
-      hdr->size = reinterpret_cast<uintptr_t>(page->free_list);
-      page->free_list = hdr;
-      if (was_full)
-        add_nonfull(page);
-
-      if (page->active != 0)
-        return;
-      if (state.empty_count < empty_page_limit(page->class_index)) {
-        ++state.empty_count;
-        return;
-      }
-      remove_nonfull(page);
+      page = return_pool_slot_locked(hdr);
+      if (!page) return;
       begin_unmap_locked();
     }
     sys_munmap(page, kPoolPageSize);

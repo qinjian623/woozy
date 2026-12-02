@@ -72,6 +72,7 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 34, name: "__woozy_vec_empty", result: "Vec[A]", parameters: [], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 35, name: "__woozy_vec_make", result: "Vec[A]", parameters: ["usize", "A"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 256, name: "__woozy_vec_new_reserved", result: "Vec[A]", parameters: ["usize"], owner: "std/vec", type_arity: 1),
+        OperationSpec(operation: 258, name: "__woozy_vec_empty_reserved_exact", result: "Vec[A]", parameters: ["usize"], owner: "std/heap", type_arity: 1),
         OperationSpec(operation: 36, name: "__woozy_vec_len", result: "usize", parameters: ["Vec[A]"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 37, name: "__woozy_vec_capacity", result: "usize", parameters: ["Vec[A]"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 38, name: "__woozy_vec_reserve", result: "Unit", parameters: ["Vec[A]", "usize"], owner: "std/vec", type_arity: 1),

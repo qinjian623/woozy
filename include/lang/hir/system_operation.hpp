@@ -102,7 +102,8 @@ enum class SystemOperation : uint16_t {
   text_classify_ascii = 254,
   text_append_doubled_ascii = 255,
   vec_new_reserved = 256,
-  text_append_unmarked_ascii = 257
+  text_append_unmarked_ascii = 257,
+  vec_empty_reserved_exact = 258
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -209,7 +210,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 86> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 87> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -238,6 +239,7 @@ inline constexpr std::array<SystemOperationSpec, 86> value_system_operations{{
   {SystemOperation::vec_empty, "__woozy_vec_empty", "Vec[A]", {}, 0, "std/vec", 1},
   {SystemOperation::vec_make, "__woozy_vec_make", "Vec[A]", {"usize", "A"}, 2, "std/vec", 1},
   {SystemOperation::vec_new_reserved, "__woozy_vec_new_reserved", "Vec[A]", {"usize"}, 1, "std/vec", 1},
+  {SystemOperation::vec_empty_reserved_exact, "__woozy_vec_empty_reserved_exact", "Vec[A]", {"usize"}, 1, "std/heap", 1},
   {SystemOperation::vec_len, "__woozy_vec_len", "usize", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_capacity, "__woozy_vec_capacity", "usize", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_reserve, "__woozy_vec_reserve", "Unit", {"Vec[A]", "usize"}, 2, "std/vec", 1},

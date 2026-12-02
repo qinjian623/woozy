@@ -953,6 +953,53 @@ func e_vec_move_finish(done emitcore.BlockRef, typed_value emitcore.Value,
     return result.value;
 }
 
+func e_vec_empty_reserved_exact_fallback(minimum emitcore.Value, element usize,
+                                         stride emitcore.Value, owns_elements bool,
+                                         state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    var copy = emitvalues.e_null();
+    var drop = emitvalues.e_null();
+    if owns_elements {
+        copy = emitvalues.value_op(element, true, inout state);
+        drop = emitvalues.value_op(element, false, inout state);
+    }
+    // Preserve the entry polls of the original empty and reserve wrappers.
+    emitvalues.gc_poll(inout state);
+    let value = emitcore.runtime("lang_vec_new_v1", "ptr",
+        [emitvalues.e_i64(0), stride, copy, drop], inout state);
+    emitvalues.gc_register_vec(value, element, true, inout state);
+    let fn_index = emitcore.current_function(state);
+    let reserve = emitcore.new_block(fn_index, "vec.reserve", inout state);
+    let done = emitcore.new_block(fn_index, "vec.reserve.done", inout state);
+    let needed = emitvalues.c_icmp("ne", "i64", minimum.reference, "0", inout state);
+    emitvalues.c_cond_branch(needed, reserve, done, inout state);
+    emitcore.position(reserve, inout state);
+    emitvalues.gc_poll(inout state);
+    emitcore.runtime("lang_vec_reserve_v1", "void", [value, minimum], inout state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(done, inout state);
+    return value;
+}
+
+func e_vec_empty_reserved_exact(minimum emitcore.Value, element usize,
+                                state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let stride = emitcore.stride(element, inout state);
+    let owns_elements = emitvalues.owning(element, inout state);
+    if !state.d.closed_gc_world || owns_elements || emitvalues.has_strong_edge(element, inout state) {
+        return e_vec_empty_reserved_exact_fallback(minimum, element, stride, owns_elements, inout state);
+    }
+    // Later functions may require GC. The finalized module flag makes the
+    // ordinary path win in that case. Zero capacity uses ordinary Vec creation.
+    let nonzero = emitvalues.c_icmp("ne", "i64", minimum.reference, "0", inout state);
+    let blocks = e_vec_move_begin(nonzero, inout state);
+    let value = emitcore.runtime("lang_vec_new_exact_reserved_unmanaged_v1", "ptr",
+        [minimum, stride], inout state);
+    let fast_end = emitcore.here(state);
+    emitvalues.c_branch(blocks.done, inout state);
+    emitcore.position(blocks.fallback, inout state);
+    let fallback = e_vec_empty_reserved_exact_fallback(minimum, element, stride, owns_elements, inout state);
+    return e_vec_move_finish(blocks.done, value, fast_end, fallback, inout state);
+}
+
 pub func vec_set_owned(value emitcore.Value, index emitcore.Value, element usize,
                        next emitcore.Value, state inout emitcore.Emitter) throws emitcore.Error {
     if state.d.closed_gc_world && e_vec_pop_value_layout(element, true, inout state) &&
@@ -1451,6 +1498,11 @@ func e_value_system_call(instruction nativeir.Instruction,
             if operation == 253 {
                 return option.Option[emitcore.Value].Some(e_vec_swap_take(args[0], args[1],
                     instruction.type_id, instruction.source, inout state));
+            }
+            if operation == 258 {
+                let vector = emitcore.type_of(state, instruction.type_id);
+                return option.Option[emitcore.Value].Some(
+                    e_vec_empty_reserved_exact(args[0], vector.type_args[0], inout state));
             }
             if (operation >= 34 && operation <= 42) || operation == 256 {
                 let constructs_vec = operation == 34 || operation == 35 || operation == 256;

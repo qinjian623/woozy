@@ -57,8 +57,9 @@
   }
 
   template <typename Fast, typename Fallback>
-  llvm::Value *emit_gc_free_vec_move(Fast fast_path, Fallback fallback_path) {
-    const auto blocks = gc_free_vec_begin();
+  llvm::Value *emit_gc_free_vec_move(Fast fast_path, Fallback fallback_path,
+                                    llvm::Value *eligible = nullptr) {
+    const auto blocks = gc_free_vec_begin(eligible);
     auto *typed_value = fast_path();
     auto *typed_end = builder.GetInsertBlock();
     builder.CreateBr(blocks.done);
