@@ -149,28 +149,106 @@ uint64_t cursor_span_length(const LangText &text, uint64_t start,
   }
   return length;
 }
-// Search complete SIMD lanes first. The byte order of the machine does not
-// matter: the vector comparison only decides whether the lane contains a
-// match, and the scalar loop selects the earliest matching address.
+// All lane loads have a full readable span. Matching a complete canonical
+// UTF-8 encoding also matches its scalar, since a lead byte cannot equal a
+// continuation byte. Lane positions are kept in memory order.
+using MatchLane = uint8_t __attribute__((vector_size(16)));
+struct MatchMask {
+  uint64_t first, second;
+};
+
+static inline MatchMask byte_mask(MatchLane lanes) noexcept {
+  MatchMask mask;
+  __builtin_memcpy(&mask, &lanes, sizeof(mask));
+  return mask;
+}
+
+static inline unsigned first_match(uint64_t mask) noexcept {
+  if constexpr (std::endian::native == std::endian::little)
+    return std::countr_zero(mask) / 8;
+  else
+    return std::countl_zero(mask) / 8;
+}
+
+static inline unsigned count_matches(uint64_t mask) noexcept {
+  constexpr uint64_t ones = 0x0101010101010101ULL;
+  return static_cast<unsigned>((((mask >> 7) & ones) * ones) >> 56);
+}
+
+static inline MatchLane matching_byte(const uint8_t *data,
+                                      MatchLane needle) noexcept {
+  MatchLane lane;
+  __builtin_memcpy(&lane, data, sizeof(lane));
+  return lane == needle;
+}
+
 uint64_t find_byte(const uint8_t *data, uint64_t offset, uint64_t end,
                    uint8_t needle) noexcept {
-  using Bytes = uint8_t __attribute__((vector_size(16)));
-  using Words = uint64_t __attribute__((vector_size(16)));
-  const Bytes repeated = Bytes{} + needle;
-  while (end - offset >= sizeof(Bytes)) {
-    Bytes lane;
-    __builtin_memcpy(&lane, data + offset, sizeof(lane));
-    const auto matches = lane == repeated;
-    Words mask;
-    __builtin_memcpy(&mask, &matches, sizeof(mask));
-    if (mask[0] | mask[1]) {
-      for (uint64_t i = 0; i < sizeof(Bytes); ++i)
-        if (data[offset + i] == needle) return offset + i;
+  const MatchLane repeated = MatchLane{} + needle;
+  constexpr auto lane = sizeof(MatchLane);
+  // Combine four consecutive lanes before branching. The comparisons are
+  // independent, and only a non-empty block needs the first matching lane.
+  while (end - offset >= 4 * lane) {
+    const auto a = matching_byte(data + offset, repeated);
+    const auto b = matching_byte(data + offset + lane, repeated);
+    const auto c = matching_byte(data + offset + 2 * lane, repeated);
+    const auto d = matching_byte(data + offset + 3 * lane, repeated);
+    const auto full = byte_mask(a | b | c | d);
+    if (full.first || full.second) {
+      const MatchLane matches_by_lane[] = {a, b, c, d};
+      for (const auto matches : matches_by_lane) {
+        const auto mask = byte_mask(matches);
+        if (mask.first) return offset + first_match(mask.first);
+        if (mask.second) return offset + 8 + first_match(mask.second);
+        offset += lane;
+      }
+    } else {
+      offset += 4 * lane;
     }
-    offset += sizeof(Bytes);
+  }
+  while (end - offset >= lane) {
+    const auto mask = byte_mask(matching_byte(data + offset, repeated));
+    if (mask.first) return offset + first_match(mask.first);
+    if (mask.second) return offset + 8 + first_match(mask.second);
+    offset += lane;
   }
   while (offset < end && data[offset] != needle) ++offset;
   return offset;
+}
+
+template <unsigned Width, bool First>
+uint64_t scan_rune_bytes(const uint8_t *data, uint64_t offset, uint64_t bytes,
+                         const uint8_t *needle) noexcept {
+  const auto end = bytes - (Width - 1);
+  constexpr auto lane = sizeof(MatchLane);
+  uint64_t total = 0;
+  if (end - offset >= lane) {
+    MatchLane repeated[Width];
+    for (unsigned i = 0; i < Width; ++i) repeated[i] = MatchLane{} + needle[i];
+    do {
+      auto matches = matching_byte(data + offset, repeated[0]);
+      for (unsigned i = 1; i < Width; ++i)
+        matches &= matching_byte(data + offset + i, repeated[i]);
+      const auto mask = byte_mask(matches);
+      if constexpr (First) {
+        if (mask.first) return offset + first_match(mask.first);
+        if (mask.second) return offset + 8 + first_match(mask.second);
+      } else {
+        total += count_matches(mask.first) + count_matches(mask.second);
+      }
+      offset += lane;
+    } while (end - offset >= lane);
+  }
+  for (; offset < end; ++offset) {
+    if (data[offset] != needle[0]) continue;
+    unsigned i = 1;
+    while (i < Width && data[offset + i] == needle[i]) ++i;
+    if (i != Width) continue;
+    if constexpr (First) return offset;
+    ++total;
+  }
+  if constexpr (First) return end;
+  return total;
 }
 
 LangText cursor_view(const LangText &text, uint64_t start, uint64_t end,
@@ -338,28 +416,22 @@ extern "C" void lang_text_cursor_compact_v1(LangText *out, const LangText *text,
 extern "C" uint64_t lang_text_count_rune_v1(const LangText *text,
                                               uint32_t rune) noexcept {
   if (!text || !scalar(rune)) panic(10);
-  uint64_t matches = 0;
   if (rune < 0x80) {
+    uint64_t matches = 0;
     // An ASCII byte can only represent a complete scalar in valid UTF-8.
     for (uint64_t offset = 0; offset < text->bytes; ++offset)
       matches += text->data[offset] == static_cast<uint8_t>(rune);
-  } else {
-    const auto width = scalar_width(rune);
-    if (width > text->bytes) return 0;
-    uint8_t encoded[4];
-    write_scalar(encoded, rune, width);
-    // A valid leading byte cannot match a continuation byte. Equality over
-    // this bounded window therefore implies one complete matching scalar.
-    const auto last = text->bytes - width;
-    for (uint64_t offset = 0; offset <= last; ++offset) {
-      if (text->data[offset] != encoded[0]) continue;
-      bool equal = true;
-      for (uint32_t i = 1; i < width; ++i)
-        equal &= text->data[offset + i] == encoded[i];
-      matches += equal;
-    }
+    return matches;
   }
-  return matches;
+  const auto width = scalar_width(rune);
+  if (width > text->bytes) return 0;
+  uint8_t encoded[4];
+  write_scalar(encoded, rune, width);
+  switch (width) {
+  case 2: return scan_rune_bytes<2, false>(text->data, 0, text->bytes, encoded);
+  case 3: return scan_rune_bytes<3, false>(text->data, 0, text->bytes, encoded);
+  default: return scan_rune_bytes<4, false>(text->data, 0, text->bytes, encoded);
+  }
 }
 extern "C" uint64_t lang_text_find_byte_v1(const LangVec *bytes,
                                             uint64_t start, uint8_t needle) noexcept {
@@ -384,17 +456,15 @@ extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
   if (width > text->bytes - offset) return text->length;
   uint8_t encoded[4];
   write_scalar(encoded, rune, width);
-  const auto end = text->bytes - width + 1;
-  while (offset < end) {
-    // A scalar's lead byte cannot match a UTF-8 continuation byte.
-    const auto candidate = find_byte(text->data, offset, end, encoded[0]);
-    if (candidate == end) break;
-    uint32_t i = 1;
-    while (i < width && text->data[candidate + i] == encoded[i]) ++i;
-    if (i == width)
-      return start + cursor_span_length(*text, begin, candidate);
-    offset = candidate + 1;
+  const auto end = text->bytes - (width - 1);
+  uint64_t found;
+  switch (width) {
+  case 1: found = find_byte(text->data, offset, end, encoded[0]); break;
+  case 2: found = scan_rune_bytes<2, true>(text->data, offset, text->bytes, encoded); break;
+  case 3: found = scan_rune_bytes<3, true>(text->data, offset, text->bytes, encoded); break;
+  default: found = scan_rune_bytes<4, true>(text->data, offset, text->bytes, encoded); break;
   }
+  if (found < end) return start + cursor_span_length(*text, begin, found);
   return text->length;
 }
 extern "C" bool lang_text_classify_ascii_v1(const LangText *text,

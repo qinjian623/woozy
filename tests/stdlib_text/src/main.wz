@@ -198,6 +198,21 @@ func check_find_from() i32 {
     if !some_u(text.find_from(mixed_view,"午😀",1),2) { return 1320; }
     if !none_u(text.find_from(mixed_view,"x尾",2)) ||
         !none_u(text.find_from(mixed_view,"尾z",0)) { return 1321; }
+    // Match a complete scalar even when all preceding lead bytes agree.
+    let repeated = "x" + text.repeat("ê",18) + "é" + text.repeat("ê",45) + "é";
+    let repeated_view = repeated[1:text.len(repeated)-1];
+    if text.count(repeated_view,"é") != 1 ||
+        !some_u(text.find_from(repeated_view,"é",0),18) ||
+        !none_u(text.find_from(repeated_view,"é",19)) { return 1322; }
+
+    let straddling = text.repeat("x",15) + "😀" + text.repeat("😁",14) + "😀";
+    if text.count(straddling,"😀") != 2 ||
+        !some_u(text.find_from(straddling,"😀",0),15) ||
+        !some_u(text.find_from(straddling,"😀",16),30) { return 1323; }
+
+    let nul = text.repeat("a",64) + "\0";
+    if !some_u(text.find_from(nul,"\0",0),64) ||
+        !none_u(text.find_from(nul[0:64],"\0",0)) { return 1324; }
     return 0;
 }
 

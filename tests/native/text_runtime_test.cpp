@@ -73,13 +73,21 @@ constexpr uint8_t mixed[] = {'A', 0xe4, 0xb8, 0xad, 0xf0, 0x9f, 0x98, 0x80,
                              'e', 0xcc, 0x81, 0, 'Z'};
 constexpr uint32_t runes[] = {'A', 0x4e2d, 0x1f600, 'e', 0x301, 0, 'Z'};
 void search_guard_page() {
+  constexpr uint64_t kMaxSearchBytes = 144;
+  constexpr struct RuneCase {
+    uint64_t width;
+    uint8_t encoded[4];
+    uint32_t rune, absent;
+  } cases[] = {{2, {0xc3, 0xa9}, 0xe9, 0xea},
+               {3, {0xe4, 0xb8, 0xad}, 0x4e2d, 0x4e2e},
+               {4, {0xf0, 0x9f, 0x98, 0x80}, 0x1f600, 0x1f601}};
   const long page = sysconf(_SC_PAGESIZE);
-  need(page >= 64, "invalid page size");
+  need(page >= static_cast<long>(kMaxSearchBytes), "invalid page size");
   auto *pages = static_cast<uint8_t *>(mmap(nullptr, page * 2,
       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   need(pages != MAP_FAILED, "could not map search guard");
   need(mprotect(pages + page, page, PROT_NONE) == 0, "could not guard search");
-  for (uint64_t size = 1; size <= 64; ++size) {
+  for (uint64_t size = 1; size <= kMaxSearchBytes; ++size) {
     auto *data = pages + page - size;
     for (uint64_t i = 0; i < size; ++i) data[i] = 'a';
     data[size - 1] = 'z';
@@ -88,7 +96,7 @@ void search_guard_page() {
              lang_text_find_rune_v1(&ascii, 0, 'q') == size &&
              lang_text_find_rune_v1(&ascii, size, 'z') == size,
          "guard-page ASCII search differs");
-    uint8_t copy[64];
+    uint8_t copy[kMaxSearchBytes];
     for (uint64_t i = 0; i < size; ++i) copy[i] = data[i];
     LangText other{copy, size, size, nullptr};
     need(lang_text_bytes_equal_v1(data, copy, size) &&
@@ -109,15 +117,24 @@ void search_guard_page() {
            "guard-page differing byte comparison differs");
       copy[i] = data[i];
     }
-    if (size >= 4) {
-      data[size - 4] = 0xf0;
-      data[size - 3] = 0x9f;
-      data[size - 2] = 0x98;
-      data[size - 1] = 0x80;
-      LangText utf8{data, size, size - 3, nullptr};
-      need(lang_text_find_rune_v1(&utf8, 0, 0x1f600) == size - 4 &&
-               lang_text_find_rune_v1(&utf8, 0, 0x1f601) == size - 3,
-           "guard-page UTF-8 search differs");
+    // The first match spans a lane boundary, the second ends at the guard.
+    constexpr uint64_t first = 15;
+    for (const auto &example : cases) {
+      if (size < first + 2 * example.width) continue;
+      for (uint64_t i = 0; i < size; ++i) data[i] = 'a';
+      const uint64_t last = size - example.width;
+      for (uint64_t i = 0; i < example.width; ++i) {
+        data[first + i] = example.encoded[i];
+        data[last + i] = example.encoded[i];
+      }
+      LangText utf8{data, size, size - 2 * (example.width - 1), nullptr};
+      need(lang_text_find_rune_v1(&utf8, 0, example.rune) == first &&
+               lang_text_find_rune_v1(&utf8, first + 1, example.rune) ==
+                   utf8.length - 1 &&
+               lang_text_find_rune_v1(&utf8, 0, example.absent) == utf8.length &&
+               lang_text_count_rune_v1(&utf8, example.rune) == 2 &&
+               lang_text_count_rune_v1(&utf8, example.absent) == 0,
+           "guard-page UTF-8 count or search differs");
     }
   }
   need(munmap(pages, page * 2) == 0, "could not release search guard");
@@ -582,7 +599,8 @@ void concurrency() {
 }
 } // namespace
 int main() {
-  try { values(); invalid(); range_conversion(); find_byte_range(); append_range();
+  try { values(); invalid(); range_conversion(); search_guard_page();
+  find_byte_range(); append_range();
   append_doubled_ascii(); join_ranges(); ownership(); failures(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
