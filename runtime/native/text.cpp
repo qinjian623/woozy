@@ -515,6 +515,75 @@ extern "C" bool lang_text_classify_ascii_v1(const LangText *text,
   return secondary_found;
 }
 
+namespace {
+using Bytes = uint8_t __attribute__((vector_size(16)));
+
+bool any(Bytes matches) noexcept {
+  uint64_t lanes[2];
+  __builtin_memcpy(lanes, &matches, sizeof(lanes));
+  return (lanes[0] | lanes[1]) != 0;
+}
+
+[[gnu::noinline]] bool append_unmarked_slow(
+    LangVec *destination, const LangText *text, uint32_t markers,
+    uint64_t *first) noexcept {
+  if (lang_text_classify_ascii_v1(text, markers, first)) return true;
+  lang_text_append_utf8_range_v1(destination, text, 0, text->bytes);
+  return false;
+}
+}
+
+extern "C" bool lang_text_append_unmarked_ascii_v1(
+    LangVec *destination, const LangText *text, uint32_t markers,
+    uint64_t *first) noexcept {
+  if (!text || !first || (markers & 0x80808080u))
+    panic(10);
+  const auto size = text->bytes;
+  if (!destination || destination->stride != 1 || destination->copy ||
+      destination->drop || !size || !text->data ||
+      __atomic_load_n(&destination->iterations, __ATOMIC_ACQUIRE)) {
+    return append_unmarked_slow(destination, text, markers, first);
+  }
+  const auto previous = destination->length;
+  if (destination->initialized != previous ||
+      previous > destination->capacity ||
+      size > destination->capacity - previous || !destination->data) {
+    return append_unmarked_slow(destination, text, markers, first);
+  }
+
+  // Text storage is immutable and does not alias the Vec payload. No length
+  // changes and no callbacks occur before the entire input is classified.
+  const auto *read = text->data;
+  auto *write = static_cast<uint8_t *>(destination->data) + previous;
+  uint64_t offset = 0;
+  if (size >= sizeof(Bytes)) {
+    const Bytes a = Bytes{} + static_cast<uint8_t>(markers);
+    const Bytes b = Bytes{} + static_cast<uint8_t>(markers >> 8);
+    const Bytes c = Bytes{} + static_cast<uint8_t>(markers >> 16);
+    const Bytes d = Bytes{} + static_cast<uint8_t>(markers >> 24);
+    for (; size - offset >= sizeof(Bytes); offset += sizeof(Bytes)) {
+      Bytes lane;
+      __builtin_memcpy(&lane, read + offset, sizeof(lane));
+      if (any((lane == a) | (lane == b) | (lane == c) | (lane == d))) {
+        return lang_text_classify_ascii_v1(text, markers, first);
+      }
+      __builtin_memcpy(write + offset, &lane, sizeof(lane));
+    }
+  }
+  for (; offset < size; ++offset) {
+    const auto byte = read[offset];
+    const auto difference = markers ^ (uint32_t{byte} * 0x01010101u);
+    if ((difference - 0x01010101u) & ~difference & 0x80808080u) {
+      return lang_text_classify_ascii_v1(text, markers, first);
+    }
+    write[offset] = byte;
+  }
+  const auto length = previous + size;
+  destination->initialized = length;
+  destination->length = length;
+  return false;
+}
+
 extern "C" void lang_text_join_ranges_v1(
     LangText *out, const LangText *source, const LangVec *ranges,
     const LangText *separator) noexcept {

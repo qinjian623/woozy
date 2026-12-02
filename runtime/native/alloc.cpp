@@ -1,6 +1,5 @@
 #include "alloc.hpp"
 
-#include <array>
 #include <new>
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -322,21 +321,27 @@ static_assert([] {
   return true;
 }(), "pool classes must be increasing and aligned");
 
+constexpr uint64_t kPoolClassUnits = kMaxSmallPayload / kSmallAlignMax + 1;
+struct PoolClassTable {
+  uint8_t by_units[kPoolClassUnits];
+};
+
 constexpr auto kPoolClassForUnits = [] {
-  std::array<uint8_t, kMaxSmallPayload / kSmallAlignMax + 1> classes{};
+  PoolClassTable table{};
   uint32_t index = 0;
-  for (uint64_t units = 0; units < classes.size(); ++units) {
+  for (uint64_t units = 0; units < kPoolClassUnits; ++units) {
     const uint64_t needed = units * kSmallAlignMax + sizeof(AllocHeader);
     while (needed > kSmallClassSizes[index])
       ++index;
-    classes[units] = static_cast<uint8_t>(index);
+    table.by_units[units] = static_cast<uint8_t>(index);
   }
-  return classes;
+  return table;
 }();
 
-// Both callers check the pool size limit before reaching this lookup.
+// Both callers check the pool size limit before reaching this lookup. Keep
+// the table freestanding even with checked C++ library headers at -O0.
 static inline uint32_t class_for(uint64_t size) noexcept {
-  return kPoolClassForUnits[(size + kSmallAlignMax - 1) / kSmallAlignMax];
+  return kPoolClassForUnits.by_units[(size + kSmallAlignMax - 1) / kSmallAlignMax];
 }
 
 static inline uint32_t empty_page_limit(uint32_t class_index) noexcept {
