@@ -244,6 +244,16 @@ func main() i32 throws strconv.Error {
        math.expm1(709.7827128933841) != -infinity || math.expm1(-infinity) != -infinity ||
        math.expm1(infinity) != -1.0 || math.expm1(-39.0) != -1.0 ||
        !math.isnan(math.expm1(negative_nan)) { return 55; }
+    let fused = math.fma(value0: 1.0000000074505806,
+                         value1: 0.9999999925494194, value2: -1.0);
+    let negative_zero = math.fma(-0.0,2.0,-0.0);
+    if fused != -5.551115123125783e-17 ||
+       math.fma(max,2.0,-max) != max ||
+       math.fma(subnormal,0.5,subnormal) != subnormal * 2.0 ||
+       math.fma(subnormal,0.5,0.0) != 0.0 || math.signbit(math.fma(subnormal,0.5,0.0)) ||
+       negative_zero != 0.0 || !math.signbit(negative_zero) ||
+       !math.isnan(math.fma(-infinity,0.0,0.0)) ||
+       math.fma(2.0,3.0,-infinity) != -infinity { return 56; }
     try {
         let value = strconv.parse_f64(long_non_ascii);
         return 27;

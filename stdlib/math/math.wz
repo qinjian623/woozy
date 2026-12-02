@@ -289,7 +289,6 @@ pub func remainder(value0 f64, value1 f64) f64 {
     }
     return __woozy_math_f64_from_bits(sign | result);
 }
-pub func fma(value0 f64, value1 f64, value2 f64) f64 { return __woozy_math_fma(value0, value1, value2); }
 pub func ldexp(value0 f64, value1 i32) f64 {
     let bits = __woozy_num_f64_bits(value0);
     let exponent = i64((bits >> 52) & 0x7ff);
