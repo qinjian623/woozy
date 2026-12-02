@@ -14,8 +14,13 @@ pub func sin(value0 f64) f64 {
         if high < 0x3e500000 { return value0; }
         return sin_kernel(value0, 0.0, false);
     }
-    if high >= TRIG_REDUCTION_LIMIT { return __woozy_math_sin(value0); }
-    let angle = reduce_trig_angle(value0, high);
+    var angle = ReducedAngle(leading: 0.0, trailing: 0.0, quadrant: 0);
+    if high >= TRIG_REDUCTION_LIMIT {
+        if high >= 0x7ff00000 { return value0 - value0; }
+        angle = reduce_large_trig_angle(value0);
+    } else {
+        angle = reduce_trig_angle(value0, high);
+    }
     switch angle.quadrant {
         case 0: return sin_kernel(angle.leading, angle.trailing, true);
         case 1: return cos_kernel(angle.leading, angle.trailing, true);
@@ -30,8 +35,13 @@ pub func cos(value0 f64) f64 {
         if high < 0x3e46a09e { return 1.0; }
         return cos_kernel(value0, 0.0, false);
     }
-    if high >= TRIG_REDUCTION_LIMIT { return __woozy_math_cos(value0); }
-    let angle = reduce_trig_angle(value0, high);
+    var angle = ReducedAngle(leading: 0.0, trailing: 0.0, quadrant: 0);
+    if high >= TRIG_REDUCTION_LIMIT {
+        if high >= 0x7ff00000 { return value0 - value0; }
+        angle = reduce_large_trig_angle(value0);
+    } else {
+        angle = reduce_trig_angle(value0, high);
+    }
     switch angle.quadrant {
         case 0: return cos_kernel(angle.leading, angle.trailing, true);
         case 1: return -sin_kernel(angle.leading, angle.trailing, true);

@@ -24,8 +24,13 @@ pub func tan(value0 f64) f64 {
         if high < 0x3e400000 { return value0; }
         return tan_kernel(value0, 0.0, false);
     }
-    if high >= TRIG_REDUCTION_LIMIT { return __woozy_math_tan(value0); }
-    let angle = reduce_trig_angle(value0, high);
+    var angle = ReducedAngle(leading: 0.0, trailing: 0.0, quadrant: 0);
+    if high >= TRIG_REDUCTION_LIMIT {
+        if high >= 0x7ff00000 { return value0 - value0; }
+        angle = reduce_large_trig_angle(value0);
+    } else {
+        angle = reduce_trig_angle(value0, high);
+    }
     return tan_kernel(angle.leading, angle.trailing, (angle.quadrant & 1) != 0);
 }
 

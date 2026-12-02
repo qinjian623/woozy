@@ -1,0 +1,265 @@
+/*
+ * Payne–Hanek reduction from FreeBSD lib/msun/src/k_rem_pio2.c.
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this software is freely
+ * granted, provided that this notice is preserved.
+ */
+package math;
+
+import "std/vec" as vec;
+
+const RADIX_MASK u64 = 0xffffff;
+const LAST_INITIAL_TERM usize = 4;
+
+// Binary64 needs only the first 66 radix-2^24 limbs of 2/pi.
+func two_over_pi(index i32) u64 {
+    switch index {
+        case 0: return 0xa2f983;
+        case 1: return 0x6e4e44;
+        case 2: return 0x1529fc;
+        case 3: return 0x2757d1;
+        case 4: return 0xf534dd;
+        case 5: return 0xc0db62;
+        case 6: return 0x95993c;
+        case 7: return 0x439041;
+        case 8: return 0xfe5163;
+        case 9: return 0xabdebb;
+        case 10: return 0xc561b7;
+        case 11: return 0x246e3a;
+        case 12: return 0x424dd2;
+        case 13: return 0xe00649;
+        case 14: return 0x2eea09;
+        case 15: return 0xd1921c;
+        case 16: return 0xfe1deb;
+        case 17: return 0x1cb129;
+        case 18: return 0xa73ee8;
+        case 19: return 0x8235f5;
+        case 20: return 0x2ebb44;
+        case 21: return 0x84e99c;
+        case 22: return 0x7026b4;
+        case 23: return 0x5f7e41;
+        case 24: return 0x3991d6;
+        case 25: return 0x398353;
+        case 26: return 0x39f49c;
+        case 27: return 0x845f8b;
+        case 28: return 0xbdf928;
+        case 29: return 0x3b1ff8;
+        case 30: return 0x97ffde;
+        case 31: return 0x05980f;
+        case 32: return 0xef2f11;
+        case 33: return 0x8b5a0a;
+        case 34: return 0x6d1f6d;
+        case 35: return 0x367ecf;
+        case 36: return 0x27cb09;
+        case 37: return 0xb74f46;
+        case 38: return 0x3f669e;
+        case 39: return 0x5fea2d;
+        case 40: return 0x7527ba;
+        case 41: return 0xc7ebe5;
+        case 42: return 0xf17b3d;
+        case 43: return 0x0739f7;
+        case 44: return 0x8a5292;
+        case 45: return 0xea6bfb;
+        case 46: return 0x5fb11f;
+        case 47: return 0x8d5d08;
+        case 48: return 0x560330;
+        case 49: return 0x46fc7b;
+        case 50: return 0x6babf0;
+        case 51: return 0xcfbc20;
+        case 52: return 0x9af436;
+        case 53: return 0x1da9e3;
+        case 54: return 0x91615e;
+        case 55: return 0xe61b08;
+        case 56: return 0x659985;
+        case 57: return 0x5f14a0;
+        case 58: return 0x68408d;
+        case 59: return 0xffd880;
+        case 60: return 0x4d7327;
+        case 61: return 0x310606;
+        case 62: return 0x1556ca;
+        case 63: return 0x73a8c9;
+        case 64: return 0x60e27b;
+        case 65: return 0xc08c6b;
+        default: return 0;
+    }
+}
+
+func convolve_pi(index i32, high u64, middle u64, low u64) u64 {
+    // Each product and their sum are within the exact binary64 integer range.
+    return high * two_over_pi(index) + middle * two_over_pi(index - 1) +
+        low * two_over_pi(index - 2);
+}
+
+func trig_power_of_two(exponent i32) f64 {
+    return __woozy_math_f64_from_bits(u64(1023 + exponent) << 52);
+}
+
+func half_pi_limb(index usize) f64 {
+    switch index {
+        case 0: return __woozy_math_f64_from_bits(0x3ff921fb40000000);
+        case 1: return __woozy_math_f64_from_bits(0x3e74442d00000000);
+        case 2: return __woozy_math_f64_from_bits(0x3cf8469880000000);
+        case 3: return __woozy_math_f64_from_bits(0x3b78cc5160000000);
+        default: return __woozy_math_f64_from_bits(0x39f01b8380000000);
+    }
+}
+
+// Finite arguments beyond the medium reduction. Only the low quadrant bits matter.
+func reduce_large_trig_angle(value f64) ReducedAngle {
+    let bits = __woozy_num_f64_bits(value);
+    let exponent = i32((bits >> 52) & 0x7ff) - (1023 + 23);
+    let mantissa = 0x0010000000000000 | (bits & 0x000fffffffffffff);
+    let high = mantissa >> 29;
+    let middle = (mantissa >> 5) & RADIX_MASK;
+    let low = (mantissa & 31) << 19;
+
+    // Earlier limbs contribute only multiples of eight to the quotient.
+    var base = (exponent - 3) / 24;
+    if base < 0 { base = 0; }
+    var scale_exponent = exponent - 24 * (base + 1);
+    // The even slots hold the convolution. The odd slots hold its radix digits.
+    // Reserve one extra pair for a carry in the final scaled fraction.
+    let limbs = vec.make[u64](2 * (LAST_INITIAL_TERM + 2), 0);
+    var highest = LAST_INITIAL_TERM;
+    var next = usize(0);
+    var fraction = 0.0;
+    var quadrant = i32(0);
+    var complement = false;
+    for true {
+        for next <= highest {
+            limbs[2 * next] = convolve_pi(base + i32(next), high, middle, low);
+            next += 1;
+        }
+
+        // Distill the convolution into low-to-high radix digits.
+        var position = highest;
+        var digit = usize(0);
+        var carried = limbs[2 * position];
+        for position != 0 {
+            limbs[2 * digit + 1] = carried & RADIX_MASK;
+            position -= 1;
+            digit += 1;
+            carried = limbs[2 * position] + (carried >> 24);
+        }
+        // Extract the quotient modulo eight without rounding a float.
+        if scale_exponent >= 0 {
+            quadrant = i32((carried << u64(scale_exponent)) & 7);
+            fraction = 0.0;
+        } else {
+            let shift = u64(-scale_exponent);
+            quadrant = i32((carried >> shift) & 7);
+            let lower = carried & ((u64(1) << shift) - 1);
+            fraction = f64(i64(lower)) * trig_power_of_two(scale_exponent);
+        }
+        let top = 2 * highest - 1;
+        var round_up = false;
+        if scale_exponent > 0 {
+            let shift = u64(24 - scale_exponent);
+            let digit_top = limbs[top];
+            quadrant += i32(digit_top >> shift);
+            limbs[top] = digit_top & ((u64(1) << shift) - 1);
+            round_up = (limbs[top] >> (shift - 1)) != 0;
+        } else if scale_exponent == 0 {
+            round_up = (limbs[top] >> 23) != 0;
+        } else {
+            round_up = fraction >= 0.5;
+        }
+        complement = round_up;
+        if round_up {
+            quadrant += 1;
+            var carry = u64(1);
+            var i = usize(0);
+            for i < highest {
+                let index = 2 * i + 1;
+                let flipped = RADIX_MASK - limbs[index] + carry;
+                limbs[index] = flipped & RADIX_MASK;
+                carry = flipped >> 24;
+                i += 1;
+            }
+            if scale_exponent > 0 {
+                limbs[top] &= (u64(1) << u64(24 - scale_exponent)) - 1;
+            } else if scale_exponent < 0 {
+                fraction = 1.0 - fraction;
+                if carry == 0 { fraction -= trig_power_of_two(scale_exponent); }
+            }
+        }
+        if fraction != 0.0 { break; }
+        var upper = highest;
+        var nonzero = false;
+        for upper > LAST_INITIAL_TERM {
+            upper -= 1;
+            if limbs[2 * upper + 1] != 0 { nonzero = true; break; }
+        }
+        if nonzero { break; }
+
+        // Cancellation used all available upper digits. Extend the convolution.
+        var extra = usize(1);
+        for extra < LAST_INITIAL_TERM && limbs[2 * (LAST_INITIAL_TERM - extra) + 1] == 0 {
+            extra += 1;
+        }
+        highest += extra;
+        vec.resize(limbs, 2 * (highest + 2), 0);
+    }
+
+    if fraction == 0.0 {
+        highest -= 1;
+        scale_exponent -= 24;
+        for limbs[2 * highest + 1] == 0 {
+            highest -= 1;
+            scale_exponent -= 24;
+        }
+    } else {
+        let digit = u64(fraction * trig_power_of_two(-scale_exponent));
+        limbs[2 * highest + 1] = digit & RADIX_MASK;
+        if digit > RADIX_MASK {
+            highest += 1;
+            scale_exponent += 24;
+            limbs[2 * highest + 1] = digit >> 24;
+        }
+    }
+
+    var scale = trig_power_of_two(scale_exponent);
+    var position = highest + 1;
+    for position != 0 {
+        position -= 1;
+        let digit = limbs[2 * position + 1];
+        limbs[2 * position] = __woozy_num_f64_bits(scale * f64(i64(digit)));
+        scale *= 0.000000059604644775390625;
+    }
+    // Reuse the integer digit region for the split pi/2 product.
+    var output = usize(0);
+    for output <= highest {
+        let start = highest - output;
+        var part = usize(0);
+        var product = 0.0;
+        for part <= LAST_INITIAL_TERM && part <= output {
+            product += half_pi_limb(part) * __woozy_math_f64_from_bits(limbs[2 * (start + part)]);
+            part += 1;
+        }
+        limbs[2 * output + 1] = __woozy_num_f64_bits(product);
+        output += 1;
+    }
+
+    // Preserve the two distinct summation orders of the binary64 algorithm.
+    var leading = 0.0;
+    position = highest + 1;
+    for position != 0 {
+        position -= 1;
+        leading += __woozy_math_f64_from_bits(limbs[2 * position + 1]);
+    }
+    var trailing = __woozy_math_f64_from_bits(limbs[1]) - leading;
+    position = 1;
+    for position <= highest {
+        trailing += __woozy_math_f64_from_bits(limbs[2 * position + 1]);
+        position += 1;
+    }
+
+    let negative = (bits >> 63) != 0;
+    if negative { quadrant = -quadrant; }
+    if complement != negative {
+        leading = -leading;
+        trailing = -trailing;
+    }
+    return ReducedAngle(leading: leading, trailing: trailing, quadrant: quadrant & 3);
+}
