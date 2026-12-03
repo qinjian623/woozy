@@ -354,10 +354,27 @@ func next_scalar(value string, needle u32, start u64, end u64) u64 {
 // temporary slices.
 func replace_scalar(value string, old string, replacement string, needle u32,
                     first usize) string {
-    let end = __woozy_text_cursor_at(value,len(value));
+    let points = len(value);
+    let end = __woozy_text_cursor_at(value,points);
     var matched = __woozy_text_cursor_at(value,first+1);
 
     let width = __woozy_text_cursor_at(old,1);
+    var following u64 = 0;
+    if matched < end {
+        if end == u64(points) {
+            // ASCII code point indexes are also byte cursors. Search the
+            // tail in bulk to distinguish one occurrence from several.
+            let second = __woozy_text_find_rune(value, first+1, needle);
+            if second < points { following = u64(second)+1; }
+        } else {
+            following = next_scalar(value,needle,matched,end);
+        }
+    }
+    if following == 0 {
+        // Form the result directly from its two retained spans and replacement.
+        let ranges Vec[u64] = [0, matched-width, matched, end];
+        return __woozy_text_join_ranges(value,ranges,replacement);
+    }
     let out = vec.empty[u8]();
     let inserted_size = byte_len(replacement);
     // Equal-width and expanding replacements cannot shorten the result.
@@ -372,7 +389,8 @@ func replace_scalar(value string, old string, replacement string, needle u32,
             __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
         }
         start = matched;
-        matched = next_scalar(value,needle,start,end);
+        matched = following;
+        if matched != 0 { following = next_scalar(value,needle,matched,end); }
     }
     if start < end { __woozy_text_append_cursor_range(out,value,start,end); }
     return text_from_buffer(out);

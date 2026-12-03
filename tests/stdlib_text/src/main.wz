@@ -407,6 +407,13 @@ func check_split_replace_boundaries() i32 {
     if text.replace("x😀y", "😀", "") != "xy" { return 1135; }
     if text.replace("😀😀", "😀", "中") != "中中" { return 1136; }
     if text.replace("\0\0", "\0", "a") != "aa" { return 1137; }
+    let ascii_tail = text.repeat("abcd", 80);
+    if text.replace("X" + ascii_tail, "X", "中") != "中" + ascii_tail {
+        return 1138;
+    }
+    if text.replace("XX" + ascii_tail + "X", "X", "") != ascii_tail {
+        return 1139;
+    }
 
     // Fast no-op paths must preserve interior spaces and NUL unchanged.
     let no_trim = "中 文\0";
