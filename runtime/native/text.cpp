@@ -605,6 +605,83 @@ extern "C" uint64_t lang_text_find_byte_in_string_v1(
   if (start >= bytes) return bytes;
   return find_byte(data, start, bytes, needle);
 }
+namespace {
+template <bool TwoMarkers>
+uint64_t find_ascii_markers(const uint8_t *data, uint64_t first, uint64_t end,
+                            uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept {
+  const MatchLane lane_a = MatchLane{} + a;
+  const MatchLane lane_b = MatchLane{} + b;
+  const MatchLane lane_c = MatchLane{} + c;
+  const MatchLane lane_d = MatchLane{} + d;
+  auto match = [&](uint64_t begin) {
+    MatchLane lane;
+    __builtin_memcpy(&lane, data + begin, sizeof(lane));
+    MatchLane matches = (lane == lane_a) | (lane == lane_b);
+    if constexpr (!TwoMarkers) matches |= (lane == lane_c) | (lane == lane_d);
+    return matches;
+  };
+  constexpr auto lane_size = sizeof(MatchLane);
+  // Check the first lane before grouping. On a miss, reduce one memory
+  // block at a time. Search its masks in address order only on a hit.
+  if (end - first >= lane_size) {
+    const auto mask = byte_mask(match(first));
+    if (mask.first) return first + first_match(mask.first);
+    if (mask.second) return first + 8 + first_match(mask.second);
+    first += lane_size;
+  }
+  constexpr auto group_size = 4 * lane_size;
+  while (end - first >= group_size) {
+    const auto m0 = match(first);
+    const auto m1 = match(first + lane_size);
+    const auto m2 = match(first + 2 * lane_size);
+    const auto m3 = match(first + 3 * lane_size);
+    const auto mask = byte_mask((m0 | m1) | (m2 | m3));
+    if (mask.first || mask.second) {
+      const MatchLane matches_by_lane[] = {m0, m1, m2, m3};
+      for (const auto lane : matches_by_lane) {
+        const auto hits = byte_mask(lane);
+        if (hits.first) return first + first_match(hits.first);
+        if (hits.second) return first + 8 + first_match(hits.second);
+        first += lane_size;
+      }
+    } else {
+      first += group_size;
+    }
+  }
+  while (end - first >= lane_size) {
+    const auto mask = byte_mask(match(first));
+    if (mask.first) return first + first_match(mask.first);
+    if (mask.second) return first + 8 + first_match(mask.second);
+    first += lane_size;
+  }
+  while (first < end) {
+    const auto byte = data[first];
+    bool matched = byte == a || byte == b;
+    if constexpr (!TwoMarkers) matched |= byte == c || byte == d;
+    if (matched) break;
+    ++first;
+  }
+  return first;
+}
+}
+
+// Return the first of four ASCII markers in [first, end), or end when
+// none matches. Duplicated markers are permitted. A match cannot lie on a
+// UTF-8 continuation byte, even when the supplied bounds split a scalar.
+extern "C" uint64_t lang_text_find_ascii_markers_v1(
+    const uint8_t *data, uint64_t bytes, uint64_t first, uint64_t end,
+    uint32_t markers) noexcept {
+  if (first > end || end > bytes) panic(9);
+  if ((markers & 0x80808080u) || (first < end && !data)) panic(10);
+
+  const auto a = static_cast<uint8_t>(markers);
+  const auto b = static_cast<uint8_t>(markers >> 8);
+  const auto c = static_cast<uint8_t>(markers >> 16);
+  const auto d = static_cast<uint8_t>(markers >> 24);
+  if ((markers >> 16) == (markers & 0xffff))
+    return find_ascii_markers<true>(data, first, end, a, b, c, d);
+  return find_ascii_markers<false>(data, first, end, a, b, c, d);
+}
 extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
                                              uint64_t start, uint32_t rune) noexcept {
   if (!text || !scalar(rune)) panic(10);

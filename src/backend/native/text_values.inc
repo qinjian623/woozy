@@ -398,6 +398,12 @@
       return runtime("lang_text_find_byte_in_string_v1", builder.getInt64Ty(),
                      {data, bytes, args[1], args[2]});
     }
+    case SystemOperation::text_find_ascii_markers: {
+      auto *data = builder.CreateExtractValue(args[0], {0});
+      auto *bytes = builder.CreateExtractValue(args[0], {1});
+      return runtime("lang_text_find_ascii_markers_v1", builder.getInt64Ty(),
+                     {data, bytes, args[1], args[2], args[3]});
+    }
     case SystemOperation::text_match_at: {
       auto *bytes = builder.CreateExtractValue(args[0], {1});
       auto *start = args[1];

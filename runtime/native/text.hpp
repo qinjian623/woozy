@@ -56,6 +56,9 @@ uint64_t lang_text_find_byte_in_string_v1(const uint8_t *data, uint64_t bytes,
                                          uint64_t start, uint8_t needle) noexcept;
 uint64_t lang_text_count_rune_v1(const LangText *text, uint32_t rune) noexcept;
 // Return the first matching code-point index at or after start, or text length.
+uint64_t lang_text_find_ascii_markers_v1(const uint8_t *data, uint64_t bytes,
+                                         uint64_t first, uint64_t end,
+                                         uint32_t markers) noexcept;
 uint64_t lang_text_find_rune_v1(const LangText *text, uint64_t start,
                                 uint32_t rune) noexcept;
 // Classify ASCII markers packed in order from the low byte. On a primary

@@ -970,76 +970,21 @@ func split_pieces(value string, separator string, limit usize, compact bool) Vec
     return out;
 }
 
-// The checked ASCII search compares 16 bytes at a time. Scan as many
-// bytes directly as one group in each of the two searches would inspect.
-const ASCII_LINE_PREFIX_BYTES usize = 2 * 16;
-
-// Each saved match advances monotonically, even if one delimiter is absent.
-func split_ascii_lines(out Vec[string], value string, length usize) {
-    var lf usize = 0;
-    var cr usize = 0;
-    var start usize = 0;
-    for start < length {
-        var offset = start;
-        var limit = length;
-        if length - start > ASCII_LINE_PREFIX_BYTES {
-            limit = start + ASCII_LINE_PREFIX_BYTES;
-        }
-        var rune u32 = 0;
-        for offset < limit {
-            rune = value[offset];
-            if rune == 10 || rune == 13 { break; }
-            offset += 1;
-        }
-        if offset == limit {
-            if offset == length { break; }
-            if lf < offset { lf = __woozy_text_find_rune(value,offset,10); }
-            if cr < offset { cr = __woozy_text_find_rune(value,offset,13); }
-            offset = lf;
-            if cr < lf { offset = cr; }
-            if offset == length { break; }
-            rune = 10;
-            if offset == cr { rune = 13; }
-        }
-        vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(offset)));
-        start = offset + 1;
-        if rune == 13 && start < length {
-            if value[start] == 10 { start += 1; }
-        }
-    }
-    if start < length {
-        vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(length)));
-    }
-}
-
 pub func split_lines(value string) Vec[string] {
     let out = vec.empty[string]();
-    let length = len(value);
-    if length == 0 { return out; }
-    if length >= ASCII_LINE_PREFIX_BYTES && byte_len(value) == length {
-        split_ascii_lines(out,value,length);
-        return out;
+    let end = byte_len(value);
+    // Repeat the two delimiter bytes in the four-marker search.
+    const markers u32 = (13 << 24) | (10 << 16) | (13 << 8) | 10;
+    var start usize = 0;
+    for start < end {
+        let marker = __woozy_text_find_ascii_markers(value,start,end,markers);
+        vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(marker)));
+        if marker == end { break; }
+        start = marker + 1;
+        if byte_at(value,marker) == 13 && start < end && byte_at(value,start) == 10 {
+            start += 1;
+        }
     }
-    let end = __woozy_text_cursor_at(value,length);
-    var start u64 = 0;
-    var offset u64 = 0;
-    for offset < end {
-        let read = __woozy_text_cursor_read(value,offset);
-        let rune = u32(read >> 32);
-        let next = offset + (read & CURSOR_STEP_MASK);
-        if rune == 10 || rune == 13 {
-            vec.push(out,__woozy_text_cursor_slice(value,start,offset));
-            offset = next;
-            if rune == 13 && offset < end {
-                let following = __woozy_text_cursor_read(value,offset);
-                if u32(following >> 32) == 10 {
-                    offset += following & CURSOR_STEP_MASK;
-                }
-            }
-            start = offset;
-        } else { offset = next; }
-    }
-    if start < end { vec.push(out,__woozy_text_cursor_slice(value,start,end)); }
     return out;
 }
 

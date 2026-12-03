@@ -101,6 +101,20 @@ void search_guard_page() {
              lang_text_find_byte_in_string_v1(data, size, size, 'z') == size &&
              lang_text_find_byte_in_string_v1(data, size, ~uint64_t{0}, 'z') == size,
          "guard-page string byte search differs");
+    // The first match must win even when a later marker occupies the low
+    // byte of the packed argument. Leave the end byte outside the range too.
+    constexpr uint32_t markers = 0x000a0d7a;
+    need(lang_text_find_ascii_markers_v1(data, size, 0, size, markers) == size - 1 &&
+             lang_text_find_ascii_markers_v1(data, size, 0, size - 1, markers) == size - 1 &&
+             lang_text_find_ascii_markers_v1(data, size, size, size, markers) == size,
+         "guard-page marker range differs");
+    if (size > 1) {
+      data[0] = '\r';
+      need(lang_text_find_ascii_markers_v1(data, size, 0, size, markers) == 0 &&
+               lang_text_find_ascii_markers_v1(data, size, 1, size, markers) == size - 1,
+           "guard-page marker order differs");
+      data[0] = 'a';
+    }
     uint8_t copy[kMaxSearchBytes];
     for (uint64_t i = 0; i < size; ++i) copy[i] = data[i];
     LangText other{copy, size, size, nullptr};
