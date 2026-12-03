@@ -27,6 +27,30 @@ func put_variant(values Vec[Variant]) Weak[Vec[i32]] {
     return link;
 }
 
+func check_empty_enum_fill() i32 {
+    let items = vec.make[Variant](3, Variant.Empty);
+    if vec.len(items) != 3 { return 1; }
+    for item in items {
+        switch item {
+            case Variant.Empty: {}
+            case Variant.Saved(packet): return 2;
+        }
+    }
+
+    let link = put_variant(items);
+    vec.resize(items, 8, items[3]);
+    items[3] = Variant.Empty;
+    if !option.is_some(weak.upgrade(link)) { return 3; }
+    switch items[7] {
+        case Variant.Saved(packet):
+            if packet.inner.value[0] != 30 { return 4; }
+        case Variant.Empty: return 5;
+    }
+    vec.clear(items);
+    if option.is_some(weak.upgrade(link)) { return 6; }
+    return 0;
+}
+
 func check_owned() i32 {
     let values = vec.empty[Packet]();
     let link = put(values);
@@ -129,5 +153,7 @@ func main() i32 {
     if refused != 0 { return 30 + refused; }
     let cycle = check_cycle();
     if cycle != 0 { return 40 + cycle; }
+    let fill = check_empty_enum_fill();
+    if fill != 0 { return 50 + fill; }
     return 0;
 }
