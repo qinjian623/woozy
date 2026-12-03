@@ -175,6 +175,17 @@ bool count_utf8(const uint8_t *data, uint64_t bytes, uint64_t &length) noexcept 
   return true;
 }
 
+// A continuation byte has the high bit set and the next bit clear.
+// Sum the continuation flags by byte; byte order does not affect the sum.
+unsigned scalar_starts_word(const uint8_t *data) noexcept {
+  uint64_t word;
+  __builtin_memcpy(&word, data, sizeof word);
+  const auto continuations = word & ~(word << 1) & kHighBits;
+  constexpr uint64_t ones = 0x0101010101010101ULL;
+  const auto count = ((continuations >> 7) * ones) >> 56;
+  return sizeof word - static_cast<unsigned>(count);
+}
+
 uint64_t offset_for(const LangText &text, uint64_t index) noexcept {
   // Equal byte and scalar counts imply that this valid UTF-8 is ASCII.
   if (text.bytes == text.length) return index;
@@ -191,6 +202,11 @@ uint64_t offset_for(const LangText &text, uint64_t index) noexcept {
     if (index > text.length) panic(10);
     uint64_t remaining = text.length - index;
     uint64_t offset = text.bytes;
+    constexpr auto width = sizeof(uint64_t);
+    while (remaining > width && offset >= width) {
+      offset -= width;
+      remaining -= scalar_starts_word(text.data + offset);
+    }
     while (remaining != 0) {
       if (!offset) panic(10);
       --offset;
@@ -203,7 +219,17 @@ uint64_t offset_for(const LangText &text, uint64_t index) noexcept {
     return offset;
   }
   uint64_t offset = 0;
-  for (uint64_t i = 0; i < index; ++i) {
+  uint64_t remaining = index;
+  constexpr auto width = sizeof(uint64_t);
+  while (remaining >= width && text.bytes - offset >= width) {
+    remaining -= scalar_starts_word(text.data + offset);
+    offset += width;
+  }
+  if (offset != 0) {
+    // A word can end in the middle of its last counted scalar.
+    while (offset < text.bytes && (text.data[offset] & 0xc0) == 0x80) ++offset;
+  }
+  for (uint64_t i = 0; i < remaining; ++i) {
     uint32_t rune;
     if (!decode(text.data, text.bytes, offset, rune)) panic(10);
   }

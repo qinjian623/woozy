@@ -135,6 +135,12 @@ void search_guard_page() {
                lang_text_count_rune_v1(&utf8, example.rune) == 2 &&
                lang_text_count_rune_v1(&utf8, example.absent) == 0,
            "guard-page UTF-8 count or search differs");
+      for (uint64_t index = 0; index <= utf8.length; ++index) {
+        const auto expected = index <= first ? index
+            : index == utf8.length ? size : index + example.width - 1;
+        need(lang_text_cursor_at_v1(&utf8, index) == expected,
+             "guard-page UTF-8 cursor offset differs");
+      }
     }
   }
   need(munmap(pages, page * 2) == 0, "could not release search guard");
