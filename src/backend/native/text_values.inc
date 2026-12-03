@@ -92,17 +92,26 @@
     builder.SetInsertPoint(done);
     return true;
   }
-  void update_vec_pin(llvm::Value *vec, bool begin) {
-    auto call_runtime = [&] {
-      if (begin) runtime("lang_vec_begin_v1", builder.getInt64Ty(), {vec});
-      else runtime("lang_vec_end_v1", builder.getVoidTy(), {vec});
-    };
-    if (!single_thread_vec_refs) {
-      call_runtime();
-      return;
-    }
+  void call_vec_pin_runtime(llvm::Value *vec, bool begin) {
+    if (begin) runtime("lang_vec_begin_v1", builder.getInt64Ty(), {vec});
+    else runtime("lang_vec_end_v1", builder.getVoidTy(), {vec});
+  }
 
-    auto *function = builder.GetInsertBlock()->getParent();
+  llvm::Function *vec_pin_begin_fast = nullptr, *vec_pin_end_fast = nullptr;
+
+  llvm::Function *vec_pin_counter(bool begin) {
+    auto *&cached = begin ? vec_pin_begin_fast : vec_pin_end_fast;
+    if (cached) return cached;
+    auto *function = llvm::Function::Create(
+        llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false),
+        llvm::GlobalValue::InternalLinkage,
+        begin ? "lang.vec.pin.begin" : "lang.vec.pin.end", module);
+    cached = function;
+    function->addFnAttr(llvm::Attribute::NoInline);
+    llvm::IRBuilderBase::InsertPointGuard saved(builder);
+    builder.SetCurrentDebugLocation({});
+    builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", function));
+    auto *vec = function->getArg(0);
     auto *check = llvm::BasicBlock::Create(context, "vec.pin.check", function);
     auto *update = llvm::BasicBlock::Create(context, "vec.pin.update", function);
     auto *fallback = llvm::BasicBlock::Create(context, "vec.pin.runtime", function);
@@ -126,9 +135,19 @@
     vec_memory(store, true);
     builder.CreateBr(done);
     builder.SetInsertPoint(fallback);
-    call_runtime();
+    call_vec_pin_runtime(vec, begin);
     builder.CreateBr(done);
     builder.SetInsertPoint(done);
+    builder.CreateRetVoid();
+    return function;
+  }
+
+  void update_vec_pin(llvm::Value *vec, bool begin) {
+    if (single_thread_vec_refs) {
+      builder.CreateCall(vec_pin_counter(begin), {vec});
+    } else {
+      call_vec_pin_runtime(vec, begin);
+    }
   }
 
   llvm::Value *value_address(TypeId id, llvm::Value *value) {

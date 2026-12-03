@@ -160,6 +160,8 @@ pub struct CState {
     pub thread_bridges Vec[ThreadBridge];
     pub vec_retain_fast option.Option[Value];
     pub vec_release_fast option.Option[Value];
+    pub vec_pin_begin_fast option.Option[Value];
+    pub vec_pin_end_fast option.Option[Value];
     pub text_retain_fast option.Option[Value];
     pub text_release_fast option.Option[Value];
     pub box_retain_fast option.Option[Value];
@@ -372,6 +374,7 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
         c: CState(value_ops: [], thunks: [], environment_types: [], environment_ops: [],
             bound_adapters: [], trait_vtables: [], trait_drop: [], trait_clone: [], thread_bridges: [],
             vec_retain_fast: option.Option[Value].None, vec_release_fast: option.Option[Value].None,
+            vec_pin_begin_fast: option.Option[Value].None, vec_pin_end_fast: option.Option[Value].None,
             text_retain_fast: option.Option[Value].None, text_release_fast: option.Option[Value].None,
             box_retain_fast: option.Option[Value].None, box_release_fast: option.Option[Value].None,
             single_thread_vec_refs: false),
