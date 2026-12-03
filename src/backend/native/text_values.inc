@@ -854,7 +854,8 @@
       break;
     }
     case SystemOperation::map_swap_take: {
-      const auto t = element();
+      // This operation returns an element, even when that element is a Vec.
+      const auto t = i.type;
       auto *layout = lower_type(t);
       if (type_owns_c_resource(t, true)) {
         guard(builder.getTrue(), 10, i.source);

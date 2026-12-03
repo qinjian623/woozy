@@ -27,7 +27,20 @@ struct Fixture {
     path = created;
     write("lang.toml", "schema_version=1\n[package]\nname=\"test\"\nsource_root=\"src\"\nentry=\"app\"\n[build]\nbackend=\"native\"\nword_bits=64\n");
     write("stdlib/result/result.wz", "package result;\npub enum Result[T,E] { Ok(value T); Err(error E); }\n");
-    write("src/main.wz", "package app; import \"std/os\" as os; func main() i32 { os.write(); os.order(); os.nested(); os.deferred(); os.looped(); os.stat_bytes(); return 0; }");
+    write("src/main.wz", R"(package app;
+import "std/map" as map;
+import "std/os" as os;
+func main() i32 {
+    os.write(); os.order(); os.nested(); os.deferred(); os.looped(); os.stat_bytes();
+    let removed = map.take_nested([[7], [8]]);
+    return removed[0];
+}
+)");
+    write("stdlib/map/map.wz", R"(package map;
+pub func take_nested(values Vec[Vec[i32]]) Vec[i32] {
+    return __woozy_map_swap_take[Vec[i32]](values, 0);
+}
+)");
     write("stdlib/os/os.wz", R"(package os;
 import "std/result" as result;
 pub struct Timespec { pub seconds i64; pub nanoseconds i64; }
