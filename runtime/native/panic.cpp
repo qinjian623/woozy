@@ -1185,26 +1185,36 @@ extern "C" void lang_vec_clear_v1(LangVec *v) noexcept {
   }
   drop_staged(v, stage, removed);
 }
-extern "C" bool lang_vec_try_append_prefix_v1(LangVec *destination,
-                                              const LangVec *source,
-                                              uint64_t count) noexcept {
+extern "C" bool lang_vec_try_append_range_v1(LangVec *destination,
+                                             const LangVec *source,
+                                             uint64_t offset,
+                                             uint64_t count) noexcept {
   if (lang_vec_observe_v1 || !destination || !source ||
       destination->stride != 1 || source->stride != 1 ||
       has_owner_ops(destination) || has_owner_ops(source))
     return false;
+  if (offset > source->length || offset > source->initialized ||
+      count > source->length - offset || count > source->initialized - offset)
+    return false;
   if (!count) return true;
   const uint64_t length = destination->length;
   if (length != destination->initialized || length > destination->capacity ||
-      count > destination->capacity - length || count > source->length ||
-      count > source->initialized || !destination->data || !source->data ||
+      count > destination->capacity - length || !destination->data || !source->data ||
       __atomic_load_n(&destination->iterations, __ATOMIC_ACQUIRE))
     return false;
   auto *write = static_cast<uint8_t *>(destination->data) + length;
-  if (byte_ranges_overlap(write, count, source->data, count)) return false;
-  copy_bytes(write, source->data, count);
+  const auto *read = static_cast<const uint8_t *>(source->data) + offset;
+  if (byte_ranges_overlap(write, count, read, count)) return false;
+  copy_bytes(write, read, count);
   destination->initialized = length + count;
   destination->length = length + count;
   return true;
+}
+
+extern "C" bool lang_vec_try_append_prefix_v1(LangVec *destination,
+                                              const LangVec *source,
+                                              uint64_t count) noexcept {
+  return lang_vec_try_append_range_v1(destination, source, 0, count);
 }
 
 extern "C" void lang_io_vec_append_bytes_v1(LangVec *v,

@@ -100,11 +100,13 @@ static int test_nullable_callbacks() {
 
 static void test_observed_prefix_append() {
   const unsigned char byte = 42;
-  auto *source = lang_vec_new_v1(1, 1, nullptr, nullptr);
+  auto *source = lang_vec_new_v1(2, 1, nullptr, nullptr);
   auto *destination = lang_vec_try_empty_bytes_v1(1);
   if (!source || !destination) std::abort();
   lang_vec_init_v1(source, &byte);
+  lang_vec_init_v1(source, &byte);
   if (lang_vec_try_append_prefix_v1(destination, source, 1) ||
+      lang_vec_try_append_range_v1(destination, source, 1, 1) ||
       destination->length || destination->initialized)
     std::abort();
   lang_vec_release_v1(destination);

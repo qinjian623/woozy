@@ -123,7 +123,8 @@ enum class SystemOperation : uint16_t {
   vec_try_swap_take = 275,
   tls_copy_into_vec = 276,
   tls_copy_from_vec = 277,
-  http_try_append_prefix = 278
+  http_try_append_prefix = 278,
+  http_try_append_range = 279
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -515,13 +516,15 @@ inline constexpr std::array<SystemOperationSpec, 3> box_system_operations{{
   {SystemOperation::box_cell_set, "__woozy_box_cell_set", "Unit", {"std/box.Box[A]", "A"}, 2, "std/box", 1},
 }};
 // Private copies for byte buffers used by stream transports.
-inline constexpr std::array<SystemOperationSpec, 3> stream_buffer_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 4> stream_buffer_system_operations{{
   {SystemOperation::tls_copy_into_vec, "__woozy_tls_copy_into_vec",
    "Unit", {"Vec[u8]", "PtrMut[u8]", "usize"}, 3, "std/tls"},
   {SystemOperation::tls_copy_from_vec, "__woozy_tls_copy_from_vec",
    "Unit", {"PtrMut[u8]", "Vec[u8]", "usize", "usize"}, 4, "std/tls"},
   {SystemOperation::http_try_append_prefix, "__woozy_http_try_append_prefix",
    "bool", {"Vec[u8]", "Vec[u8]", "usize"}, 3, "std/http"},
+  {SystemOperation::http_try_append_range, "__woozy_http_try_append_range",
+   "bool", {"Vec[u8]", "Vec[u8]", "usize", "usize"}, 4, "std/http"},
 }};
 inline constexpr auto all_system_operations = [] {
   std::array<SystemOperationSpec, system_operations.size() +

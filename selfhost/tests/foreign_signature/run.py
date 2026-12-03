@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266, 267) + tuple(range(270, 279))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266, 267) + tuple(range(270, 280))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -39,7 +39,7 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256, 258, 259, 270, 271, 272, 273, 274, 276, 277, 278})
+                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256, 258, 259, 270, 271, 272, 273, 274, 276, 277, 278, 279})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
@@ -53,7 +53,7 @@ EXPECTED_OWNER_ARITY = {
     272: ("std/text", 0), 273: ("std/time", 0),
     274: ("std/vec", 1), 275: ("std/vec", 1),
     276: ("std/tls", 0), 277: ("std/tls", 0),
-    278: ("std/http", 0),
+    278: ("std/http", 0), 279: ("std/http", 0),
 }
 
 
@@ -536,6 +536,12 @@ def validate_registry_entries() -> None:
     expected_system[278] = (
         'OperationSpec(operation: 278, name: "__woozy_http_try_append_prefix", '
         'result: "bool", parameters: ["Vec[u8]", "Vec[u8]", "usize"], owner: "std/http", type_arity: 0)')
+    expected_header[279] = (
+        '{SystemOperation::http_try_append_range, "__woozy_http_try_append_range",\n'
+        '   "bool", {"Vec[u8]", "Vec[u8]", "usize", "usize"}, 4, "std/http"},')
+    expected_system[279] = (
+        'OperationSpec(operation: 279, name: "__woozy_http_try_append_range", '
+        'result: "bool", parameters: ["Vec[u8]", "Vec[u8]", "usize", "usize"], owner: "std/http", type_arity: 0)')
     header_lines = {line.strip().rstrip(",") for line in header.splitlines()}
     for operation, name in {
         258: "vec_empty_reserved_exact", 259: "text_byte_at",
@@ -545,7 +551,7 @@ def validate_registry_entries() -> None:
         273: "text_from_packed_ascii", 274: "vec_keep_copy_effects",
         275: "vec_try_swap_take",
         276: "tls_copy_into_vec", 277: "tls_copy_from_vec",
-        278: "http_try_append_prefix",
+        278: "http_try_append_prefix", 279: "http_try_append_range",
     }.items():
         if f"{name} = {operation}" not in header_lines:
             fail(f"oracle: C++ enum ID for {name} changed")

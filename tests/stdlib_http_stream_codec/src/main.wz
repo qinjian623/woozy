@@ -1194,6 +1194,25 @@ func test_decoder_encoder_roundtrip() bool throws http.Error {
                  header_bytes_is(parsed.headers,"X-Reply","yes"));
 }
 
+func test_large_chunk_roundtrip() bool throws http.Error {
+    let body = vec.make[u8](8193,0);
+    for var index usize = 0; index < vec.len(body); index += 1 {
+        body[index] = u8(index % 251);
+    }
+    let response = response_with("HTTP/1.1",200,text.bytes("OK"),[],[],[]);
+    let wire = http.encode_response_chunked_head(response,"GET");
+    vec.extend(wire,http.encode_response_chunk_data(body));
+    vec.extend(wire,http.encode_response_chunk_end([http.text_header("X-Trailer","done")]));
+    let decoded = http.parse_response(wire,"GET");
+    if !check("single large chunk contents",bytes_equal(decoded.body,body)) { return false; }
+    if !check("single large chunk trailer",header_bytes_is(decoded.trailers,"X-Trailer","done")) {
+        return false;
+    }
+    let again = http.parse_response(wire,"GET");
+    decoded.body[4096] = 255;
+    return check("single large chunk copies",bytes_equal(again.body,body));
+}
+
 func test_retained_receive_buffers() bool throws http.Error {
     let header = text.bytes("HTTP/1.1 200 OK\r\nContent-Length: 8200\r\n\r\n");
     let wire = vec.empty[u8]();
@@ -1267,6 +1286,7 @@ func run_all() i32 throws http.Error {
     if !test_encoder_validation() { return 100; }
     if !test_decoder_encoder_roundtrip() { return 110; }
     if !test_retained_receive_buffers() { return 115; }
+    if !test_large_chunk_roundtrip() { return 117; }
     say("http-stream-codec: ok");
     return 0;
 }

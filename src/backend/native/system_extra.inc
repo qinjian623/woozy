@@ -86,6 +86,8 @@
     }
     if (operation == SystemOperation::http_try_append_prefix)
       return runtime("lang_vec_try_append_prefix_v1", builder.getInt1Ty(), args);
+    if (operation == SystemOperation::http_try_append_range)
+      return runtime("lang_vec_try_append_range_v1", builder.getInt1Ty(), args);
     if (operation == SystemOperation::num_f32_bits ||
         operation == SystemOperation::num_f64_bits) {
       // std/strconv's Ryu formatter needs the exact same-width IEEE-754 bits.

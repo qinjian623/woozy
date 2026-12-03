@@ -1132,9 +1132,7 @@ func chunk_step(
             if available == 0 { return 0; }
             let take = min_usize(available,remaining);
             vec.reserve(body,vec.len(body)+take);
-            for var index usize = 0; index < take; index += 1 {
-                vec.push(body,data[cursor+index]);
-            }
+            append_range(body,data,cursor,take);
             cursor += take;
             remaining -= take;
             if remaining != 0 { return 0; }
@@ -1293,14 +1291,18 @@ pub func parse_response_limited(
         trailers:trailers);
 }
 
-func append_prefix(destination Vec[u8], bytes Vec[u8], count usize) {
-    // Keep each copy within a read chunk. The runtime checks the current
-    // source range and destination capacity together with the copy.
-    if count <= READ_CHUNK && __woozy_http_try_append_prefix(destination, bytes, count) {
-        return;
+func append_range(destination Vec[u8], bytes Vec[u8], start usize, count usize) {
+    // Work in read-sized blocks so the loop can still poll for GC. A single
+    // remaining byte uses ordinary indexing and push.
+    var copied usize = 0;
+    for count - copied > 1 {
+        let block = min_usize(count-copied,READ_CHUNK);
+        if !__woozy_http_try_append_range(destination,bytes,start+copied,block) { break; }
+        copied += block;
     }
-    for var index usize = 0; index < count; index += 1 {
-        vec.push(destination, bytes[index]);
+    for copied < count {
+        vec.push(destination,bytes[start+copied]);
+        copied += 1;
     }
 }
 
@@ -1322,7 +1324,7 @@ func receive_append(reader Reader, wanted usize, eof_ok bool) bool throws Error 
             if eof_ok { return false; }
             throw Error.UnexpectedEof;
         }
-        append_prefix(reader.buffer, temporary, count);
+        append_range(reader.buffer,temporary,0,count);
         return true;
     }
     return false;
@@ -1460,7 +1462,7 @@ func read_fixed_state(reader Reader) RawMessage throws Error {
         if remaining == 0 { return finish_message(reader,state_get(reader,RS_ACTIVE)); }
         if vec.len(reader.buffer) != 0 {
             let take = min_usize(vec.len(reader.buffer),remaining);
-            append_prefix(reader.body, reader.buffer, take);
+            append_range(reader.body,reader.buffer,0,take);
             consume(reader,take);
             state_set(reader,RS_REMAINING,u64(remaining-take));
             continue;
@@ -1652,9 +1654,7 @@ func read_fixed_part(reader Reader, max_bytes usize) BodyPart throws Error {
         if vec.len(reader.buffer) != 0 {
             let room = max_bytes - vec.len(reader.body);
             let take = min_usize(min_usize(vec.len(reader.buffer),remaining),room);
-            for var index usize = 0; index < take; index += 1 {
-                vec.push(reader.body,reader.buffer[index]);
-            }
+            append_range(reader.body,reader.buffer,0,take);
             consume(reader,take);
             state_set(reader,RS_REMAINING,u64(remaining-take));
             state_set(reader,RS_DECODED,u64(usize(state_get(reader,RS_DECODED))+take));
@@ -1744,9 +1744,7 @@ func read_chunk_part(reader Reader, max_bytes usize) BodyPart throws Error {
             }
             let room = max_bytes - vec.len(reader.body);
             let take = min_usize(min_usize(available,remaining),room);
-            for var index usize = 0; index < take; index += 1 {
-                vec.push(reader.body,reader.buffer[cursor+index]);
-            }
+            append_range(reader.body,reader.buffer,cursor,take);
             cursor += take;
             remaining -= take;
             state_set(reader,RS_DECODED,u64(usize(state_get(reader,RS_DECODED))+take));
