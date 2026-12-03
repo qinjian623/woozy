@@ -580,6 +580,7 @@ void join_ranges() {
   });
   // Try all pairs of valid spans, including complete partitions, gaps,
   // overlaps, reversed order and empty spans.
+  const LangText empty_separator{};
   constexpr uint64_t boundaries[] = {0, 1, 4, 8, 9, 11, 12, 13};
   constexpr uint64_t count = sizeof(boundaries) / sizeof(boundaries[0]);
   uint64_t pairs[4];
@@ -596,9 +597,13 @@ void join_ranges() {
           pairs[2] = boundaries[c];
           pairs[3] = boundaries[d];
           std::vector<uint8_t> expected(mixed + pairs[0], mixed + pairs[1]);
-          expected.insert(expected.end(), {0xc3, 0xb8});
           expected.insert(expected.end(), mixed + pairs[2], mixed + pairs[3]);
           LangText out;
+          lang_text_join_ranges_v1(&out, &source, &pair_ranges, &empty_separator);
+          equal_bytes(out, expected);
+          need(out.length == b - a + d - c, "joined code-point count differs");
+          drop(out);
+          expected.insert(expected.begin() + (pairs[1] - pairs[0]), {0xc3, 0xb8});
           lang_text_join_ranges_v1(&out, &source, &pair_ranges, &separator);
           equal_bytes(out, expected);
           need(out.length == b - a + d - c + 1, "joined code-point count differs");
@@ -613,7 +618,7 @@ void join_ranges() {
     pairs[0] = 0;
     pairs[1] = pairs[2] = 2;
     pairs[3] = source.bytes;
-    lang_text_join_ranges_v1(&out, &source, &pair_ranges, &separator);
+    lang_text_join_ranges_v1(&out, &source, &pair_ranges, &empty_separator);
   });
   lang_text_join_ranges_v1(&source, &source, &ranges, &separator);
   drop(separator);

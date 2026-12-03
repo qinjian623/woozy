@@ -792,6 +792,14 @@ extern "C" void lang_text_join_ranges_v1(
   auto result = allocate(bytes, points);
   if (bytes) {
     auto *dest = const_cast<uint8_t *>(result.data);
+    // The checked total already includes every range and separator. If
+    // the final contiguous run covers the total, the other runs and
+    // separator gaps add no bytes.
+    if (run_end - run_start == bytes) {
+      copy(dest, source->data + run_start, bytes);
+      output(out, result, source, separator);
+      return;
+    }
     for (uint64_t i = 0; i < ranges->length; i += 2) {
       if (i && separator->bytes) {
         copy(dest, separator->data, separator->bytes);
