@@ -953,7 +953,8 @@ void run_system_phase() {
     case_operation("op." + num(operation) + ".none", context, std::nullopt,
                    operation, arguments);
     if ((operation >= 213 && operation <= 226) ||
-        (operation >= 258 && operation <= 262)) {
+        (operation >= 258 && operation <= 262) ||
+        operation == 266 || operation == 270) {
       emit("registry op." + num(operation) + " owner=" +
            std::string(spec.owner) + " arity=" + num(spec.type_arity));
     }

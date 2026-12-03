@@ -105,10 +105,12 @@ pub func runes(value string) Vec[u32] {
     return out;
 }
 pub func starts_with(value string, prefix string) bool {
-    return len(prefix) <= len(value) && value[:len(prefix)] == prefix;
+    return __woozy_text_match_at(value,0,prefix);
 }
 pub func ends_with(value string, suffix string) bool {
-    return len(suffix) <= len(value) && value[len(value)-len(suffix):] == suffix;
+    let bytes = byte_len(value);
+    let tail_bytes = byte_len(suffix);
+    return tail_bytes <= bytes && __woozy_text_match_at(value,bytes-tail_bytes,suffix);
 }
 struct SearchCursor {
     offset u64;

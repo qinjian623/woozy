@@ -520,7 +520,8 @@
               i.system == hir::SystemOperation::text_cursor_at ||
               i.system == hir::SystemOperation::text_cursor_read ||
               i.system == hir::SystemOperation::text_bytes ||
-              i.system == hir::SystemOperation::text_classify_ascii)
+              i.system == hir::SystemOperation::text_classify_ascii ||
+              i.system == hir::SystemOperation::text_match_at)
             break;
           // These fixed signatures append bytes to a Vec[u8] and only read
           // the string. They cannot replace or run callbacks for a Vec[string].

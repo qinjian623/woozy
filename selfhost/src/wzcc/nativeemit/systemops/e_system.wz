@@ -1483,6 +1483,24 @@ func e_text_cursor_read(instruction nativeir.Instruction, args Vec[emitcore.Valu
         receiver_type, inout state);
 }
 
+func e_text_match_at(args Vec[emitcore.Value], state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let bytes = emitvalues.e_extract(args[0], 1, "i64", inout state);
+    let start = args[1].reference;
+    let needle_bytes = emitvalues.e_extract(args[2], 1, "i64", inout state);
+    // As in the seed compiler, the subtraction and address may wrap. An
+    // invalid address never reaches the byte comparison.
+    let remaining = emitvalues.c_binop("sub", "i64", bytes.reference, start, inout state);
+    let start_fits = emitvalues.c_icmp("ule", "i64", start, bytes.reference, inout state);
+    let needle_fits = emitvalues.c_icmp("ule", "i64", needle_bytes.reference, remaining.reference, inout state);
+    let valid = emitvalues.c_binop("and", "i1", start_fits.reference, needle_fits.reference, inout state);
+    let value_data = emitvalues.e_extract(args[0], 0, "ptr", inout state);
+    let needle_data = emitvalues.e_extract(args[2], 0, "ptr", inout state);
+    let data = emitcore.result("ptr", "getelementptr i8, ptr " + value_data.reference +
+        ", i64 " + start, inout state);
+    return emitvalues.text_span_equal(data, needle_data, needle_bytes, valid, inout state);
+}
+
 func e_value_system_call(instruction nativeir.Instruction,
                          args Vec[emitcore.Value],
                          state inout emitcore.Emitter) option.Option[emitcore.Value] throws emitcore.Error {
@@ -1634,6 +1652,9 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let address = emitcore.result("ptr", "getelementptr i8, ptr " + data.reference +
                     ", i64 " + args[1].reference, inout state);
                 return option.Option[emitcore.Value].Some(emitvalues.c_load("i8", address, inout state));
+            }
+            if operation == 270 {
+                return option.Option[emitcore.Value].Some(e_text_match_at(args, inout state));
             }
             if operation == 234 {
                 return option.Option[emitcore.Value].Some(

@@ -97,15 +97,12 @@
     builder.CreateStore(value, address);
     return address;
   }
-  llvm::Value *text_equal(llvm::Value *a, llvm::Value *b) {
-    auto *left = builder.CreateExtractValue(a, {0});
-    auto *right = builder.CreateExtractValue(b, {0});
-    auto *bytes = builder.CreateExtractValue(a, {1});
-    auto *same_length = builder.CreateICmpEQ(bytes, builder.CreateExtractValue(b, {1}));
+  llvm::Value *text_span_equal(llvm::Value *left, llvm::Value *right,
+                               llvm::Value *bytes, llvm::Value *valid) {
     // Immutable views with the same start and byte length are equal.
     auto *known_equal = builder.CreateOr(builder.CreateICmpEQ(left, right),
                                         builder.CreateICmpEQ(bytes, builder.getInt64(0)));
-    auto *needs_compare = builder.CreateAnd(same_length, builder.CreateNot(known_equal));
+    auto *needs_compare = builder.CreateAnd(valid, builder.CreateNot(known_equal));
     auto *entry = builder.GetInsertBlock();
     auto *function = entry->getParent();
     auto *compare = llvm::BasicBlock::Create(context, "text.equal.compare", function);
@@ -117,9 +114,16 @@
     builder.CreateBr(done);
     builder.SetInsertPoint(done);
     auto *result = builder.CreatePHI(builder.getInt1Ty(), 2);
-    result->addIncoming(same_length, entry);
+    result->addIncoming(valid, entry);
     result->addIncoming(equal, compare);
     return result;
+  }
+  llvm::Value *text_equal(llvm::Value *a, llvm::Value *b) {
+    auto *left = builder.CreateExtractValue(a, {0});
+    auto *right = builder.CreateExtractValue(b, {0});
+    auto *bytes = builder.CreateExtractValue(a, {1});
+    auto *same_length = builder.CreateICmpEQ(bytes, builder.CreateExtractValue(b, {1}));
+    return text_span_equal(left, right, bytes, same_length);
   }
   llvm::Value *text_binary(const ir::Instruction &i, llvm::Value *a,
                             llvm::Value *b) {
@@ -302,6 +306,20 @@
       auto *data = builder.CreateExtractValue(args[0], {0});
       auto *address = builder.CreateGEP(builder.getInt8Ty(), data, args[1]);
       return builder.CreateLoad(builder.getInt8Ty(), address);
+    }
+    case SystemOperation::text_match_at: {
+      auto *bytes = builder.CreateExtractValue(args[0], {1});
+      auto *start = args[1];
+      auto *needle_bytes = builder.CreateExtractValue(args[2], {1});
+      // Use a wrapping subtraction and a non-inbounds GEP. Only a range that
+      // fits in the source may reach the byte comparison.
+      auto *remaining = builder.CreateSub(bytes, start);
+      auto *valid = builder.CreateAnd(builder.CreateICmpULE(start, bytes),
+                                     builder.CreateICmpULE(needle_bytes, remaining));
+      auto *value_data = builder.CreateExtractValue(args[0], {0});
+      auto *needle_data = builder.CreateExtractValue(args[2], {0});
+      auto *data = builder.CreateGEP(builder.getInt8Ty(), value_data, start);
+      return text_span_equal(data, needle_data, needle_bytes, valid);
     }
     case SystemOperation::text_cursor_at: {
       // Valid UTF-8 has one byte per scalar exactly when it is ASCII.

@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266,)
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266, 270)
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -39,7 +39,7 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256, 258, 259, 266})
+                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256, 258, 259, 270})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
@@ -49,6 +49,7 @@ EXPECTED_OWNER_ARITY = {
     258: ("std/heap", 1), 259: ("std/hash", 0),
     260: ("std/net", 0), 261: ("std/net", 0), 262: ("std/net", 0),
     266: ("std/text", 0),
+    270: ("std/text", 0),
 }
 
 
@@ -312,6 +313,9 @@ def validate_registry_entries() -> None:
     expected_header[266] = (
         '{SystemOperation::text_take_bytes, "__woozy_text_take_bytes",\n'
         '   "Result[string,i64]", {"move Vec[u8]"}, 1, "std/text"},')
+    expected_header[270] = (
+        '{SystemOperation::text_match_at, "__woozy_text_match_at", '
+        '"bool", {"string", "usize", "string"}, 3, "std/text"},')
     expected_system = {
         213: ('OperationSpec(operation: 213, name: "__woozy_os_stat_bytes", '
               'result: "Result[std/os.FileInfo,i32]", parameters: ["Vec[u8]"], '
@@ -469,11 +473,15 @@ def validate_registry_entries() -> None:
         'OperationSpec(operation: 266, name: "__woozy_text_take_bytes", '
         'result: "Result[string,i64]", parameters: ["move Vec[u8]"], '
         'owner: "std/text", type_arity: 0)')
+    expected_system[270] = (
+        'OperationSpec(operation: 270, name: "__woozy_text_match_at", '
+        'result: "bool", parameters: ["string", "usize", "string"], '
+        'owner: "std/text", type_arity: 0)')
     header_lines = {line.strip().rstrip(",") for line in header.splitlines()}
     for operation, name in {
         258: "vec_empty_reserved_exact", 259: "text_byte_at",
         260: "net_prepare_lookup", 261: "net_dns_buffer", 262: "net_dns_transfer",
-        266: "text_take_bytes",
+        266: "text_take_bytes", 270: "text_match_at",
     }.items():
         if f"{name} = {operation}" not in header_lines:
             fail(f"oracle: C++ enum ID for {name} changed")

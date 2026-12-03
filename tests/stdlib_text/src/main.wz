@@ -59,6 +59,17 @@ func check_legacy() i32 {
     }
     if text.trim(" \u{3000}中😀\r\n") != "中😀" { return 110; }
     if !text.starts_with("中😀", "中") || !text.ends_with("中😀", "😀") { return 111; }
+    var backing = text.repeat("left🧪\0中😀right",2);
+    let view = backing[4:8];
+    let prefix = view[:2];
+    let suffix = view[2:];
+    backing = "";
+    if !text.starts_with(view,prefix) || !text.ends_with(view,suffix) ||
+       !text.starts_with(view,"") || !text.ends_with(view,"") ||
+       text.starts_with(view,"🧪中") || text.ends_with(view,"😀😀") ||
+       text.starts_with("",view) || text.ends_with("",view) {
+        return 111;
+    }
     if !some_u(text.find("中😀中", "😀"), 1) { return 112; }
     if !some_u(text.find_from("aaa", "a", 1), 1) { return 113; }
     if !text.contains("a\0b", "\0") { return 114; }
