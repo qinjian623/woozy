@@ -235,6 +235,21 @@ func check_find_from() i32 {
     let wide = "z" + same_lead + "😁";
     if !some_u(text.find_from(wide,"😁",2),66) ||
         !none_u(text.find_from(wide[1:66],"😁",1)) { return 1325; }
+
+    // A four-byte source cannot contain a narrower scalar, but the same
+    // width bound must allow that scalar when it really occurs at the end.
+    let narrow = "Ω";
+    if !none_u(text.find_from(same_lead,narrow,1)) ||
+        !none_u(text.find_last(same_lead,narrow)) ||
+        text.count(same_lead,narrow) != 0 ||
+        text.replace(same_lead,narrow,"x") != same_lead ||
+        !same_strings(text.split(same_lead,narrow),[same_lead]) { return 1326; }
+    let mixed_widths = same_lead + narrow;
+    if !some_u(text.find_from(mixed_widths,narrow,1),65) ||
+        !some_u(text.find_last(mixed_widths,narrow),65) ||
+        text.count(mixed_widths,narrow) != 1 ||
+        text.replace(mixed_widths,narrow,"x") != same_lead + "x" ||
+        !same_strings(text.split(mixed_widths,narrow),[same_lead,""]) { return 1327; }
     return 0;
 }
 
