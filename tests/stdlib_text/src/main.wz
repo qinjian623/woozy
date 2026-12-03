@@ -458,6 +458,7 @@ func check_split_replace_boundaries() i32 {
         "λλ" + ascii_tail + "λaλ" {
         return 1140;
     }
+    if text.replace("éêéXéê\0éê", "éê", "中") != "中éX中\0中" { return 1120; }
 
     // Fast no-op paths must preserve interior spaces and NUL unchanged.
     let no_trim = "中 文\0";

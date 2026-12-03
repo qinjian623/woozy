@@ -463,13 +463,12 @@ func replace_scalar(value string, old string, replacement string, needle u32,
 
 func byte_match_table(needle string) Vec[SearchStep] {
     if byte_len(needle) == len(needle) { return match_table(needle,false); }
-    let pattern = bytes(needle);
-    let width = vec.len(pattern);
+    let width = byte_len(needle);
     let table = vec.empty[SearchStep]();
     vec.reserve(table,width);
     var prefix usize = 0;
     for var i usize = 0; i < width; i += 1 {
-        let byte = u32(pattern[i]);
+        let byte = u32(byte_at(needle,i));
         let fallback = prefix;
         if i != 0 { prefix = match_rune(table,prefix,byte); }
         vec.push(table,SearchStep(rune:byte,fallback:fallback));
