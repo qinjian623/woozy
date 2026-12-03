@@ -38,6 +38,14 @@ func check_text_byte_at_access() bool {
 func main() i32 throws os.Error {
     if !check_csv_access() { return 1; }
     if !check_text_byte_at_access() { return 2; }
+    if !system.allows_module(227, "std/io", "std/io") ||
+       !system.allows_module(227, "std/io", "std/csv") ||
+       system.allows_module(227, "std/io", "std/csv/child") ||
+       system.allows_module(227, "std/io", "app") { return 3; }
+    if !system.allows_module(239, "std/map", "std/map") ||
+       !system.allows_module(239, "std/map", "std/heap") ||
+       system.allows_module(239, "std/map", "std/heap/child") ||
+       system.allows_module(239, "std/map", "app") { return 4; }
     let specs = system.operations();
     io.println("operations " + strconv.format_u64(u64(vec.len(specs))));
     for spec in specs {

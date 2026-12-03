@@ -551,7 +551,8 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
   if (spec.operation == SystemOperation::text_append_utf8_range &&
       logical_path == "std/fmt") return true;
   if (logical_path == "std/csv" &&
-      (spec.operation == SystemOperation::text_classify_ascii ||
+      (spec.operation == SystemOperation::io_vec_append_bytes ||
+       spec.operation == SystemOperation::text_classify_ascii ||
        spec.operation == SystemOperation::text_append_utf8_range ||
        spec.operation == SystemOperation::text_append_doubled_ascii ||
        spec.operation == SystemOperation::text_append_unmarked_ascii ||

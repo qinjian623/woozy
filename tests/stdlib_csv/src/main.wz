@@ -197,6 +197,10 @@ func check_limits() i32 throws csv.Error {
         return 168;
     }
     if !expect_row_limit("a,bcde", row, 5, 1, 2, 5) { return 169; }
+    // Limits apply to each decoded field and raw row separately.
+    let mixed_rows = csv.limits(3, 5, 2);
+    if !same_rows(csv.parse_limited("中,a\r\né,b", mixed_rows),
+                  [["中", "a"], ["é", "b"]]) { return 239; }
     let quoted = csv.limits(100, 6, 4);
     if !same_rows(csv.parse_limited("\"a\r\nb\"", quoted), [["a\r\nb"]]) {
         return 170;
@@ -499,6 +503,14 @@ func check_chunk() i32 throws csv.Error {
         }
         case option.Option.None: return 216;
     }
+
+    // A nonzero range starts in the first chunk, interrupting a UTF-8
+    // character. Later chunks continue filling the same buffered field.
+    let field = text.repeat("中😀a", 40);
+    let fragmented = text.bytes("prefix,\"" + field + "\",tail\r\n");
+    let limits = csv.default_limits();
+    if !same_rows(collect_chunk(fragmented, 97, limits),
+                  [["prefix", field, "tail"]]) { return 238; }
 
     let invalid Vec[u8] = [97, 44, 255, 10];
     let parser = csv.parser();
