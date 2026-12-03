@@ -1943,6 +1943,7 @@ class Emitter {
 
 #include "borrowed_vec_pattern.inc"
 #include "borrowed_vec_reads.inc"
+#include "borrowed_index_receiver.inc"
 #include "owned_vec_push.inc"
 
   void instruction(const ir::Instruction &i) {
@@ -1955,7 +1956,11 @@ class Emitter {
     llvm::Value *v = nullptr;
     switch (i.op) {
     case ir::Op::copy:
-      v = borrowed_pattern_copies.contains(*i.result) ||
+      if (borrowed_index_receivers.contains(*i.result)) {
+        emit_index_receiver_arc(args[0], true);
+        v = args[0];
+      } else
+        v = borrowed_pattern_copies.contains(*i.result) ||
                   projected_vec_copies.contains(*i.result)
               ? args[0]
               : copy_value(i.type, args[0]);
@@ -1972,7 +1977,10 @@ class Emitter {
     case ir::Op::take:
       builder.CreateStore(builder.getFalse(), active.at(i.slot.value)); break;
     case ir::Op::destroy:
-      if (borrowed_pattern_slots.contains(i.slot) ||
+      if (auto receiver = borrowed_index_temporary.find(i.slot);
+          receiver != borrowed_index_temporary.end())
+        emit_index_receiver_arc(values.at(receiver->second), false);
+      else if (borrowed_pattern_slots.contains(i.slot) ||
           projected_vec_temporaries.contains(i.slot) ||
           (borrowed_vec_reads && borrowed_vec_reads->bindings.contains(i.slot)))
         builder.CreateStore(builder.getFalse(), active.at(i.slot.value));
@@ -2374,7 +2382,7 @@ class Emitter {
       v = slots.at(i.slot.value);
       break;
     case ir::Op::store: {
-      if (projected_vec_temporaries.contains(i.slot))
+      if (projected_vec_temporaries.contains(i.slot) || borrowed_index_temporary.contains(i.slot))
         break;
       const auto slot_type = current_function->slots.at(i.slot.value).type;
       const auto owner = getter_temporary_owned.find(i.inputs[0]);
@@ -2645,6 +2653,7 @@ class Emitter {
     identify_string_read_arguments(f);
     identify_transferred_vec_pushes(f);
     identify_borrowed_getter_calls(f);
+    identify_borrowed_index_receivers(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];
@@ -2742,6 +2751,10 @@ class Emitter {
                               builder.getInt1(false)});
     } else {
       builder.SetInsertPoint(blocks[0]);
+      if (!borrowed_index_receivers.empty()) {
+        index_receiver_runtime_required = vec_rc_requires_runtime();
+        index_receiver_runtime_required->setName("vec.index.runtime.required");
+      }
       if (debug)
         for (size_t s = 0; s < f.slots.size(); ++s)
           if (const auto &slot = f.slots[s]; slot.parameter && !slot.inout)

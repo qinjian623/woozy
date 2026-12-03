@@ -466,6 +466,7 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
         }
     }
     identify_borrowed_getter_calls(function, inout state);
+    identify_borrowed_index_receivers(function, inout state);
     if state.options.debug_info { emitdebug.debug_function(function, source, inout state); }
     let sig = emitcore.type_of(state, function.signature);
     let hf = emitcore.find_hir_function(state, function.symbol);
@@ -527,6 +528,10 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
     if !is_async {
         let first = state.frame.blocks[0];
         emitcore.position(first, inout state);
+        if vec.len(state.frame.borrowed_index_receivers) != 0 {
+            let required = emitvalues.vec_rc_requires_runtime(inout state);
+            state.frame.index_receiver_runtime_required = option.Option[emitcore.Value].Some(required);
+        }
         if state.options.debug_info {
             emitdebug.debug_incoming_parameters(function, source, parameter_offset, inout state);
         }

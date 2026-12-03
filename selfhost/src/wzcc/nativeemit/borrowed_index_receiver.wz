@@ -1,0 +1,253 @@
+package nativeemit;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/values" as emitvalues;
+import "app/wzcc/nativeir" as ir;
+import "std/map" as map;
+import "std/option" as option;
+import "std/vec" as vec;
+
+struct IndexReceiver { copy usize; temporary usize; }
+
+func index_integer(kind model.TypeKind) bool {
+    switch kind {
+        case model.TypeKind.SignedInt: return true;
+        case model.TypeKind.UnsignedInt: return true;
+        case model.TypeKind.Isize: return true;
+        case model.TypeKind.Usize: return true;
+        default: return false;
+    }
+}
+
+func index_leaf(id usize, state emitcore.Emitter) bool throws emitcore.Error {
+    let node = state.input.hir.nodes[id];
+    let value = emitcore.type_of(state, node.type_id);
+    if emitcore.b_kind_is(value.kind, model.TypeKind.Vec) {
+        switch node.data {
+            case hir.NodeData.Read(_): return vec.len(value.type_args) == 1 &&
+                index_integer(emitcore.type_of(state, value.type_args[0]).kind);
+            default: return false;
+        }
+    }
+    if emitcore.b_kind_is(value.kind, model.TypeKind.Bool) {
+        switch node.data {
+            case hir.NodeData.Read(_): return true;
+            case hir.NodeData.BoolLiteral(_): return true;
+            default: return false;
+        }
+    }
+    if !index_integer(value.kind) { return false; }
+    switch node.data {
+        case hir.NodeData.Read(_): return true;
+        case hir.NodeData.IntegerLiteral(_): return true;
+        case hir.NodeData.Unary(unary): {
+            switch unary.op {
+                case hir.UnaryOp.Negate: return index_leaf(node.children[0], state);
+                case hir.UnaryOp.BitNot: return index_leaf(node.children[0], state);
+                default: return false;
+            }
+        }
+        case hir.NodeData.Binary(binary): return !projected_comparison(binary.op) &&
+            index_leaf(node.children[0], state) && index_leaf(node.children[1], state);
+        default: return false;
+    }
+}
+
+func scalar_index_call(i ir.Instruction, receiver option.Option[usize], state emitcore.Emitter)
+    bool throws emitcore.Error {
+    if !read_op(i.op, ir.Op.Call) || !option.is_some(i.origin) ||
+       !index_integer(emitcore.type_of(state, i.type_id).kind) { return false; }
+    let call = b_call_origin(state, i.origin, i.source);
+    switch call.kind {
+        case hir.CalleeKind.Direct: {}
+        default: return false;
+    }
+    if !option.is_some(call.direct_symbol) || option.is_some(call.callee) || vec.len(call.omitted) != 0 ||
+       option.is_some(emitcore.type_of(state, i.signature).throws_type) { return false; }
+    if option.is_some(receiver) {
+        switch emitcore.find_hir_function(state, read_id(call.direct_symbol)) {
+            case option.Option.Some(target): if vec.len(target.captures) != 0 { return false; }
+            case option.Option.None: return false;
+        }
+    }
+    for argument in call.args {
+        if !projected_ordinary(argument.mode) || !index_leaf(argument.expression, state) { return false; }
+        // A different binding of the same Vec type can retain the receiver
+        // while the caller's original temporary would have saturated it.
+        switch receiver {
+            case option.Option.Some(type_id):
+                if state.input.hir.nodes[argument.expression].type_id == type_id { return false; }
+            case option.Option.None: {}
+        }
+    }
+    return true;
+}
+
+func index_receiver_preserves_binding(i ir.Instruction, row Vec[ir.Instruction],
+    body ir.Function, definitions map.Map[usize, usize], state inout emitcore.Emitter)
+    bool throws emitcore.Error {
+    switch i.op {
+        case ir.Op.Constant: return true;
+        case ir.Op.Load: return true;
+        case ir.Op.Borrow: return true;
+        case ir.Op.Unary: return index_integer(emitcore.type_of(state, i.type_id).kind);
+        case ir.Op.Binary: return index_integer(emitcore.type_of(state, i.type_id).kind);
+        case ir.Op.Convert: return index_integer(emitcore.type_of(state, i.type_id).kind);
+        case ir.Op.BeginBorrow: return true;
+        case ir.Op.EndBorrow: return true;
+        case ir.Op.OwnershipBegin: return true;
+        case ir.Op.OwnershipEnd: return true;
+        case ir.Op.LoadIndirect: return true;
+        case ir.Op.Function: return vec.len(i.inputs) == 0;
+        case ir.Op.StoreIndirect: {
+            switch map.get(definitions, i.inputs[0]) {
+                case option.Option.Some(at): {
+                    let address = row[at];
+                    return read_op(address.op, ir.Op.Address) &&
+                        !body.slots[address.slot].is_inout &&
+                        !emitvalues.owning(address.type_id, inout state);
+                }
+                case option.Option.None: return false;
+            }
+        }
+        default: return false;
+    }
+}
+
+func index_receiver_candidate(body ir.Function, row Vec[ir.Instruction], at usize,
+    definitions map.Map[usize, usize], state inout emitcore.Emitter)
+    option.Option[IndexReceiver] throws emitcore.Error {
+    let none = option.Option[IndexReceiver].None;
+    let read = row[at];
+    if !read_op(read.op, ir.Op.VecRead) || !index_integer(emitcore.type_of(state, read.type_id).kind) { return none; }
+    let copied = map.get(definitions, read.inputs[0]);
+    let indexed = map.get(definitions, read.inputs[1]);
+    if !option.is_some(copied) || !option.is_some(indexed) { return none; }
+    let copied_at = read_id(copied);
+    let index_at = read_id(indexed);
+    if copied_at == 0 || copied_at + 1 >= index_at { return none; }
+    let copy = row[copied_at];
+    let load = row[copied_at - 1];
+    let storage = row[copied_at + 1];
+    if !read_op(copy.op, ir.Op.Copy) || !option.is_some(copy.origin) ||
+       !read_is_vec(copy.type_id, state) || !scalar_index_call(row[index_at], option.Option[usize].Some(copy.type_id), state) ||
+       !read_op(load.op, ir.Op.Load) ||
+       copy.inputs[0] != read_id(load.result) || !read_op(storage.op, ir.Op.Store) ||
+       storage.inputs[0] != read_id(copy.result) { return none; }
+    let anchor = body.slots[load.slot];
+    let temporary = body.slots[storage.slot];
+    if anchor.is_inout || option.is_some(anchor.parameter) ||
+       !read_owner(anchor, hir.OwnerKind.Binding) || !read_owner(temporary, hir.OwnerKind.Temporary) { return none; }
+    // An earlier emitter proof can omit the physical owner of a Binding.
+    if read_plan_marks(state.frame.borrowed_pattern_slots, load.slot) ||
+       read_plan_marks(state.frame.projected_vec_temporaries, load.slot) ||
+       read_plan_marks(state.frame.borrowed_pattern_copies, read_id(copy.result)) ||
+       read_plan_marks(state.frame.projected_vec_copies, read_id(copy.result)) ||
+       read_plan_marks(state.frame.projected_vec_temporaries, storage.slot) { return none; }
+    switch state.frame.borrowed_vec_read {
+        case option.Option.Some(plan): if read_plan_marks(plan.slots, load.slot) { return none; }
+        case option.Option.None: {}
+    }
+    switch temporary.owner {
+        case option.Option.Some(owner): if owner.identity != u64(read_id(copy.origin)) { return none; }
+        case option.Option.None: return none;
+    }
+    // The source owner must survive until the original destroy, including
+    // all instructions after the scalar read in the same full expression.
+    for var cursor = copied_at + 2; cursor < vec.len(row); cursor += 1 {
+        let i = row[cursor];
+        if cursor == index_at || cursor == at { continue; }
+        if read_op(i.op, ir.Op.Destroy) && i.slot == storage.slot {
+            if cursor > at {
+                return option.Option[IndexReceiver].Some(IndexReceiver(copy: read_id(copy.result), temporary: storage.slot));
+            }
+            break;
+        }
+        if !index_receiver_preserves_binding(i, row, body, definitions, inout state) { break; }
+    }
+    return none;
+}
+
+func identify_borrowed_index_receivers(body ir.Function, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    if !state.c.single_thread_vec_refs || body.is_async { return; }
+    let sites = vec.empty[IndexReceiver]();
+    for block in body.blocks {
+        var has_call = false;
+        for i in block.instructions {
+            if scalar_index_call(i, option.Option[usize].None, state) { has_call = true; break; }
+        }
+        if !has_call { continue; }
+        let definitions = map.new[usize, usize]();
+        for var at usize = 0; at < vec.len(block.instructions); at += 1 {
+            switch block.instructions[at].result {
+                case option.Option.Some(id): map.insert(definitions, id, at);
+                case option.Option.None: {}
+            }
+            switch index_receiver_candidate(body, block.instructions, at, definitions, inout state) {
+                case option.Option.Some(site): vec.push(sites, site);
+                case option.Option.None: {}
+            }
+        }
+    }
+    if vec.len(sites) == 0 { return; }
+    let uses = map.new[usize, usize]();
+    for site in sites { map.insert(uses, site.copy, 0); }
+    let accesses = vec.make[usize](vec.len(body.slots), 0);
+    for block in body.blocks {
+        for i in block.instructions {
+            for value in i.inputs { projected_count_use(uses, value); }
+            if projected_slot_access(i.op) || read_op(i.op, ir.Op.Destroy) || read_op(i.op, ir.Op.EndBorrow) {
+                accesses[i.slot] += 1;
+            }
+        }
+        for value in block.terminator.inputs { projected_count_use(uses, value); }
+    }
+    let temporaries = map.new[usize, usize]();
+    for site in sites {
+        if read_id(map.get(uses, site.copy)) == 2 && accesses[site.temporary] == 2 {
+            read_mark(state.frame.borrowed_index_receivers, site.copy);
+            map.insert(temporaries, site.temporary, site.copy);
+        }
+    }
+    if vec.len(state.frame.borrowed_index_receivers) != 0 {
+        state.frame.borrowed_index_temporaries = option.Option[map.Map[usize, usize]].Some(temporaries);
+    }
+}
+
+func borrowed_index_temporary(slot usize, state emitcore.Emitter) option.Option[usize] {
+    switch state.frame.borrowed_index_temporaries {
+        case option.Option.Some(temporaries): return map.get(temporaries, slot);
+        case option.Option.None: return option.Option[usize].None;
+    }
+}
+
+func emit_index_receiver_arc(receiver emitcore.Value, retain bool, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    var required = emitvalues.c_false();
+    switch state.frame.index_receiver_runtime_required {
+        case option.Option.Some(value): required = value;
+        case option.Option.None: throw emitcore.invalid("missing Vec index observer condition");
+    }
+    let function = emitcore.current_function(state);
+    let old = emitcore.new_block(function, "vec.index.runtime", inout state);
+    let next = emitcore.new_block(function, "vec.index.done", inout state);
+    var borrow = next;
+    if retain { borrow = emitcore.new_block(function, "vec.index.check", inout state); }
+    emitvalues.c_cond_branch(required, old, borrow, inout state);
+    emitcore.position(old, inout state);
+    var runtime = "lang_vec_release_v1";
+    if retain { runtime = "lang_vec_retain_v1"; }
+    let ignored = emitcore.runtime(runtime, "void", [receiver], inout state);
+    emitvalues.c_branch(next, inout state);
+    if retain {
+        emitcore.position(borrow, inout state);
+        let refs = emitcore.vec_field(receiver, 0, "i64", inout state);
+        let maximum = emitvalues.c_icmp("eq", "i64", refs.reference, "18446744073709551615", inout state);
+        emitcore.guard(maximum, 7, model.Span(snapshot: 0, begin_byte: 0, end_byte: 0), inout state);
+        emitvalues.c_branch(next, inout state);
+    }
+    emitcore.position(next, inout state);
+}

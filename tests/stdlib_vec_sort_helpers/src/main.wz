@@ -457,6 +457,39 @@ func test_checked_vec_gather() i32 {
     return 0;
 }
 
+func load_gather_index(indices Vec[usize], first usize) usize {
+    return indices[first];
+}
+
+func change_aliased_index(values Vec[i32]) usize {
+    values[0] = 23;
+    return 0;
+}
+
+enum GatherIndexError { Unavailable; }
+
+func checked_gather_index(unavailable bool) usize throws GatherIndexError {
+    if unavailable { throw GatherIndexError.Unavailable; }
+    return 1;
+}
+
+func test_called_vec_index() i32 {
+    let indices Vec[usize] = [1, 0];
+    let values Vec[i32] = [17, 29];
+    if values[load_gather_index(indices,0)] != 29 { return 183; }
+    let alias = values;
+    if values[change_aliased_index(alias)] != 23 { return 184; }
+    try {
+        if values[checked_gather_index(false)] != 29 { return 185; }
+        let ignored = values[checked_gather_index(true)];
+        if ignored == 29 { return 186; }
+        return 187;
+    } catch error GatherIndexError {
+        if alias[0] != 23 || values[1] != 29 { return 188; }
+    }
+    return 0;
+}
+
 func main() i32 {
     var failure = test_empty_and_edges();
     if failure != 0 { return failure; }
@@ -476,5 +509,5 @@ func main() i32 {
     if failure != 0 { return failure; }
     failure = test_checked_vec_gather();
     if failure != 0 { return failure; }
-    return 0;
+    return test_called_vec_index();
 }

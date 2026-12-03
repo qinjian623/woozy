@@ -565,7 +565,8 @@ func b_restore_text_at(points Vec[patternborrow.Restore], position usize,
 
 func b_store_slot(i nativeir.Instruction, args Vec[emitcore.Value],
                   state inout emitcore.Emitter) throws emitcore.Error {
-    if read_plan_marks(state.frame.projected_vec_temporaries, i.slot) { return; }
+    if read_plan_marks(state.frame.projected_vec_temporaries, i.slot) ||
+       option.is_some(borrowed_index_temporary(i.slot, state)) { return; }
     let slot = b_slot(state, i.slot);
     let current = b_current(state);
     let slot_type = current.slots[i.slot].type_id;
