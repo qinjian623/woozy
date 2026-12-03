@@ -93,6 +93,10 @@ extern "C" void *lang_alloc_v1(uint64_t, uint64_t) noexcept;
 extern "C" void lang_free_v1(void *) noexcept;
 extern "C" [[noreturn]] void lang_native_panic_v1(uint32_t, uint64_t, uint64_t,
                                                  uint64_t) noexcept;
+#if defined(__x86_64__) && defined(__linux__)
+extern "C" uintptr_t lang_native_cached_tid() noexcept
+    __attribute__((weak, visibility("hidden")));
+#endif
 
 #if (defined(__x86_64__) && defined(__linux__)) || \
     (defined(__aarch64__) && defined(__APPLE__))
@@ -337,11 +341,18 @@ void executor_lock_release() noexcept {
   __atomic_fetch_add(&g_lock_serving, 1u, __ATOMIC_RELEASE);
 }
 
-ThreadId current_tid() noexcept {
-  const int64_t tid = host::raw_current_tid();
+ThreadId checked_tid(int64_t tid) noexcept {
   if (tid <= 0)
     fail("gettid");
   return static_cast<ThreadId>(tid);
+}
+
+ThreadId current_tid() noexcept {
+#if defined(__x86_64__) && defined(__linux__)
+  if (lang_native_cached_tid)
+    return checked_tid(static_cast<int64_t>(lang_native_cached_tid()));
+#endif
+  return checked_tid(host::raw_current_tid());
 }
 
 bool fork_gate_owned_by(ThreadId tid) noexcept {
@@ -1802,7 +1813,9 @@ void lang_async_fork_child_v1(int32_t exec_only) noexcept {
   g_fork_depth = 0;
 #endif
   g_fork_executor_locked = 0;
-  const ThreadId child_tid = current_tid();
+  // With GC disabled, the process child hook clears the inherited TID cache
+  // after this hook runs. Use the kernel TID to rebind the executor now.
+  const ThreadId child_tid = checked_tid(host::raw_current_tid());
   const ThreadId old_tid = __atomic_load_n(&g_executor_tid, __ATOMIC_RELAXED);
   if (old_tid != 0 && old_tid == g_fork_parent_tid)
     __atomic_store_n(&g_executor_tid, child_tid, __ATOMIC_RELEASE);

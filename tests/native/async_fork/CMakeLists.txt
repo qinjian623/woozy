@@ -16,6 +16,18 @@ if(TARGET lang_native_runtime AND TARGET Threads::Threads)
   endforeach()
 endif()
 
+if(TARGET lang_native_runtime)
+  add_executable(lang_native_async_fork_freestanding_test
+    async_fork_freestanding_test.cpp)
+  target_compile_features(lang_native_async_fork_freestanding_test PRIVATE cxx_std_20)
+  target_compile_options(lang_native_async_fork_freestanding_test PRIVATE
+    -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector)
+  target_link_libraries(lang_native_async_fork_freestanding_test PRIVATE lang_native_runtime)
+  target_link_options(lang_native_async_fork_freestanding_test PRIVATE -nostdlib -static)
+  add_test(NAME native.async_fork_freestanding COMMAND lang_native_async_fork_freestanding_test)
+  set_tests_properties(native.async_fork_freestanding PROPERTIES TIMEOUT 30)
+endif()
+
 if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON AND
    TARGET lang_native_helper AND TARGET lang_native_runtime)
   add_test(NAME native.async_fork COMMAND "${LANG_TEST_PYTHON}"
