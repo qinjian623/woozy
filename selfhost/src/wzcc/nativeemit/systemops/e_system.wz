@@ -2773,9 +2773,10 @@ func e_box_system_call(instruction nativeir.Instruction,
             cell = emitcore.runtime("lang_box_cell_new_v1", "ptr", call_args,
                 inout state);
             let payload_address = e_box_payload(cell, inout state);
+            let payload_tag = emitcore.vec_memory(false, inout state);
             emitcore.append("store " + emitcore.typed(args[0]) + ", ptr " +
                 payload_address.reference + ", align " +
-                emitcore.number(layout.alignment), inout state);
+                emitcore.number(layout.alignment) + payload_tag, inout state);
         } else {
             var copy_op = emitvalues.c_null();
             var drop_op = emitvalues.c_null();
@@ -2823,10 +2824,11 @@ func e_box_system_call(instruction nativeir.Instruction,
         if emitvalues.compact_box_element(element, inout state) {
             let layout = e_box_compact_layout(element, inout state);
             let payload_address = e_box_payload(cell, inout state);
+            let payload_tag = emitcore.vec_memory(false, inout state);
             let loaded = emitcore.result(element_layout_name,
                 "load " + element_layout_name + ", ptr " +
                 payload_address.reference + ", align " +
-                emitcore.number(layout.alignment), inout state);
+                emitcore.number(layout.alignment) + payload_tag, inout state);
             return option.Option[emitcore.Value].Some(
                 emitvalues.copy_value(element, loaded, inout state));
         }
@@ -2848,9 +2850,10 @@ func e_box_system_call(instruction nativeir.Instruction,
         let layout = e_box_compact_layout(element, inout state);
         let stored = emitvalues.copy_value(element, args[1], inout state);
         let payload_address = e_box_payload(cell, inout state);
+        let payload_tag = emitcore.vec_memory(false, inout state);
         emitcore.append("store " + emitcore.typed(stored) + ", ptr " +
             payload_address.reference + ", align " +
-            emitcore.number(layout.alignment), inout state);
+            emitcore.number(layout.alignment) + payload_tag, inout state);
     } else {
         let copied = emitvalues.copy_value(element, args[1], inout state);
         let address = emitcore.element_storage(element, copied, inout state);

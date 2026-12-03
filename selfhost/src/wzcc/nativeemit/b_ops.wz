@@ -824,6 +824,30 @@ func b_group(op nativeir.Op) u32 {
     }
 }
 
+// A payload-free variant with tag zero proves a zero enum. Copy preserves
+// that value; other producers and block arguments stay unknown.
+func b_known_zero_enum(i nativeir.Instruction, state emitcore.Emitter) bool throws emitcore.Error {
+    switch i.op {
+        case nativeir.Op.EnumInit:
+            return vec.len(i.inputs) == 0 &&
+                emitcore.variant_index(state, i.type_id, i.variant) == 0;
+        case nativeir.Op.Copy:
+            return emitcore.zero_enum(state, i.inputs[0]);
+        default: return false;
+    }
+}
+
+func b_record_zero_enum(result_id usize, state inout emitcore.Emitter) {
+    switch state.frame.zero_enums {
+        case option.Option.Some(constants): map.insert(constants, result_id, true);
+        case option.Option.None: {
+            let constants = map.new[usize, bool]();
+            map.insert(constants, result_id, true);
+            state.frame.zero_enums = option.Option[map.Map[usize, bool]].Some(constants);
+        }
+    }
+}
+
 func emit_instruction(i nativeir.Instruction, state inout emitcore.Emitter) throws emitcore.Error {
     if state.options.debug_info { emitdebug.debug_origin_location(i.source, i.origin, inout state); }
     var args = vec.empty[emitcore.Value]();
@@ -848,6 +872,9 @@ func emit_instruction(i nativeir.Instruction, state inout emitcore.Emitter) thro
                     let stack_address = b_gc_stack_address(i, state);
                     vec.push(state.frame.values, emitcore.ValueBinding(value_id: result_id,
                         type_id: i.type_id, value: item, stack_address: stack_address));
+                    if b_known_zero_enum(i, state) {
+                        b_record_zero_enum(result_id, inout state);
+                    }
                 }
                 case option.Option.None: {
                     throw emitcore.invalid("instruction result was not produced");

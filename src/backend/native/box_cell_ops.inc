@@ -78,6 +78,7 @@
                        {builder.getInt64(bytes), builder.getInt64(align)});
         auto *store = builder.CreateStore(args[0], payload(cell));
         store->setAlignment(llvm::Align(align));
+        vec_memory(store, false);
       } else {
         // Existing one-element Vec fallback: allocate, publish one fully
         // initialized element, then register exactly like vec_init.
@@ -112,6 +113,7 @@
       if (compact_box_element(element)) {
         auto *load = builder.CreateLoad(lower_type(element), payload(cell));
         load->setAlignment(llvm::Align(align));
+        vec_memory(load, false);
         return copy_value(element, load);
       }
       // The fallback is the ordinary checked one-element Vec read. Its result
@@ -129,6 +131,7 @@
       auto *stored = copy_value(element, args[1]);
       auto *store = builder.CreateStore(stored, payload(cell));
       store->setAlignment(llvm::Align(align));
+      vec_memory(store, false);
     } else {
       // lang_vec_set_v1 transfers one pre-copied owner and drops the previous
       // element exactly once, matching the source Vec element assignment.

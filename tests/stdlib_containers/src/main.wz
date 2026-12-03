@@ -7,6 +7,7 @@ import "std/deque" as deque;
 import "std/hash" as hash;
 import "std/heap" as heap;
 import "std/map" as map;
+import "std/math" as math;
 import "std/option" as option;
 import "std/set" as set;
 import "std/slice" as slice;
@@ -934,6 +935,31 @@ func test_vec_api() i32 {
     return 0;
 }
 
+func test_vec_enum_slot_writes() i32 {
+    let numbers = [option.Option[i32].Some(17), option.Option[i32].Some(23)];
+    let alias = numbers;
+    numbers[0] = option.Option[i32].None;
+    if !none_i32(alias[0]) || !some_i32(alias[1], 23) { return 500; }
+    alias[0] = option.Option[i32].Some(31);
+    if !some_i32(numbers[0], 31) || !some_i32(numbers[1], 23) { return 501; }
+
+    let floats = [1.0, 2.0];
+    floats[0] = -0.0;
+    if floats[0] != 0.0 || !math.signbit(floats[0]) || floats[1] != 2.0 { return 502; }
+
+    var link = weak.empty[box.Box[i32]]();
+    let owners = [option.Option[box.Box[i32]].None];
+    {
+        let cell = box.new[i32](42);
+        link = weak.downgrade(cell);
+        owners[0] = option.Option[box.Box[i32]].Some(cell);
+    }
+    if !option.is_some(weak.upgrade(link)) { return 503; }
+    owners[0] = option.Option[box.Box[i32]].None;
+    if option.is_some(weak.upgrade(link)) { return 504; }
+    return 0;
+}
+
 // from_vec copies its source and Floyd heapify performs a linear number of
 // comparisons. The bound is deliberately loose; the check is that the count
 // grows with n rather than n log n for this adversarial ascending input.
@@ -1561,6 +1587,8 @@ func main() i32 {
     failure = test_is_empty_helpers();
     if failure != 0 { return failure; }
     failure = test_vec_api();
+    if failure != 0 { return failure; }
+    failure = test_vec_enum_slot_writes();
     if failure != 0 { return failure; }
     failure = test_heap_from_vec();
     if failure != 0 { return failure; }

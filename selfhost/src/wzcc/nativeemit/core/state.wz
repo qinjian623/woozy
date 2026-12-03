@@ -261,6 +261,7 @@ pub struct FunctionFrame {
     pub native_index option.Option[usize];
     pub values Vec[ValueBinding];
     pub constants Vec[ValueConstant];
+    pub zero_enums option.Option[map.Map[usize, bool]];
     pub function_values Vec[FunctionValueInfo];
     pub slots Vec[SlotStorage];
     pub borrowed_pattern_copies Vec[bool];
@@ -321,7 +322,8 @@ pub struct Emitter {
 
 pub func empty_frame() FunctionFrame {
     return FunctionFrame(native_index: option.Option[usize].None,
-        values: [], constants: [], function_values: [], slots: [],
+        values: [], constants: [], zero_enums: option.Option[map.Map[usize, bool]].None,
+        function_values: [], slots: [],
         borrowed_pattern_copies: [], borrowed_pattern_slots: [], borrowed_text_patterns: [],
         transferred_pattern_subjects: option.Option[map.Map[usize, usize]].None,
         borrowed_vec_read: option.Option[VecReadBorrowPlan].None,

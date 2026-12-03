@@ -554,6 +554,13 @@ pub func constant_value(state Emitter, value_id usize) option.Option[Value] {
     return option.Option[Value].None;
 }
 
+pub func zero_enum(state Emitter, value_id usize) bool {
+    switch state.frame.zero_enums {
+        case option.Option.Some(constants): return map.contains(constants, value_id);
+        case option.Option.None: return false;
+    }
+}
+
 pub func b_constant_binding(value_id usize, value Value) ValueConstant {
     return ValueConstant(value_id: value_id, value: value);
 }
@@ -659,9 +666,8 @@ func b_define_vec_tbaa(state inout Emitter) throws Error {
     state.b.vec_data_tag = option.Option[string].Some(data);
 }
 
-// Returns the ", !tbaa !N" suffix for one Vec descriptor/element access.  A
-// Vec descriptor and its element storage never overlap; all element payload
-// accesses share the element tag.
+// Vec descriptors never overlap live payload storage. Vec elements and
+// compact Box payloads share the conservative payload tag.
 pub func vec_memory(header bool, state inout Emitter) string throws Error {
     b_define_vec_tbaa(inout state);
     if header {

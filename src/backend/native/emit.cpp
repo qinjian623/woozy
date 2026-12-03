@@ -954,8 +954,8 @@ class Emitter {
     return builder.CreateIntCast(v, lower_type(i.type), signed_(from));
   }
   llvm::MDNode *vec_header_tag = nullptr, *vec_data_tag = nullptr;
-  // A Vec's descriptor and element storage never overlap. Different Vec
-  // payloads may alias, so all payload accesses keep the same tag.
+  // Vec descriptors never overlap live payload storage. Vec elements and
+  // compact Box payloads share the conservative payload tag.
   void vec_memory(llvm::Instruction *instruction, bool header) {
     if (!vec_header_tag) {
       llvm::MDBuilder metadata(context);
@@ -2246,8 +2246,20 @@ class Emitter {
       } else if (!owning(element_type)) {
         emit_vec_check(args[0], index, i.source);
         auto *data = vec_field(args[0], 5, builder.getPtrTy());
-        auto *elem_addr = builder.CreateGEP(lower_type(element_type), data, index);
-        vec_memory(builder.CreateStore(args[2], elem_addr), false);
+        auto *layout = lower_type(element_type);
+        auto *elem_addr = builder.CreateGEP(layout, data, index);
+        const auto size = module.getDataLayout().getTypeAllocSize(layout);
+        if (type(element_type).kind == hir::TypeKind::NominalEnum &&
+            llvm::isa<llvm::ConstantAggregateZero>(args[2]) &&
+            !size.isScalable() && size.getFixedValue() != 0) {
+          // Emit the known zero payload directly so the memset retains the
+          // Vec payload tag that LLVM can lose from an aggregate store.
+          vec_memory(builder.CreateMemSet(elem_addr, builder.getInt8(0),
+                                          size.getFixedValue(),
+                                          llvm::MaybeAlign(1)), false);
+        } else {
+          vec_memory(builder.CreateStore(args[2], elem_addr), false);
+        }
       } else {
         auto *vec = args[0];
         auto *layout = lower_type(element_type);
@@ -2415,7 +2427,8 @@ class Emitter {
       } else {
         auto index =
             static_cast<unsigned>(aggregates.variant_index(i.type, i.variant));
-        v = builder.CreateInsertValue(v, builder.getInt32(index), {0});
+        if (index != 0)
+          v = builder.CreateInsertValue(v, builder.getInt32(index), {0});
         for (unsigned a = 0; a < args.size(); ++a)
           v = builder.CreateInsertValue(v, args[a], {enum_payload_slot(i.type, index), a});
       }

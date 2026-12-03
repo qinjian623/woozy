@@ -494,7 +494,19 @@ func c_emit_vec_set(instruction nativeir.Instruction, args Vec[emitcore.Value],
         let element_type_name = emitcore.lower_type(element_type, inout state);
         let address = emitcore.result("ptr", "getelementptr " + element_type_name +
             ", ptr " + data.reference + ", i64 " + index.reference, inout state);
-        emitvalues.c_store_tagged(args[2], address, inout state);
+        if emitcore.zero_enum(state, instruction.inputs[2]) &&
+           !emitcore.b_empty_size_id(element_type, inout state) {
+            // Keep the existing Vec payload tag when writing the zero enum.
+            let bytes = emitcore.allocation_size(element_type_name);
+            let signature = emitcore.Signature(result: "void",
+                parameters: ["ptr", "i8", "i64", "i1"]);
+            let clear = emitcore.declare_function("llvm.memset.p0.i64", signature, inout state);
+            let suffix = emitcore.vec_memory(false, inout state);
+            emitcore.append("call void " + clear.reference + "(ptr " + address.reference +
+                ", i8 0, " + emitcore.typed(bytes) + ", i1 false)" + suffix, inout state);
+        } else {
+            emitvalues.c_store_tagged(args[2], address, inout state);
+        }
         return;
     }
     emitops.vec_set_owned(args[0], index, element_type, args[2], inout state);
