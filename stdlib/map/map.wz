@@ -165,17 +165,15 @@ pub func contains[K hash.Hash,V](values Map[K,V], key K) bool {
     let buckets = values.buckets[0];
     let index = bucket_index(key, vec.len(buckets));
     let bucket = buckets[index];
-    switch find_index(bucket, key) {
-        case option.Option.Some(position): {
+    for var position usize = 0; position < vec.len(bucket); position += 1 {
+        if K.equals(bucket[position].key, key) {
             if position < vec.len(bucket) { return true; }
-            // A callback shortened the bucket after find_index captured
-            // position. Keep the bounds failure that get would raise instead
-            // of turning it into a hit.
+            // Match get's bounds failure when equality removes the slot.
             let rejected = bucket[position];
             return true;
         }
-        case option.Option.None: return false;
     }
+    return false;
 }
 
 // remove deletes an entry and returns the removed value. Removal uses
