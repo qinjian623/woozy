@@ -1272,6 +1272,40 @@ func test_set_algebra() i32 {
     return 0;
 }
 
+struct UnionGrowthKey {
+    id u64;
+    pending Vec[set.Set[UnionGrowthKey]];
+}
+
+impl hash.Hash for UnionGrowthKey {
+    func hash(value Self) u64 {
+        switch vec.pop(value.pending) {
+            case option.Option.Some(right):
+                for var id u64 = 1; id <= 32; id += 1 {
+                    set.add(right, UnionGrowthKey(id: id, pending: []));
+                }
+            case option.Option.None: {}
+        }
+        return value.id;
+    }
+    func equals(left Self, right Self) bool { return left.id == right.id; }
+}
+
+func test_set_union_reentrant_growth() i32 {
+    let left = set.new[UnionGrowthKey]();
+    let right = set.new[UnionGrowthKey]();
+    let pending = vec.empty[set.Set[UnionGrowthKey]]();
+    set.add(left, UnionGrowthKey(id: 0, pending: pending));
+    // Hashing the left key in union grows right after result reservation.
+    vec.push(pending, right);
+    let joined = set.union(left, right);
+    if set.len(joined) != 33 || set.len(left) != 1 || set.len(right) != 32 { return 353; }
+    for var id u64 = 0; id <= 32; id += 1 {
+        if !set.contains(joined, UnionGrowthKey(id: id, pending: [])) { return 354; }
+    }
+    return 0;
+}
+
 struct MapKey {
     id i32;
 }
@@ -1530,6 +1564,8 @@ func main() i32 {
     failure = test_heap_pop_alias_root();
     if failure != 0 { return failure; }
     failure = test_set_algebra();
+    if failure != 0 { return failure; }
+    failure = test_set_union_reentrant_growth();
     if failure != 0 { return failure; }
     failure = test_map_bucket_growth();
     if failure != 0 { return failure; }

@@ -569,6 +569,28 @@ func reserve_empty[K hash.Hash](values Set[K], minimum usize) {
     );
 }
 
+// Algebra results are local until returned. Key callbacks can mutate
+// either input, but no callback can reach this result yet. Thus these
+// probes encounter no tombs and do not need to reload the generation.
+func add_algebra_key[K hash.Hash](result Set[K], key K) {
+    let hashed = K.hash(key);
+    let header = result.meta[0];
+    let cells = result.table[0];
+    let mask = header.capacity - 1;
+    var position = usize(hashed & u64(mask));
+    for true {
+        switch cells[position] {
+            case Slot.Empty:
+                insert_at(result, cells, header, position, key);
+                return;
+            case Slot.Member(found):
+                if K.equals(found, key) { return; }
+            case Slot.Tomb: {}
+        }
+        position = (position + 1) & mask;
+    }
+}
+
 // union returns a new set containing every key from left and right. The
 // result has its own table, so changing it does not change either input and
 // changing an input does not change it. Keys are copied by ordinary
@@ -584,10 +606,10 @@ pub func union[K hash.Hash](left Set[K], right Set[K]) Set[K] {
     }
     reserve_empty(result, needed);
     for key in values(left) {
-        add(result, key);
+        add_algebra_key(result, key);
     }
     for key in values(right) {
-        add(result, key);
+        add_algebra_key(result, key);
     }
     return result;
 }
@@ -601,7 +623,7 @@ pub func intersection[K hash.Hash](left Set[K], right Set[K]) Set[K] {
     reserve_empty(result, len(left));
     for key in values(left) {
         if contains(right, key) {
-            add(result, key);
+            add_algebra_key(result, key);
         }
     }
     return result;
@@ -615,7 +637,7 @@ pub func difference[K hash.Hash](left Set[K], right Set[K]) Set[K] {
     reserve_empty(result, len(left));
     for key in values(left) {
         if !contains(right, key) {
-            add(result, key);
+            add_algebra_key(result, key);
         }
     }
     return result;
