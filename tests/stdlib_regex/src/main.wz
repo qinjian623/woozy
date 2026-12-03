@@ -7,6 +7,7 @@ import "std/vec" as vec;
 
 func matches(pattern string, value string, start usize, end usize) bool throws regex.Error {
     let compiled = regex.compile(pattern);
+    if !regex.is_match(compiled,value) { return false; }
     switch regex.find(compiled,value) {
         case option.Option.Some(found):
             return found.start == start && found.end == end;
@@ -17,6 +18,7 @@ func matches(pattern string, value string, start usize, end usize) bool throws r
 
 func no_match(pattern string, value string) bool throws regex.Error {
     let compiled = regex.compile(pattern);
+    if regex.is_match(compiled,value) { return false; }
     switch regex.find(compiled,value) {
         case option.Option.Some(found): return false;
         case option.Option.None: return true;

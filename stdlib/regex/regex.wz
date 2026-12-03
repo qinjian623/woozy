@@ -593,6 +593,15 @@ func class_matches(compiled Nfa, inst Inst, rune u32) bool {
     return found;
 }
 
+func consumes(compiled Nfa, inst Inst, rune u32) bool {
+    if inst.kind == KIND_CHAR { return rune == inst.value; }
+    if inst.kind == KIND_ANY { return rune != 10; }
+    if inst.kind == KIND_CLASS || inst.kind == KIND_NEG_CLASS {
+        return class_matches(compiled, inst, rune);
+    }
+    return false;
+}
+
 // Add one thread and its epsilon closure. starts holds the earliest start for
 // every state visited at this input position; earlier threads always run
 // first, so a later thread can never overwrite one.
@@ -707,15 +716,7 @@ func search_runner_with_scratch(runner Runner, from usize, count usize,
                 continue;
             }
             let inst = runner.compiled.states[state];
-            var matched = false;
-            if inst.kind == KIND_CHAR {
-                matched = rune == inst.value;
-            } else if inst.kind == KIND_ANY {
-                matched = rune != 10;
-            } else if inst.kind == KIND_CLASS || inst.kind == KIND_NEG_CLASS {
-                matched = class_matches(runner.compiled, inst, rune);
-            }
-            if matched {
+            if consumes(runner.compiled, inst, rune) {
                 vec.push(scratch.seeds, inst.next);
                 vec.push(scratch.seed_starts, start);
             }
@@ -772,10 +773,39 @@ pub func find_from(compiled Pattern, value string, from usize) option.Option[Mat
 }
 
 pub func is_match(compiled Pattern, value string) bool {
-    switch find(compiled, value) {
-        case option.Option.Some(found): return true;
-        case option.Option.None: return false;
+    switch compiled.literal {
+        case option.Option.Some(literal): return option.is_some(text.find(value,literal));
+        case option.Option.None: {}
     }
+    let count = text.len(value);
+    let nfa = compiled.nfa;
+    let runner = make_runner(nfa, []);
+    let stack = vec.empty[usize]();
+    let seeds = vec.empty[usize]();
+    let match_state = vec.len(nfa.states) - 1;
+    var cursor u64 = 0;
+
+    // Existence only needs reachability at each input position. All threads
+    // use the same start marker, and a match can stop before decoding the tail.
+    add_thread(runner, stack, nfa.start, 0, 0, count);
+    for var position usize = 0; position < count; position += 1 {
+        if runner.starts[match_state] != NO_STATE { return true; }
+        let rune = text.cursor_next(value, inout cursor);
+        let active = vec.len(runner.active);
+        for var index usize = 0; index < active; index += 1 {
+            let inst = nfa.states[runner.active[index]];
+            if consumes(nfa, inst, rune) { vec.push(seeds, inst.next); }
+        }
+        reset_runner(runner);
+        let next = position + 1;
+        let ready = vec.len(seeds);
+        for var index usize = 0; index < ready; index += 1 {
+            add_thread(runner, stack, seeds[index], 0, next, count);
+        }
+        vec.clear(seeds);
+        add_thread(runner, stack, nfa.start, 0, next, count);
+    }
+    return runner.starts[match_state] != NO_STATE;
 }
 
 // find_all returns non-overlapping matches in order.  It uses the same
