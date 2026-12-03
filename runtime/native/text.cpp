@@ -932,9 +932,13 @@ extern "C" int64_t lang_text_take_bytes_v1(LangText *out,
   // first, then consume exactly the one offered reference. A pinned final
   // release follows ordinary Vec cleanup and Panics; a fresh CSV builder never
   // has an active pin.
-  const int64_t status = lang_text_from_bytes_v1(out, bytes);
+  // Counted above, before allocation. As with other Vec operations, the
+  // caller must synchronize against writes to shared byte storage.
+  auto result = allocate(byte_count, scalar_count);
+  copy(const_cast<uint8_t *>(result.data), data, byte_count);
+  *out = result;
   lang_vec_release_v1(bytes);
-  return status;
+  return 0;
 }
 extern "C" int64_t lang_csv_text_from_range_v1(LangText *out,
                                                   const LangVec *bytes,
