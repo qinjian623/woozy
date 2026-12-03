@@ -121,6 +121,20 @@ pub func swap_remove[T](values Vec[T], index usize) T {
         let rejected = values[index];
         return rejected;
     }
+    // Transfer the owners already held by the pop result and the selected
+    // slot read. Keep the original path for plain elements, foreign resources
+    // and builds where a Vec observer can see the intermediate ARC operations.
+    if !__woozy_vec_keep_copy_effects[T]() {
+        switch pop(values) {
+            case option.Option.Some(last): {
+                if index == length - 1 { return move last; }
+                let removed = values[index];
+                values[index] = move last;
+                return move removed;
+            }
+            case option.Option.None: return values[len(values)];
+        }
+    }
     let last = pop_last(values);
     if index == length - 1 {
         return last;

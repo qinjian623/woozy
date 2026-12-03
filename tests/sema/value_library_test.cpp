@@ -99,6 +99,7 @@ func main() i32 throws text.Error {
         case option.Option.None: {}
         case option.Option.Some(value): { let kept = identity[string](value); }
     }
+    let removed = vec.swap_remove[string](values, 0);
     vec.clear[string](values);
     let bytes = text.bytes(joined);
     let byte_index = text.fixture_find_byte(bytes, 0, 65);

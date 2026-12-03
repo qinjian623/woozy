@@ -932,6 +932,17 @@ func test_vec_api() i32 {
     let table Vec[Vec[i32]] = [[17]];
     let replace = func() { table[0] = [42]; };
     if read_vec_snapshot(table, replace) != 17 || table[0][0] != 42 { return 430; }
+
+    let first Vec[i32] = [1];
+    let last Vec[i32] = [3];
+    let nested Vec[Vec[i32]] = [first, [2], last];
+    let taken = vec.swap_remove(nested, 0);
+    taken[0] = 10;
+    last[0] = 30;
+    if first[0] != 10 || vec.len(nested) != 2 || nested[0][0] != 30 ||
+        nested[1][0] != 2 { return 431; }
+    let tail = vec.swap_remove(nested, 1);
+    if tail[0] != 2 || vec.len(nested) != 1 || nested[0][0] != 30 { return 432; }
     return 0;
 }
 

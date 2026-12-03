@@ -1,5 +1,6 @@
 package systemops;
 
+import "app/wzcc/hir" as hir;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeemit/core" as emitcore;
 import "app/wzcc/nativeemit/debug" as emitdebug;
@@ -1810,12 +1811,40 @@ func e_text_match_at(args Vec[emitcore.Value], state inout emitcore.Emitter)
     return emitvalues.text_span_equal(data, needle_data, needle_bytes, valid, inout state);
 }
 
+func e_vec_keep_copy_effects(instruction nativeir.Instruction,
+                             state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let nodes = state.input.hir.nodes;
+    switch instruction.origin {
+        case option.Option.Some(id): {
+            if id >= vec.len(nodes) { throw emitcore.invalid("Vec copy-effects query has no HIR origin"); }
+            switch nodes[id].data {
+                case hir.NodeData.Call(call): {
+                    if vec.len(call.type_args) != 1 {
+                        throw emitcore.invalid("Vec copy-effects query requires one element type");
+                    }
+                    let element = call.type_args[0];
+                    if !state.c.single_thread_vec_refs || !emitvalues.owning(element, inout state) ||
+                       emitvalues.map_probe_requires_copy(element, inout state) {
+                        return emitvalues.e_true();
+                    }
+                    return emitvalues.vec_rc_requires_runtime(inout state);
+                }
+                default: throw emitcore.invalid("Vec copy-effects query origin is not a HIR call");
+            }
+        }
+        case option.Option.None: throw emitcore.invalid("Vec copy-effects query has no HIR origin");
+    }
+}
+
 func e_value_system_call(instruction nativeir.Instruction,
                          args Vec[emitcore.Value],
                          state inout emitcore.Emitter) option.Option[emitcore.Value] throws emitcore.Error {
     switch instruction.system {
         case option.Option.None: throw emitcore.invalid("system operation missing");
         case option.Option.Some(operation): {
+            if operation == 274 {
+                return option.Option[emitcore.Value].Some(e_vec_keep_copy_effects(instruction, inout state));
+            }
             if operation == 239 {
                 let witness = emitcore.value_type(state, instruction.inputs[0]);
                 if emitvalues.map_probe_requires_copy(witness, inout state) {
