@@ -1,9 +1,15 @@
 #include "text.hpp"
 #include <bit>
 #include <cstddef>
+#include <new>
+#include <type_traits>
 
 extern "C" [[noreturn]] void lang_native_panic_v1(uint32_t, uint64_t,
                                                  uint64_t, uint64_t) noexcept;
+// Test-only weak Vec observer. Its presence forces the conservative copy path
+// so identity/free event expectations remain identical to ordinary Vec drops.
+extern "C" void lang_vec_observe_v1(uint32_t, const void *, uint64_t)
+    __attribute__((weak));
 static_assert(sizeof(LangText) == 32 && alignof(LangText) == 8 &&
               offsetof(LangText, data) == 0 && offsetof(LangText, bytes) == 8 &&
               offsetof(LangText, length) == 16 && offsetof(LangText, owner) == 24);
@@ -93,6 +99,82 @@ bool count(const uint8_t *data, uint64_t bytes, uint64_t &length) noexcept {
   }
   return true;
 }
+// The replaced Vec descriptor is large enough for a text owner. The public
+// LangHandle prefix is the ABI consumed by ordinary String retain/release;
+// payload is read only by the external-payload destroy callback.
+struct LangTextTransferOwner {
+  LangHandle handle;
+  void *payload;
+};
+static_assert(std::is_standard_layout_v<LangHandle>);
+static_assert(std::is_trivially_copyable_v<LangHandle>);
+static_assert(std::is_trivially_destructible_v<LangHandle>);
+static_assert(std::is_standard_layout_v<LangVec>);
+static_assert(std::is_trivially_copyable_v<LangVec>);
+static_assert(std::is_trivially_destructible_v<LangVec>);
+static_assert(std::is_standard_layout_v<LangTextTransferOwner>);
+static_assert(sizeof(LangTextTransferOwner) == 40);
+static_assert(alignof(LangTextTransferOwner) == 8);
+static_assert(offsetof(LangTextTransferOwner, handle) == 0);
+static_assert(offsetof(LangTextTransferOwner, payload) == 32);
+constexpr uint64_t kVecHeaderBytes =
+    (static_cast<uint64_t>(sizeof(LangVec)) + 15) & ~uint64_t{15};
+static_assert(kVecHeaderBytes == 80);
+static_assert(sizeof(LangTextTransferOwner) <= kVecHeaderBytes);
+
+void destroy_inline_transfer_owner(LangHandle *handle) noexcept {
+  // The payload is interior storage of this same allocation.
+  lang_free_v1(handle);
+}
+void destroy_external_transfer_owner(LangHandle *handle) noexcept {
+  // Match Vec final-release order: free the separate payload before the
+  // descriptor allocation. The saved pointer belongs to the new owner, not to
+  // the replaced Vec fields.
+  auto *owner = reinterpret_cast<LangTextTransferOwner *>(handle);
+  void *payload = owner->payload;
+  lang_free_v1(payload);
+  lang_free_v1(handle);
+}
+
+// Same strict UTF-8 language as count(), with the four-word ASCII block scan
+// used by the measured transfer candidate. Keeping this local leaves the stock
+// conversion routine unchanged.
+bool count_utf8(const uint8_t *data, uint64_t bytes, uint64_t &length) noexcept {
+  length = 0;
+  uint64_t offset = 0;
+  while (bytes - offset >= 4 * sizeof(uint64_t)) {
+    uint64_t first, second, third, fourth;
+    __builtin_memcpy(&first, data + offset, sizeof first);
+    __builtin_memcpy(&second, data + offset + 8, sizeof second);
+    __builtin_memcpy(&third, data + offset + 16, sizeof third);
+    __builtin_memcpy(&fourth, data + offset + 24, sizeof fourth);
+    if (((first | second | third | fourth) & kHighBits) != 0) break;
+    offset += 4 * sizeof(uint64_t);
+    length += 4 * sizeof(uint64_t);
+  }
+  while (bytes - offset >= sizeof(uint64_t)) {
+    uint64_t word;
+    __builtin_memcpy(&word, data + offset, sizeof word);
+    const auto end = offset + sizeof word;
+    if ((word & kHighBits) == 0) {
+      offset = end;
+      length += sizeof word;
+    } else {
+      do {
+        uint32_t rune;
+        if (!decode(data, bytes, offset, rune)) return false;
+        ++length;
+      } while (offset < end);
+    }
+  }
+  while (offset < bytes) {
+    uint32_t rune;
+    if (!decode(data, bytes, offset, rune)) return false;
+    ++length;
+  }
+  return true;
+}
+
 uint64_t offset_for(const LangText &text, uint64_t index) noexcept {
   // Equal byte and scalar counts imply that this valid UTF-8 is ASCII.
   if (text.bytes == text.length) return index;
@@ -725,6 +807,67 @@ extern "C" int64_t lang_text_from_bytes_v1(LangText *out,
   if (!bytes || bytes->stride != 1 || bytes->initialized != bytes->length ||
       bytes->copy || bytes->drop || (bytes->length && !bytes->data)) return kInvalid;
   return lang_text_from_utf8_v1(out, static_cast<const uint8_t *>(bytes->data), bytes->length);
+}
+extern "C" int64_t lang_text_take_bytes_v1(LangText *out,
+                                             LangVec *bytes) noexcept {
+  if (!out) panic(10);
+  *out = {};
+  if (!bytes || bytes->stride != 1 || bytes->initialized != bytes->length ||
+      bytes->capacity < bytes->length || bytes->copy || bytes->drop ||
+      (bytes->length && !bytes->data)) panic(10);
+
+  // An empty builder has no payload to transfer. Consume the offered reference
+  // and return the canonical empty ownerless String.
+  if (!bytes->length) {
+    lang_vec_release_v1(bytes);
+    return 0;
+  }
+
+  const auto *data = static_cast<const uint8_t *>(bytes->data);
+  const uint64_t byte_count = bytes->length;
+  uint64_t scalar_count = 0;
+  if (!count_utf8(data, byte_count, scalar_count)) {
+    // Match the consume ABI: an invalid conversion still releases exactly one
+    // offered reference. The source layer turns the error into its existing
+    // Panic instead of publishing corrupt text.
+    lang_vec_release_v1(bytes);
+    return kInvalid;
+  }
+
+  const uint64_t refs = __atomic_load_n(&bytes->refs, __ATOMIC_ACQUIRE);
+  const uint64_t iterations =
+      __atomic_load_n(&bytes->iterations, __ATOMIC_ACQUIRE);
+  const LangWeakControl *weak =
+      __atomic_load_n(&bytes->weak_control, __ATOMIC_ACQUIRE);
+  if (refs == 1 && iterations == 0 && weak == nullptr &&
+      lang_vec_observe_v1 == nullptr) {
+    void *payload = bytes->data;
+    const bool inline_payload =
+        payload == reinterpret_cast<uint8_t *>(bytes) + kVecHeaderBytes;
+    LangHandle handle{1, LangHandleKind::text,
+                      inline_payload ? destroy_inline_transfer_owner
+                                     : destroy_external_transfer_owner,
+                      nullptr};
+    // The original owning reference becomes the text owner in place: no
+    // retain and no release are issued for it. Save every field first, then
+    // start the replacement owner's lifetime at the old descriptor base.
+    auto *owner = ::new (static_cast<void *>(bytes))
+        LangTextTransferOwner{handle, inline_payload ? nullptr : payload};
+    // The verified move suppresses every later Vec cleanup, so the unused Vec
+    // tail needs no defensive rewrite. The inline payload starts at offset 80
+    // and is untouched by the 40-byte owner.
+    *out = {static_cast<const uint8_t *>(payload), byte_count, scalar_count,
+            &owner->handle};
+    return 0;
+  }
+
+  // Aliases, Weak, an active pin, or a test observer keep value semantics: copy
+  // first, then consume exactly the one offered reference. A pinned final
+  // release follows ordinary Vec cleanup and Panics; a fresh CSV builder never
+  // has an active pin.
+  const int64_t status = lang_text_from_bytes_v1(out, bytes);
+  lang_vec_release_v1(bytes);
+  return status;
 }
 extern "C" int64_t lang_csv_text_from_range_v1(LangText *out,
                                                   const LangVec *bytes,

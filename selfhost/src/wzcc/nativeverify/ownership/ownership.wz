@@ -235,14 +235,14 @@ func instruction_owned_value(state nvstate.Body, instructions nvcontainers.Instr
 }
 
 func move_call(state nvstate.Body, saved nvcontainers.NodeSet, signature_id usize,
-               inputs Vec[usize]) bool throws nvsupport.VerifyError {
+               inputs Vec[usize], offset usize) bool throws nvsupport.VerifyError {
     let signature = nvsupport.require_type(state.m.h, signature_id, state.f.source);
     for var index usize = 0; index < vec.len(signature.parameters);
         index += 1 {
         if nvsupport.param_mode_id(signature.parameters[index].mode) ==
                nvsupport.param_mode_id(model.ParamMode.Move) &&
-           index + 1 < vec.len(inputs) &&
-           nvcontainers.node_set_has(saved, inputs[index + 1]) {
+           index + offset < vec.len(inputs) &&
+           nvcontainers.node_set_has(saved, inputs[index + offset]) {
             return true;
         }
     }
@@ -399,7 +399,12 @@ pub func ownership(state inout nvstate.Body) throws nvsupport.VerifyError {
                 }
                 if nvsupport.op_is(instruction.op, nativeir.Op.Call) &&
                    move_call(state, saved, instruction.signature,
-                       instruction.inputs) {
+                       instruction.inputs, 1) {
+                    consumed = true;
+                }
+                if nvsupport.op_is(instruction.op, nativeir.Op.SystemCall) &&
+                   move_call(state, saved, instruction.signature,
+                       instruction.inputs, 0) {
                     consumed = true;
                 }
                 if nvsupport.op_is(instruction.op, nativeir.Op.ExitBegin) &&
@@ -411,7 +416,7 @@ pub func ownership(state inout nvstate.Body) throws nvsupport.VerifyError {
             let terminator = block.terminator;
             if nvsupport.exit_is(terminator.kind, nativeir.Exit.TryCall) &&
                move_call(state, saved, terminator.signature,
-                   terminator.inputs) {
+                   terminator.inputs, 1) {
                 consumed = true;
             }
             if (nvsupport.exit_is(terminator.kind, nativeir.Exit.Return) ||
@@ -803,7 +808,12 @@ pub func ownership(state inout nvstate.Body) throws nvsupport.VerifyError {
             if nvsupport.op_is(instruction.op, nativeir.Op.Call) {
                 call_inputs(state, parameters, inout values,
                     instruction.signature, instruction.inputs,
-                    instruction.source);
+                    instruction.source, 1);
+            }
+            if nvsupport.op_is(instruction.op, nativeir.Op.SystemCall) {
+                call_inputs(state, parameters, inout values,
+                    instruction.signature, instruction.inputs,
+                    instruction.source, 0);
             }
             if nvsupport.op_is(instruction.op, nativeir.Op.Take) {
                 let value = nvcontainers.slot_temporary_require(temporary_values,
@@ -942,7 +952,7 @@ pub func ownership(state inout nvstate.Body) throws nvsupport.VerifyError {
         let terminator = state.f.blocks[block].terminator;
         if nvsupport.exit_is(terminator.kind, nativeir.Exit.TryCall) {
             call_inputs(state, parameters, inout values, terminator.signature,
-                terminator.inputs, terminator.source);
+                terminator.inputs, terminator.source, 1);
         }
         if nvsupport.exit_is(terminator.kind, nativeir.Exit.Return) ||
            nvsupport.exit_is(terminator.kind, nativeir.Exit.ErrorReturn) {
@@ -1088,15 +1098,16 @@ func consume_owned_value(state nvstate.Body, parameters ParameterMap,
 
 func call_inputs(state nvstate.Body, parameters ParameterMap,
                  values inout nvcontainers.ValueFlagMap, signature_id usize,
-                 inputs Vec[usize], source model.Span) throws nvsupport.VerifyError {
+                 inputs Vec[usize], source model.Span,
+                 offset usize) throws nvsupport.VerifyError {
     let signature = nvsupport.require_type(state.m.h, signature_id, source);
     for var index usize = 0; index < vec.len(signature.parameters);
         index += 1 {
         if nvsupport.param_mode_id(signature.parameters[index].mode) ==
                nvsupport.param_mode_id(model.ParamMode.Move) &&
-           index + 1 < vec.len(inputs) {
+           index + offset < vec.len(inputs) {
             consume_owned_value(state, parameters, inout values,
-                inputs[index + 1], source);
+                inputs[index + offset], source);
         }
     }
 }

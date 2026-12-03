@@ -2920,20 +2920,30 @@ class Verifier {
              "Weak operation target is not a canonical source declaration");
       for (size_t i = 0; i < c.args.size(); ++i) {
         const auto &argument = file.node(call.children[i + 1]);
+        const auto declared_mode = sig.parameters.at(i).mode;
         need(argument.kind == AstKind::Argument && argument.children.size() == 1 &&
                  file.tokens.at(argument.token_begin + 1).spelling != ":" &&
-                 !c.args[i].label && c.args[i].mode == ParamMode::ordinary,
+                 !c.args[i].label && c.args[i].mode == declared_mode,
              "system operation source argument label/mode");
         auto ref = n.source.node;
         ref.node = argument.children.front();
         ref = unwrapped(ref);
         const auto &value = file.node(ref.node);
-        need(!(value.kind == AstKind::Unary &&
-               (file.tokens.at(value.token_begin).spelling == "move" ||
-                file.tokens.at(value.token_begin).spelling == "inout")),
-             "system operation source argument marker");
-        need(expr(c.args[i].expression).kind() != NodeKind::move &&
-                 same_ref(unwrapped(expr(c.args[i].expression).source.node), ref),
+        const auto &argument_expr = expr(c.args[i].expression);
+        if (declared_mode == ParamMode::move) {
+          need(value.kind == AstKind::Unary &&
+                   file.tokens.at(value.token_begin).spelling == "move" &&
+                   argument_expr.kind() == NodeKind::move,
+               "system operation source argument marker");
+        } else {
+          need(declared_mode == ParamMode::ordinary &&
+                   !(value.kind == AstKind::Unary &&
+                     (file.tokens.at(value.token_begin).spelling == "move" ||
+                      file.tokens.at(value.token_begin).spelling == "inout")) &&
+                   argument_expr.kind() != NodeKind::move,
+               "system operation source argument marker");
+        }
+        need(same_ref(unwrapped(argument_expr.source.node), ref),
              "system operation argument differs from source");
       }
     } else

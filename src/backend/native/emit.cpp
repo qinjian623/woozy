@@ -1350,6 +1350,8 @@ class Emitter {
     if (auto *value = weak_system_call(i, args)) return value;
     for (const auto &spec : hir::value_system_operations)
       if (spec.operation == *i.system) return value_system_call(i, args);
+    for (const auto &spec : hir::text_transfer_system_operations)
+      if (spec.operation == *i.system) return value_system_call(i, args);
     auto call = [&](llvm::StringRef name, llvm::Type *result,
                     llvm::ArrayRef<llvm::Value *> actual) -> llvm::Value * {
       llvm::SmallVector<llvm::Type *, 8> types;

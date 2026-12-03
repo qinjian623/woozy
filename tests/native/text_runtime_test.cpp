@@ -609,6 +609,36 @@ void join_ranges() {
                        0xf0,0x9f,0x98,0x80});
   drop(source);
 }
+void take_bytes() {
+  const std::vector<uint8_t> expected{'x', 0xe4, 0xb8, 0xad, 0, 'z'};
+  auto *source = bytes(expected);
+  const auto *data = source->data;
+  LangText owned;
+  need(lang_text_take_bytes_v1(&owned, source) == 0 && owned.data == data &&
+           owned.length == 4, "unique byte buffer was not transferred");
+  equal_bytes(owned, expected);
+  drop(owned);
+
+  auto *aliased = bytes(expected);
+  lang_vec_retain_v1(aliased);
+  LangText copied;
+  need(lang_text_take_bytes_v1(&copied, aliased) == 0 &&
+           copied.data != aliased->data && aliased->refs == 1,
+       "aliased conversion did not copy and consume one reference");
+  equal_bytes(copied, expected);
+  *static_cast<uint8_t *>(lang_vec_at_v1(aliased, 0)) = 'q';
+  equal_bytes(copied, expected);
+  drop(copied);
+  lang_vec_release_v1(aliased);
+
+  auto *invalid = bytes({0xf0, 0x9f});
+  lang_vec_retain_v1(invalid);
+  LangText rejected;
+  need(lang_text_take_bytes_v1(&rejected, invalid) == -22 && !rejected.owner &&
+           !rejected.data && invalid->refs == 1,
+       "invalid conversion did not consume one reference");
+  lang_vec_release_v1(invalid);
+}
 void copy_context(void *pointer) {
   lang_handle_retain_v1(static_cast<LangText *>(pointer)->owner);
 }
@@ -644,7 +674,7 @@ void concurrency() {
 int main() {
   try { values(); invalid(); range_conversion(); search_guard_page();
   find_byte_range(); append_range();
-  append_doubled_ascii(); join_ranges(); ownership(); failures(); concurrency(); }
+  append_doubled_ascii(); join_ranges(); ownership(); failures(); take_bytes(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }

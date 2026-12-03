@@ -1081,12 +1081,14 @@ class Verifier {
           arity(cs.parameters.size());
           for (size_t a = 0; a < cs.parameters.size(); ++a) {
             value(a);
-            need(cs.parameters[a].mode == hir::ParamMode::ordinary &&
+            need((cs.parameters[a].mode == hir::ParamMode::ordinary ||
+                  cs.parameters[a].mode == hir::ParamMode::move) &&
                      args[a].type == cs.parameters[a].type && !args[a].address,
                  "system argument type/mode mismatch", i.source);
             const auto &argument = call->args.at(a);
-            need(argument.parameter_index == a,
-                 "system argument order differs from HIR", i.source);
+            need(argument.parameter_index == a &&
+                     argument.mode == cs.parameters[a].mode,
+                 "system argument order/mode differs from HIR", i.source);
             ValueId operand = i.inputs[a];
             std::set<ValueId> visited;
             for (;;) {

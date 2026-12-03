@@ -253,7 +253,16 @@ pub func e_stdlib_result_begin(type_id usize, status emitcore.Value, state inout
         success.reference, inout state);
     emitcore.position(failure, inout state);
     let negated = emitcore.result("i64", "sub i64 0, " + status.reference, inout state);
-    let code = emitcore.result("i32", "trunc i64 " + negated.reference + " to i32", inout state);
+    let result_type = emitcore.type_of(state, type_id);
+    let error_type = result_type.type_args[1];
+    let error_name = emitcore.lower_type(error_type, inout state);
+    var code = negated;
+    if error_name == "i32" {
+        code = emitcore.result("i32", "trunc i64 " + negated.reference +
+            " to i32", inout state);
+    } else if error_name != "i64" {
+        throw emitcore.invalid("unsupported runtime Result error width");
+    }
     let fallback = stdlib_variant(type_id, 1, option.Option[emitcore.Value].Some(code), inout state);
     let failure_end = emitcore.here(state);
     emitcore.terminate("br label " + done.reference, inout state);

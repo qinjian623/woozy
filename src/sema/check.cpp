@@ -3813,13 +3813,27 @@ class Checker {
       if (token(ar, 1) == ":")
         reject(ar, "system operations do not accept argument labels", "E_CALL_ARGUMENT");
       auto argument = argument_mode(ar);
-      if (argument.has_marker || argument.requested != ParamMode::ordinary)
-        reject(ar, "system operations require ordinary arguments", "E_CALL_ARGUMENT");
-      auto value = expression(argument.value, signature.parameters[i].type);
-      if (m.nodes[value.id.value].kind() == NodeKind::move)
-        reject(ar, "system operations require ordinary arguments", "E_CALL_ARGUMENT");
+      const auto declared_mode = signature.parameters[i].mode;
+      if (declared_mode == ParamMode::ordinary) {
+        if (argument.has_marker)
+          reject(ar, "system operations require ordinary arguments", "E_CALL_ARGUMENT");
+      } else if (declared_mode == ParamMode::move) {
+        if (!argument.has_marker || argument.requested != ParamMode::move)
+          reject(ar, "system operation move argument requires explicit move",
+                 "E_CALL_ARGUMENT");
+      } else {
+        reject(ar, "system operations require ordinary or move arguments",
+               "E_CALL_ARGUMENT");
+      }
+      const auto value_ref = declared_mode == ParamMode::move ? argument.marked
+                                                              : argument.value;
+      auto value = expression(value_ref, signature.parameters[i].type);
+      const bool move_value = m.nodes[value.id.value].kind() == NodeKind::move;
+      if (declared_mode == ParamMode::move ? !move_value : move_value)
+        reject(ar, "system operation argument mode differs from its parameter",
+               "E_CALL_ARGUMENT");
       match(ar, value.value.type, signature.parameters[i].type);
-      call.args.push_back({uint32_t(i), uint32_t(i), {}, ParamMode::ordinary, value.id});
+      call.args.push_back({uint32_t(i), uint32_t(i), {}, declared_mode, value.id});
       children.push_back(value.id);
     }
     check_call_borrows(r, call.args, children, false);

@@ -190,8 +190,16 @@ TypeId build_signature(TypeContext &types, const HirModule *module,
   signature.kind = TypeKind::Function;
   signature.result = value_type(spec->result, 0);
   if (spec->count > spec->parameters.size()) return invalid();
-  for (size_t p = 0; p < spec->count; ++p)
-    signature.parameters.push_back({ParamMode::ordinary, value_type(spec->parameters[p], 0)});
+  constexpr std::string_view move_prefix = "move ";
+  for (size_t p = 0; p < spec->count; ++p) {
+    std::string_view parameter = spec->parameters[p];
+    ParamMode mode = ParamMode::ordinary;
+    if (parameter.starts_with(move_prefix)) {
+      mode = ParamMode::move;
+      parameter.remove_prefix(move_prefix.size());
+    }
+    signature.parameters.push_back({mode, value_type(parameter, 0)});
+  }
   return types.intern(signature);
 }
 } // namespace

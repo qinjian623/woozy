@@ -74,29 +74,51 @@ func system_call(state inout semacore.Checker, r model.NodeRef, callee model.Nod
                 "E_CALL_ARGUMENT");
         }
         let argument = semacore.argument_mode(inout state, argument_ref);
-        if argument.has_marker ||
-           !semacore.b_mode_is(argument.requested, model.ParamMode.Ordinary) {
-            throw semacore.reject(inout state, argument_ref,
-                "system operations require ordinary arguments",
-                "E_CALL_ARGUMENT");
-        }
         if index >= vec.len(call_type.parameters) {
             throw semacore.internal_error("system signature parameter count");
         }
-        let expected = call_type.parameters[index].type_id;
-        let value = expression(inout state, argument.value,
-            option.Option[usize].Some(expected));
-        if effects.b_node_kind_is(hir.node_kind(state.m.nodes[value.id].data),
-                          hir.NodeKind.Move) {
+        let declared_mode = call_type.parameters[index].mode;
+        var value_ref = argument.value;
+        if semacore.b_mode_is(declared_mode, model.ParamMode.Ordinary) {
+            if argument.has_marker {
+                throw semacore.reject(inout state, argument_ref,
+                    "system operations require ordinary arguments",
+                    "E_CALL_ARGUMENT");
+            }
+        } else if semacore.b_mode_is(declared_mode, model.ParamMode.Move) {
+            if !argument.has_marker ||
+               !semacore.b_mode_is(argument.requested, model.ParamMode.Move) {
+                throw semacore.reject(inout state, argument_ref,
+                    "system operation move argument requires explicit move",
+                    "E_CALL_ARGUMENT");
+            }
+            value_ref = argument.marked;
+        } else {
             throw semacore.reject(inout state, argument_ref,
-                "system operations require ordinary arguments",
+                "system operations require ordinary or move arguments",
+                "E_CALL_ARGUMENT");
+        }
+        let expected = call_type.parameters[index].type_id;
+        let value = expression(inout state, value_ref,
+            option.Option[usize].Some(expected));
+        let move_value = effects.b_node_kind_is(
+            hir.node_kind(state.m.nodes[value.id].data), hir.NodeKind.Move);
+        if semacore.b_mode_is(declared_mode, model.ParamMode.Move) {
+            if !move_value {
+                throw semacore.reject(inout state, argument_ref,
+                    "system operation argument mode differs from its parameter",
+                    "E_CALL_ARGUMENT");
+            }
+        } else if move_value {
+            throw semacore.reject(inout state, argument_ref,
+                "system operation argument mode differs from its parameter",
                 "E_CALL_ARGUMENT");
         }
         b_match(inout state, argument_ref, value.value.type_id,
             option.Option[usize].Some(expected));
         vec.push(call.args, hir.CallArg(source_index: u32(index),
             parameter_index: u32(index), label: option.Option[string].None,
-            mode: model.ParamMode.Ordinary, expression: value.id));
+            mode: declared_mode, expression: value.id));
         vec.push(children, value.id);
     }
     check_call_borrows(inout state, r, call.args, children, false);

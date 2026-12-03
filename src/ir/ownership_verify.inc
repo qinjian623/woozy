@@ -88,10 +88,12 @@
       for (const auto &bb : f.blocks) for (const auto &store : bb.instructions)
         if (store.op == Op::store && store.slot == take.slot) saved.insert(store.inputs[0]);
       bool consumed = false;
-      auto move_call = [&](const auto &call) {
+      auto move_call = [&](const auto &call, size_t offset) {
         const auto &sig = *types.find(call.signature);
         for (size_t a = 0; a < sig.parameters.size(); ++a)
-          if (sig.parameters[a].mode == hir::ParamMode::move && saved.contains(call.inputs[a+1])) return true;
+          if (sig.parameters[a].mode == hir::ParamMode::move &&
+              a + offset < call.inputs.size() &&
+              saved.contains(call.inputs[a+offset])) return true;
         return false;
       };
       for (size_t n = p + 1; n < b.instructions.size(); ++n) {
@@ -102,10 +104,11 @@
           for (auto v : i.inputs) if (saved.contains(v)) consumed = true;
         if (i.op == Op::vec_set && saved.contains(i.inputs[2])) consumed = true;
         if (i.op == Op::replace_indirect && saved.contains(i.inputs[1])) consumed = true;
-        if (i.op == Op::call && move_call(i)) consumed = true;
+        if (i.op == Op::call && move_call(i, 1)) consumed = true;
+        if (i.op == Op::system_call && move_call(i, 0)) consumed = true;
         if (i.op == Op::exit_begin && !i.inputs.empty() && saved.contains(i.inputs[0])) consumed = true;
       }
-      if (b.terminator.kind == Exit::try_call && move_call(b.terminator)) consumed = true;
+      if (b.terminator.kind == Exit::try_call && move_call(b.terminator, 1)) consumed = true;
       if ((b.terminator.kind == Exit::return_ || b.terminator.kind == Exit::error_return) &&
           saved.contains(b.terminator.inputs[0])) consumed = true;
       need(consumed, "actual take is not followed by its consuming operation/callee entry", take.source);
@@ -297,11 +300,12 @@
              "owned value reused or transferred without a logical copy/take", source);
         values.at(value) = 1;
       };
-      auto call_inputs = [&](const auto &call) {
+      auto call_inputs = [&](const auto &call, size_t offset) {
         const auto &signature = *types.find(call.signature);
         for (size_t n = 0; n < signature.parameters.size(); ++n)
-          if (signature.parameters[n].mode == hir::ParamMode::move)
-            consume(call.inputs[n + 1], call.source);
+          if (signature.parameters[n].mode == hir::ParamMode::move &&
+              n + offset < call.inputs.size())
+            consume(call.inputs[n + offset], call.source);
       };
       for (const auto &p : f.blocks[b].parameters) {
         if (!owned_value(p.value)) continue;
@@ -339,7 +343,8 @@
           for (auto value : i.inputs) consume(value, i.source);
         if (i.op == Op::vec_set) consume(i.inputs[2], i.source);
         if (i.op == Op::replace_indirect) consume(i.inputs[1], i.source);
-        if (i.op == Op::call) call_inputs(i);
+        if (i.op == Op::call) call_inputs(i, 1);
+        if (i.op == Op::system_call) call_inputs(i, 0);
         if (i.op == Op::take) {
           auto value = temporary_values.at(i.slot);
           if (owned_value(value)) {
@@ -394,7 +399,7 @@
         }
       }
       const auto &term = f.blocks[b].terminator;
-      if (term.kind == Exit::try_call) call_inputs(term);
+      if (term.kind == Exit::try_call) call_inputs(term, 1);
       if (term.kind == Exit::return_ || term.kind == Exit::error_return) {
         consume(term.inputs[0], term.source);
         need(borrows.empty() && iterations.empty(), "function leaves active borrow/iteration", term.source);

@@ -72,6 +72,14 @@ void lang_unicode_text_take_v1(LangText *out, const LangText *text,
                                LangVec *cursor, uint64_t count) noexcept;
 // Invalid UTF-8/scalars return -EINVAL and initialize out to the empty string.
 int64_t lang_text_from_bytes_v1(LangText *out, const LangVec *bytes) noexcept;
+// Private std/text transfer used by std/csv. `bytes` is a fully initialized
+// trivial Vec[u8] carrying one caller-owned reference. This entry always
+// consumes exactly that reference: success moves the payload when the Vec is
+// unique, unpinned, Weak-free and unobserved, otherwise it copies and releases
+// the offered reference. Invalid UTF-8 returns -EINVAL with an empty String
+// after releasing the Vec. A pinned final reference follows ordinary Vec
+// release semantics (Panic); source callers only pass a fresh builder.
+int64_t lang_text_take_bytes_v1(LangText *out, LangVec *bytes) noexcept;
 // Private std/text checked range conversion (operation 246). The Vec must be
 // a fully initialized byte vector and start <= end <= its length/initialized
 // prefix. Invalid UTF-8 returns -EINVAL with out set to the empty string; an

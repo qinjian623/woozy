@@ -91,14 +91,20 @@ pub func check_system_call(state inout nvstate.Body, instruction nativeir.Instru
                 index += 1 {
                 let argument_type = operand_type(state, args, index,
                     instruction.source);
-                nvsupport.need(nvsupport.param_mode_id(cs.parameters[index].mode) ==
-                         nvsupport.param_mode_id(model.ParamMode.Ordinary) &&
+                let parameter_mode = nvsupport.param_mode_id(
+                    cs.parameters[index].mode);
+                nvsupport.need((parameter_mode ==
+                          nvsupport.param_mode_id(model.ParamMode.Ordinary) ||
+                      parameter_mode ==
+                          nvsupport.param_mode_id(model.ParamMode.Move)) &&
                          args[index].type_id == cs.parameters[index].type_id,
                      "system argument type/mode mismatch",
                      instruction.source);
                 let argument = call_argument(call, index);
-                nvsupport.need(argument.parameter_index == u32(index),
-                     "system argument order differs from HIR",
+                nvsupport.need(argument.parameter_index == u32(index) &&
+                         nvsupport.param_mode_id(argument.mode) ==
+                             parameter_mode,
+                     "system argument order/mode differs from HIR",
                      instruction.source);
                 var operand = instruction.inputs[index];
                 var visited = nvcontainers.node_set();

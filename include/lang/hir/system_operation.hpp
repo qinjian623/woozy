@@ -107,7 +107,11 @@ enum class SystemOperation : uint16_t {
   text_byte_at = 259,
   net_prepare_lookup = 260,
   net_dns_buffer = 261,
-  net_dns_transfer = 262
+  net_dns_transfer = 262,
+  // Private std/text operation used only by the CSV serializer. IDs 263-265
+  // are reserved for the independent std/box BoxCell work, so this operation
+  // stays at 266 and does not renumber either change.
+  text_take_bytes = 266
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -171,6 +175,14 @@ inline constexpr std::array<SystemOperationSpec, 14> async_system_operations{{
 inline constexpr std::array<SystemOperationSpec, 1> io_system_operations{{
   {SystemOperation::io_vec_append_bytes, "__woozy_io_vec_append_bytes",
    "Unit", {"Vec[u8]", "Vec[u8]", "usize", "usize"}, 4, "std/io"},
+}};
+// One private CSV-facing transfer owned by std/text. The explicit `move `
+// prefix is part of the frozen parameter metadata: it makes the compiler pass
+// the fresh builder's owning reference instead of adding an ordinary copy.
+// The runtime consumes exactly that reference on every return path.
+inline constexpr std::array<SystemOperationSpec, 1> text_transfer_system_operations{{
+  {SystemOperation::text_take_bytes, "__woozy_text_take_bytes",
+   "Result[string,i64]", {"move Vec[u8]"}, 1, "std/text"},
 }};
 // New owning runtime operations are kept in a separate table so the original
 // std/os operation inventory (and its source tests) remains exact. Both tables
@@ -472,7 +484,7 @@ inline constexpr std::array<SystemOperationSpec, 3> weak_system_operations{{
 }};
 inline constexpr auto all_system_operations = [] {
   std::array<SystemOperationSpec, system_operations.size() +
-      concurrency_system_operations.size() + value_system_operations.size() + os_system_operations.size() + network_system_operations.size() + process_system_operations.size() + ffi_system_operations.size() + slice_system_operations.size() + weak_system_operations.size() + async_system_operations.size() + io_system_operations.size()> all{};
+      concurrency_system_operations.size() + value_system_operations.size() + os_system_operations.size() + network_system_operations.size() + process_system_operations.size() + ffi_system_operations.size() + slice_system_operations.size() + weak_system_operations.size() + async_system_operations.size() + io_system_operations.size() + text_transfer_system_operations.size()> all{};
   std::size_t index = 0;
   for (const auto &spec : system_operations) all[index++] = spec;
   for (const auto &spec : concurrency_system_operations) all[index++] = spec;
@@ -485,6 +497,7 @@ inline constexpr auto all_system_operations = [] {
   for (const auto &spec : weak_system_operations) all[index++] = spec;
   for (const auto &spec : async_system_operations) all[index++] = spec;
   for (const auto &spec : io_system_operations) all[index++] = spec;
+  for (const auto &spec : text_transfer_system_operations) all[index++] = spec;
   return all;
 }();
 inline const SystemOperationSpec *system_operation_spec(SystemOperation operation) {
@@ -526,6 +539,7 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
        spec.operation == SystemOperation::text_append_utf8_range ||
        spec.operation == SystemOperation::text_append_doubled_ascii ||
        spec.operation == SystemOperation::text_append_unmarked_ascii ||
+       spec.operation == SystemOperation::text_take_bytes ||
        spec.operation == SystemOperation::vec_new_reserved)) return true;
   // Internal balanced Vec pins shared by the callback algorithms.
   return (spec.operation == SystemOperation::vec_pin_begin ||

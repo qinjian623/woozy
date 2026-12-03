@@ -470,13 +470,17 @@
       return result;
     }
     case SystemOperation::text_from_bytes:
-    case SystemOperation::text_from_rune: {
+    case SystemOperation::text_from_rune:
+    case SystemOperation::text_take_bytes: {
       const auto text = type(i.type).type_args.at(0);
       auto *out = storage(lower_type(text));
       start_lifetime(out);
-      auto *status = runtime(*i.system == SystemOperation::text_from_bytes
-                                  ? "lang_text_from_bytes_v1" : "lang_text_from_rune_v1",
-                             builder.getInt64Ty(), {out, args[0]});
+      const char *name = *i.system == SystemOperation::text_from_bytes
+                             ? "lang_text_from_bytes_v1"
+                         : *i.system == SystemOperation::text_take_bytes
+                             ? "lang_text_take_bytes_v1"
+                             : "lang_text_from_rune_v1";
+      auto *status = runtime(name, builder.getInt64Ty(), {out, args[0]});
       auto *result = stdlib_result(i.type, status,
           [&] { return builder.CreateLoad(lower_type(text), out); });
       end_lifetime(out);

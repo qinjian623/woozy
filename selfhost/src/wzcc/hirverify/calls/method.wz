@@ -1295,24 +1295,38 @@ pub func check_call(state inout hircore.Verifier, node hir.HirNode, call hir.Cal
         }
         for var index usize = 0; index < vec.len(call.args); index += 1 {
             let argument = file.nodes[syntax.children[index + 1]];
+            let declared_mode = signature.parameters[index].mode;
             hircore.need(hircore.ast_is(argument.kind, model.AstKind.Argument) &&
                  vec.len(argument.children) == 1 &&
                  argument.token_begin + 1 < vec.len(file.lexed.tokens) &&
                  file.lexed.tokens[argument.token_begin + 1].spelling != ":" &&
                  !option.is_some(call.args[index].label) &&
-                 hircore.mode_is_id(call.args[index].mode, 0),
+                 hircore.mode_is_id(call.args[index].mode,
+                     hircore.mode_id_value(declared_mode)),
                 "system operation source argument label/mode");
             var reference = node.source.node;
             reference.node = argument.children[0];
             reference = hircore.unwrapped(state, reference);
             let value = file.nodes[reference.node];
-            hircore.need(!(hircore.ast_is(value.kind, model.AstKind.Unary) &&
-                   (file.lexed.tokens[value.token_begin].spelling == "move" ||
-                    file.lexed.tokens[value.token_begin].spelling == "inout")),
-                "system operation source argument marker");
-            let expression = hircore.verifier_expr(state, call.args[index].expression);
-            hircore.need(!hircore.node_is(hir.node_kind(expression.data), hir.NodeKind.Move) &&
-                 hircore.same_ref(hircore.unwrapped(state, expression.source.node), reference),
+            let expression = hircore.verifier_expr(state,
+                call.args[index].expression);
+            if hircore.mode_is_id(declared_mode, 2) {
+                hircore.need(hircore.ast_is(value.kind, model.AstKind.Unary) &&
+                     file.lexed.tokens[value.token_begin].spelling == "move" &&
+                     hircore.node_is(hir.node_kind(expression.data),
+                         hir.NodeKind.Move),
+                    "system operation source argument marker");
+            } else {
+                hircore.need(hircore.mode_is_id(declared_mode, 0) &&
+                     !(hircore.ast_is(value.kind, model.AstKind.Unary) &&
+                       (file.lexed.tokens[value.token_begin].spelling == "move" ||
+                        file.lexed.tokens[value.token_begin].spelling == "inout")) &&
+                     !hircore.node_is(hir.node_kind(expression.data),
+                         hir.NodeKind.Move),
+                    "system operation source argument marker");
+            }
+            hircore.need(hircore.same_ref(hircore.unwrapped(state,
+                     expression.source.node), reference),
                 "system operation argument differs from source");
         }
     } else {

@@ -528,9 +528,17 @@ pub func system_operation_signature(context inout types.Context,
     // system.OperationSpec.parameters is already trimmed to the frozen count,
     // so the C++ count <= parameters.size() invariant cannot be violated here.
     for parameter in spec.parameters {
+        var parameter_name = parameter;
+        var parameter_mode = model.ParamMode.Ordinary;
+        if text.starts_with(parameter_name, "move ") {
+            parameter_mode = model.ParamMode.Move;
+            parameter_name = substring(parameter_name, 5,
+                text.byte_len(parameter_name));
+        }
         vec.push(signature.parameters, model.ParameterType(
-            mode: model.ParamMode.Ordinary,
-            type_id: value_type(inout context, module, arguments, parameter, 0)));
+            mode: parameter_mode,
+            type_id: value_type(inout context, module, arguments,
+                parameter_name, 0)));
     }
     return intern_type(inout context, signature);
 }

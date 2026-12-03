@@ -16,7 +16,10 @@
     auto *ok_end = builder.GetInsertBlock();
     builder.CreateBr(done);
     builder.SetInsertPoint(error);
-    auto *code = builder.CreateTrunc(builder.CreateNeg(status), builder.getInt32Ty());
+    auto *code = builder.CreateSub(builder.getInt64(0), status);
+    auto *error_type = lower_type(type(id).type_args.at(1));
+    if (code->getType() != error_type)
+      code = builder.CreateIntCast(code, error_type, false);
     auto *failure = stdlib_variant(id, 1, code);
     auto *error_end = builder.GetInsertBlock();
     builder.CreateBr(done);

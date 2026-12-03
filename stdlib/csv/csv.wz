@@ -884,16 +884,22 @@ pub func encode_row(state Encoder, out Vec[u8], row Vec[string]) {
     vec.push(out, 10);
 }
 
-func encoded_text(out Vec[u8]) string {
-    try {
-        return text.from_bytes(out);
-    } catch error text.Error {
-        // CSV encoding and unescaping preserve complete UTF-8 code points.
-        // Reaching this branch means that invariant was broken. Force a Panic
-        // instead of returning an invalid string or swallowing the error.
-        let impossible = out[vec.len(out)];
-        vec.push(out, impossible);
-        return "";
+func encoded_text(out move Vec[u8]) string {
+    // The byte builder is fresh and about to be discarded, so pass its owning
+    // reference to the private text transfer. The runtime either reuses that
+    // buffer as the immutable String or falls back to the ordinary copy while
+    // still consuming exactly this reference.
+    switch __woozy_text_take_bytes(move out) {
+        case result.Result.Ok(text): return move text;
+        case result.Result.Err(error): {
+            // CSV encoding and unescaping preserve complete UTF-8 code points.
+            // Reaching this branch means that invariant was broken. The
+            // transfer consumed the builder, so force the existing vec-index
+            // Panic with an empty temporary instead of publishing corrupt text.
+            let impossible = vec.empty[u8]();
+            let rejected = impossible[vec.len(impossible)];
+            return "";
+        }
     }
 }
 
@@ -904,7 +910,7 @@ func serialize_encoded(rows Vec[Vec[string]], state Encoder) string {
     for row in rows {
         encode_row(state, out, row);
     }
-    return encoded_text(out);
+    return encoded_text(move out);
 }
 
 pub func serialize(rows Vec[Vec[string]]) string {

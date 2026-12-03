@@ -9,7 +9,7 @@ import "std/strconv" as strconv;
 import "std/vec" as vec;
 
 func check_csv_access() bool {
-    let operations Vec[u32] = [248, 254, 255, 256];
+    let operations Vec[u32] = [248, 254, 255, 256, 266];
     for operation in operations {
         var owner = "std/text";
         var other = "std/vec";
