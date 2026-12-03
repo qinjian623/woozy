@@ -1274,7 +1274,7 @@
     case SystemOperation::vec_extend_trivial:
       return runtime("lang_vec_extend_trivial_v1", builder.getInt1Ty(),
                      {args[0], args[1]});
-    case SystemOperation::heap_try_clone_reserved_trivial: {
+    case SystemOperation::vec_try_clone_reserved_trivial: {
       // The fused allocation is only for Vecs that need neither element
       // callbacks nor GC registration.
       const auto t = element();

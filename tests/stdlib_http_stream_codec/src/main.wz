@@ -1229,6 +1229,12 @@ func test_retained_receive_buffers() bool throws http.Error {
     for var index usize = 0; index < 8200; index += 1 {
         if first.body[index] != 97 || second.body[index] != 98 { return false; }
     }
+    if !check("full response body capacity", vec.capacity(first.body) == 16384 &&
+              vec.capacity(second.body) == 16384) { return false; }
+    first.body[0] = 99;
+    first.reason[0] = 78;
+    if !check("response buffers are independent", second.body[0] == 98 &&
+              bytes_text(second.reason,"OK")) { return false; }
     var compared usize = 0;
     for var row usize = 0; row < vec.len(preserved); row += 1 {
         let block = preserved[row];

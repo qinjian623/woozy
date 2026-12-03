@@ -273,9 +273,9 @@ def validate_registry_entries() -> None:
               '"usize", {"string", "usize", "u32"}, 3, "std/text"},'),
         248: ('{SystemOperation::text_append_utf8_range, "__woozy_text_append_utf8_range", '
               '"Unit", {"Vec[u8]", "string", "usize", "usize"}, 4, "std/text"},'),
-        249: ('{SystemOperation::heap_try_clone_reserved_trivial, '
-              '"__woozy_heap_try_clone_reserved_trivial", '
-              '"Option[Vec[A]]", {"Vec[A]"}, 1, "std/heap", 1},'),
+        249: ('{SystemOperation::vec_try_clone_reserved_trivial, '
+              '"__woozy_vec_try_clone_reserved_trivial", '
+              '"Option[Vec[A]]", {"Vec[A]"}, 1, "std/vec", 1},'),
         250: ('{SystemOperation::text_find_byte, "__woozy_text_find_byte", '
               '"usize", {"Vec[u8]", "usize", "u8"}, 3, "std/text"},'),
         251: ('{SystemOperation::text_append_cursor_range, "__woozy_text_append_cursor_range", '
@@ -437,8 +437,8 @@ def validate_registry_entries() -> None:
         248: ('OperationSpec(operation: 248, name: "__woozy_text_append_utf8_range", '
               'result: "Unit", parameters: ["Vec[u8]", "string", "usize", "usize"], '
               'owner: "std/text", type_arity: 0)'),
-        249: ('OperationSpec(operation: 249, name: "__woozy_heap_try_clone_reserved_trivial", '
-              'result: "Option[Vec[A]]", parameters: ["Vec[A]"], owner: "std/heap", type_arity: 1)'),
+        249: ('OperationSpec(operation: 249, name: "__woozy_vec_try_clone_reserved_trivial", '
+              'result: "Option[Vec[A]]", parameters: ["Vec[A]"], owner: "std/vec", type_arity: 1)'),
         250: ('OperationSpec(operation: 250, name: "__woozy_text_find_byte", '
               'result: "usize", parameters: ["Vec[u8]", "usize", "u8"], owner: "std/text", type_arity: 0)'),
         251: ('OperationSpec(operation: 251, name: "__woozy_text_append_cursor_range", '

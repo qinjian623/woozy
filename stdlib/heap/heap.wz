@@ -58,7 +58,7 @@ pub func with_capacity[T](before func(T, T) bool, minimum usize) Heap[T] {
 // copied items are arranged with Floyd's bottom-up heapify in O(n) comparisons.
 pub func from_vec[T](source Vec[T], before func(T, T) bool) Heap[T] {
     if vec.len(source) != 0 {
-        switch __woozy_heap_try_clone_reserved_trivial[T](source) {
+        switch __woozy_vec_try_clone_reserved_trivial[T](source) {
             case option.Option.Some(cloned):
                 // The clone is private until return, including to the
                 // comparator. The fast path declines with a Vec observer.

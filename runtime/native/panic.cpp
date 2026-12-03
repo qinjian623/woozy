@@ -973,21 +973,38 @@ extern "C" LangVec *lang_vec_slice_v1(LangVec *v, uint64_t start,
   return result;
 }
 extern "C" LangVec *
-lang_vec_try_clone_reserved_trivial_v1(const LangVec *source) noexcept {
+lang_vec_try_clone_reserved_trivial_v1(LangVec *source) noexcept {
   // The observer sees a different construction sequence with inline reserve.
   // Leave observability and owning callbacks to the original path.
   if (lang_vec_observe_v1 || !source || has_owner_ops(source) ||
       !source->length || !source->data || !source->stride ||
       source->initialized != source->length || source->length > source->capacity)
     return nullptr;
-  const uint64_t capacity = grown_capacity(0, source->length);
+  const uint64_t length = source->length;
+  const uint64_t capacity = grown_capacity(0, length);
   if (capacity > (kMaxU64 - kVecHeaderBytes) / source->stride) return nullptr;
   const uint64_t payload_bytes = capacity * source->stride;
-  auto *result = try_inline_vec(source->length, capacity, source->stride,
+  auto *result = try_inline_vec(length, capacity, source->stride,
                                 payload_bytes, nullptr, nullptr);
-  if (result)
-    copy_trivial_range(result, source, 0, source->length,
-                       source->length * source->stride);
+  if (!result) return nullptr;
+
+  // Preserve the iteration pin across the copy. A large copy cooperates with
+  // world-stop requests between 4 KiB runs without invoking a collector
+  // or publishing a partially initialized result.
+  (void)lang_vec_begin_v1(source);
+  constexpr uint64_t page_bytes = 4096;
+  const uint64_t used = length * source->stride;
+  const auto *from = static_cast<const uint8_t *>(source->data);
+  auto *to = static_cast<uint8_t *>(result->data);
+  uint64_t offset = 0;
+  while (used - offset > page_bytes) {
+    copy_bytes(to + offset, from + offset, page_bytes);
+    offset += page_bytes;
+    lang_gc_program_poll_request_v1();
+  }
+  copy_bytes(to + offset, from + offset, used - offset);
+  result->initialized = length;
+  lang_vec_end_v1(source);
   return result;
 }
 extern "C" uint64_t lang_vec_begin_v1(LangVec *v) noexcept {

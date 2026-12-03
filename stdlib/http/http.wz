@@ -1411,6 +1411,15 @@ func copy_headers(headers Vec[Header]) Vec[Header] {
 }
 
 func copy_bytes(bytes Vec[u8]) Vec[u8] {
+    if vec.len(bytes) != 0 {
+        // The clone has independent storage and the same capacity as repeated
+        // pushes. The runtime declines when a Vec observer is linked.
+        let attempted = __woozy_vec_try_clone_reserved_trivial[u8](bytes);
+        switch move attempted {
+            case option.Option.Some(cloned): return move cloned;
+            case option.Option.None: {}
+        }
+    }
     let out = vec.empty[u8]();
     for byte in bytes { vec.push(out,byte); }
     return out;

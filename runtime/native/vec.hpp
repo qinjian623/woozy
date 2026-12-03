@@ -78,7 +78,7 @@ LangVec *lang_vec_slice_v1(LangVec *, uint64_t, uint64_t) noexcept;
 // Try an independent, inline-storage copy of a fully initialized trivial
 // Vec, with the capacity of reserve on an empty Vec. Null leaves the
 // source intact and lets the caller use its original constructor path.
-LangVec *lang_vec_try_clone_reserved_trivial_v1(const LangVec *) noexcept;
+LangVec *lang_vec_try_clone_reserved_trivial_v1(LangVec *) noexcept;
 uint64_t lang_vec_begin_v1(LangVec *) noexcept;
 void lang_vec_end_v1(LangVec *) noexcept;
 uint64_t lang_vec_length_v1(LangVec *) noexcept;

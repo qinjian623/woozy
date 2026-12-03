@@ -92,7 +92,7 @@ enum class SystemOperation : uint16_t {
   text_from_bytes_range = 246,
   text_find_rune = 247,
   text_append_utf8_range = 248,
-  heap_try_clone_reserved_trivial = 249,
+  vec_try_clone_reserved_trivial = 249,
   text_find_byte = 250,
   // Private cursor-range bulk copy owned by std/text. Unlike
   // text_append_utf8_range, both bounds use opaque cursor positions.
@@ -285,7 +285,7 @@ inline constexpr std::array<SystemOperationSpec, 94> value_system_operations{{
   {SystemOperation::vec_pin_begin, "__woozy_vec_pin_begin", "Unit", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_pin_end, "__woozy_vec_pin_end", "Unit", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_extend_trivial, "__woozy_vec_extend_trivial", "bool", {"Vec[A]", "Vec[A]"}, 2, "std/vec", 1},
-  {SystemOperation::heap_try_clone_reserved_trivial, "__woozy_heap_try_clone_reserved_trivial", "Option[Vec[A]]", {"Vec[A]"}, 1, "std/heap", 1},
+  {SystemOperation::vec_try_clone_reserved_trivial, "__woozy_vec_try_clone_reserved_trivial", "Option[Vec[A]]", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_rotate_right_one, "__woozy_vec_rotate_right_one", "bool", {"Vec[A]", "usize", "usize"}, 3, "std/vec", 1},
   {SystemOperation::vec_try_erase_trivial, "__woozy_vec_try_erase_trivial",
    "Option[A]", {"Vec[A]", "usize"}, 2, "std/vec", 1},
@@ -592,6 +592,8 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
   // observable foreign-resource copies. The operation has no runtime ABI.
   if (spec.operation == SystemOperation::map_probe_requires_copy &&
       logical_path == "std/heap") return true;
+  if (spec.operation == SystemOperation::vec_try_clone_reserved_trivial &&
+      (logical_path == "std/heap" || logical_path == "std/http")) return true;
   // Internal balanced Vec pins shared by the callback algorithms.
   return (spec.operation == SystemOperation::vec_pin_begin ||
           spec.operation == SystemOperation::vec_pin_end) &&
