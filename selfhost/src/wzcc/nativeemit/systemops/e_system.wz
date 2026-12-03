@@ -738,6 +738,10 @@ func e_extra_system_call(instruction nativeir.Instruction,
                 return option.Option[emitcore.Value].Some(
                     e_async_zero(instruction, inout state));
             }
+            if operation == 278 {
+                return option.Option[emitcore.Value].Some(
+                    emitcore.runtime("lang_vec_try_append_prefix_v1", "i1", args, inout state));
+            }
             if operation == 227 {
                 // Operands are already Vec descriptors; the shared core runtime
                 // owns byte-range validation, alias staging and publication.
@@ -3106,7 +3110,7 @@ pub func system_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
                 }
             }
             if (operation >= 138 && operation <= 192) || operation == 227 ||
-                operation == 276 || operation == 277 {
+                operation == 276 || operation == 277 || operation == 278 {
                 switch e_extra_system_call(instruction, args, inout state) {
                     case option.Option.Some(value): return value;
                     case option.Option.None: {}

@@ -2,6 +2,33 @@
 #include "../../runtime/native/vec.hpp"
 #include <cstdio>
 
+static bool checked_prefix_append() {
+  auto *source = lang_vec_new_v1(4, 1, nullptr, nullptr);
+  auto *destination = lang_vec_try_empty_bytes_v1(2);
+  if (!source || !destination) return false;
+  const unsigned char first = 71, second = 92;
+  lang_vec_init_v1(source, &first);
+  lang_vec_init_v1(source, &second);
+  bool ok = !lang_vec_try_append_prefix_v1(destination, source, 3) &&
+            destination->length == 0 && destination->initialized == 0;
+  lang_vec_resize_v1(source, 1, &first);
+  ok = ok && !lang_vec_try_append_prefix_v1(destination, source, 2);
+  lang_vec_resize_v1(source, 2, &second);
+  ok = ok && lang_vec_try_append_prefix_v1(destination, source, 1) &&
+       destination->length == 1 && destination->initialized == 1 &&
+       *static_cast<const unsigned char *>(destination->data) == first;
+  lang_vec_begin_v1(destination);
+  ok = ok && !lang_vec_try_append_prefix_v1(destination, source, 1);
+  lang_vec_end_v1(destination);
+  ok = ok && !lang_vec_try_append_prefix_v1(destination, source, 2) &&
+       lang_vec_try_append_prefix_v1(destination, destination, 1) &&
+       destination->length == 2 && destination->initialized == 2 &&
+       static_cast<const unsigned char *>(destination->data)[1] == first;
+  lang_vec_release_v1(destination);
+  lang_vec_release_v1(source);
+  return ok;
+}
+
 int main() {
   auto *bytes = lang_vec_new_v1(2, 1, nullptr, nullptr);
   const unsigned char first = 71, second = 92;
@@ -29,5 +56,6 @@ int main() {
   lang_vec_release_v1(remaining);
   lang_vec_release_v1(empty);
   lang_vec_release_v1(bytes);
+  if (!checked_prefix_append()) return 8;
   std::puts("system buffers: bounds and out-parameter rules passed");
 }

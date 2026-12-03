@@ -1293,6 +1293,17 @@ pub func parse_response_limited(
         trailers:trailers);
 }
 
+func append_prefix(destination Vec[u8], bytes Vec[u8], count usize) {
+    // Keep each copy within a read chunk. The runtime checks the current
+    // source range and destination capacity together with the copy.
+    if count <= READ_CHUNK && __woozy_http_try_append_prefix(destination, bytes, count) {
+        return;
+    }
+    for var index usize = 0; index < count; index += 1 {
+        vec.push(destination, bytes[index]);
+    }
+}
+
 func receive_append(reader Reader, wanted usize, eof_ok bool) bool throws Error {
     var count_request = wanted;
     if count_request == 0 { count_request = 1; }
@@ -1311,9 +1322,7 @@ func receive_append(reader Reader, wanted usize, eof_ok bool) bool throws Error 
             if eof_ok { return false; }
             throw Error.UnexpectedEof;
         }
-        for var index usize = 0; index < count; index += 1 {
-            vec.push(reader.buffer,temporary[index]);
-        }
+        append_prefix(reader.buffer, temporary, count);
         return true;
     }
     return false;
@@ -1442,9 +1451,7 @@ func read_fixed_state(reader Reader) RawMessage throws Error {
         if remaining == 0 { return finish_message(reader,state_get(reader,RS_ACTIVE)); }
         if vec.len(reader.buffer) != 0 {
             let take = min_usize(vec.len(reader.buffer),remaining);
-            for var index usize = 0; index < take; index += 1 {
-                vec.push(reader.body,reader.buffer[index]);
-            }
+            append_prefix(reader.body, reader.buffer, take);
             consume(reader,take);
             state_set(reader,RS_REMAINING,u64(remaining-take));
             continue;

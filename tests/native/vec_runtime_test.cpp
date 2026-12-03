@@ -98,6 +98,19 @@ static int test_nullable_callbacks() {
   return 0;
 }
 
+static void test_observed_prefix_append() {
+  const unsigned char byte = 42;
+  auto *source = lang_vec_new_v1(1, 1, nullptr, nullptr);
+  auto *destination = lang_vec_try_empty_bytes_v1(1);
+  if (!source || !destination) std::abort();
+  lang_vec_init_v1(source, &byte);
+  if (lang_vec_try_append_prefix_v1(destination, source, 1) ||
+      destination->length || destination->initialized)
+    std::abort();
+  lang_vec_release_v1(destination);
+  lang_vec_release_v1(source);
+}
+
 static void test_release_observer_retains_last_owner() {
   auto *v = lang_vec_new_v1(1, sizeof(int), copy, drop);
   const int value = 17;
@@ -748,6 +761,7 @@ static void test_swap_take() {
 }
 
 int main(int argc, char **argv) {
+  test_observed_prefix_append();
   std::string mode = argc > 1 ? argv[1] : "normal";
   if (mode == "null-observe") {
     observed_create = observed_element_drop = observed_final_free = 0;

@@ -1194,6 +1194,57 @@ func test_decoder_encoder_roundtrip() bool throws http.Error {
                  header_bytes_is(parsed.headers,"X-Reply","yes"));
 }
 
+func test_retained_receive_buffers() bool throws http.Error {
+    let header = text.bytes("HTTP/1.1 200 OK\r\nContent-Length: 8200\r\n\r\n");
+    let wire = vec.empty[u8]();
+    vec.extend(wire, header);
+    vec.extend(wire, vec.make[u8](8200, 97));
+    vec.extend(wire, header);
+    vec.extend(wire, vec.make[u8](8200, 98));
+    let cursor = [usize(0)];
+    let preserved = vec.empty[Vec[u8]]();
+    let received = vec.empty[usize]();
+    let receive = func(token u64, bytes Vec[u8], requested usize) usize throws os.Error {
+        let position = cursor[0];
+        let available = vec.len(wire) - position;
+        var count = requested;
+        if count > available { count = available; }
+        if position == 0 && count > 48 { count = 48; }
+        for var index usize = 0; index < count; index += 1 {
+            bytes[index] = wire[position + index];
+        }
+        cursor[0] = position + count;
+        vec.push(preserved, bytes);
+        vec.push(received, count);
+        return count;
+    };
+    let send = func(token u64, bytes Vec[u8], start usize, count usize) usize throws os.Error {
+        return count;
+    };
+    let reader = http.reader_external(0, receive, send, http.default_limits());
+    let first = http.read_response(reader, "GET");
+    let second = http.read_response(reader, "GET");
+    if first.status != 200 || second.status != 200 || vec.len(first.body) != 8200 ||
+        vec.len(second.body) != 8200 || cursor[0] != vec.len(wire) { return false; }
+    for var index usize = 0; index < 8200; index += 1 {
+        if first.body[index] != 97 || second.body[index] != 98 { return false; }
+    }
+    var compared usize = 0;
+    for var row usize = 0; row < vec.len(preserved); row += 1 {
+        let block = preserved[row];
+        let used = received[row];
+        if vec.len(block) < used { return false; }
+        for var index usize = 0; index < used; index += 1 {
+            if block[index] != wire[compared + index] { return false; }
+        }
+        for var index = used; index < vec.len(block); index += 1 {
+            if block[index] != 0 { return false; }
+        }
+        compared += used;
+    }
+    return check("retained receive buffers", compared == vec.len(wire));
+}
+
 func run_all() i32 throws http.Error {
     if !test_bodyless_pipeline() { return 10; }
     if !test_bounds_and_fixed() { return 20; }
@@ -1209,6 +1260,7 @@ func run_all() i32 throws http.Error {
     if !test_encoders() { return 90; }
     if !test_encoder_validation() { return 100; }
     if !test_decoder_encoder_roundtrip() { return 110; }
+    if !test_retained_receive_buffers() { return 115; }
     say("http-stream-codec: ok");
     return 0;
 }

@@ -288,6 +288,7 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 273, name: "__woozy_text_from_packed_ascii", result: "string", parameters: ["u64", "u64", "u64", "u64"], owner: "std/time", type_arity: 0),
         OperationSpec(operation: 276, name: "__woozy_tls_copy_into_vec", result: "Unit", parameters: ["Vec[u8]", "PtrMut[u8]", "usize"], owner: "std/tls", type_arity: 0),
         OperationSpec(operation: 277, name: "__woozy_tls_copy_from_vec", result: "Unit", parameters: ["PtrMut[u8]", "Vec[u8]", "usize", "usize"], owner: "std/tls", type_arity: 0),
+        OperationSpec(operation: 278, name: "__woozy_http_try_append_prefix", result: "bool", parameters: ["Vec[u8]", "Vec[u8]", "usize"], owner: "std/http", type_arity: 0),
     ];
 }
 

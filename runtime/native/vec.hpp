@@ -108,6 +108,9 @@ void lang_vec_clear_v1(LangVec *) noexcept;
 // release the old payload.
 void lang_io_vec_append_bytes_v1(LangVec *, const LangVec *, uint64_t offset,
                                  uint64_t count) noexcept;
+// Append a checked byte prefix without growth, callbacks or a GC poll.
+// False leaves both Vecs intact so the caller can use the element loop.
+bool lang_vec_try_append_prefix_v1(LangVec *, const LangVec *, uint64_t count) noexcept;
 // Private runtime operation, not a source-language length-changing API.
 void lang_vec_check_resize_v1(LangVec *) noexcept;
 void *lang_alloc_v1(uint64_t, uint64_t) noexcept;
