@@ -1186,6 +1186,9 @@ func check_find_replace_paths() i32 {
         return 1503;
     }
     if text.replace("abxabx","ab","") != "xx" { return 1504; }
+    // Consume the empty builder after deleting every multi-byte match.
+    if text.replace("ab\0ab\0","ab\0","") != "" { return 1521; }
+    if text.replace("abababab","abab","") != "" { return 1522; }
     if text.replace("ababab","abab","X") != "Xab" { return 1505; }
     if text.replace("ab😀ab中ab","ab","🌱") != "🌱😀🌱中🌱" { return 1506; }
     let only_first_rune = text.repeat("a中",30);

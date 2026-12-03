@@ -374,7 +374,7 @@ pub func join(values Vec[string], separator string) string {
         if gap != 0 { __woozy_text_append_utf8_range(out, separator, 0, gap); }
         append_text(out, values[index]);
     }
-    return text_from_buffer(out);
+    return text_from_buffer(move out);
 }
 // Join cursor ranges from value in the order given, separated by separator.
 // Endpoints are start/end pairs from that string, including empty ranges.
@@ -458,7 +458,7 @@ func replace_scalar(value string, old string, replacement string, needle u32,
         }
     }
     if start < end { __woozy_text_append_cursor_range(out,value,start,end); }
-    return text_from_buffer(out);
+    return text_from_buffer(move out);
 }
 
 func byte_match_table(needle string) Vec[SearchStep] {
@@ -482,6 +482,16 @@ func replace_multi_append(out Vec[u8], value string, replacement string,
     if start < stop { __woozy_text_append_utf8_range(out,value,start,stop); }
     if inserted_size != 0 {
         __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
+    }
+}
+
+// A switch over a named Option keeps the subject alive through the arm, so
+// matching Some would retain a second reference. Consume the Option here and
+// return its payload owner; dropping the subject then leaves the Vec unique.
+func option_buffer(value move option.Option[Vec[u8]]) Vec[u8] {
+    switch move value {
+        case option.Option.Some(buffer): return move buffer;
+        case option.Option.None: return vec.empty[u8]();
     }
 }
 
@@ -514,13 +524,9 @@ func replace_multi_unique(value string, old string, replacement string,
         }
     }
     if start == 0 { return value; }
-    switch out {
-        case option.Option.Some(buffer): {
-            if start < end { __woozy_text_append_utf8_range(buffer,value,start,end); }
-            return text_from_buffer(buffer);
-        }
-        case option.Option.None: { return value; }
-    }
+    let buffer = option_buffer(move out);
+    if start < end { __woozy_text_append_utf8_range(buffer,value,start,end); }
+    return text_from_buffer(move buffer);
 }
 
 // Valid UTF-8 is canonical. A nonempty pattern starts with a leading byte,
@@ -570,13 +576,9 @@ func replace_multi(value string, old string, replacement string) string {
         }
     }
     if start == 0 { return value; }
-    switch out {
-        case option.Option.Some(buffer): {
-            if start < end { __woozy_text_append_utf8_range(buffer,value,start,end); }
-            return text_from_buffer(buffer);
-        }
-        case option.Option.None: { return value; }
-    }
+    let buffer = option_buffer(move out);
+    if start < end { __woozy_text_append_utf8_range(buffer,value,start,end); }
+    return text_from_buffer(move buffer);
 }
 
 pub func replace(value string, old string, replacement string) string {
@@ -619,7 +621,7 @@ pub func repeat(value string, count usize) string {
             __woozy_text_append_utf8_range(out,value,0,size);
         }
     }
-    return text_from_buffer(out);
+    return text_from_buffer(move out);
 }
 func repeat_concatenated(value string, count usize) string {
     var out = "";
@@ -1115,7 +1117,7 @@ func pad_with(value string, width usize, fill u32, mode u32) string throws Paddi
         vec.resize(out,prefix,u8(fill));
         append_text(out,value);
         vec.resize(out,width,u8(fill));
-        return text_from_buffer(out);
+        return text_from_buffer(move out);
     }
     let fill_text = pad_fill(fill);
     if mode == PAD_LEFT { return repeat(fill_text,total) + value; }
@@ -1184,7 +1186,7 @@ func replace_empty_buffered(value string, replacement string) string {
             vec.push(out,u8(value[index]));
             __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
         }
-        return text_from_buffer(out);
+        return text_from_buffer(move out);
     }
     let end = __woozy_text_cursor_at(value,length);
     var offset u64 = 0;
@@ -1195,7 +1197,7 @@ func replace_empty_buffered(value string, replacement string) string {
         __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
         offset = next;
     }
-    return text_from_buffer(out);
+    return text_from_buffer(move out);
 }
 func ascii_shift(value string, source_first u8, source_last u8,
         target_first u8) string {
@@ -1229,18 +1231,19 @@ func ascii_shift(value string, source_first u8, source_last u8,
         }
     }
     if !changed { return value; }
-    return text_from_buffer(data);
+    return text_from_buffer(move data);
 }
 func append_text(out Vec[u8], value string) {
     let size = byte_len(value);
     if size != 0 { __woozy_text_append_utf8_range(out,value,0,size); }
 }
-func text_from_buffer(data Vec[u8]) string {
-    // Callers only concatenate valid UTF-8 spans from existing strings.
-    try {
-        return from_bytes(data);
-    } catch problem Error {
-        return "";
+func text_from_buffer(data move Vec[u8]) string {
+    // Callers only concatenate valid UTF-8 spans from existing strings. The
+    // private transfer adopts a unique fresh builder or copies and consumes
+    // the offered reference; invalid bytes keep the existing empty result.
+    switch __woozy_text_take_bytes(move data) {
+        case result.Result.Ok(text): return move text;
+        case result.Result.Err(error): return "";
     }
 }
 func utf8_decode(data Vec[u8], offset usize) u32 {
