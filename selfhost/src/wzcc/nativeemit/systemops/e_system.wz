@@ -60,6 +60,48 @@ func e_atomic_i64_load(handle emitcore.Value, state inout emitcore.Emitter)
     return joined.value;
 }
 
+func e_text_from_packed_ascii(args Vec[emitcore.Value], type_id usize,
+    source model.Span, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let length = emitvalues.c_binop("lshr", "i64", args[3].reference, "56", inout state);
+    let first = emitvalues.c_binop("or", "i64", args[0].reference, args[1].reference, inout state);
+    let last = emitvalues.c_binop("or", "i64", args[2].reference, args[3].reference, inout state);
+    let bits = emitvalues.c_binop("or", "i64", first.reference, last.reference, inout state);
+    let high = emitvalues.c_binop("and", "i64", bits.reference, "9259542123273814144", inout state);
+    let non_ascii = emitvalues.c_icmp("ne", "i64", high.reference, "0", inout state);
+    let too_long = emitvalues.c_icmp("ugt", "i64", length.reference, "31", inout state);
+    let invalid = emitvalues.c_binop("or", "i1", non_ascii.reference, too_long.reference, inout state);
+    emitcore.guard(invalid, 4, source, inout state);
+
+    let words = emitcore.storage("[4 x i64]", inout state);
+    emitcore.start_lifetime(words, inout state);
+    let big_endian = text.starts_with(state.data_layout, "E");
+    for var index usize = 0; index < 4; index += 1 {
+        var word = args[index];
+        if big_endian { word = emitcore.runtime("llvm.bswap.i64", "i64", [word], inout state); }
+        let address = emitcore.result("ptr", "getelementptr inbounds [4 x i64], ptr " +
+            words.reference + ", i64 0, i64 " + emitcore.number(index), inout state);
+        emitcore.append("store " + emitcore.typed(word) + ", " + emitcore.typed(address), inout state);
+    }
+
+    // Copy from an ownerless stack descriptor into independently owned text.
+    let layout = emitcore.lower_type(type_id, inout state);
+    let empty = emitcore.Value(type_name: layout, reference: "zeroinitializer");
+    let with_bytes = emitvalues.e_insert_value(layout, empty, words, "0", inout state);
+    let with_length = emitvalues.e_insert_value(layout, with_bytes, length, "1", inout state);
+    let view = emitvalues.e_insert_value(layout, with_length, length, "2", inout state);
+    let input = emitcore.storage(layout, inout state);
+    let out = emitcore.storage(layout, inout state);
+    emitcore.start_lifetime(input, inout state);
+    emitcore.start_lifetime(out, inout state);
+    emitcore.append("store " + emitcore.typed(view) + ", " + emitcore.typed(input), inout state);
+    emitcore.runtime("lang_text_compact_v1", "void", [out, input], inout state);
+    let loaded = emitvalues.e_load(layout, out, inout state);
+    emitcore.end_lifetime(out, inout state);
+    emitcore.end_lifetime(input, inout state);
+    emitcore.end_lifetime(words, inout state);
+    return loaded;
+}
+
 func e_process_runtime_name(operation u32) string {
     switch operation {
         case 138: return "lang_process_args_v1";
@@ -1781,6 +1823,10 @@ func e_value_system_call(instruction nativeir.Instruction,
                 return option.Option[emitcore.Value].Some(emitcore.runtime(
                     "lang_text_find_ascii_markers_v1", "i64",
                     [data, bytes, args[1], args[2], args[3]], inout state));
+            }
+            if operation == 273 {
+                return option.Option[emitcore.Value].Some(
+                    e_text_from_packed_ascii(args, instruction.type_id, instruction.source, inout state));
             }
             if operation == 270 {
                 return option.Option[emitcore.Value].Some(e_text_match_at(args, inout state));

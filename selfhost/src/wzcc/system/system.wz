@@ -282,6 +282,7 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 264, name: "__woozy_box_cell_get", result: "A", parameters: ["std/box.Box[A]"], owner: "std/box", type_arity: 1),
         OperationSpec(operation: 265, name: "__woozy_box_cell_set", result: "Unit", parameters: ["std/box.Box[A]", "A"], owner: "std/box", type_arity: 1),
         OperationSpec(operation: 266, name: "__woozy_text_take_bytes", result: "Result[string,i64]", parameters: ["move Vec[u8]"], owner: "std/text", type_arity: 0),
+        OperationSpec(operation: 273, name: "__woozy_text_from_packed_ascii", result: "string", parameters: ["u64", "u64", "u64", "u64"], owner: "std/time", type_arity: 0),
     ];
 }
 

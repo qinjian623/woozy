@@ -1,6 +1,5 @@
 package time;
 import "std/os" as os;
-import "std/vec" as vec;
 import "std/text" as text;
 
 pub enum Error { InvalidDate; OutOfRange; }
@@ -110,50 +109,57 @@ pub func from_timestamp(value os.Timespec) DateTime throws Error {
 }
 // Sunday is 0; this uses the proleptic Gregorian calendar in UTC.
 pub func weekday(value DateTime) i64 throws Error { return modulo(civil_days(value)+4,7); }
-// The caller validates the date and chooses a width that fits every field.
-func write_decimal(out Vec[u8], end usize, width usize, value i64) {
-    var remaining = value;
-    for var index = end; index > end-width; index -= 1 {
-        out[index-1] = u8(48+remaining%10);
-        remaining /= 10;
-    }
+// Encode two decimal digits into the low two bytes, in display order.
+func decimal_pair(value u32) u64 {
+    return (u64(value / 10) + 48) | ((u64(value % 10) + 48) << 8);
 }
+
 pub func format_rfc3339(value DateTime) string throws Error {
     validate_date(value);
     if value.year < 0 || value.year > 9999 { throw Error.OutOfRange; }
-    var fraction = value.nanoseconds;
-    var width usize = 0;
-    if fraction != 0 {
-        width = 9;
-        for fraction%10 == 0 {
+    let year = u32(value.year);
+    let first = decimal_pair(year / 100) | (decimal_pair(year % 100) << 16) |
+        (45 << 32) | (decimal_pair(u32(value.month)) << 40) | (45 << 56);
+    let second = decimal_pair(u32(value.day)) | (84 << 16) |
+        (decimal_pair(u32(value.hour)) << 24) | (58 << 40) |
+        (decimal_pair(u32(value.minute)) << 48);
+    var third = 58 | (decimal_pair(u32(value.second)) << 8);
+    var fourth u64 = 0;
+    var size usize = 20;
+    var fraction = u32(value.nanoseconds);
+    if fraction == 0 {
+        third |= 90 << 24;
+    } else {
+        var width usize = 9;
+        for fraction % 10 == 0 {
             fraction /= 10;
             width -= 1;
         }
+        size += width + 1;
+        var head u64 = 90;
+        var head_width = width;
+        if width >= 4 {
+            fourth = 90;
+            for var remaining = width; remaining > 4; remaining -= 1 {
+                fourth = (fourth << 8) | (u64(fraction % 10) + 48);
+                fraction /= 10;
+            }
+            head = 0;
+            head_width = 4;
+        }
+        for head_width > 0 {
+            head = (head << 8) | (u64(fraction % 10) + 48);
+            fraction /= 10;
+            head_width -= 1;
+        }
+        third |= (46 << 24) | (head << 32);
     }
-    let year = u32(value.year);
-    let days = u32(value.day);
-    let months = u32(value.month);
-    let hours = u32(value.hour);
-    let minutes = u32(value.minute);
-    let seconds = u32(value.second);
-    // The fixed part has 19 ASCII bytes. Reserve the complete maximum
-    // representation including the optional decimal point and nine digits.
-    let out Vec[u8] = [
-        u8(year/1000)+48, u8(year/100%10)+48, u8(year/10%10)+48, u8(year%10)+48, 45,
-        u8(months/10)+48, u8(months%10)+48, 45, u8(days/10)+48, u8(days%10)+48, 84,
-        u8(hours/10)+48, u8(hours%10)+48, 58, u8(minutes/10)+48, u8(minutes%10)+48, 58,
-        u8(seconds/10)+48, u8(seconds%10)+48, 90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-    ];
-    var end usize = 19;
-    if width != 0 {
-        out[19] = 46;
-        end += 1+width;
-        write_decimal(out,end,width,fraction);
-        out[end] = 90;
-    }
-    try { return text.from_bytes_range(out,0,end+1); }
-    catch error text.Error { throw Error.InvalidDate; }
+    // Low byte first in every word. The high byte of the last word stores
+    // the length instead of payload. RFC3339 fits in at most 30 ASCII bytes.
+    return __woozy_text_from_packed_ascii(first, second, third,
+        fourth | (u64(size) << 56));
 }
+
 pub func parse_rfc3339(value string) os.Timespec throws Error {
     let length = text.len(value);
     // The longest accepted profile is seconds plus "." and nine fractional

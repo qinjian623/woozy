@@ -36,6 +36,11 @@ func dates() bool {
         let last = time.DateTime(year:9999,month:12,day:31,hour:23,minute:59,second:59,nanoseconds:0);
         if time.format_rfc3339(first) != "0000-02-29T00:00:00.000000001Z" ||
            time.format_rfc3339(last) != "9999-12-31T23:59:59Z" { return false; }
+        var word_edge = first;
+        word_edge.nanoseconds = 123400000;
+        if time.format_rfc3339(word_edge) != "0000-02-29T00:00:00.1234Z" { return false; }
+        word_edge.nanoseconds = 10230000;
+        if time.format_rfc3339(word_edge) != "0000-02-29T00:00:00.01023Z" { return false; }
         var beyond = last;
         beyond.year = 10000;
         var range_error = false;

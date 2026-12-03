@@ -561,6 +561,49 @@
       value->addIncoming(loaded, slow_end);
       return value;
     }
+    case SystemOperation::text_from_packed_ascii: {
+      auto *word_type = builder.getInt64Ty();
+      auto *length = builder.CreateLShr(args[3], builder.getInt64(56));
+      auto *bits = builder.CreateOr(builder.CreateOr(args[0], args[1]),
+                                    builder.CreateOr(args[2], args[3]));
+      auto *non_ascii = builder.CreateICmpNE(
+          builder.CreateAnd(bits, builder.getInt64(0x8080808080808080ULL)),
+          builder.getInt64(0));
+      guard(builder.CreateOr(builder.CreateICmpUGT(length, builder.getInt64(31)),
+                             non_ascii), 4, i.source);
+      auto *words_type = llvm::ArrayType::get(word_type, 4);
+      auto *words = storage(words_type);
+      start_lifetime(words);
+      for (unsigned index = 0; index != 4; ++index) {
+        auto *word = args[index];
+        if (!module.getDataLayout().isLittleEndian()) {
+          auto *swap = llvm::Intrinsic::getOrInsertDeclaration(
+              &module, llvm::Intrinsic::bswap, {word_type});
+          word = builder.CreateCall(swap, {word});
+        }
+        auto *address = builder.CreateInBoundsGEP(
+            words_type, words, {builder.getInt32(0), builder.getInt32(index)});
+        builder.CreateStore(word, address);
+      }
+      // The ownerless descriptor is only an input to the copying operation.
+      // The returned descriptor owns its separate compact allocation.
+      auto *layout = lower_type(i.type);
+      llvm::Value *source_value = llvm::Constant::getNullValue(layout);
+      source_value = builder.CreateInsertValue(source_value, words, {0});
+      source_value = builder.CreateInsertValue(source_value, length, {1});
+      source_value = builder.CreateInsertValue(source_value, length, {2});
+      auto *source = storage(layout);
+      auto *out = storage(layout);
+      start_lifetime(source);
+      start_lifetime(out);
+      builder.CreateStore(source_value, source);
+      runtime("lang_text_compact_v1", builder.getVoidTy(), {out, source});
+      auto *loaded = builder.CreateLoad(layout, out);
+      end_lifetime(out);
+      end_lifetime(source);
+      end_lifetime(words);
+      return loaded;
+    }
     case SystemOperation::text_cursor_compact:
     case SystemOperation::unicode_text_take: {
       auto *out = storage(lower_type(i.type));

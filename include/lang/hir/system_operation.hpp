@@ -116,7 +116,8 @@ enum class SystemOperation : uint16_t {
   text_take_bytes = 266,
   text_match_at = 270,
   text_find_byte_in_string = 271,
-  text_find_ascii_markers = 272
+  text_find_ascii_markers = 272,
+  text_from_packed_ascii = 273
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -181,13 +182,15 @@ inline constexpr std::array<SystemOperationSpec, 1> io_system_operations{{
   {SystemOperation::io_vec_append_bytes, "__woozy_io_vec_append_bytes",
    "Unit", {"Vec[u8]", "Vec[u8]", "usize", "usize"}, 4, "std/io"},
 }};
-// One private CSV-facing transfer owned by std/text. The explicit `move `
-// prefix is part of the frozen parameter metadata: it makes the compiler pass
-// the fresh builder's owning reference instead of adding an ordinary copy.
-// The runtime consumes exactly that reference on every return path.
-inline constexpr std::array<SystemOperationSpec, 1> text_transfer_system_operations{{
+// Private text construction operations. The move prefix makes the CSV
+// transfer consume the builder's owning reference instead of making a copy.
+inline constexpr std::array<SystemOperationSpec, 2> text_transfer_system_operations{{
   {SystemOperation::text_take_bytes, "__woozy_text_take_bytes",
    "Result[string,i64]", {"move Vec[u8]"}, 1, "std/text"},
+  // The fourth word's high byte stores length (0–31). Payload bytes run
+  // from low to high within each word, independent of the target byte order.
+  {SystemOperation::text_from_packed_ascii, "__woozy_text_from_packed_ascii",
+   "string", {"u64", "u64", "u64", "u64"}, 4, "std/time"},
 }};
 // New owning runtime operations are kept in a separate table so the original
 // std/os operation inventory (and its source tests) remains exact. Both tables
