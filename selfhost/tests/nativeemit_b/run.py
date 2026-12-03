@@ -144,7 +144,7 @@ try:
         'entry="app"\n[build]\nbackend="native"\nword_bits=64\n')
 
     for package in ['model', 'types', 'hir', 'nativeir', 'interface', 'digest',
-                    'nativeadapter']:
+                    'nativeadapter', 'system']:
         copy_package(package)
 
     # B supplies its implementation files and the frozen shared
@@ -294,6 +294,13 @@ try:
     # Real Vec instruction bodies were emitted, not only the TBAA definitions.
     assert 'getelementptr inbounds %"lang.vec"' in text
     assert 'load i64, ptr ' in text and '!tbaa !' in text
+
+    capture_start = text.index('define internal i32 @"lang.fn.23"(ptr %p0)')
+    capture_end = text.index('\n}\n', capture_start)
+    capture_body = text[capture_start:capture_end]
+    assert 'i32 0, i32 5' in capture_body, capture_body
+    assert 'lang_vec_at_v1' not in capture_body, capture_body
+    records.append({'label': 'capture-row-direct-load', 'bytes': len(capture_body)})
 
     # 3. LLVM verification, code generation and execution against the runtime.
     verified = WORK / 'verified.ll'

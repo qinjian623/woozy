@@ -14,6 +14,7 @@ import "app/wzcc/hir" as hir;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeir" as nativeir;
 import "app/wzcc/types" as types;
+import "std/map" as map;
 import "std/option" as option;
 import "std/strconv" as strconv;
 import "std/vec" as vec;
@@ -404,6 +405,17 @@ func b_harness_hir_function(symbol usize, signature usize,
         is_async: false);
 }
 
+// Synthetic capturing entry: one i32 capture read from the private one-row
+// environment.  The body only returns the captured value.
+func b_harness_hir_capturing(symbol usize, signature usize, node usize,
+                             origin usize, local usize,
+                             type_id usize) hir.HirFunction {
+    return hir.HirFunction(symbol: symbol, signature: signature, parameters: [],
+        body: 0, scope: 0, source: b_harness_source(node),
+        captures: [hir.CaptureBinding(origin: origin, local: local,
+            type_id: type_id)], is_async: false);
+}
+
 func b_harness_empty_slot() nativeir.Slot {
     return nativeir.Slot(type_id: 0, parameter: option.Option[u32].None,
         is_inout: false, owner: option.Option[hir.OwnerRef].None,
@@ -469,7 +481,8 @@ pub func b_harness_emit() Vec[string] throws emitcore.Error {
         b_harness_hir_function(19, fn0, 0),
         b_harness_hir_function(20, fn_bool, 0),
         b_harness_hir_function(21, fn_bool, 0),
-        b_harness_hir_function(22, fn_unit, 0)
+        b_harness_hir_function(22, fn_unit, 0),
+        b_harness_hir_capturing(23, fn0, 0, 200, 201, i32_type)
     ];
     module.nominals = [
         hir.NominalDecl(symbol: 100, kind: model.TypeKind.NominalStruct,
@@ -622,6 +635,15 @@ pub func b_harness_emit() Vec[string] throws emitcore.Error {
     var unit_fn = vec.empty[nativeir.Instruction]();
     vec.push(unit_fn, b_harness_constant(0, unit_type, 0));
 
+    // symbol 23: a capturing entry reads its scalar capture from the private
+    // one-row environment.  b_load_captures must use the Vec data field
+    // directly, not the public checked lang_vec_at_v1 helper.
+    var capture_fn = vec.empty[nativeir.Instruction]();
+    vec.push(capture_fn, b_harness_load(0, i32_type, 0));
+    var capture_slot = b_harness_empty_slot();
+    capture_slot.type_id = i32_type;
+    capture_slot.binding = option.Option[usize].Some(201);
+
     vec.push(cfg.functions, nativeir.Function(symbol: 10, signature: fthrow0,
         is_async: false, slots: [],
         blocks: [
@@ -709,6 +731,11 @@ pub func b_harness_emit() Vec[string] throws emitcore.Error {
         blocks: [b_harness_block(unit_fn,
             b_harness_terminator(nativeir.Exit.Return, [0], []))],
         source: b_harness_span(), handlers: []));
+    vec.push(cfg.functions, nativeir.Function(symbol: 23, signature: fn0,
+        is_async: false, slots: [capture_slot],
+        blocks: [b_harness_block(capture_fn,
+            b_harness_terminator(nativeir.Exit.Return, [0], []))],
+        source: b_harness_span(), handlers: []));
 
     var state = emitcore.new_emitter(cfg, emitcore.Settings(
         triple: "x86_64-unknown-linux-gnu", cpu: "generic", features: "",
@@ -719,7 +746,9 @@ pub func b_harness_emit() Vec[string] throws emitcore.Error {
     emitcore.declare_runtime_types(inout state);
     declare_source_functions(inout state);
     for var index usize = 0; index < vec.len(state.input.functions); index += 1 {
-        emit_function(index, inout state);
+        emit_function(index, option.Option[map.Map[usize, bool]].None,
+            option.Option[StringReadProof].None,
+            option.Option[map.Map[usize, bool]].None, inout state);
     }
     emit_main(10, inout state);
     return emitcore.sections(state);

@@ -198,8 +198,11 @@ func b_load_captures(function nativeir.Function, captures Vec[hir.CaptureBinding
     }
     let layout = emitvalues.env_record_type(fields, inout state);
     let env = emitcore.parameter(state, source.text_index, 0);
-    let zero = emitcore.Value(type_name: "i64", reference: "0");
-    let row = emitcore.runtime("lang_vec_at_v1", "ptr", [env, zero], inout state);
+    // Every compiler-created function environment is a one-row Vec whose only
+    // row is fully initialized by make_environment, and source code cannot
+    // reach that private Vec. Read its data field directly; generic Vec access
+    // keeps lang_vec_at_v1 and its guards.
+    let row = emitcore.vec_field(env, 5, "ptr", inout state);
     for var index usize = 0; index < vec.len(captures); index += 1 {
         let capture = captures[index];
         let found = b_slot_binding(function, capture.local);

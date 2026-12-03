@@ -2770,8 +2770,12 @@ class Emitter {
       for (const auto &capture : hf->second->captures)
         fields.push_back(capture.type);
       auto *layout = env_record_type(fields);
-      auto *row = runtime("lang_vec_at_v1", builder.getPtrTy(),
-                          {fn->getArg(0), builder.getInt64(0)});
+      // Every compiler-created function environment is a one-row Vec whose
+      // only row is fully initialized by make_environment, and source code
+      // cannot reach that private Vec. Read its data field directly instead
+      // of repeating the public Vec bounds checks at each capturing entry.
+      // Generic Vec access keeps lang_vec_at_v1 and its guards.
+      auto *row = vec_field(fn->getArg(0), 5, builder.getPtrTy());
       for (size_t c = 0; c < hf->second->captures.size(); ++c) {
         const auto &capture = hf->second->captures[c];
         std::optional<size_t> target;
