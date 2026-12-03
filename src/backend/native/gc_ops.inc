@@ -620,8 +620,11 @@
         break;
       }
     if (!needed) return;
+    const bool acyclic = gc_controller_unneeded() &&
+        std::all_of(fields.begin(), fields.end(),
+                    [this](TypeId field) { return gc_type_graph_acyclic(field); });
     gc_register_object(object, gc_ops("e" + id_list(fields),
-                                      gc_trace_for_fields(fields)));
+                                      gc_trace_for_fields(fields)), acyclic);
   }
   // One-load safepoint. The combined advisory word carries the world request
   // in bit 63 and the controller's remaining registration budget in bits 0..62

@@ -1045,9 +1045,18 @@ pub func gc_register_fields(object emitcore.Value, fields Vec[usize], state inou
         }
     }
     if !needed { return; }
+    var acyclic = gc_controller_unneeded(state);
+    if acyclic {
+        for field in fields {
+            if !gc_type_graph_acyclic(field, inout state) {
+                acyclic = false;
+                break;
+            }
+        }
+    }
     let snapshot = d_copy_ids(fields);
     let ops = d_gc_ops_for_fields(snapshot, inout state);
-    d_gc_register_object(object, ops, false, inout state);
+    d_gc_register_object(object, ops, acyclic, inout state);
 }
 
 // ---------------------------------------------------------------------------

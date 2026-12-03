@@ -178,6 +178,10 @@ def main() -> int:
             "graph-acyclic-vec", True, 0, 0, acyclic=True)
     inspect(fixtures / "graph-acyclic-nominal" / "lang.toml",
             "graph-acyclic-nominal", True, 0, 0, acyclic=True)
+    inspect(fixtures / "graph-acyclic-closure" / "lang.toml",
+            "graph-acyclic-closure", True, 0, 0, acyclic=True)
+    inspect(fixtures / "graph-mixed-closure" / "lang.toml",
+            "graph-mixed-closure", True, 0, 0)
     inspect(fixtures / "graph-mixed-pressure" / "lang.toml",
             "graph-mixed-pressure", True, 0, 1)
     inspect(fixtures / "graph-enum-cycle-pressure" / "lang.toml",

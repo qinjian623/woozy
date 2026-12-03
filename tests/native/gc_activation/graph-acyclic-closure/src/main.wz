@@ -1,0 +1,26 @@
+package app;
+
+import "std/os" as os;
+import "std/option" as option;
+import "std/thread" as thread;
+import "std/weak" as weak;
+
+pub func main() i32 throws os.Error {
+    var saved = weak.empty[func(i64) i64]();
+    {
+        let numbers Vec[i64] = [18, 22];
+        let read = func(increment i64) i64 {
+            return numbers[0] + numbers[1] + increment;
+        };
+        saved = weak.downgrade(read);
+        let first = thread.spawn[i64](read, 2);
+        let second = thread.spawn[i64](read, 3);
+        if thread.join(first) != 42 || thread.join(second) != 43 { return 1; }
+        switch weak.upgrade(saved) {
+            case option.Option.Some(copy): if copy(4) != 44 { return 2; }
+            case option.Option.None: return 3;
+        }
+    }
+    if option.is_some(weak.upgrade(saved)) { return 4; }
+    return 0;
+}
