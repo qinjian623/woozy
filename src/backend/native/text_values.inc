@@ -1083,6 +1083,68 @@
       return stdlib_option(i.type, builder.CreateICmpNE(clone, null_pointer()),
                            [&] { return clone; });
     }
+    case SystemOperation::vec_try_erase_trivial: {
+      const auto t = element();
+      if (!closed_gc_world || !direct_vec_element(t) || has_strong_edge(t) ||
+          type_owns_c_resource(t))
+        return stdlib_variant(i.type, 0, nullptr);
+
+      auto *layout = lower_type(t);
+      if (module.getDataLayout().getABITypeAlign(layout).value() > 16)
+        return stdlib_variant(i.type, 0, nullptr);
+
+      auto *vec = args[0];
+      auto *index = args[1];
+      auto *length = vec_field(vec, 1, builder.getInt64Ty());
+      auto *initialized = vec_field(vec, 2, builder.getInt64Ty());
+      auto *layout_matches = builder.CreateAnd(
+          builder.CreateAnd(
+              builder.CreateIsNull(vec_field(vec, 6, builder.getPtrTy())),
+              builder.CreateIsNull(vec_field(vec, 7, builder.getPtrTy()))),
+          builder.CreateICmpEQ(vec_field(vec, 3, builder.getInt64Ty()),
+                               builder.getInt64(stride(t))));
+      auto *iterations = builder.CreateLoad(
+          builder.getInt64Ty(), builder.CreateStructGEP(vec_type, vec, 4));
+      iterations->setAtomic(llvm::AtomicOrdering::Acquire);
+      iterations->setAlignment(llvm::Align(8));
+      vec_memory(iterations, true);
+      // A rejected fast path leaves the descriptor untouched. The public
+      // path retains its original check order and Panic source locations.
+      auto *valid = builder.CreateAnd(builder.CreateICmpULT(index, length),
+                                      builder.CreateICmpEQ(initialized, length));
+      auto *unobserved = builder.CreateIsNull(vec_observer());
+      auto *eligible = builder.CreateAnd(
+          builder.CreateAnd(layout_matches, unobserved),
+          builder.CreateAnd(valid,
+                            builder.CreateICmpEQ(iterations, builder.getInt64(0))));
+      return stdlib_option(i.type, eligible, [&]() -> llvm::Value * {
+        auto *last = builder.CreateSub(length, builder.getInt64(1));
+        auto *data = vec_field(vec, 5, builder.getPtrTy());
+        auto *target = builder.CreateGEP(layout, data, index);
+        auto *removed = builder.CreateLoad(layout, target);
+        vec_memory(removed, false);
+        auto *function = builder.GetInsertBlock()->getParent();
+        auto *entry = builder.GetInsertBlock();
+        auto *move = llvm::BasicBlock::Create(context, "vec.erase.move", function);
+        auto *publish = llvm::BasicBlock::Create(context, "vec.erase.publish", function);
+        builder.CreateCondBr(builder.CreateICmpULT(index, last), move, publish);
+        builder.SetInsertPoint(move);
+        auto *position = builder.CreatePHI(builder.getInt64Ty(), 2);
+        position->addIncoming(index, entry);
+        auto *next = builder.CreateAdd(position, builder.getInt64(1));
+        auto *from = builder.CreateGEP(layout, data, next);
+        auto *to = builder.CreateGEP(layout, data, position);
+        auto *replacement = builder.CreateLoad(layout, from);
+        vec_memory(replacement, false);
+        vec_memory(builder.CreateStore(replacement, to), false);
+        position->addIncoming(next, move);
+        builder.CreateCondBr(builder.CreateICmpULT(next, last), move, publish);
+        builder.SetInsertPoint(publish);
+        vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 2)), true);
+        vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 1)), true);
+        return removed;
+      });
+    }
     case SystemOperation::vec_rotate_right_one: {
       // Preserve observable foreign retain and release calls in the source loop.
       const auto t = element();

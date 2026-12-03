@@ -77,6 +77,10 @@ pub func remove_at[T](values Vec[T], index usize) T {
         let last = pop_last(values);
         return last;
     }
+    switch __woozy_vec_try_erase_trivial[T](values, index) {
+        case option.Option.Some(value): return value;
+        case option.Option.None: {}
+    }
     if __woozy_vec_rotate_right_one[T](values, final_index, index) {
         return pop_last(values);
     }

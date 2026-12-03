@@ -492,7 +492,7 @@ pub func c_owner_marker(box bool, state inout emitcore.Emitter) emitcore.Value t
 // reentrant one) resolves non-null and keeps the runtime path and its exact
 // event order, while an absent observer resolves to null and the common
 // refcount updates stay inline.  Overflow cases still return to the runtime.
-func c_vec_observer_declaration(state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+pub func c_vec_observer_declaration(state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     return emitcore.define_global("lang_vec_observe_v1", "extern_weak global i8", inout state);
 }
 

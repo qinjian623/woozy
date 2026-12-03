@@ -127,6 +127,24 @@ func test_i32_self_alias() i32 {
     return 0;
 }
 
+func test_remove_plain_aggregate() i32 {
+    let values = [Item(key: 1, tag: 10), Item(key: 2, tag: 20),
+                  Item(key: 3, tag: 30), Item(key: 4, tag: 40)];
+    let alias = values;
+    let capacity = vec.capacity(values);
+    let removed = vec.remove_at(alias, 1);
+    if removed.key != 2 || removed.tag != 20 { return 190; }
+    if vec.len(values) != 3 || vec.capacity(values) != capacity { return 191; }
+    if values[0].key != 1 || values[0].tag != 10 ||
+       values[1].key != 3 || values[1].tag != 30 ||
+       values[2].key != 4 || values[2].tag != 40 { return 192; }
+    vec.push(values, Item(key: 5, tag: 50));
+    if vec.len(alias) != 4 || alias[3].key != 5 || alias[3].tag != 50 {
+        return 193;
+    }
+    return 0;
+}
+
 // test_strings exercises reference-counted payloads through every operation,
 // including an inserted value that aliases an element of the target.
 func test_strings() i32 {
@@ -494,6 +512,8 @@ func main() i32 {
     var failure = test_empty_and_edges();
     if failure != 0 { return failure; }
     failure = test_i32_self_alias();
+    if failure != 0 { return failure; }
+    failure = test_remove_plain_aggregate();
     if failure != 0 { return failure; }
     failure = test_strings();
     if failure != 0 { return failure; }

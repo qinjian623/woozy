@@ -1037,7 +1037,8 @@ func run_system_phase() throws os.Error {
             no_module(), spec.operation, arguments);
         if (spec.operation >= 213 && spec.operation <= 226) ||
            (spec.operation >= 258 && spec.operation <= 262) ||
-           spec.operation == 266 || spec.operation == 270 || spec.operation == 271 {
+           (spec.operation >= 266 && spec.operation <= 267) ||
+           (spec.operation >= 270 && spec.operation <= 273) {
             emit("registry op." + num32(spec.operation) + " owner=" +
                 spec.owner + " arity=" + num32(spec.type_arity));
         }

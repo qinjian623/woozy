@@ -114,6 +114,7 @@ enum class SystemOperation : uint16_t {
   box_cell_set = 265,
   // Private std/text operation used by the CSV serializer.
   text_take_bytes = 266,
+  vec_try_erase_trivial = 267,
   text_match_at = 270,
   text_find_byte_in_string = 271,
   text_find_ascii_markers = 272,
@@ -234,7 +235,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 91> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 92> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -281,6 +282,8 @@ inline constexpr std::array<SystemOperationSpec, 91> value_system_operations{{
   {SystemOperation::vec_extend_trivial, "__woozy_vec_extend_trivial", "bool", {"Vec[A]", "Vec[A]"}, 2, "std/vec", 1},
   {SystemOperation::heap_try_clone_reserved_trivial, "__woozy_heap_try_clone_reserved_trivial", "Option[Vec[A]]", {"Vec[A]"}, 1, "std/heap", 1},
   {SystemOperation::vec_rotate_right_one, "__woozy_vec_rotate_right_one", "bool", {"Vec[A]", "usize", "usize"}, 3, "std/vec", 1},
+  {SystemOperation::vec_try_erase_trivial, "__woozy_vec_try_erase_trivial",
+   "Option[A]", {"Vec[A]", "usize"}, 2, "std/vec", 1},
   {SystemOperation::map_swap_take, "__woozy_map_swap_take", "A", {"Vec[A]", "usize"}, 2, "std/map", 1},
   {SystemOperation::map_probe_requires_copy, "__woozy_map_probe_requires_copy", "bool", {"Vec[A]"}, 1, "std/map", 1},
   {SystemOperation::num_parse_i64, "__woozy_num_parse_i64", "Result[i64,i32]", {"string"}, 1, "std/strconv"},

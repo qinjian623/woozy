@@ -1187,6 +1187,77 @@ func e_vec_swap_take_typed(value emitcore.Value, index emitcore.Value, layout st
     return moved;
 }
 
+func e_vec_erase_trivial(value emitcore.Value, index emitcore.Value, element usize,
+                         result_type usize, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    if !state.d.closed_gc_world || !e_vec_pop_inline(element, inout state) ||
+       emitvalues.has_strong_edge(element, inout state) ||
+       emitvalues.type_owns_c_resource(element, inout state) {
+        return emitvalues.stdlib_variant(result_type, 0,
+            option.Option[emitcore.Value].None, inout state);
+    }
+
+    let length = emitcore.vec_field(value, 1, "i64", inout state);
+    let initialized = emitcore.vec_field(value, 2, "i64", inout state);
+    let in_bounds = emitvalues.c_icmp("ult", "i64", index.reference, length.reference, inout state);
+    let full = emitvalues.c_icmp("eq", "i64", initialized.reference, length.reference, inout state);
+    let valid = emitvalues.c_binop("and", "i1", in_bounds.reference, full.reference, inout state);
+
+    let copy = emitcore.vec_field(value, 6, "ptr", inout state);
+    let drop = emitcore.vec_field(value, 7, "ptr", inout state);
+    let no_copy = emitvalues.c_icmp("eq", "ptr", copy.reference, "null", inout state);
+    let no_drop = emitvalues.c_icmp("eq", "ptr", drop.reference, "null", inout state);
+    let no_callbacks = emitvalues.c_binop("and", "i1", no_copy.reference, no_drop.reference, inout state);
+    let actual_stride = emitcore.vec_field(value, 3, "i64", inout state);
+    let stride = emitcore.stride(element, inout state);
+    let stride_matches = emitvalues.c_icmp("eq", "i64", actual_stride.reference, stride.reference, inout state);
+    let layout_matches = emitvalues.c_binop("and", "i1", no_callbacks.reference, stride_matches.reference, inout state);
+
+    let observer = emitvalues.c_vec_observer_declaration(inout state);
+    let unobserved = emitvalues.c_icmp("eq", "ptr", observer.reference, "null", inout state);
+    let unobserved_layout = emitvalues.c_binop("and", "i1", layout_matches.reference, unobserved.reference, inout state);
+    let iterations = e_vec_iterations_acquire(value, inout state);
+    let unpinned = emitvalues.c_icmp("eq", "i64", iterations.reference, "0", inout state);
+    let valid_unpinned = emitvalues.c_binop("and", "i1", valid.reference, unpinned.reference, inout state);
+    let eligible = emitvalues.c_binop("and", "i1", unobserved_layout.reference, valid_unpinned.reference, inout state);
+    // Leave rejected inputs to the public path's original Panic checks.
+    let result = emitvalues.e_stdlib_option_begin(result_type, eligible, inout state);
+    let last = emitvalues.c_binop("sub", "i64", length.reference, "1", inout state);
+    let data = emitcore.vec_field(value, 5, "ptr", inout state);
+    let layout = emitcore.lower_type(element, inout state);
+    let prefix = "getelementptr " + layout + ", ptr " + data.reference + ", i64 ";
+    let selected = emitcore.result("ptr", prefix + index.reference, inout state);
+    let removed = emitvalues.c_load_tagged(layout, selected, inout state);
+
+    let entry = emitcore.here(state);
+    let fn = emitcore.current_function(state);
+    let shift = emitcore.new_block(fn, "vec.erase.move", inout state);
+    let publish = emitcore.new_block(fn, "vec.erase.publish", inout state);
+    let has_suffix = emitvalues.c_icmp("ult", "i64", index.reference, last.reference, inout state);
+    emitvalues.c_cond_branch(has_suffix, shift, publish, inout state);
+    emitcore.position(shift, inout state);
+    let position = emitvalues.c_phi_begin("i64", inout state);
+    let next = emitvalues.c_binop("add", "i64", position.value.reference, "1", inout state);
+    let from_slot = emitcore.result("ptr", prefix + next.reference, inout state);
+    let to_slot = emitcore.result("ptr", prefix + position.value.reference, inout state);
+    let replacement = emitvalues.c_load_tagged(layout, from_slot, inout state);
+    emitvalues.c_store_tagged(replacement, to_slot, inout state);
+    emitvalues.c_phi_set(position, [
+        emitvalues.CPhiIncoming(value: index, block: entry),
+        emitvalues.CPhiIncoming(value: next, block: shift),
+    ], inout state);
+    let more = emitvalues.c_icmp("ult", "i64", next.reference, last.reference, inout state);
+    emitvalues.c_cond_branch(more, shift, publish, inout state);
+
+    emitcore.position(publish, inout state);
+    let initialized_field = emitvalues.c_gep(emitcore.VEC_TYPE, value, 2, inout state);
+    let length_field = emitvalues.c_gep(emitcore.VEC_TYPE, value, 1, inout state);
+    let suffix = emitcore.vec_memory(true, inout state);
+    emitcore.append("store i64 " + last.reference + ", ptr " + initialized_field.reference + suffix, inout state);
+    emitcore.append("store i64 " + last.reference + ", ptr " + length_field.reference + suffix, inout state);
+    return emitvalues.e_stdlib_finish(result, removed, inout state);
+}
+
 func e_vec_pop_typed(value emitcore.Value, element usize, result_type usize, span model.Span,
                     state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let layout = emitcore.lower_type(element, inout state);
@@ -1980,6 +2051,11 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let join = emitvalues.e_stdlib_option_begin(instruction.type_id, present, inout state);
                 return option.Option[emitcore.Value].Some(
                     emitvalues.e_stdlib_finish(join, copied, inout state));
+            }
+            if operation == 267 {
+                let receiver = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
+                return option.Option[emitcore.Value].Some(e_vec_erase_trivial(
+                    args[0], args[1], receiver.type_args[0], instruction.type_id, inout state));
             }
             if operation == 238 {
                 let receiver = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
