@@ -511,6 +511,19 @@ func test_any_all() i32 {
     if !algo.all[Item](items, func(item Item) bool {
         return item.tag >= 0;
     }) { return 513; }
+
+    let owned = [own_item(1, 10), own_item(2, 20)];
+    let follows_replacement = algo.all[OwnItem](owned, func(item OwnItem) bool {
+        if item.key == 1 {
+            owned[0] = own_item(98, 980);
+            owned[1] = own_item(3, 30);
+            return item.payload[0] == 10;
+        }
+        return item.key == 3 && item.payload[0] == 30;
+    });
+    if !follows_replacement { return 514; }
+    vec.push(owned, own_item(4, 40));
+    if vec.len(owned) != 3 || owned[0].key != 98 { return 515; }
     return 0;
 }
 

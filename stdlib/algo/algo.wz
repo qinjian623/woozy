@@ -115,7 +115,11 @@ pub func any[T](values Vec[T], predicate func(T) bool) bool {
 // all reports whether predicate is true for every value. It returns true for
 // an empty input and stops at the first false result.
 pub func all[T](values Vec[T], predicate func(T) bool) bool {
-    for value in values {
+    __woozy_vec_pin_begin[T](values);
+    defer { __woozy_vec_pin_end[T](values); }
+    let length = vec.len(values);
+    for var index usize = 0; index < length; index += 1 {
+        let value = values[index];
         if !predicate(value) {
             return false;
         }
