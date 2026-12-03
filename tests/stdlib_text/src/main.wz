@@ -414,6 +414,10 @@ func check_split_replace_boundaries() i32 {
     if text.replace("XX" + ascii_tail + "X", "X", "") != ascii_tail {
         return 1139;
     }
+    if text.replace("XX" + ascii_tail + "XaX", "X", "λ") !=
+        "λλ" + ascii_tail + "λaλ" {
+        return 1140;
+    }
 
     // Fast no-op paths must preserve interior spaces and NUL unchanged.
     let no_trim = "中 文\0";
