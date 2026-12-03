@@ -853,6 +853,15 @@ func encode_field(out Vec[u8], value string, markers u32, lone bool) {
         }
         return;
     }
+    if size == 1 {
+        let byte = text.byte_at(value,0);
+        // A one-byte UTF-8 field is ASCII, so there is nothing else to scan.
+        if byte != QUOTE && byte != 10 && byte != 13 &&
+                u32(byte) != ((markers >> 8) & 255) {
+            vec.push(out, byte);
+            return;
+        }
+    }
     switch __woozy_text_append_unmarked_ascii(out, value, markers) {
         case option.Option[u64].None: return;
         case option.Option[u64].Some(first):

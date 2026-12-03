@@ -262,6 +262,8 @@ func check_serialize() i32 throws csv.Error {
     if csv.serialize([["a\"b"]]) != "\"a\"\"b\"\n" { return 77; }
     if csv.serialize([["a\r\nb", "c"]]) != "\"a\r\nb\",c\n" { return 78; }
     if csv.serialize([["中😀", "x\0y"]]) != "中😀,x\0y\n" { return 79; }
+    if csv.serialize_with([[";", "\"", "\n", "\r", "\0", "é"]], ";") !=
+        "\";\";\"\"\"\";\"\n\";\"\r\";\0;é\n" { return 227; }
 
     let rows = [[], [""], ["", ""], ["a,b", "c\"d", "x\ny"],
         ["中😀", ""]];
