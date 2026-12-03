@@ -415,6 +415,149 @@
           return {};
     return result;
   }
+  void publish_vec_swap_take(llvm::Value *vec, llvm::Value *last) {
+    vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 2)), true);
+    vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 1)), true);
+  }
+
+  llvm::Value *runtime_vec_swap_take(llvm::Value *vec, llvm::Value *index,
+                                    llvm::Type *layout, SourceSpan span) {
+    const auto bytes = module.getDataLayout().getTypeAllocSize(layout).getFixedValue();
+    auto *out = storage(bytes == 0 ? builder.getInt8Ty() : layout);
+    start_lifetime(out);
+    runtime("lang_vec_swap_take_v1", builder.getVoidTy(),
+            {vec, index, out, builder.getInt64(span.snapshot.value),
+             builder.getInt64(span.begin_byte), builder.getInt64(span.end_byte)});
+    auto *moved = builder.CreateLoad(layout, out);
+    end_lifetime(out);
+    return moved;
+  }
+
+  // The result identifies the prefix of the one strong owner in the slot.
+  // Accept a bare Vec or BoxCell, and the same pointer in one nominal field.
+  // In particular, do not inspect arbitrary aggregate ARC callback layouts.
+  std::optional<bool> vec_swap_take_compact_owner(TypeId element) {
+    auto value = type(element);
+    if (value.kind == hir::TypeKind::NominalStruct) {
+      const auto fields = aggregates.fields(element);
+      if (fields.size() != 1) return {};
+      value = type(fields.front().type);
+    }
+    if (value.kind == hir::TypeKind::Vec) return false;
+    if (value.kind == hir::TypeKind::BoxCell && value.type_args.size() == 1)
+      return compact_box_element(value.type_args.front());
+    return {};
+  }
+
+  llvm::Value *try_vec_swap_take(llvm::Value *vec, llvm::Value *index,
+                                TypeId element, TypeId result_type, SourceSpan span) {
+    if (!single_thread_vec_refs || type_owns_c_resource(element, true))
+      return stdlib_variant(result_type, 0, nullptr);
+    const auto compact = vec_swap_take_compact_owner(element);
+    if (!compact) return stdlib_variant(result_type, 0, nullptr);
+    auto *layout = lower_type(element);
+    auto *structure = llvm::dyn_cast<llvm::StructType>(layout);
+    if (!layout->isPointerTy() &&
+        (!structure || structure->getNumElements() != 1 ||
+         !structure->getElementType(0)->isPointerTy()))
+      return stdlib_variant(result_type, 0, nullptr);
+    const auto &data_layout = module.getDataLayout();
+    const auto bytes = data_layout.getTypeAllocSize(layout).getFixedValue();
+    if (bytes != data_layout.getPointerSize() || bytes != stride(element) ||
+        data_layout.getABITypeAlign(layout).value() > 16)
+      return stdlib_variant(result_type, 0, nullptr);
+
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto *inspect = llvm::BasicBlock::Create(context, "vec.try_swap.descriptor", function);
+    auto *owners = llvm::BasicBlock::Create(context, "vec.try_swap.owners", function);
+    auto *counts = llvm::BasicBlock::Create(context, "vec.try_swap.counts", function);
+    auto *swap = llvm::BasicBlock::Create(context, "vec.try_swap.move", function);
+    auto *decline = llvm::BasicBlock::Create(context, "vec.try_swap.decline", function);
+    auto *done = llvm::BasicBlock::Create(context, "vec.try_swap.done", function);
+    auto *allowed = builder.CreateAnd(builder.CreateIsNotNull(vec),
+                                      builder.CreateNot(vec_rc_requires_runtime()));
+    if (*compact)
+      allowed = builder.CreateAnd(allowed,
+          builder.CreateIsNotNull(single_thread_owner_marker(true)));
+    builder.CreateCondBr(allowed, inspect, decline);
+
+    builder.SetInsertPoint(inspect);
+    auto *length = vec_field(vec, 1, builder.getInt64Ty());
+    auto *initialized = vec_field(vec, 2, builder.getInt64Ty());
+    auto *iterations = builder.CreateLoad(builder.getInt64Ty(),
+        builder.CreateStructGEP(vec_type, vec, 4));
+    iterations->setAtomic(llvm::AtomicOrdering::Acquire);
+    iterations->setAlignment(llvm::Align(8));
+    vec_memory(iterations, true);
+    auto *last = builder.CreateSub(length, builder.getInt64(1));
+    auto *valid = builder.CreateAnd(builder.CreateICmpULT(index, length),
+                                  builder.CreateICmpNE(index, last));
+    valid = builder.CreateAnd(valid, builder.CreateICmpEQ(initialized, length));
+    valid = builder.CreateAnd(valid, builder.CreateICmpEQ(iterations, builder.getInt64(0)));
+    auto *slot_size = vec_field(vec, 3, builder.getInt64Ty());
+    auto *data = vec_field(vec, 5, builder.getPtrTy());
+    auto *copy = vec_field(vec, 6, builder.getPtrTy());
+    auto *drop = vec_field(vec, 7, builder.getPtrTy());
+    valid = builder.CreateAnd(valid, builder.CreateICmpEQ(slot_size, builder.getInt64(bytes)));
+    valid = builder.CreateAnd(valid, builder.CreateIsNotNull(data));
+    valid = builder.CreateAnd(valid, builder.CreateICmpEQ(copy, value_op(element, true)));
+    valid = builder.CreateAnd(valid, builder.CreateICmpEQ(drop, value_op(element, false)));
+    builder.CreateCondBr(valid, owners, decline);
+
+    builder.SetInsertPoint(owners);
+    auto *selected = builder.CreateGEP(layout, data, index);
+    auto *moved = builder.CreateLoad(layout, selected);
+    auto *replacement = builder.CreateLoad(layout, builder.CreateGEP(layout, data, last));
+    vec_memory(moved, false);
+    vec_memory(replacement, false);
+    llvm::Value *moved_owner = moved;
+    llvm::Value *replacement_owner = replacement;
+    if (structure) {
+      moved_owner = builder.CreateExtractValue(moved, {0});
+      replacement_owner = builder.CreateExtractValue(replacement, {0});
+    }
+    builder.CreateCondBr(builder.CreateAnd(builder.CreateIsNotNull(moved_owner),
+                                         builder.CreateIsNotNull(replacement_owner)),
+                         counts, decline);
+
+    builder.SetInsertPoint(counts);
+    // Bound peak additional owners even when the two slots alias. Each slot
+    // has only one owner field. Leave room for the original pop, extraction,
+    // selected read, assignment and return, plus the new Option extraction.
+    // Checking first lets the original path retain and Panic in its old order.
+    constexpr uint64_t transient_owners = 16;
+    auto room = [&](llvm::Value *owner) {
+      auto *address = builder.CreateStructGEP(*compact ? handle_type : vec_type, owner, 0);
+      auto *refs = builder.CreateLoad(builder.getInt64Ty(), address);
+      refs->setAlignment(llvm::Align(8));
+      if (!*compact) vec_memory(refs, true);
+      return builder.CreateICmpULT(builder.CreateSub(refs, builder.getInt64(1)),
+                                    builder.getInt64(UINT64_MAX - transient_owners));
+    };
+    auto *selected_ok = room(moved_owner);
+    auto *last_ok = room(replacement_owner);
+    builder.CreateCondBr(builder.CreateAnd(selected_ok, last_ok), swap, decline);
+
+    builder.SetInsertPoint(swap);
+    auto *taken = emit_gc_free_vec_move([&]() -> llvm::Value * {
+      vec_memory(builder.CreateStore(replacement, selected), false);
+      publish_vec_swap_take(vec, last);
+      return moved;
+    }, [&] { return runtime_vec_swap_take(vec, index, layout, span); });
+    auto *some = stdlib_variant(result_type, 1, taken);
+    auto *success = builder.GetInsertBlock();
+    builder.CreateBr(done);
+
+    builder.SetInsertPoint(decline);
+    auto *none = stdlib_variant(result_type, 0, nullptr);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    auto *result = builder.CreatePHI(some->getType(), 2);
+    result->addIncoming(some, success);
+    result->addIncoming(none, decline);
+    return result;
+  }
+
   llvm::Value *value_system_call(const ir::Instruction &i,
                                   llvm::ArrayRef<llvm::Value *> args) {
     using hir::SystemOperation;
@@ -879,6 +1022,8 @@
               {args[0], element_storage(t, copy)});
       break;
     }
+    case SystemOperation::vec_try_swap_take:
+      return try_vec_swap_take(args[0], args[1], element(), i.type, i.source);
     case SystemOperation::map_swap_take: {
       // This operation returns an element, even when that element is a Vec.
       const auto t = i.type;
@@ -920,20 +1065,11 @@
         vec_memory(builder.CreateStore(replacement, selected), false);
         builder.CreateBr(publish);
         builder.SetInsertPoint(publish);
-        vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 2)), true);
-        vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 1)), true);
+        publish_vec_swap_take(vec, last);
         return moved;
       };
       auto runtime_swap_take = [&] {
-        auto *out = storage(bytes == 0 ? builder.getInt8Ty() : layout);
-        start_lifetime(out);
-        runtime("lang_vec_swap_take_v1", builder.getVoidTy(),
-                {args[0], args[1], out, builder.getInt64(i.source.snapshot.value),
-                 builder.getInt64(i.source.begin_byte),
-                 builder.getInt64(i.source.end_byte)});
-        auto *moved = builder.CreateLoad(layout, out);
-        end_lifetime(out);
-        return moved;
+        return runtime_vec_swap_take(args[0], args[1], layout, i.source);
       };
       if (!typed) return runtime_swap_take();
       if (!owning(t)) return inline_swap_take();

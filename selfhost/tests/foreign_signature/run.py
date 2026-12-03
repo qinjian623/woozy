@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266, 267, 270, 271, 272, 273)
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266, 267, 270, 271, 272, 273, 274, 275)
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -39,7 +39,7 @@ NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
 NO_MODULE_OPERATIONS = frozenset({215, 220, 222, 223, 224, 225, 226,
                                   227, 228, 229, 231, 232, 233, 234,
                                   235, 236, 237, 238, 239, 240, 241,
-                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256, 258, 259, 270, 271, 272, 273})
+                                  242, 243, 244, 245, 247, 248, 250, 251, 252, 253, 255, 256, 258, 259, 270, 271, 272, 273, 274})
 EXPECTED_OWNER_ARITY = {
     213: ("std/os", 0), 214: ("std/os", 0), 215: ("std/os", 0),
     216: ("std/os", 0), 217: ("std/os", 0), 218: ("std/os", 0),
@@ -51,6 +51,7 @@ EXPECTED_OWNER_ARITY = {
     266: ("std/text", 0), 267: ("std/vec", 1),
     270: ("std/text", 0), 271: ("std/text", 0),
     272: ("std/text", 0), 273: ("std/time", 0),
+    274: ("std/vec", 1), 275: ("std/vec", 1),
 }
 
 
@@ -503,13 +504,26 @@ def validate_registry_entries() -> None:
         'OperationSpec(operation: 271, name: "__woozy_text_find_byte_in_string", '
         'result: "usize", parameters: ["string", "usize", "u8"], '
         'owner: "std/text", type_arity: 0)')
+    expected_header[274] = (
+        '{SystemOperation::vec_keep_copy_effects, "__woozy_vec_keep_copy_effects",\n'
+        '   "bool", {}, 0, "std/vec", 1},')
+    expected_header[275] = (
+        '{SystemOperation::vec_try_swap_take, "__woozy_vec_try_swap_take",\n'
+        '   "Option[A]", {"Vec[A]", "usize"}, 2, "std/vec", 1},')
+    expected_system[274] = (
+        'OperationSpec(operation: 274, name: "__woozy_vec_keep_copy_effects", '
+        'result: "bool", parameters: [], owner: "std/vec", type_arity: 1)')
+    expected_system[275] = (
+        'OperationSpec(operation: 275, name: "__woozy_vec_try_swap_take", '
+        'result: "Option[A]", parameters: ["Vec[A]", "usize"], owner: "std/vec", type_arity: 1)')
     header_lines = {line.strip().rstrip(",") for line in header.splitlines()}
     for operation, name in {
         258: "vec_empty_reserved_exact", 259: "text_byte_at",
         260: "net_prepare_lookup", 261: "net_dns_buffer", 262: "net_dns_transfer",
         266: "text_take_bytes", 267: "vec_try_erase_trivial", 270: "text_match_at",
         271: "text_find_byte_in_string", 272: "text_find_ascii_markers",
-        273: "text_from_packed_ascii",
+        273: "text_from_packed_ascii", 274: "vec_keep_copy_effects",
+        275: "vec_try_swap_take",
     }.items():
         if f"{name} = {operation}" not in header_lines:
             fail(f"oracle: C++ enum ID for {name} changed")

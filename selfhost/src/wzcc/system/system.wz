@@ -91,6 +91,8 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 249, name: "__woozy_heap_try_clone_reserved_trivial", result: "Option[Vec[A]]", parameters: ["Vec[A]"], owner: "std/heap", type_arity: 1),
         OperationSpec(operation: 238, name: "__woozy_vec_rotate_right_one", result: "bool", parameters: ["Vec[A]", "usize", "usize"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 267, name: "__woozy_vec_try_erase_trivial", result: "Option[A]", parameters: ["Vec[A]", "usize"], owner: "std/vec", type_arity: 1),
+        OperationSpec(operation: 274, name: "__woozy_vec_keep_copy_effects", result: "bool", parameters: [], owner: "std/vec", type_arity: 1),
+        OperationSpec(operation: 275, name: "__woozy_vec_try_swap_take", result: "Option[A]", parameters: ["Vec[A]", "usize"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 253, name: "__woozy_map_swap_take", result: "A", parameters: ["Vec[A]", "usize"], owner: "std/map", type_arity: 1),
         OperationSpec(operation: 239, name: "__woozy_map_probe_requires_copy", result: "bool", parameters: ["Vec[A]"], owner: "std/map", type_arity: 1),
         OperationSpec(operation: 77, name: "__woozy_num_parse_i64", result: "Result[i64,i32]", parameters: ["string"], owner: "std/strconv", type_arity: 0),
@@ -284,7 +286,6 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 265, name: "__woozy_box_cell_set", result: "Unit", parameters: ["std/box.Box[A]", "A"], owner: "std/box", type_arity: 1),
         OperationSpec(operation: 266, name: "__woozy_text_take_bytes", result: "Result[string,i64]", parameters: ["move Vec[u8]"], owner: "std/text", type_arity: 0),
         OperationSpec(operation: 273, name: "__woozy_text_from_packed_ascii", result: "string", parameters: ["u64", "u64", "u64", "u64"], owner: "std/time", type_arity: 0),
-        OperationSpec(operation: 274, name: "__woozy_vec_keep_copy_effects", result: "bool", parameters: [], owner: "std/vec", type_arity: 1),
     ];
 }
 

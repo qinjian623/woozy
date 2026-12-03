@@ -943,6 +943,21 @@ func test_vec_api() i32 {
         nested[1][0] != 2 { return 431; }
     let tail = vec.swap_remove(nested, 1);
     if tail[0] != 2 || vec.len(nested) != 1 || nested[0][0] != 30 { return 432; }
+
+    let shared Vec[i32] = [5];
+    let repeated = [shared, [6], shared];
+    let old = vec.swap_remove(repeated, 0);
+    old[0] = 50;
+    if vec.len(repeated) != 2 || repeated[0][0] != 50 ||
+        repeated[1][0] != 6 || shared[0] != 50 { return 433; }
+
+    let cell = box.new[i32](7);
+    let other = box.new[i32](8);
+    let boxes = [cell, other, cell];
+    let taken_box = vec.swap_remove(boxes, 0);
+    box.set(taken_box, 70);
+    if vec.len(boxes) != 2 || box.get(boxes[0]) != 70 ||
+        box.get(boxes[1]) != 8 || box.get(cell) != 70 { return 434; }
     return 0;
 }
 

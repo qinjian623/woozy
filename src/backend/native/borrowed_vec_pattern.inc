@@ -97,7 +97,8 @@
           row[2].op != Op::store || row[1].inputs[0] != *row[0].result ||
           row[2].inputs[0] != *row[1].result ||
           (type(row[1].type).kind != hir::TypeKind::Vec &&
-           type(row[1].type).kind != hir::TypeKind::String))
+           type(row[1].type).kind != hir::TypeKind::String &&
+           !(single_thread_vec_refs && vec_swap_take_compact_owner(row[1].type))))
         continue;
       const auto &binding = f.slots[row[2].slot.value];
       if (binding.parameter || binding.inout || !binding.owner ||
@@ -267,11 +268,14 @@
              error_payload.kind == hir::TypeKind::TypeParameter &&
              error_payload.declaration == decl.params[1].symbol;
     };
-    auto safe_transfer = [&](const Candidate &candidate, LocalSlotId subject) {
+    auto safe_transfer = [&](const Candidate &candidate, LocalSlotId subject,
+                             std::optional<LocalSlotId> moved_source = {}) {
       const auto &arm = f.blocks[candidate.block];
       const auto &row = arm.instructions;
-      if (row.size() != 10 || arm.terminator.kind != ir::Exit::return_ ||
-          row[3].op != Op::move)
+      if (row.size() != (moved_source ? 11u : 10u) ||
+          arm.terminator.kind != ir::Exit::return_ || row[3].op != Op::move)
+        return false;
+      if (moved_source && (row[10].op != Op::destroy || row[10].slot != *moved_source))
         return false;
       // Only an immediate return that already moves the binding. No calls,
       // cleanup, extra projection, address or other exit can use this owner.
@@ -295,9 +299,81 @@
       };
       return uses_only_result(row[4].inputs) && uses_only_result(row[6].inputs) &&
              uses_only_result(row[7].inputs) && uses_only_result(arm.terminator.inputs) &&
-             uses[result].size() == 4 &&
-             text_result_shape(f.slots[subject.value].type, row[0].type,
-                               candidate.test->variant);
+             uses[result].size() == 4;
+    };
+
+    // Check an already owned Option whose only live payload is the selected
+    // field, then follow its exact defining ownership moves. Local uniqueness is
+    // insufficient for an aliased owner: this producer's Some arm independently
+    // proves no observable callbacks and room for the removed retain.
+    auto guarded_option_transfer = [&](const Candidate &candidate,
+                                       const ir::Instruction &subject_store,
+                                       const ir::Instruction *subject_move) {
+      if (!single_thread_vec_refs || !subject_move || subject_move->op != Op::move)
+        return false;
+      const auto subject = subject_store.slot;
+      const auto source = subject_move->slot;
+      if (subject == source || candidate.binding == source ||
+          !safe_transfer(candidate, subject, source)) return false;
+      const auto &option = type(f.slots[subject.value].type);
+      const auto &declaration = aggregates.declaration(f.slots[subject.value].type);
+      if (option.type_args.size() != 1 || option.type_args[0] != candidate.copy->type ||
+          declaration.params.size() != 1 || declaration.variants.size() != 2 ||
+          !declaration.variants[0].payload.empty() ||
+          declaration.variants[1].symbol != candidate.test->variant ||
+          declaration.variants[1].payload.size() != 1)
+        return false;
+      const auto &payload = type(declaration.variants[1].payload[0].type);
+      if (payload.kind != hir::TypeKind::TypeParameter ||
+          payload.declaration != declaration.params[0].symbol)
+        return false;
+      const auto &source_slot = f.slots[source.value];
+      if (source_slot.parameter || source_slot.inout || stores[source.value] != 1 ||
+          source_slot.type != f.slots[subject.value].type)
+        return false;
+      const ir::Instruction *source_store = nullptr;
+      for (const auto *access : accesses[source.value]) {
+        if (access->op == Op::store) source_store = access;
+        else if (access != subject_move && access->op != Op::destroy) return false;
+      }
+      if (!source_store || source_store->inputs.size() != 1) return false;
+      const auto origin = definitions.find(source_store->inputs[0]);
+      if (origin == definitions.end()) return false;
+      const auto *producer = origin->second;
+      if (producer->op != Op::system_call ||
+          producer->system != hir::SystemOperation::vec_try_swap_take ||
+          uses[*producer->result].size() != 2)
+        return false;
+      const ir::Instruction *temporary_store = nullptr;
+      for (const auto &use : uses[*producer->result]) {
+        if (use.instruction == source_store) continue;
+        if (!use.instruction || use.instruction->op != Op::store) return false;
+        temporary_store = use.instruction;
+      }
+      if (!temporary_store || temporary_store->slot == subject ||
+          temporary_store->slot == source ||
+          temporary_store->slot == candidate.binding ||
+          stores[temporary_store->slot.value] != 1)
+        return false;
+      const ir::Instruction *take = nullptr;
+      for (const auto *access : accesses[temporary_store->slot.value]) {
+        if (access->op == Op::take && !take) take = access;
+        else if (access != temporary_store) return false;
+      }
+      if (!take) return false;
+
+      // No instructions that could mutate an alias or produce callbacks
+      // between the checked result and the matched successful projection.
+      const std::array chain{producer, temporary_store, take, source_store,
+                             subject_move, &subject_store, candidate.test};
+      size_t next = 0;
+      for (const auto &i : f.blocks[predecessor[candidate.block]].instructions) {
+        if (next < chain.size() && &i == chain[next]) { ++next; continue; }
+        if (next == 0) continue;
+        if (i.op != Op::ownership_begin && i.op != Op::ownership_end &&
+            i.op != Op::end_borrow) return false;
+      }
+      return next == chain.size();
     };
 
     // A selected String can borrow the enum's retained payload until the
@@ -453,6 +529,7 @@
         if (type(candidate.copy->type).kind == hir::TypeKind::String) {
           if (!loaded_subject && fresh_text_result(load) && load->origin &&
               load->origin->value == slot.owner->identity &&
+              text_result_shape(slot.type, candidate.copy->type, candidate.test->variant) &&
               safe_transfer(candidate, i.slot)) {
             borrowed_pattern_copies.insert(*candidate.copy->result);
             transferred_pattern_subjects.emplace(candidate.binding, i.slot);
@@ -463,7 +540,11 @@
             // Vec projection masquerading as an owning enum.
             plan_text_comparison(candidate);
           }
-        } else if (safe_arm(candidate, i.slot)) {
+        } else if (!loaded_subject && guarded_option_transfer(candidate, i, load)) {
+          borrowed_pattern_copies.insert(*candidate.copy->result);
+          transferred_pattern_subjects.emplace(candidate.binding, i.slot);
+        } else if (type(candidate.copy->type).kind == hir::TypeKind::Vec &&
+                   safe_arm(candidate, i.slot)) {
           borrowed_pattern_copies.insert(*candidate.copy->result);
           borrowed_pattern_slots.insert(candidate.binding);
         }

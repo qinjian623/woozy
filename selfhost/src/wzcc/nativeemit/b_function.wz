@@ -470,7 +470,7 @@ func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option
         }
         var pattern_comparisons = option.Option[map.Map[usize, bool]].None;
         if state.c.single_thread_vec_refs { pattern_comparisons = comparisons; }
-        let plan = patternborrow.plan(function, state.input.hir, pattern_comparisons);
+        let plan = patternborrow.plan(function, state.input.hir, pattern_comparisons, state.c.single_thread_vec_refs);
         text_restores = plan.text_restores;
         state.frame.borrowed_text_patterns = plan.text_slots;
         state.frame.borrowed_pattern_copies = plan.copies;

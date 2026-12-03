@@ -125,9 +125,21 @@ pub func swap_remove[T](values Vec[T], index usize) T {
     // slot read. Keep the original path for plain elements, foreign resources
     // and builds where a Vec observer can see the intermediate ARC operations.
     if !__woozy_vec_keep_copy_effects[T]() {
+        if index == length - 1 {
+            switch pop(values) {
+                case option.Option.Some(last): return move last;
+                case option.Option.None: return values[len(values)];
+            }
+        }
+        // Transfer the two slot owners directly when the backend can
+        // preserve the original checks and ownership effects.
+        let attempted = __woozy_vec_try_swap_take[T](values, index);
+        switch move attempted {
+            case option.Option.Some(taken): return move taken;
+            case option.Option.None: {}
+        }
         switch pop(values) {
             case option.Option.Some(last): {
-                if index == length - 1 { return move last; }
                 let removed = values[index];
                 values[index] = move last;
                 return move removed;
