@@ -342,6 +342,9 @@ int64_t wait_thread(LangHandle *handle, int64_t timeout_ns) noexcept {
   if (timeout_ns < -1) return kInvalidTimeout;
   auto *state = thread(handle);
   if (state->error) return state->error;
+  // A completed thread does not need a deadline for a finite wait.
+  if (timeout_ns > 0 && __atomic_load_n(&state->done, __ATOMIC_ACQUIRE))
+    return 0;
   Deadline deadline{};
   const int64_t initialized = deadline.init(timeout_ns);
   if (initialized < 0) return initialized;
