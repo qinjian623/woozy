@@ -227,18 +227,22 @@ struct Reader {
     index usize;
     offset u64;
     next u64;
-    rune u32;
+    marker u32;
 }
 
 func read_rune(value string, ascii bool, reader inout Reader) {
     if ascii {
-        reader.rune = value[reader.index];
+        reader.marker = value[reader.index];
         reader.next += 1;
     } else {
-        var next = reader.next;
-        let rune = text.cursor_next(value,inout next);
-        reader.rune = rune;
-        reader.next = next;
+        let byte = text.byte_at(value,usize(reader.next));
+        reader.marker = u32(byte);
+        // Only ASCII bytes participate in the template grammar. The lead
+        // byte of a valid UTF-8 scalar already gives its byte width.
+        if byte < 128 { reader.next += 1; }
+        else if byte < 224 { reader.next += 2; }
+        else if byte < 240 { reader.next += 3; }
+        else { reader.next += 4; }
     }
 }
 
@@ -253,17 +257,17 @@ pub func format(template string, values Vec[string]) string throws Error {
     var out = Buffer(first:empty,data:option.Option[Vec[u8]].None,code_points:0,bytes:0);
     let length = text.len(template);
     let ascii = length == text.byte_len(template);
-    var reader = Reader(index:0,offset:0,next:0,rune:0);
+    var reader = Reader(index:0,offset:0,next:0,marker:0);
     if length != 0 { read_rune(template,ascii,inout reader); }
     var automatic_index usize = 0;
     var mode u32 = MODE_NONE;
     for reader.index < length {
         let literal_start = reader.index;
         let literal_offset = reader.offset;
-        for reader.index < length && reader.rune != LEFT_BRACE && reader.rune != RIGHT_BRACE {
+        for reader.index < length && reader.marker != LEFT_BRACE && reader.marker != RIGHT_BRACE {
             advance(template,length,ascii,inout reader);
         }
-        let brace = reader.rune;
+        let brace = reader.marker;
         if reader.index > literal_start {
             let count = reader.index-literal_start;
             if literal_start == 0 && reader.index == length {
@@ -277,17 +281,17 @@ pub func format(template string, values Vec[string]) string throws Error {
         if brace == LEFT_BRACE {
             let offset = reader.index;
             advance(template,length,ascii,inout reader);
-            if reader.index < length && reader.rune == LEFT_BRACE {
+            if reader.index < length && reader.marker == LEFT_BRACE {
                 append_span(inout out,"{",0,1,1,offset,reader.index+1 == length);
                 advance(template,length,ascii,inout reader);
                 continue;
             }
             var has_index = false;
             var field_index usize = 0;
-            if reader.index < length && is_digit(reader.rune) {
+            if reader.index < length && is_digit(reader.marker) {
                 has_index = true;
-                for reader.index < length && is_digit(reader.rune) {
-                    let digit = digit_value(reader.rune);
+                for reader.index < length && is_digit(reader.marker) {
+                    let digit = digit_value(reader.marker);
                     if field_index > MAX_FIELD_INDEX / 10 {
                         throw Error.MalformedTemplate(offset,Reason.FieldIndexTooLarge);
                     }
@@ -300,25 +304,25 @@ pub func format(template string, values Vec[string]) string throws Error {
             }
             var alignment u32 = 0;
             var width usize = 0;
-            if reader.index < length && reader.rune == COLON {
+            if reader.index < length && reader.marker == COLON {
                 advance(template,length,ascii,inout reader);
                 if reader.index >= length {
                     throw Error.MalformedTemplate(offset,Reason.UnclosedBrace);
                 }
-                let spec = reader.rune;
+                let spec = reader.marker;
                 if spec == LESS || spec == GREATER || spec == CARET {
                     alignment = spec;
                     advance(template,length,ascii,inout reader);
                 }
-                if reader.index < length && is_digit(reader.rune) {
-                    if reader.rune == ZERO {
+                if reader.index < length && is_digit(reader.marker) {
+                    if reader.marker == ZERO {
                         advance(template,length,ascii,inout reader);
-                        if reader.index < length && is_digit(reader.rune) {
+                        if reader.index < length && is_digit(reader.marker) {
                             throw Error.MalformedTemplate(offset,Reason.ZeroPaddingUnsupported);
                         }
                     }
-                    for reader.index < length && is_digit(reader.rune) {
-                        let digit = digit_value(reader.rune);
+                    for reader.index < length && is_digit(reader.marker) {
+                        let digit = digit_value(reader.marker);
                         if width > MAX_WIDTH / 10 {
                             throw Error.MalformedTemplate(offset,Reason.WidthTooLarge);
                         }
@@ -338,7 +342,7 @@ pub func format(template string, values Vec[string]) string throws Error {
             if reader.index >= length {
                 throw Error.MalformedTemplate(offset,Reason.UnclosedBrace);
             }
-            if reader.rune != RIGHT_BRACE {
+            if reader.marker != RIGHT_BRACE {
                 throw Error.MalformedTemplate(offset,Reason.InvalidPlaceholder);
             }
             advance(template,length,ascii,inout reader);
@@ -366,7 +370,7 @@ pub func format(template string, values Vec[string]) string throws Error {
         } else {
             let offset = reader.index;
             advance(template,length,ascii,inout reader);
-            if reader.index < length && reader.rune == RIGHT_BRACE {
+            if reader.index < length && reader.marker == RIGHT_BRACE {
                 append_span(inout out,"}",0,1,1,offset,reader.index+1 == length);
                 advance(template,length,ascii,inout reader);
             } else {
