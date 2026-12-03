@@ -664,6 +664,26 @@ func count_ascii_matches(value string, length usize, table Vec[SearchStep],
     return total;
 }
 
+// Count can stop at the first match when a second one cannot fit. If
+// more candidates to the right could still match, use the normal scan.
+func count_one_probe(value string, needle string, length usize, needle_length usize) option.Option[bool] {
+    let last = needle_length-1;
+    let anchor = needle[last];
+    let end = __woozy_text_find_rune(value,last,anchor);
+    if end == length { return option.Option[bool].Some(false); }
+    let start = end-last;
+    let offset = __woozy_text_cursor_at(value,start);
+    if __woozy_text_match_at(value,usize(offset),needle) { return option.Option[bool].Some(true); }
+    if end == length-1 { return option.Option[bool].Some(false); }
+    let next_end = __woozy_text_find_rune(value,end+1,anchor);
+    if next_end == length { return option.Option[bool].Some(false); }
+    if next_end == length-1 {
+        let next_offset = __woozy_text_cursor_at(value,next_end-last);
+        return option.Option[bool].Some(__woozy_text_match_at(value,usize(next_offset),needle));
+    }
+    return option.Option[bool].None;
+}
+
 pub func count(value string, needle string) usize {
     let length = len(value);
     let needle_length = len(needle);
@@ -676,6 +696,15 @@ pub func count(value string, needle string) usize {
     if exceeds_utf8_budget(value,length,needle,needle_length) { return 0; }
     // A single scalar has no prefix or overlap state to maintain.
     if needle_length == 1 { return __woozy_text_count_rune(value,needle[0]); }
+    if needle_length > length-needle_length {
+        switch count_one_probe(value,needle,length,needle_length) {
+            case option.Option.Some(found): {
+                if found { return 1; }
+                return 0;
+            }
+            case option.Option.None: {}
+        }
+    }
     let table = match_table(needle,false);
     if byte_len(value) == length {
         return count_ascii_matches(value,length,table,needle_length);
