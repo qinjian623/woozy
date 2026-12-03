@@ -28,15 +28,10 @@ pub enum Error {
     JoinFailed(code i32);
 }
 
-struct FutureState[R] {
+pub struct Future[R] {
     lock sync.Mutex;
     changed sync.Condvar;
-    done Vec[bool];
     values Vec[R];
-}
-
-pub struct Future[R] {
-    state Vec[FutureState[R]];
 }
 
 struct Task[A,R] {
@@ -60,51 +55,44 @@ pub struct Pool[A,R] {
 }
 
 func make_future[R]() Future[R] {
-    return Future[R](state: [
-        FutureState[R](
-            lock: sync.mutex(),
-            changed: sync.condvar(),
-            done: vec.make[bool](1, false),
-            values: vec.empty[R]())]);
+    // The result Vec has zero or one element. Its length is the completion
+    // flag, and every read or write of the Vec is protected by this lock.
+    return Future[R](lock: sync.mutex(), changed: sync.condvar(),
+                     values: vec.empty[R]());
 }
 
 // complete is called only by a pool worker. The first completion wins; a
 // task is never retried and a worker entry cannot throw a typed error.
 func complete[R](future Future[R], value R) {
-    let state = future.state[0];
-    sync.lock(state.lock);
-    defer { sync.unlock(state.lock); }
-    if state.done[0] { return; }
-    vec.push(state.values, value);
-    state.done[0] = true;
-    sync.notify_all(state.changed);
+    sync.lock(future.lock);
+    defer { sync.unlock(future.lock); }
+    if !vec.is_empty(future.values) { return; }
+    vec.push(future.values, value);
+    sync.notify_all(future.changed);
 }
 
 pub func get[R](future Future[R]) R {
-    let state = future.state[0];
-    sync.lock(state.lock);
-    defer { sync.unlock(state.lock); }
-    for state.done[0] == false {
-        sync.wait(state.changed, state.lock);
+    sync.lock(future.lock);
+    defer { sync.unlock(future.lock); }
+    for vec.is_empty(future.values) {
+        sync.wait(future.changed, future.lock);
     }
-    return state.values[0];
+    return future.values[0];
 }
 
 pub func poll[R](future Future[R]) option.Option[R] {
-    let state = future.state[0];
-    sync.lock(state.lock);
-    defer { sync.unlock(state.lock); }
-    if state.done[0] {
-        return option.Option[R].Some(state.values[0]);
+    sync.lock(future.lock);
+    defer { sync.unlock(future.lock); }
+    if !vec.is_empty(future.values) {
+        return option.Option[R].Some(future.values[0]);
     }
     return option.Option[R].None;
 }
 
 pub func ready[R](future Future[R]) bool {
-    let state = future.state[0];
-    sync.lock(state.lock);
-    defer { sync.unlock(state.lock); }
-    return state.done[0];
+    sync.lock(future.lock);
+    defer { sync.unlock(future.lock); }
+    return !vec.is_empty(future.values);
 }
 
 func current_tid() i64 {
