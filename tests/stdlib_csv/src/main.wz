@@ -510,6 +510,115 @@ func check_chunk() i32 throws csv.Error {
     return 217;
 }
 
+func collect_chunk(data Vec[u8], chunk usize, constraints csv.Limits)
+    Vec[Vec[string]] throws csv.Error {
+    let parser = csv.parser_limited(constraints);
+    let rows = vec.empty[Vec[string]]();
+    let end = vec.len(data);
+    var cursor usize = 0;
+    for cursor < end {
+        var chunk_end = cursor + chunk;
+        if chunk_end > end { chunk_end = end; }
+        for cursor < chunk_end {
+            switch csv.parser_feed_chunk(parser, data, inout cursor, chunk_end) {
+                case option.Option.Some(row): vec.push(rows, row);
+                case option.Option.None: {}
+            }
+        }
+    }
+    switch csv.parser_finish(parser) {
+        case option.Option.Some(row): vec.push(rows, row);
+        case option.Option.None: {}
+    }
+    return rows;
+}
+
+func check_chunk_empty_fields() i32 throws csv.Error {
+    let values = ["", "\"\"", "\"\"\n", ",", ",\n", ",\r\n", ",,", ",,\r\n",
+        "a,", "a,,b\n", "\n", "\r\n", "\n\n", "\"\",\"\"\r\n",
+        "a,\"\"\n", "a,,,b\r\n", "\"\"\r", ",\r", "\"\"\r\n"];
+    for value in values {
+        let data = text.bytes(value);
+        let expected = csv.parse(value);
+        let end = vec.len(data);
+        var chunk usize = 1;
+        for true {
+            if !same_rows(collect_chunk(data, chunk, csv.default_limits()), expected) {
+                return 230;
+            }
+            if chunk >= end { break; }
+            chunk += 1;
+            if chunk > 7 { chunk = end; }
+        }
+    }
+
+    // Empty fields must survive a delimiter, a final field, quoted empty
+    // fields, blank lines, and both CRLF bytes landing in different chunks.
+    if !same_rows(collect_chunk(text.bytes("\"\""), 1, csv.default_limits()),
+                  [[""]]) { return 231; }
+    if !same_rows(collect_chunk(text.bytes(",\r\n"), 1, csv.default_limits()),
+                  [["", ""]]) { return 231; }
+    if !same_rows(collect_chunk(text.bytes("a,,b"), 1, csv.default_limits()),
+                  [["a", "", "b"]]) { return 231; }
+    if !same_rows(collect_chunk(text.bytes("\n\n,\n"), 1, csv.default_limits()),
+                  [[], [], ["", ""]]) { return 231; }
+
+    // Empty fields are legal at a zero field-byte limit.
+    let zero_field = csv.limits(0, 100, 100);
+    if !same_rows(collect_chunk(text.bytes(","), 1, zero_field),
+                  [["", ""]]) { return 232; }
+    if !same_rows(collect_chunk(text.bytes("\"\",\"\""), 1, zero_field),
+                  [["", ""]]) { return 232; }
+    try {
+        let rows = collect_chunk(text.bytes("a,"), 1, zero_field);
+        return 233;
+    } catch error csv.Error {
+        switch error {
+            case csv.Error.FieldTooLarge(offset, row, column, limit): {
+                if offset != 0 || row != 1 || column != 1 || limit != 0 { return 233; }
+            }
+            default: return 233;
+        }
+    }
+
+    // A delimiter still proves another field follows, including after an
+    // empty field, and blank lines remain legal with no fields allowed.
+    let one_field = csv.limits(100, 100, 1);
+    if !same_rows(collect_chunk(text.bytes("\"\""), 1, one_field),
+                  [[""]]) { return 234; }
+    if !same_rows(collect_chunk(text.bytes("\n\r\n"), 1,
+                                csv.limits(100, 100, 0)), [[], []]) { return 234; }
+    try {
+        let rows = collect_chunk(text.bytes(","), 1, one_field);
+        return 235;
+    } catch error csv.Error {
+        switch error {
+            case csv.Error.TooManyFields(offset, row, column, limit): {
+                if offset != 0 || row != 1 || column != 2 || limit != 1 { return 235; }
+            }
+            default: return 235;
+        }
+    }
+
+    // Delimiters count toward the row byte limit; the record terminator does
+    // not, even when the empty field after the delimiter is committed later.
+    let one_byte_row = csv.limits(100, 1, 100);
+    if !same_rows(collect_chunk(text.bytes(",\r\n"), 1, one_byte_row),
+                  [["", ""]]) { return 236; }
+    try {
+        let rows = collect_chunk(text.bytes(",,"), 1, one_byte_row);
+        return 237;
+    } catch error csv.Error {
+        switch error {
+            case csv.Error.RowTooLarge(offset, row, column, limit): {
+                if offset != 1 || row != 1 || column != 2 || limit != 1 { return 237; }
+            }
+            default: return 237;
+        }
+    }
+    return 0;
+}
+
 func check_chunk_alias_limits() i32 throws csv.Error {
     let data = text.bytes("\"a\";b\r\nc;d;");
     let parser = csv.parser_with_limited(";", csv.limits(3, 5, 2));
@@ -582,6 +691,8 @@ func main() i32 throws csv.Error {
     result = check_incremental();
     if result != 0 { return result; }
     result = check_chunk();
+    if result != 0 { return result; }
+    result = check_chunk_empty_fields();
     if result != 0 { return result; }
     result = check_chunk_alias_limits();
     if result != 0 { return result; }

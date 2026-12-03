@@ -518,6 +518,38 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
     let field = p.field;
     let row = p.row[0];
     for cursor < end {
+        // A delimiter always commits a field, so a run of delimiters is a run
+        // of empty fields. Append and account for them in place instead of
+        // re-entering the byte scan for each delimiter. The state updates and
+        // limit checks are the same as parser_next_field.
+        if p.status[S_SKIP_LF] == 0 && p.status[S_MODE] != MODE_QUOTED &&
+            vec.len(field) == 0 && data[cursor] == delimiter {
+            for cursor < end && data[cursor] == delimiter {
+                let offset = p.status[S_OFFSET];
+                // Advance before any limit check can throw, matching the
+                // caller-visible cursor of the general byte path.
+                cursor += 1;
+                p.status[S_OFFSET] = offset + 1;
+                if p.status[S_ROW_BYTES] >= constraints.max_row_bytes {
+                    throw parser_row_limit(p, offset);
+                }
+                p.status[S_ROW_BYTES] = p.status[S_ROW_BYTES] + 1;
+                let fields = vec.len(row);
+                if fields >= constraints.max_row_fields {
+                    throw parser_field_count_limit(p, offset, fields);
+                }
+                vec.push(row, "");
+                let after = fields + 1;
+                if after >= constraints.max_row_fields {
+                    throw parser_field_count_limit(p, offset, after);
+                }
+                p.status[S_MODE] = MODE_FIELD;
+                p.status[S_COLUMN] = p.status[S_COLUMN] + 1;
+                p.status[S_RECORD_STARTED] = 1;
+                p.status[S_FIELD_OFFSET] = p.status[S_OFFSET];
+            }
+            continue;
+        }
         let start = cursor;
         let mode = p.status[S_MODE];
         let offset = p.status[S_OFFSET];
