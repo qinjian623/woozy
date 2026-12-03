@@ -1815,8 +1815,66 @@ func e_value_system_call(instruction nativeir.Instruction,
             }
             if operation == 238 {
                 let receiver = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
-                if emitvalues.type_owns_c_resource(receiver.type_args[0], inout state) {
+                let element = receiver.type_args[0];
+                if emitvalues.type_owns_c_resource(element, inout state) {
                     return option.Option[emitcore.Value].Some(emitvalues.e_false());
+                }
+                if state.d.closed_gc_world &&
+                   !emitvalues.owning(element, inout state) &&
+                   !emitcore.b_empty_size_id(element, inout state) {
+                    // A closed O2 executable knows every concrete direct element
+                    // has no layout-derived element callback. Confirm that, the
+                    // published stride and the absent test observer at run time
+                    // before skipping the runtime entry; any other descriptor
+                    // keeps the exact original dispatch.
+                    let vec = args[0];
+                    let copy = emitcore.vec_field(vec, 6, "ptr", inout state);
+                    let drop = emitcore.vec_field(vec, 7, "ptr", inout state);
+                    let no_copy = emitvalues.c_icmp("eq", "ptr", copy.reference,
+                        "null", inout state);
+                    let no_drop = emitvalues.c_icmp("eq", "ptr", drop.reference,
+                        "null", inout state);
+                    let callbacks = emitvalues.c_binop("and", "i1",
+                        no_copy.reference, no_drop.reference, inout state);
+                    let actual_stride = emitcore.vec_field(vec, 3, "i64", inout state);
+                    let expected_stride = emitcore.stride(element, inout state);
+                    let same_stride = emitvalues.c_icmp("eq", "i64",
+                        actual_stride.reference, expected_stride.reference, inout state);
+                    let layout = emitvalues.c_binop("and", "i1",
+                        callbacks.reference, same_stride.reference, inout state);
+                    let runtime_required = emitvalues.vec_rc_requires_runtime(inout state);
+                    let unobserved = emitvalues.c_binop("xor", "i1",
+                        runtime_required.reference, "true", inout state);
+                    let eligible = emitvalues.c_binop("and", "i1",
+                        layout.reference, unobserved.reference, inout state);
+                    let blocks = e_vec_move_begin(eligible, false, inout state);
+                    // With no copy/drop callbacks the runtime only checks the
+                    // inclusive endpoint against length and initialized, then
+                    // declines before the pin check. Keep both checks and the
+                    // original unlocated vec-index Panic, then return false.
+                    let flipped = emitvalues.c_icmp("ult", "i64", args[1].reference,
+                        args[2].reference, inout state);
+                    let last = emitcore.result("i64", "select i1 " + flipped.reference +
+                        ", i64 " + args[2].reference + ", i64 " + args[1].reference,
+                        inout state);
+                    let length = emitcore.vec_field(vec, 1, "i64", inout state);
+                    let initialized = emitcore.vec_field(vec, 2, "i64", inout state);
+                    let past_length = emitvalues.c_icmp("uge", "i64",
+                        last.reference, length.reference, inout state);
+                    let past_initialized = emitvalues.c_icmp("uge", "i64",
+                        last.reference, initialized.reference, inout state);
+                    let bad = emitvalues.c_binop("or", "i1",
+                        past_length.reference, past_initialized.reference, inout state);
+                    emitcore.guard(bad, 4,
+                        model.Span(snapshot: 0, begin_byte: 0, end_byte: 0), inout state);
+                    let typed_end = emitcore.here(state);
+                    emitvalues.c_branch(blocks.done, inout state);
+                    emitcore.position(blocks.fallback, inout state);
+                    let rotated = emitcore.runtime("lang_vec_rotate_right_one_v1", "i1",
+                        args, inout state);
+                    let joined = e_vec_move_finish(blocks.done, emitvalues.e_false(),
+                        typed_end, rotated, inout state);
+                    return option.Option[emitcore.Value].Some(joined);
                 }
                 let rotated = emitcore.runtime("lang_vec_rotate_right_one_v1", "i1", args, inout state);
                 return option.Option[emitcore.Value].Some(rotated);

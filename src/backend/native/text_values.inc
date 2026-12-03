@@ -873,11 +873,44 @@
       return stdlib_option(i.type, builder.CreateICmpNE(clone, null_pointer()),
                            [&] { return clone; });
     }
-    case SystemOperation::vec_rotate_right_one:
+    case SystemOperation::vec_rotate_right_one: {
       // Preserve observable foreign retain and release calls in the source loop.
-      if (type_owns_c_resource(element())) return builder.getFalse();
+      const auto t = element();
+      if (type_owns_c_resource(t)) return builder.getFalse();
+      // A closed O2 executable knows every concrete direct element has no
+      // layout-derived element callback. Confirm that, the published stride
+      // and the absent test observer at run time before skipping the runtime
+      // entry; any other descriptor keeps the exact original dispatch.
+      if (closed_gc_world && direct_vec_element(t)) {
+        auto *vec = args[0];
+        auto *layout = builder.CreateAnd(
+            builder.CreateAnd(
+                builder.CreateIsNull(vec_field(vec, 6, builder.getPtrTy())),
+                builder.CreateIsNull(vec_field(vec, 7, builder.getPtrTy()))),
+            builder.CreateICmpEQ(vec_field(vec, 3, builder.getInt64Ty()),
+                                 builder.getInt64(stride(t))));
+        auto *eligible =
+            builder.CreateAnd(layout, builder.CreateNot(vec_rc_requires_runtime()));
+        return emit_gc_free_vec_move(
+            [&]() -> llvm::Value * {
+              // With no copy/drop callbacks the runtime only checks the inclusive
+              // endpoint against length and initialized, then declines before the
+              // pin check. Keep both checks and the original unlocated vec-index
+              // Panic, then return the same false result.
+              auto *last = builder.CreateSelect(
+                  builder.CreateICmpULT(args[1], args[2]), args[2], args[1]);
+              emit_vec_check(vec, last, SourceSpan{SourceSnapshotId{0}, 0, 0});
+              return builder.getFalse();
+            },
+            [&] {
+              return runtime("lang_vec_rotate_right_one_v1", builder.getInt1Ty(),
+                             {vec, args[1], args[2]});
+            },
+            eligible, false);
+      }
       return runtime("lang_vec_rotate_right_one_v1", builder.getInt1Ty(),
                      {args[0], args[1], args[2]});
+    }
     case SystemOperation::vec_pin_begin:
       runtime("lang_vec_begin_v1", builder.getInt64Ty(), {args[0]}); break;
     case SystemOperation::vec_pin_end:
