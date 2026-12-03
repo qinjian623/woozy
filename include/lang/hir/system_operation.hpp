@@ -562,7 +562,7 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
   if (spec.operation == SystemOperation::text_append_utf8_range &&
       logical_path == "std/fmt") return true;
   if (spec.operation == SystemOperation::text_from_packed_ascii &&
-      logical_path == "std/net") return true;
+      (logical_path == "std/net" || logical_path == "std/strconv")) return true;
   if (logical_path == "std/csv" &&
       (spec.operation == SystemOperation::io_vec_append_bytes ||
        spec.operation == SystemOperation::text_classify_ascii ||

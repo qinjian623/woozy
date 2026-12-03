@@ -1,6 +1,5 @@
 package strconv;
 import "std/text" as text;
-import "std/vec" as vec;
 
 const DECIMAL_PAIRS string = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 const NEGATIVE_DIGITS string = "-0-1-2-3-4-5-6-7-8-9";
@@ -24,36 +23,76 @@ func format_decimal(magnitude u64, negative bool) string {
         return text.cursor_slice(DECIMAL_PAIRS,u64(begin),u64(end));
     }
 
-    // A u64 uses at most 20 decimal digits; the optional sign needs one
-    // more byte. Fill the suffix from right to left and convert just that range.
-    let buffer = text.bytes("000000000000000000000");
-    let length = vec.len(buffer);
-    var begin = length;
+    return pack_decimal(magnitude, negative);
+}
+
+func packed_pair(pair u64) u64 {
+    return ((pair % 10 + 48) << 8) | (pair / 10 + 48);
+}
+
+// An eight-digit group occupies exactly one u64. Include all leading zeros
+// inside a group so only the first group needs a variable digit count.
+func pack_eight(value u64) u64 {
+    let second = value / 100;
+    let third = second / 100;
+    return packed_pair(third / 100) | (packed_pair(third % 100) << 16) |
+        (packed_pair(second % 100) << 32) | (packed_pair(value % 100) << 48);
+}
+
+func pack_decimal(magnitude u64, negative bool) string {
+    const GROUP u64 = 100000000;
     var remaining = magnitude;
+    var first_tail u64 = 0;
+    var second_tail u64 = 0;
+    var suffix_length usize = 0;
+    if remaining >= GROUP {
+        first_tail = pack_eight(remaining % GROUP);
+        remaining /= GROUP;
+        suffix_length = 8;
+    }
+    if remaining >= GROUP {
+        second_tail = first_tail;
+        first_tail = pack_eight(remaining % GROUP);
+        remaining /= GROUP;
+        suffix_length = 16;
+    }
+    var prefix u64 = 0;
+    var length usize = 0;
     for remaining >= 100 {
-        let pair = remaining % 100;
+        prefix = (prefix << 16) | packed_pair(remaining % 100);
         remaining /= 100;
-        begin -= 2;
-        buffer[begin] = u8(pair / 10) + 48;
-        buffer[begin + 1] = u8(pair % 10) + 48;
+        length += 2;
     }
     if remaining >= 10 {
-        begin -= 2;
-        buffer[begin] = u8(remaining / 10) + 48;
-        buffer[begin + 1] = u8(remaining % 10) + 48;
+        prefix = (prefix << 16) | packed_pair(remaining);
+        length += 2;
     } else {
-        begin -= 1;
-        buffer[begin] = u8(remaining) + 48;
+        prefix = (prefix << 8) | (remaining + 48);
+        length += 1;
+    }
+    var lo = prefix;
+    var mid u64 = 0;
+    var hi u64 = 0;
+    if suffix_length != 0 {
+        if length == 8 {
+            mid = first_tail;
+            hi = second_tail;
+        } else {
+            let shift = u64(length) * 8;
+            let carry = 64 - shift;
+            lo |= first_tail << shift;
+            mid = (first_tail >> carry) | (second_tail << shift);
+            hi = second_tail >> carry;
+        }
+        length += suffix_length;
     }
     if negative {
-        begin -= 1;
-        buffer[begin] = 45;
+        hi = (hi << 8) | (mid >> 56);
+        mid = (mid << 8) | (lo >> 56);
+        lo = (lo << 8) | 45;
+        length += 1;
     }
-    try { return text.from_bytes_range(buffer, begin, length); }
-    catch error text.Error {
-        // The bytes above are decimal ASCII digits and an optional minus.
-        return "";
-    }
+    return __woozy_text_from_packed_ascii(lo, mid, hi, u64(length) << 56);
 }
 
 pub func format_i64(value i64) string {

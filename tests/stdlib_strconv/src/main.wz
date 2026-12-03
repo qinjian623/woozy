@@ -54,6 +54,13 @@ func check_boundaries() i32 {
        strconv.format_i64(-99) != "-99" { return 15; }
     if strconv.format_i64(-42) != "-42" || strconv.format_u64(42) != "42" { return 18; }
     if strconv.format_i64(-100) != "-100" || strconv.format_u64(10201) != "10201" { return 19; }
+    // Mixed digits and internal zeros cross the eight-byte word boundaries.
+    if strconv.format_i64(-1203405) != "-1203405" ||
+       strconv.format_i64(-12030405) != "-12030405" ||
+       strconv.format_u64(901020304) != "901020304" { return 20; }
+    if strconv.format_i64(-102030405060708) != "-102030405060708" ||
+       strconv.format_i64(-1020304050607080) != "-1020304050607080" ||
+       strconv.format_u64(11000000300000005) != "11000000300000005" { return 21; }
     return 0;
 }
 
