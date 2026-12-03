@@ -225,13 +225,51 @@ func exceeds_utf8_budget(value string, length usize, needle string, needle_lengt
     return (remaining_bytes - 1) / 4 >= remaining_points;
 }
 
+// Some(value_length) means that no start can match. None means that
+// the cursor matcher still needs to try later positions.
+func find_byte_candidates(value string, needle string, start usize,
+                          value_length usize) option.Option[usize] {
+    let offset = usize(__woozy_text_cursor_at(value,start));
+    let size = byte_len(value);
+    let width = byte_len(needle);
+    let last = size - width;
+    let first = byte_at(needle,0);
+    var found = __woozy_text_find_byte_in_string(value,offset,first);
+    if found > last { return option.Option[usize].Some(value_length); }
+    if !__woozy_text_match_at(value,found,needle) {
+        if found == last { return option.Option[usize].Some(value_length); }
+        // No later match can end before this byte. A missing last byte
+        // rules out the entire remaining suffix without restarting.
+        let tail = byte_at(needle,width-1);
+        let tail_at = __woozy_text_find_byte_in_string(value,found+width-1,tail);
+        if tail_at == size { return option.Option[usize].Some(value_length); }
+        let next_start = tail_at - (width-1);
+        if next_start == found { return option.Option[usize].None; }
+        // Finding a later ending ruled out every start before next_start.
+        // Try one new candidate before falling back to the linear matcher.
+        found = __woozy_text_find_byte_in_string(value,next_start,first);
+        if found > last { return option.Option[usize].Some(value_length); }
+        if !__woozy_text_match_at(value,found,needle) {
+            if found == last { return option.Option[usize].Some(value_length); }
+            return option.Option[usize].None;
+        }
+    }
+    if found == offset { return option.Option[usize].Some(start); }
+    if size == value_length { return option.Option[usize].Some(found); }
+    let prefix = __woozy_text_cursor_slice(value,u64(offset),u64(found));
+    return option.Option[usize].Some(start + len(prefix));
+}
+
 pub func find_from(value string, needle string, start usize) option.Option[usize] {
     let value_length = len(value);
     let needle_length = len(needle);
+    if needle_length == 0 {
+        if start <= value_length { return option.Option[usize].Some(start); }
+        return option.Option[usize].None;
+    }
     if start > value_length || needle_length > value_length-start {
         return option.Option[usize].None;
     }
-    if needle_length == 0 { return option.Option[usize].Some(start); }
     if exceeds_utf8_budget(value,value_length,needle,needle_length) {
         return option.Option[usize].None;
     }
@@ -240,6 +278,27 @@ pub func find_from(value string, needle string, start usize) option.Option[usize
         if found == value_length { return option.Option[usize].None; }
         return option.Option[usize].Some(found);
     }
+    // Compare whole byte lanes for long needles and avoid decoding each
+    // scalar of a multibyte needle. Keep the cursor matcher for ambiguous starts.
+    if needle_length >= 16 || byte_len(needle) > needle_length {
+        return find_bytes_from(value,needle,start,value_length,needle_length);
+    }
+    return find_cursor_from(value,needle,start,value_length,needle_length);
+}
+
+func find_bytes_from(value string, needle string, start usize,
+                     value_length usize, needle_length usize) option.Option[usize] {
+    switch find_byte_candidates(value,needle,start,value_length) {
+        case option.Option.Some(found): {
+            if found == value_length { return option.Option[usize].None; }
+            return option.Option[usize].Some(found);
+        }
+        case option.Option.None: return find_cursor_from(value,needle,start,value_length,needle_length);
+    }
+}
+
+func find_cursor_from(value string, needle string, start usize,
+                      value_length usize, needle_length usize) option.Option[usize] {
     var offset = __woozy_text_cursor_at(value,start);
     var index = start;
     let anchor = __woozy_text_cursor_read(needle,0);

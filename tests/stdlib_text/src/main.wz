@@ -284,6 +284,37 @@ func check_find_from() i32 {
         text.count(mixed_widths,narrow) != 1 ||
         text.replace(mixed_widths,narrow,"x") != same_lead + "x" ||
         !same_strings(text.split(mixed_widths,narrow),[same_lead,""]) { return 1327; }
+
+    let long_pattern = text.repeat("é中😀\0",16) + "尾";
+    let wrong_tail = long_pattern[:text.len(long_pattern)-1] + "错";
+    let prefixed = "ê" + wrong_tail + "x" + long_pattern;
+    if !some_u(text.find_from(prefixed,long_pattern,1),text.len(wrong_tail)+2) ||
+       !none_u(text.find_from(wrong_tail,long_pattern,0)) ||
+       !none_u(text.find_from(prefixed,long_pattern,text.len(wrong_tail)+3)) {
+        return 1328;
+    }
+    let long_view = ("[日😀" + long_pattern + "]")[1:text.len(long_pattern)+3];
+    if !some_u(text.find_from(long_view,long_pattern,1),2) { return 1329; }
+    // A tail byte can be part of another UTF-8 scalar. The lower byte
+    // bound may be inside that scalar, while returned indices are scalars.
+    if !some_u(text.find_from("éx😀xêé🧪尾","é🧪",0),5) ||
+       !none_u(text.find_from("éx😀xê尾","é🧪",0)) { return 1330; }
+
+    let label = "当前更改价格；确认更新价格";
+    if !some_u(text.find_from(label,"更新价格",0),9) ||
+       !none_u(text.find_from(label,"更新价格",10)) { return 1333; }
+
+    let overlap = text.repeat("a",128) + "x";
+    let earlier = text.repeat("a",256) + "b";
+    if !none_u(text.find_from(earlier+text.repeat("a",128)+"尾",overlap,0)) ||
+       !some_u(text.find_from(earlier+overlap+"尾",overlap,0),text.len(earlier)) ||
+       !none_u(text.find_from(earlier+overlap,overlap,text.len(earlier)+1)) { return 1331; }
+
+    let same_tail = "Q" + text.repeat("ab",16) + "Z";
+    let wrong_middle = "QX" + same_tail[2:];
+    if !some_u(text.find_from(wrong_middle+"中"+same_tail,same_tail,0),text.len(wrong_middle)+1) {
+        return 1332;
+    }
     return 0;
 }
 
