@@ -417,35 +417,33 @@ func same(a time.DateTime, b time.DateTime) bool {
 }
 pub func from_local(zone Zone, date time.DateTime, resolution Resolution) os.Timespec throws Error {
     let naive = timestamp(date);
-    let offsets = vec.empty[i32]();
-    for kind in zone.types { vec.push(offsets,kind.offset); }
-    if zone.recurring.present {
-        vec.push(offsets,zone.recurring.standard.offset);
-        vec.push(offsets,zone.recurring.summer.offset);
-    }
-    let candidates = vec.empty[i64]();
+    let type_count = vec.len(zone.types);
+    var offset_count = type_count;
+    if zone.recurring.present { offset_count += 2; }
+    var earliest i64 = 9223372036854775807;
+    var latest i64 = -9223372036854775808;
     var covered = false;
-    for offset in offsets {
+    for var index usize = 0; index < offset_count; index += 1 {
+        var offset i32 = 0;
+        if index < type_count { offset = zone.types[index].offset; }
+        else if index == type_count { offset = zone.recurring.standard.offset; }
+        else { offset = zone.recurring.summer.offset; }
         try {
             let candidate = plus(naive.seconds,-i64(offset));
             let found = to_local(zone,os.Timespec(seconds:candidate,nanoseconds:date.nanoseconds));
             covered = true;
             if same(date,found.date) {
-                var duplicate = false;
-                for previous in candidates { if previous == candidate { duplicate = true; } }
-                if !duplicate { vec.push(candidates,candidate); }
+                if candidate < earliest { earliest = candidate; }
+                if candidate > latest { latest = candidate; }
             }
         } catch error Error {
             switch error { case Error.OutOfRange: {} default: throw error; }
         }
     }
-    if vec.len(candidates) == 0 {
+    if earliest > latest {
         if !covered { throw Error.OutOfRange; }
         throw Error.Nonexistent;
     }
-    var earliest = candidates[0];
-    var latest = candidates[0];
-    for value in candidates { if value < earliest { earliest = value; } if value > latest { latest = value; } }
     if earliest != latest {
         switch resolution {
             case Resolution.Reject: throw Error.Ambiguous(earliest,latest);

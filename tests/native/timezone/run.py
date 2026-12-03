@@ -208,6 +208,17 @@ def make_synthetic(out: Path) -> tuple[dict[str, SyntheticFixture], dict[str, tu
         "no-footer-transition",
     )
     add_valid(
+        "triple_overlap",
+        tzif.make_tzif(
+            0,
+            transitions=[-5400, -1800, 3600],
+            type_indexes=[1, 2, 2],
+            types=[(7200, 0, "AAA"), (3600, 0, "BBB"), (0, 0, "CCC")],
+            footer=None,
+        ),
+        "no-footer-transition",
+    )
+    add_valid(
         "nofooter",
         tzif.make_tzif(
             2,
@@ -885,6 +896,12 @@ def loader_from_local_cases() -> tuple[list[str], list[str]]:
         "reject|trans_v1|4102444800",
         "reject|minus00_footer|0",
         "reject|minus00_trans|0",
+        "reject|fixed_v1|-9223372036854775808",
+        "reject|fixed_v1|9223372036854775807",
+        "reject|fixed_v2|-9223372036854775808",
+        "reject|triple_overlap|0",
+        "earlier|triple_overlap|0",
+        "later|triple_overlap|0",
     ]
     expected = [
         "-3600",
@@ -893,6 +910,12 @@ def loader_from_local_cases() -> tuple[list[str], list[str]]:
         "out-of-range",
         "out-of-range",
         "out-of-range",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "out-of-range",
+        "ambiguous:-7200,0",
+        "-7200",
+        "0",
     ]
     return lines, expected
 
@@ -955,7 +978,7 @@ def synthetic_conversion_cases(
                     continue
         assert fixture.parsed is not None
         zone = None
-        if fixture.mode in ("python", "minus00", "no-footer-transition"):
+        if fixture.mode in ("python", "minus00"):
             try:
                 zone = ZoneInfo.from_file(io.BytesIO(fixture.data), key=name)
             except Exception:
@@ -967,10 +990,8 @@ def synthetic_conversion_cases(
             elif fixture.mode == "no-footer-transition":
                 if fixture.parsed.transitions and instant >= fixture.parsed.transitions[-1]:
                     want = "out-of-range"
-                elif zone is not None:
-                    want = python_local(instant, zone)[0]
                 else:
-                    want = "out-of-range"
+                    want = tzif.format_local(instant, tzif.selected_data_type(fixture.parsed, instant))
             elif fixture.mode == "minus00":
                 if zone is None:
                     want = "out-of-range"
