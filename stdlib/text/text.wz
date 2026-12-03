@@ -664,9 +664,7 @@ func count_ascii_matches(value string, length usize, table Vec[SearchStep],
     return total;
 }
 
-// Count can stop at the first match when a second one cannot fit. If
-// more candidates to the right could still match, use the normal scan.
-func count_one_probe(value string, needle string, length usize, needle_length usize) option.Option[bool] {
+func count_one_rune_probe(value string, needle string, length usize, needle_length usize) option.Option[bool] {
     let last = needle_length-1;
     let anchor = needle[last];
     let end = __woozy_text_find_rune(value,last,anchor);
@@ -682,6 +680,31 @@ func count_one_probe(value string, needle string, length usize, needle_length us
         return option.Option[bool].Some(__woozy_text_match_at(value,usize(next_offset),needle));
     }
     return option.Option[bool].None;
+}
+
+// For an ASCII ending, a matching byte also identifies a complete scalar.
+func count_one_byte_probe(value string, needle string, last usize, anchor u8) option.Option[bool] {
+    let bytes = byte_len(value);
+    let end = __woozy_text_find_byte_in_string(value,last,anchor);
+    if end == bytes { return option.Option[bool].Some(false); }
+    if __woozy_text_match_at(value,end-last,needle) { return option.Option[bool].Some(true); }
+    if end == bytes-1 { return option.Option[bool].Some(false); }
+    let next_end = __woozy_text_find_byte_in_string(value,end+1,anchor);
+    if next_end == bytes { return option.Option[bool].Some(false); }
+    if next_end == bytes-1 {
+        return option.Option[bool].Some(__woozy_text_match_at(value,next_end-last,needle));
+    }
+    return option.Option[bool].None;
+}
+
+func count_one_probe(value string, needle string, length usize, needle_length usize) option.Option[bool] {
+    let last = byte_len(needle)-1;
+    let anchor = byte_at(needle,last);
+    if anchor < 0x80 {
+        return count_one_byte_probe(value,needle,last,anchor);
+    }
+    // Unrelated scalars may share the same final continuation byte.
+    return count_one_rune_probe(value,needle,length,needle_length);
 }
 
 pub func count(value string, needle string) usize {

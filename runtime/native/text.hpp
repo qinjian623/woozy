@@ -49,6 +49,11 @@ void lang_text_join_ranges_v1(LangText *out, const LangText *source,
 // Return the first matching byte at or after start, or the Vec length.
 uint64_t lang_text_find_byte_v1(const LangVec *bytes, uint64_t start,
                                uint8_t needle) noexcept;
+// Return the first matching raw byte at or after start, or the byte length.
+// The borrowed range comes from a valid immutable string. An out-of-range
+// start returns the byte length without reading any byte.
+uint64_t lang_text_find_byte_in_string_v1(const uint8_t *data, uint64_t bytes,
+                                         uint64_t start, uint8_t needle) noexcept;
 uint64_t lang_text_count_rune_v1(const LangText *text, uint32_t rune) noexcept;
 // Return the first matching code-point index at or after start, or text length.
 uint64_t lang_text_find_rune_v1(const LangText *text, uint64_t start,

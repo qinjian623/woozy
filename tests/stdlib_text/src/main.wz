@@ -649,7 +649,9 @@ func check_count() i32 {
     if text.count("aXXXXabcdea", "abcdea") != 1 ||
        text.count("中😀😀中😀字中", "中😀字中") != 1 ||
        text.count("中😀😀中😀😀中", "中😀字中") != 0 ||
-       text.count("aaaaabaaa", "abaaa") != 1 {
+       text.count("aaaaabaaa", "abaaa") != 1 ||
+       text.count("中\u{0a40}abé", "abé") != 1 ||
+       text.count("中\u{0a40}xbé", "abé") != 0 {
         return 1453;
     }
     if text.count("中😀中😀", "中😀") != 2 { return 310; }

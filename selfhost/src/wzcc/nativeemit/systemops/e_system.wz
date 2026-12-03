@@ -1653,6 +1653,12 @@ func e_value_system_call(instruction nativeir.Instruction,
                     ", i64 " + args[1].reference, inout state);
                 return option.Option[emitcore.Value].Some(emitvalues.c_load("i8", address, inout state));
             }
+            if operation == 271 {
+                let data = emitvalues.e_extract(args[0], 0, "ptr", inout state);
+                let bytes = emitvalues.e_extract(args[0], 1, "i64", inout state);
+                return option.Option[emitcore.Value].Some(emitcore.runtime(
+                    "lang_text_find_byte_in_string_v1", "i64", [data, bytes, args[1], args[2]], inout state));
+            }
             if operation == 270 {
                 return option.Option[emitcore.Value].Some(e_text_match_at(args, inout state));
             }

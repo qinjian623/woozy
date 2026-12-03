@@ -96,6 +96,11 @@ void search_guard_page() {
              lang_text_find_rune_v1(&ascii, 0, 'q') == size &&
              lang_text_find_rune_v1(&ascii, size, 'z') == size,
          "guard-page ASCII search differs");
+    need(lang_text_find_byte_in_string_v1(data, size, 0, 'z') == size - 1 &&
+             lang_text_find_byte_in_string_v1(data, size, 0, 'q') == size &&
+             lang_text_find_byte_in_string_v1(data, size, size, 'z') == size &&
+             lang_text_find_byte_in_string_v1(data, size, ~uint64_t{0}, 'z') == size,
+         "guard-page string byte search differs");
     uint8_t copy[kMaxSearchBytes];
     for (uint64_t i = 0; i < size; ++i) copy[i] = data[i];
     LangText other{copy, size, size, nullptr};
@@ -135,6 +140,8 @@ void search_guard_page() {
                lang_text_count_rune_v1(&utf8, example.rune) == 2 &&
                lang_text_count_rune_v1(&utf8, example.absent) == 0,
            "guard-page UTF-8 count or search differs");
+      need(lang_text_find_byte_in_string_v1(data, size, last + 1, example.encoded[1]) == last + 1,
+           "string byte search missed a UTF-8 continuation byte");
       for (uint64_t index = 0; index <= utf8.length; ++index) {
         const auto expected = index <= first ? index
             : index == utf8.length ? size : index + example.width - 1;

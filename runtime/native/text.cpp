@@ -596,6 +596,11 @@ extern "C" uint64_t lang_text_find_byte_v1(const LangVec *bytes,
   return find_byte(static_cast<const uint8_t *>(bytes->data), start,
                    bytes->length, needle);
 }
+extern "C" uint64_t lang_text_find_byte_in_string_v1(
+    const uint8_t *data, uint64_t bytes, uint64_t start, uint8_t needle) noexcept {
+  if (start >= bytes) return bytes;
+  return find_byte(data, start, bytes, needle);
+}
 extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
                                              uint64_t start, uint32_t rune) noexcept {
   if (!text || !scalar(rune)) panic(10);
