@@ -2027,10 +2027,19 @@ void parameter_field_borrow_tests() {
     facts(borrowed);
     auto borrowed_fn = function_named(borrowed, "f");
     auto borrowed_read = only_struct_read(borrowed, borrowed_fn);
-    need(result_use(borrowed, borrowed_read) == UseKind::copy,
-         "inout parameter field root changed from copy");
-    need(has_temporary(borrowed, borrowed_read),
-         "inout parameter field root lost its copy temporary");
+    need(result_use(borrowed, borrowed_read) == UseKind::borrow &&
+             !has_temporary(borrowed, borrowed_read),
+         "non-owning inout field read copied its receiver");
+
+    auto owning_field = accepted(
+        "struct I {items Vec[i32];} struct O {inner I;} "
+        "func f(o inout O) Vec[i32] {return o.inner.items;}",
+        b);
+    facts(owning_field);
+    auto owning_read = only_struct_read(owning_field, function_named(owning_field, "f"));
+    need(result_use(owning_field, owning_read) == UseKind::copy &&
+             has_temporary(owning_field, owning_read),
+         "owning inout field read lost its receiver copy");
 
     auto computed = accepted(
         "struct I {items Vec[i32];n i32;} struct O {inner I;} "
