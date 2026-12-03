@@ -42,6 +42,8 @@ def main():
                 row = dict(opt=opt, link=command([
                     args.clang, '-nostdlib', '-static', f'--ld-path={args.lld}',
                     '-Wl,--wrap=main,--wrap=lang_alloc_v1,--wrap=lang_free_v1',
+                    # The internal C++ pool helper bypasses lang_alloc_v1.
+                    '-Wl,--wrap=_Z24lang_try_alloc_pool_pairmmRPv',
                     out/'program.o', probe, args.runtime, '-o', binary]))
                 report['lifetimes'].append(row)
                 succeeded(row['link'])
