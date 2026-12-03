@@ -1430,18 +1430,31 @@ int next_timeout_ms() noexcept {
 
 bool expire_timers() noexcept {
   const uint64_t now = now_ns();
+  Future *only_due = nullptr;
   Future *first = nullptr;
   {
     ExecutorLockGuard guard;
-    for (const Future *timer = g_all; timer; timer = timer->next_all) {
-      if (timer->kind == kKindTimer && timer->deadline <= now &&
-          load_status(timer) == kPending) {
-        // Once a timer can complete, keep the original retained walk. Any
-        // completion may cancel a later timer or release a coroutine frame.
-        first = first_live_locked();
-        break;
+    for (Future *timer = g_all; timer; timer = timer->next_all) {
+      if (timer->kind != kKindTimer || timer->deadline > now ||
+          load_status(timer) != kPending)
+        continue;
+      if (!only_due) {
+        only_due = timer;
+        continue;
       }
+      // With more than one due timer, keep the original retained walk.
+      // Completing a timer can cancel later entries or destroy a frame.
+      first = first_live_locked();
+      only_due = nullptr;
+      break;
     }
+    if (only_due && !try_retain_nonzero(only_due)) only_due = nullptr;
+  }
+  if (only_due) {
+    const bool pending = load_status(only_due) == kPending;
+    if (pending) complete(only_due, kDone);
+    release(only_due);
+    return pending;
   }
   bool expired = false;
   Future *future = first;
