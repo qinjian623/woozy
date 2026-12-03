@@ -275,6 +275,7 @@ pub struct FunctionFrame {
     pub index_receiver_runtime_required option.Option[Value];
     pub borrowed_getter_calls option.Option[map.Map[usize, VecGetterProjection]];
     pub immediate_fixed_cell_reads Vec[bool];
+    pub fused_fixed_cell_reads option.Option[map.Map[usize, usize]];
     pub getter_temporary_owned option.Option[map.Map[usize, Value]];
     pub transferred_pushes option.Option[map.Map[usize, usize]];
     pub blocks Vec[BlockRef];
@@ -329,6 +330,7 @@ pub func empty_frame() FunctionFrame {
         index_receiver_runtime_required: option.Option[Value].None,
         borrowed_getter_calls: option.Option[map.Map[usize, VecGetterProjection]].None,
         immediate_fixed_cell_reads: [],
+        fused_fixed_cell_reads: option.Option[map.Map[usize, usize]].None,
         getter_temporary_owned: option.Option[map.Map[usize, Value]].None,
         transferred_pushes: option.Option[map.Map[usize, usize]].None,
         blocks: [],

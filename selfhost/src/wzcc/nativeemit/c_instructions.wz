@@ -327,6 +327,51 @@ func c_fixed_cell_borrowed_read(id usize, receiver emitcore.Value, element usize
     return loaded;
 }
 
+func c_fixed_cell_owned_flag(flags map.Map[usize, emitcore.Value], id usize)
+    emitcore.Value throws emitcore.Error {
+    switch map.get(flags, id) {
+        case option.Option.Some(flag): return flag;
+        case option.Option.None:
+            throw emitcore.invalid("fused Box read has no ownership flag");
+    }
+}
+
+func c_fixed_cell_reuse_read(id usize, prior_id usize, receiver emitcore.Value,
+                            element usize, index emitcore.Value,
+                            owned_flags map.Map[usize, emitcore.Value],
+                            state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let owned = c_fixed_cell_owned_flag(owned_flags, prior_id);
+    let prior = emitcore.value(state, prior_id);
+    let fn_index = emitcore.current_function(state);
+    let reuse = emitcore.new_block(fn_index, "box.reuse", inout state);
+    let fallback = emitcore.new_block(fn_index, "box.recheck", inout state);
+    let done = emitcore.new_block(fn_index, "box.reuse.done", inout state);
+    emitvalues.c_cond_branch(owned, fallback, reuse, inout state);
+
+    emitcore.position(reuse, inout state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(fallback, inout state);
+    let fresh = c_fixed_cell_borrowed_read(id, receiver, element, index, inout state);
+    let fresh_owned = c_fixed_cell_owned_flag(owned_flags, id);
+    let end = emitcore.here(state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(done, inout state);
+    let merged = emitvalues.c_phi_begin(prior.type_name, inout state);
+    let merged_owned = emitvalues.c_phi_begin("i1", inout state);
+    emitvalues.c_phi_set(merged, [
+        emitvalues.CPhiIncoming(value: prior, block: reuse),
+        emitvalues.CPhiIncoming(value: fresh, block: end),
+    ], inout state);
+    emitvalues.c_phi_set(merged_owned, [
+        emitvalues.CPhiIncoming(value: emitvalues.c_false(), block: reuse),
+        emitvalues.CPhiIncoming(value: fresh_owned, block: end),
+    ], inout state);
+    map.insert(owned_flags, id, merged_owned.value);
+    return merged.value;
+}
+
 func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
                      state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let index_type = emitcore.value_type(state, instruction.inputs[1]);
@@ -359,6 +404,24 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
     switch instruction.result {
         case option.Option.Some(id): {
             if read_plan_marks(state.frame.immediate_fixed_cell_reads, id) {
+                switch state.frame.fused_fixed_cell_reads {
+                    case option.Option.Some(pairs): {
+                        switch map.get(pairs, id) {
+                            case option.Option.Some(prior): {
+                                switch state.frame.getter_temporary_owned {
+                                    case option.Option.Some(flags): {
+                                        return c_fixed_cell_reuse_read(id, prior, args[0],
+                                            element_type, index, flags, inout state);
+                                    }
+                                    case option.Option.None:
+                                        throw emitcore.invalid("fused Box read has no temporary ownership table");
+                                }
+                            }
+                            case option.Option.None: {}
+                        }
+                    }
+                    case option.Option.None: {}
+                }
                 return c_fixed_cell_borrowed_read(id, args[0], element_type, index,
                     inout state);
             }

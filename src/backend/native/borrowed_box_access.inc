@@ -1,5 +1,6 @@
   std::optional<std::map<SymbolId, TypeId>> compact_box_accessors;
   std::set<ValueId> borrowed_box_elements;
+  std::map<ValueId, ValueId> fused_box_reads;
 
   // Recognize verified wrappers around exactly one direct compact-cell access.
   // The value is the exact Box receiver type used by the one system call.
@@ -94,6 +95,7 @@
   void identify_borrowed_box_elements(const ir::Function &f) {
     using ir::Op;
     borrowed_box_elements.clear();
+    fused_box_reads.clear();
     if (!closed_gc_world || !single_thread_vec_refs || f.async ||
         !f.handlers.empty() || !borrowed_text_patterns.empty())
       return;
@@ -237,6 +239,92 @@
         borrowed_box_elements.insert(access.value);
   }
 
+  struct BoxReadOperands {
+    LocalSlotId root;
+    LocalSlotId index;
+    TypeId index_type;
+  };
+
+  // The operand loads must be adjacent to the read: otherwise a write or a
+  // call between the load and read can make slot identity misleading.
+  std::optional<BoxReadOperands> box_read_operands(
+      const ir::Function &f, const std::vector<ir::Instruction> &row, size_t at) {
+    using ir::Op;
+    if (at < 3) return std::nullopt;
+    const auto &v = row[at - 3];
+    const auto &b = row[at - 2];
+    const auto &i = row[at - 1];
+    const auto &r = row[at];
+    if (v.op != Op::load || !v.result || b.op != Op::borrow || !b.result ||
+        b.inputs != std::vector<ValueId>{*v.result} || i.op != Op::load ||
+        !i.result || r.op != Op::vec_read || !r.result ||
+        r.inputs != std::vector<ValueId>{*b.result, *i.result} ||
+        !index_integer(type(i.type).kind) || f.slots[i.slot.value].inout)
+      return std::nullopt;
+    return BoxReadOperands{v.slot, i.slot, i.type};
+  }
+
+  // Compare adjacent eligible reads only. Their gaps do not overlap, so the
+  // total instruction scan is linear in the function size.
+  void identify_fused_box_reads(const ir::Function &f) {
+    using ir::Op;
+    if (borrowed_box_elements.size() < 2) return;
+    for (const auto &block : f.blocks) {
+      const auto &row = block.instructions;
+      std::optional<size_t> previous;
+      for (size_t j = 0; j < row.size(); ++j) {
+        const auto &second = row[j];
+        if (second.op != Op::vec_read || !second.result ||
+            !borrowed_box_elements.contains(*second.result)) continue;
+        const auto prior = previous;
+        previous = j;
+        if (!prior || *prior + 1 >= j) continue;
+        const size_t k = *prior;
+        const auto &first = row[k];
+        const auto a = box_read_operands(f, row, k);
+        const auto b = box_read_operands(f, row, j);
+        if (!a || !b || a->root != b->root || a->index != b->index ||
+            a->index_type != b->index_type || first.type != second.type || k + 1 >= j - 3)
+          continue;
+        const auto &store = row[k + 1];
+        if (store.op != Op::store || store.inputs != std::vector<ValueId>{*first.result}) continue;
+        bool getter = false, destroyed = false, ok = true;
+        for (size_t n = k + 1; n < j - 3 && ok; ++n) {
+          const auto &x = row[n];
+          switch (x.op) {
+          case Op::function: case Op::ownership_begin: case Op::ownership_end:
+          case Op::end_borrow: break;
+          case Op::begin_borrow: if (x.slot != store.slot) ok = false; break;
+          case Op::destroy: if (x.slot != store.slot || destroyed) ok = false; else destroyed = true; break;
+          case Op::load:
+            if (!index_integer(type(x.type).kind) || f.slots[x.slot.value].inout) ok = false;
+            break;
+          case Op::store:
+            if (n != k + 1 && (x.slot == a->root || x.slot == a->index ||
+                f.slots[x.slot.value].inout || !index_integer(type(f.slots[x.slot.value].type).kind))) ok = false;
+            break;
+          case Op::constant: if (!index_integer(type(x.type).kind)) ok = false; break;
+          case Op::binary:
+            if (!index_integer(type(x.type).kind) || (x.binary != hir::BinaryOp::add &&
+                x.binary != hir::BinaryOp::subtract && x.binary != hir::BinaryOp::multiply)) ok = false;
+            break;
+          case Op::call:
+            if (getter || !x.origin || x.inputs.size() != 2 || x.inputs[1] != *first.result ||
+                type(x.signature).parameters.size() != 1) { ok = false; break; }
+            { const auto &origin = call_origin(x.origin, x.source);
+              if (origin.kind != hir::CalleeKind::direct || !origin.direct_symbol ||
+                  !compact_box_accessors->contains(*origin.direct_symbol) ||
+                  compact_box_accessors->at(*origin.direct_symbol) != first.type) ok = false;
+              else getter = true; }
+            break;
+          default: ok = false;
+          }
+        }
+        if (ok && getter && destroyed) fused_box_reads.emplace(*second.result, *first.result);
+      }
+    }
+  }
+
   llvm::Value *emit_borrowed_box_element(const ir::Instruction &i,
                                          llvm::Value *vec, TypeId element,
                                          llvm::Value *index) {
@@ -266,4 +354,35 @@
     owned->addIncoming(builder.getTrue(), owned_end);
     getter_temporary_owned.emplace(*i.result, owned);
     return value;
+  }
+
+  llvm::Value *emit_fused_box_element(const ir::Instruction &i, llvm::Value *vec,
+                                      TypeId element, llvm::Value *index) {
+    const auto it = fused_box_reads.find(*i.result);
+    if (it == fused_box_reads.end())
+      return emit_borrowed_box_element(i, vec, element, index);
+
+    auto *prior = values.at(it->second);
+    auto *owned = getter_temporary_owned.at(it->second);
+    auto *fn = builder.GetInsertBlock()->getParent();
+    auto *reuse = llvm::BasicBlock::Create(context, "box.reuse", fn);
+    auto *fallback = llvm::BasicBlock::Create(context, "box.recheck", fn);
+    auto *done = llvm::BasicBlock::Create(context, "box.reuse.done", fn);
+    builder.CreateCondBr(owned, fallback, reuse);
+    builder.SetInsertPoint(reuse);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(fallback);
+    auto *fresh = emit_borrowed_box_element(i, vec, element, index);
+    auto *fresh_owned = getter_temporary_owned.at(*i.result);
+    auto *end = builder.GetInsertBlock();
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    auto *merged = builder.CreatePHI(prior->getType(), 2);
+    merged->addIncoming(prior, reuse);
+    merged->addIncoming(fresh, end);
+    auto *merged_owned = builder.CreatePHI(builder.getInt1Ty(), 2);
+    merged_owned->addIncoming(builder.getFalse(), reuse);
+    merged_owned->addIncoming(fresh_owned, end);
+    getter_temporary_owned[*i.result] = merged_owned;
+    return merged;
   }

@@ -1716,6 +1716,145 @@ func fixed_cell_read_candidates(body ir.Function, index ReadIndex,
     return sites;
 }
 
+struct FixedCellReadOperands {
+    root usize;
+    index usize;
+    index_type usize;
+}
+
+// Match adjacent operand loads by SSA identity. A load before an intervening
+// write or call does not prove that both reads use the same slot contents.
+func fixed_cell_read_operands(body ir.Function, row Vec[ir.Instruction], at usize,
+                             state emitcore.Emitter)
+    option.Option[FixedCellReadOperands] throws emitcore.Error {
+    let none = option.Option[FixedCellReadOperands].None;
+    if at < 3 { return none; }
+    let root = row[at - 3];
+    let borrow = row[at - 2];
+    let index = row[at - 1];
+    let read = row[at];
+    if !read_op(root.op, ir.Op.Load) || option.is_none(root.result) ||
+       !read_op(borrow.op, ir.Op.Borrow) || option.is_none(borrow.result) ||
+       !getter_input(borrow, read_id(root.result)) ||
+       !read_op(index.op, ir.Op.Load) || option.is_none(index.result) ||
+       !read_op(read.op, ir.Op.VecRead) || option.is_none(read.result) ||
+       vec.len(read.inputs) != 2 || read.inputs[0] != read_id(borrow.result) ||
+       read.inputs[1] != read_id(index.result) ||
+       !fixed_cell_index_integer(index.type_id, state) ||
+       body.slots[index.slot].is_inout { return none; }
+    return option.Option[FixedCellReadOperands].Some(FixedCellReadOperands(
+        root: root.slot, index: index.slot, index_type: index.type_id));
+}
+
+func fixed_cell_fusion_gap(body ir.Function, row Vec[ir.Instruction], first usize,
+                          end usize, operands FixedCellReadOperands,
+                          getters map.Map[usize, usize], state emitcore.Emitter)
+    bool throws emitcore.Error {
+    let read = row[first];
+    let value = read_id(read.result);
+    let store = row[first + 1];
+    if !read_op(store.op, ir.Op.Store) || !getter_input(store, value) { return false; }
+    var getter = false;
+    var destroyed = false;
+    for var at = first + 1; at < end; at += 1 {
+        let effect = row[at];
+        if fixed_cell_marker(effect.op) { continue; }
+        switch effect.op {
+            case ir.Op.Function: {}
+            case ir.Op.BeginBorrow: {
+                if effect.slot != store.slot { return false; }
+            }
+            case ir.Op.Destroy: {
+                if effect.slot != store.slot || destroyed { return false; }
+                destroyed = true;
+            }
+            case ir.Op.Load: {
+                if !fixed_cell_index_integer(effect.type_id, state) ||
+                   body.slots[effect.slot].is_inout { return false; }
+            }
+            case ir.Op.Store: {
+                if at != first + 1 {
+                    let slot = body.slots[effect.slot];
+                    if effect.slot == operands.root || effect.slot == operands.index ||
+                       slot.is_inout || !fixed_cell_index_integer(slot.type_id, state) {
+                        return false;
+                    }
+                }
+            }
+            case ir.Op.Constant: {
+                if !fixed_cell_index_integer(effect.type_id, state) { return false; }
+            }
+            case ir.Op.Binary: {
+                if !fixed_cell_index_integer(effect.type_id, state) { return false; }
+                switch effect.binary {
+                    case hir.BinaryOp.Add: {}
+                    case hir.BinaryOp.Subtract: {}
+                    case hir.BinaryOp.Multiply: {}
+                    default: return false;
+                }
+            }
+            case ir.Op.Call: {
+                if getter || option.is_none(effect.origin) || vec.len(effect.inputs) != 2 ||
+                   effect.inputs[1] != value ||
+                   vec.len(emitcore.type_of(state, effect.signature).parameters) != 1 {
+                    return false;
+                }
+                switch fixed_cell_consumer_argument(effect, getters, state) {
+                    case option.Option.Some(receiver): {
+                        if receiver != read.type_id { return false; }
+                    }
+                    case option.Option.None: return false;
+                }
+                getter = true;
+            }
+            default: return false;
+        }
+    }
+    return getter && destroyed;
+}
+
+// Compare consecutive eligible reads in a block. The intervening ranges
+// never overlap, so the scan stays linear.
+func identify_fused_fixed_cell_reads(body ir.Function, getters map.Map[usize, usize],
+                                    state inout emitcore.Emitter) throws emitcore.Error {
+    let pairs = map.new[usize, usize]();
+    for block in body.blocks {
+        let row = block.instructions;
+        var previous = option.Option[usize].None;
+        for var at usize = 0; at < vec.len(row); at += 1 {
+            let read = row[at];
+            if !read_op(read.op, ir.Op.VecRead) || option.is_none(read.result) ||
+               !read_plan_marks(state.frame.immediate_fixed_cell_reads,
+                                read_id(read.result)) { continue; }
+            let prior = previous;
+            previous = option.Option[usize].Some(at);
+            if option.is_none(prior) || at < 3 { continue; }
+            let first = read_id(prior);
+            if first + 1 >= at - 3 || row[first].type_id != read.type_id { continue; }
+            switch fixed_cell_read_operands(body, row, first, state) {
+                case option.Option.Some(a): {
+                    switch fixed_cell_read_operands(body, row, at, state) {
+                        case option.Option.Some(b): {
+                            if a.root == b.root && a.index == b.index &&
+                               a.index_type == b.index_type &&
+                               fixed_cell_fusion_gap(body, row, first, at - 3, a,
+                                                     getters, state) {
+                                map.insert(pairs, read_id(read.result),
+                                    read_id(row[first].result));
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+    }
+    if map.len(pairs) != 0 {
+        state.frame.fused_fixed_cell_reads = option.Option[map.Map[usize, usize]].Some(pairs);
+    }
+}
+
 func identify_immediate_fixed_cell_reads(body ir.Function, state inout emitcore.Emitter)
     throws emitcore.Error {
     if !state.d.closed_gc_world || !state.c.single_thread_vec_refs || body.is_async ||
@@ -1758,12 +1897,14 @@ func identify_immediate_fixed_cell_reads(body ir.Function, state inout emitcore.
         }
         for value in row.terminator.inputs { read_use(index, value); }
     }
+    var eligible usize = 0;
     for site in sites {
         if read_id(map.get(index.uses, site.value)) != 3 ||
            accesses[site.temporary] != 2 || destroys[site.temporary] != 1 {
             continue;
         }
         read_mark(state.frame.immediate_fixed_cell_reads, site.value);
+        eligible += 1;
     }
     if vec.len(state.frame.immediate_fixed_cell_reads) != 0 &&
        option.is_none(state.frame.getter_temporary_owned) {
@@ -1771,4 +1912,5 @@ func identify_immediate_fixed_cell_reads(body ir.Function, state inout emitcore.
             option.Option[map.Map[usize, emitcore.Value]].Some(
                 map.new[usize, emitcore.Value]());
     }
+    if eligible >= 2 { identify_fused_fixed_cell_reads(body, getters, inout state); }
 }
