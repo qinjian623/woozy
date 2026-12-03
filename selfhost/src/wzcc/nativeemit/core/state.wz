@@ -271,6 +271,7 @@ pub struct FunctionFrame {
     pub projected_vec_temporaries Vec[bool];
     pub projected_vec_copies Vec[bool];
     pub borrowed_index_receivers Vec[bool];
+    pub borrowed_index_receivers_with_live_copy Vec[bool];
     pub borrowed_index_temporaries option.Option[map.Map[usize, usize]];
     pub index_receiver_runtime_required option.Option[Value];
     pub borrowed_getter_calls option.Option[map.Map[usize, VecGetterProjection]];
@@ -326,6 +327,7 @@ pub func empty_frame() FunctionFrame {
         projected_vec_reads: [], projected_vec_temporaries: [],
         projected_vec_copies: [],
         borrowed_index_receivers: [],
+        borrowed_index_receivers_with_live_copy: [],
         borrowed_index_temporaries: option.Option[map.Map[usize, usize]].None,
         index_receiver_runtime_required: option.Option[Value].None,
         borrowed_getter_calls: option.Option[map.Map[usize, VecGetterProjection]].None,

@@ -736,7 +736,9 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             switch instruction.result {
                 case option.Option.Some(id): {
                     if read_plan_marks(state.frame.borrowed_index_receivers, id) {
-                        emit_index_receiver_arc(value, true, inout state);
+                        let live_copy = read_plan_marks(
+                            state.frame.borrowed_index_receivers_with_live_copy, id);
+                        emit_index_receiver_arc(value, true, live_copy, inout state);
                         return option.Option[emitcore.Value].Some(value);
                     }
                     if patternborrow.marked(state.frame.borrowed_pattern_copies, id) ||
@@ -799,7 +801,7 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             switch borrowed_index_temporary(instruction.slot, state) {
                 case option.Option.Some(id): {
                     let receiver = emitcore.b_value_binding(state, id).value;
-                    emit_index_receiver_arc(receiver, false, inout state);
+                    emit_index_receiver_arc(receiver, false, false, inout state);
                     return emitvalues.c_none_result();
                 }
                 case option.Option.None: {}

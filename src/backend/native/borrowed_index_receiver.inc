@@ -1,4 +1,5 @@
   std::set<ValueId> borrowed_index_receivers;
+  std::set<ValueId> borrowed_index_receivers_with_live_copy;
   std::map<LocalSlotId, ValueId> borrowed_index_temporary;
   llvm::Value *index_receiver_runtime_required = nullptr;
 
@@ -51,20 +52,23 @@
   void identify_borrowed_index_receivers(const ir::Function &f) {
     using ir::Op;
     borrowed_index_receivers.clear();
+    borrowed_index_receivers_with_live_copy.clear();
     borrowed_index_temporary.clear();
     index_receiver_runtime_required = nullptr;
     if (!single_thread_vec_refs || f.async) return;
 
     struct Candidate { ValueId copy; LocalSlotId temporary; };
     std::vector<Candidate> candidates;
-    // Captures are borrowed from a closure environment that owns them for the
-    // call. Only the final scalar read can use this small straight-line proof:
-    // an earlier live copy must retain its normal saturation effect.
+    std::vector<std::pair<Candidate, Candidate>> capture_pairs;
+    // The closure environment owns a capture for the call. Prove either one
+    // read or two reads of the same capture, all the way to their old destroys.
     const auto hf = hir_functions.find(f.symbol);
     if (hf != hir_functions.end() && !hf->second->captures.empty() &&
         f.blocks.size() == 1 && f.handlers.empty()) {
       const auto &row = f.blocks.front().instructions;
-      for (size_t p = 0; p + 4 < row.size(); ++p) {
+      struct CapturedSite { Candidate candidate; LocalSlotId capture; };
+      auto capture_at = [&](size_t p) -> std::optional<CapturedSite> {
+        if (p + 4 >= row.size()) return std::nullopt;
         const auto &load = row[p], &copy = row[p+1], &store = row[p+2];
         const auto &index = row[p+3], &read = row[p+4];
         if (load.op != Op::load || !load.result || copy.op != Op::copy ||
@@ -74,22 +78,24 @@
             store.inputs[0] != *copy.result || index.op != Op::constant || !index.result ||
             read.op != Op::vec_read || !index_integer(type(read.type).kind) ||
             read.inputs.size() != 2 || read.inputs[0] != *copy.result ||
-            read.inputs[1] != *index.result) continue;
+            read.inputs[1] != *index.result) return std::nullopt;
         const auto &anchor = f.slots[load.slot.value];
         const auto &temp = f.slots[store.slot.value];
         if (anchor.owner || anchor.parameter || anchor.inout || !anchor.binding ||
             !temp.owner || temp.owner->kind != hir::OwnerKind::temporary ||
-            temp.owner->identity != copy.origin->value) continue;
-        bool capture = false;
-        for (const auto &c : hf->second->captures)
-          if (anchor.binding == c.local && anchor.type == c.type) capture = true;
-        if (!capture) continue;
-        for (size_t n = p + 5; n < row.size(); ++n) {
+            temp.owner->identity != copy.origin->value) return std::nullopt;
+        for (const auto &capture : hf->second->captures)
+          if (anchor.binding == capture.local && anchor.type == capture.type)
+            return CapturedSite{{*copy.result, store.slot}, load.slot};
+        return std::nullopt;
+      };
+      auto skip_passive = [&](size_t n) {
+        for (; n < row.size(); ++n) {
           const auto &i = row[n];
-          if (i.op == Op::destroy && i.slot == store.slot) {
-            candidates.push_back({*copy.result, store.slot});
-            break;
-          }
+          // Leave the Load that starts a possible second capture read with
+          // its Copy. Any other Copy still ends the permitted interval.
+          if (i.op == Op::load && n + 1 < row.size() &&
+              row[n + 1].op == Op::copy) break;
           switch (i.op) {
           case Op::constant: case Op::load: case Op::borrow:
           case Op::begin_borrow: case Op::end_borrow:
@@ -102,6 +108,32 @@
           }
           break;
         }
+        return n;
+      };
+      auto destroys = [&](size_t n, LocalSlotId temporary) {
+        return n < row.size() && row[n].op == Op::destroy &&
+               row[n].slot == temporary;
+      };
+      for (size_t p = 0; p + 4 < row.size(); ++p) {
+        const auto first = capture_at(p);
+        if (!first) continue;
+        const size_t next = skip_passive(p + 5);
+        if (destroys(next, first->candidate.temporary)) {
+          candidates.push_back(first->candidate);
+          continue;
+        }
+        const auto second = capture_at(next);
+        if (!second || second->capture != first->capture ||
+            second->candidate.temporary == first->candidate.temporary)
+          continue;
+        const size_t cleanup = skip_passive(next + 5);
+        const bool first_destroyed = destroys(cleanup, first->candidate.temporary);
+        if (!first_destroyed && !destroys(cleanup, second->candidate.temporary))
+          continue;
+        const auto remaining = first_destroyed ? second->candidate.temporary
+                                              : first->candidate.temporary;
+        if (destroys(skip_passive(cleanup + 1), remaining))
+          capture_pairs.emplace_back(first->candidate, second->candidate);
       }
     }
     for (const auto &block : f.blocks) {
@@ -176,13 +208,18 @@
         }
       }
     }
-    if (candidates.empty()) return;
+    if (candidates.empty() && capture_pairs.empty()) return;
 
     std::map<ValueId, size_t> uses;
     std::map<LocalSlotId, size_t> accesses;
-    for (const auto &candidate : candidates) {
+    auto count_candidate = [&](const Candidate &candidate) {
       uses.emplace(candidate.copy, 0);
       accesses.emplace(candidate.temporary, 0);
+    };
+    for (const auto &candidate : candidates) count_candidate(candidate);
+    for (const auto &[first, second] : capture_pairs) {
+      count_candidate(first);
+      count_candidate(second);
     }
     auto count_use = [&](ValueId id) {
       if (auto found = uses.find(id); found != uses.end()) ++found->second;
@@ -202,15 +239,25 @@
       }
       for (auto value : block.terminator.inputs) count_use(value);
     }
-    for (const auto &candidate : candidates) {
-      if (uses.at(candidate.copy) == 2 && accesses.at(candidate.temporary) == 2) {
-        borrowed_index_receivers.insert(candidate.copy);
-        borrowed_index_temporary.emplace(candidate.temporary, candidate.copy);
-      }
+    auto verified = [&](const Candidate &candidate) {
+      return uses.at(candidate.copy) == 2 && accesses.at(candidate.temporary) == 2;
+    };
+    auto mark = [&](const Candidate &candidate) {
+      borrowed_index_receivers.insert(candidate.copy);
+      borrowed_index_temporary.emplace(candidate.temporary, candidate.copy);
+    };
+    for (const auto &candidate : candidates)
+      if (verified(candidate)) mark(candidate);
+    for (const auto &[first, second] : capture_pairs) {
+      if (!verified(first) || !verified(second)) continue;
+      mark(first);
+      mark(second);
+      borrowed_index_receivers_with_live_copy.insert(second.copy);
     }
   }
 
-  void emit_index_receiver_arc(llvm::Value *receiver, bool retain) {
+  void emit_index_receiver_arc(llvm::Value *receiver, bool retain,
+                               bool live_copy = false) {
     // The site proof puts the copy and its only destroy on one path, and the
     // linked observer decision is invariant. The two actions therefore share
     // that decision directly; neither needs to load temporary active storage.
@@ -226,8 +273,14 @@
     if (retain) {
       builder.SetInsertPoint(borrow);
       auto *refs = vec_field(receiver, 0, builder.getInt64Ty());
-      auto *maximum = llvm::ConstantInt::get(builder.getInt64Ty(), ~uint64_t{0});
-      guard(builder.CreateICmpEQ(refs, maximum), 7, {SourceSnapshotId{0}, 0, 0});
+      // The first omitted retain is still logically live here. Check for
+      // saturation at this Copy, after the first element's bounds checks.
+      const auto maximum = ~uint64_t{0};
+      auto *limit = llvm::ConstantInt::get(builder.getInt64Ty(),
+                                           live_copy ? maximum - 1 : maximum);
+      auto *saturated = live_copy ? builder.CreateICmpUGE(refs, limit)
+                                  : builder.CreateICmpEQ(refs, limit);
+      guard(saturated, 7, {SourceSnapshotId{0}, 0, 0});
       builder.CreateBr(next);
     }
     builder.SetInsertPoint(next);

@@ -29,11 +29,12 @@ func before_box(left box.Box[i32], right box.Box[i32]) bool {
 
 // make_scaled_heap returns a heap whose comparator captures a Vec handle. The
 // caller scope ends before the heap is used, so the heap must retain the
-// captured environment itself. factor[0] == -1 makes this a min-heap.
+// captured environment itself. The comparator reads two distinct indices
+// in one expression. Negating both priorities makes this a min-heap.
 func make_scaled_heap() heap.Heap[i32] {
-    let factor = vec.make[i32](1, -1);
+    let factor Vec[i32] = [-1, 16];
     let captured = func(left i32, right i32) bool {
-        return left * factor[0] > right * factor[0];
+        return left * factor[0] + factor[1] > 16 - right;
     };
     return heap.new[i32](captured);
 }

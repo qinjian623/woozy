@@ -1964,7 +1964,8 @@ class Emitter {
     switch (i.op) {
     case ir::Op::copy:
       if (borrowed_index_receivers.contains(*i.result)) {
-        emit_index_receiver_arc(args[0], true);
+        emit_index_receiver_arc(args[0], true,
+            borrowed_index_receivers_with_live_copy.contains(*i.result));
         v = args[0];
       } else
         v = borrowed_pattern_copies.contains(*i.result) ||

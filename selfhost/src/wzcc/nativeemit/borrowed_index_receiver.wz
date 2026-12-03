@@ -10,6 +10,8 @@ import "std/option" as option;
 import "std/vec" as vec;
 
 struct IndexReceiver { copy usize; temporary usize; }
+struct CapturedIndexReceiver { site IndexReceiver; capture usize; }
+struct CapturedIndexPair { first IndexReceiver; second IndexReceiver; }
 
 func index_integer(kind model.TypeKind) bool {
     switch kind {
@@ -180,12 +182,84 @@ func capture_index_anchor(slot ir.Slot, captures Vec[hir.CaptureBinding]) bool {
     return false;
 }
 
-// The closure environment owns the capture for the call. The last read
-// before its temporary's Destroy needs no extra owner when only passive
-// operations follow it. In particular, another Copy must see the old
-// refcount and preserve the original order of overflow checks.
+func captured_index_receiver_at(body ir.Function, row Vec[ir.Instruction], at usize,
+                                captures Vec[hir.CaptureBinding], state emitcore.Emitter)
+    option.Option[CapturedIndexReceiver] throws emitcore.Error {
+    let none = option.Option[CapturedIndexReceiver].None;
+    if at + 4 >= vec.len(row) { return none; }
+    let load = row[at];
+    let copy = row[at + 1];
+    let store = row[at + 2];
+    let index = row[at + 3];
+    let read = row[at + 4];
+    if !read_op(load.op, ir.Op.Load) || option.is_none(load.result) ||
+       !read_op(copy.op, ir.Op.Copy) || option.is_none(copy.result) ||
+       option.is_none(copy.origin) || !getter_input(copy, read_id(load.result)) ||
+       !read_is_vec(copy.type_id, state) || !read_op(store.op, ir.Op.Store) ||
+       !getter_input(store, read_id(copy.result)) ||
+       !read_op(index.op, ir.Op.Constant) || option.is_none(index.result) ||
+       !read_op(read.op, ir.Op.VecRead) || vec.len(read.inputs) != 2 ||
+       !index_integer(emitcore.type_of(state, read.type_id).kind) ||
+       read.inputs[0] != read_id(copy.result) ||
+       read.inputs[1] != read_id(index.result) { return none; }
+    if !capture_index_anchor(body.slots[load.slot], captures) { return none; }
+    switch body.slots[store.slot].owner {
+        case option.Option.Some(owner): {
+            if !read_owner(body.slots[store.slot], hir.OwnerKind.Temporary) ||
+               owner.identity != u64(read_id(copy.origin)) { return none; }
+        }
+        case option.Option.None: return none;
+    }
+    let site = IndexReceiver(copy: read_id(copy.result), temporary: store.slot);
+    return option.Option[CapturedIndexReceiver].Some(
+        CapturedIndexReceiver(site: site, capture: load.slot));
+}
+
+func capture_index_cleanup(row Vec[ir.Instruction], start usize, state inout emitcore.Emitter)
+    usize throws emitcore.Error {
+    for var next = start; next < vec.len(row); next += 1 {
+        let effect = row[next];
+        switch effect.op {
+            case ir.Op.Constant: continue;
+            case ir.Op.Load: {
+                // Leave a possible second receiver's Load next to its Copy.
+                if next + 1 < vec.len(row) && read_op(row[next + 1].op, ir.Op.Copy) {
+                    return next;
+                }
+                continue;
+            }
+            case ir.Op.Borrow: continue;
+            case ir.Op.BeginBorrow: continue;
+            case ir.Op.EndBorrow: continue;
+            case ir.Op.OwnershipBegin: continue;
+            case ir.Op.OwnershipEnd: continue;
+            case ir.Op.ExitBegin: continue;
+            case ir.Op.Unary: {
+                if !emitvalues.owning(effect.type_id, inout state) { continue; }
+            }
+            case ir.Op.Binary: {
+                if !emitvalues.owning(effect.type_id, inout state) { continue; }
+            }
+            case ir.Op.Convert: {
+                if !emitvalues.owning(effect.type_id, inout state) { continue; }
+            }
+            default: {}
+        }
+        return next;
+    }
+    return vec.len(row);
+}
+
+func destroys_index_receiver(row Vec[ir.Instruction], at usize, site IndexReceiver) bool {
+    return at < vec.len(row) && read_op(row[at].op, ir.Op.Destroy) &&
+        row[at].slot == site.temporary;
+}
+
+// The closure environment owns the capture for the entire call. Match a
+// single read or a pair of reads of that same capture through their destroys.
 func capture_index_receivers(body ir.Function, captures Vec[hir.CaptureBinding],
-                             sites Vec[IndexReceiver], state inout emitcore.Emitter)
+                             sites Vec[IndexReceiver], pairs Vec[CapturedIndexPair],
+                             state inout emitcore.Emitter)
     throws emitcore.Error {
     if vec.len(captures) == 0 || vec.len(body.blocks) != 1 ||
        vec.len(body.handlers) != 0 || vec.len(state.frame.borrowed_text_patterns) != 0 {
@@ -193,60 +267,46 @@ func capture_index_receivers(body ir.Function, captures Vec[hir.CaptureBinding],
     }
     let row = body.blocks[0].instructions;
     for var at usize = 0; at + 4 < vec.len(row); at += 1 {
-        let load = row[at];
-        let copy = row[at + 1];
-        let store = row[at + 2];
-        let index = row[at + 3];
-        let read = row[at + 4];
-        if !read_op(load.op, ir.Op.Load) || option.is_none(load.result) ||
-           !read_op(copy.op, ir.Op.Copy) || option.is_none(copy.result) ||
-           option.is_none(copy.origin) || !getter_input(copy, read_id(load.result)) ||
-           !read_is_vec(copy.type_id, state) || !read_op(store.op, ir.Op.Store) ||
-           !getter_input(store, read_id(copy.result)) ||
-           !read_op(index.op, ir.Op.Constant) || option.is_none(index.result) ||
-           !read_op(read.op, ir.Op.VecRead) || vec.len(read.inputs) != 2 ||
-           !index_integer(emitcore.type_of(state, read.type_id).kind) ||
-           read.inputs[0] != read_id(copy.result) ||
-           read.inputs[1] != read_id(index.result) { continue; }
-
-        if !capture_index_anchor(body.slots[load.slot], captures) { continue; }
-        switch body.slots[store.slot].owner {
-            case option.Option.Some(owner): {
-                if !read_owner(body.slots[store.slot], hir.OwnerKind.Temporary) ||
-                   owner.identity != u64(read_id(copy.origin)) { continue; }
-            }
-            case option.Option.None: continue;
-        }
-
-        for var next = at + 5; next < vec.len(row); next += 1 {
-            let effect = row[next];
-            if read_op(effect.op, ir.Op.Destroy) && effect.slot == store.slot {
-                vec.push(sites, IndexReceiver(copy: read_id(copy.result), temporary: store.slot));
-                break;
-            }
-            switch effect.op {
-                case ir.Op.Constant: continue;
-                case ir.Op.Load: continue;
-                case ir.Op.Borrow: continue;
-                case ir.Op.BeginBorrow: continue;
-                case ir.Op.EndBorrow: continue;
-                case ir.Op.OwnershipBegin: continue;
-                case ir.Op.OwnershipEnd: continue;
-                case ir.Op.ExitBegin: continue;
-                case ir.Op.Unary: {
-                    if !emitvalues.owning(effect.type_id, inout state) { continue; }
+        switch captured_index_receiver_at(body, row, at, captures, state) {
+            case option.Option.Some(first): {
+                let next = capture_index_cleanup(row, at + 5, inout state);
+                if destroys_index_receiver(row, next, first.site) {
+                    vec.push(sites, first.site);
+                    continue;
                 }
-                case ir.Op.Binary: {
-                    if !emitvalues.owning(effect.type_id, inout state) { continue; }
+                switch captured_index_receiver_at(body, row, next, captures, state) {
+                    case option.Option.Some(second): {
+                        if second.capture != first.capture ||
+                           second.site.temporary == first.site.temporary { continue; }
+                        let cleanup = capture_index_cleanup(row, next + 5, inout state);
+                        var remaining = first.site;
+                        if destroys_index_receiver(row, cleanup, first.site) {
+                            remaining = second.site;
+                        } else if !destroys_index_receiver(row, cleanup, second.site) {
+                            continue;
+                        }
+                        let end = capture_index_cleanup(row, cleanup + 1, inout state);
+                        if destroys_index_receiver(row, end, remaining) {
+                            vec.push(pairs, CapturedIndexPair(first: first.site,
+                                                            second: second.site));
+                        }
+                    }
+                    case option.Option.None: {}
                 }
-                case ir.Op.Convert: {
-                    if !emitvalues.owning(effect.type_id, inout state) { continue; }
-                }
-                default: {}
             }
-            break;
+            case option.Option.None: {}
         }
     }
+}
+
+func index_receiver_verified(site IndexReceiver, uses map.Map[usize, usize], accesses Vec[usize]) bool {
+    return read_id(map.get(uses, site.copy)) == 2 && accesses[site.temporary] == 2;
+}
+
+func mark_index_receiver(site IndexReceiver, temporaries map.Map[usize, usize],
+                         state inout emitcore.Emitter) {
+    read_mark(state.frame.borrowed_index_receivers, site.copy);
+    map.insert(temporaries, site.temporary, site.copy);
 }
 
 func identify_borrowed_index_receivers(body ir.Function,
@@ -254,9 +314,10 @@ func identify_borrowed_index_receivers(body ir.Function,
     throws emitcore.Error {
     if !state.c.single_thread_vec_refs || body.is_async { return; }
     let sites = vec.empty[IndexReceiver]();
+    let pairs = vec.empty[CapturedIndexPair]();
     switch hf {
         case option.Option.Some(function): {
-            capture_index_receivers(body, function.captures, sites, inout state);
+            capture_index_receivers(body, function.captures, sites, pairs, inout state);
         }
         case option.Option.None: {}
     }
@@ -278,9 +339,13 @@ func identify_borrowed_index_receivers(body ir.Function,
             }
         }
     }
-    if vec.len(sites) == 0 { return; }
+    if vec.len(sites) == 0 && vec.len(pairs) == 0 { return; }
     let uses = map.new[usize, usize]();
     for site in sites { map.insert(uses, site.copy, 0); }
+    for pair in pairs {
+        map.insert(uses, pair.first.copy, 0);
+        map.insert(uses, pair.second.copy, 0);
+    }
     let accesses = vec.make[usize](vec.len(body.slots), 0);
     for block in body.blocks {
         for i in block.instructions {
@@ -293,9 +358,16 @@ func identify_borrowed_index_receivers(body ir.Function,
     }
     let temporaries = map.new[usize, usize]();
     for site in sites {
-        if read_id(map.get(uses, site.copy)) == 2 && accesses[site.temporary] == 2 {
-            read_mark(state.frame.borrowed_index_receivers, site.copy);
-            map.insert(temporaries, site.temporary, site.copy);
+        if index_receiver_verified(site, uses, accesses) {
+            mark_index_receiver(site, temporaries, inout state);
+        }
+    }
+    for pair in pairs {
+        if index_receiver_verified(pair.first, uses, accesses) &&
+           index_receiver_verified(pair.second, uses, accesses) {
+            mark_index_receiver(pair.first, temporaries, inout state);
+            mark_index_receiver(pair.second, temporaries, inout state);
+            read_mark(state.frame.borrowed_index_receivers_with_live_copy, pair.second.copy);
         }
     }
     if vec.len(state.frame.borrowed_index_receivers) != 0 {
@@ -310,7 +382,8 @@ func borrowed_index_temporary(slot usize, state emitcore.Emitter) option.Option[
     }
 }
 
-func emit_index_receiver_arc(receiver emitcore.Value, retain bool, state inout emitcore.Emitter)
+func emit_index_receiver_arc(receiver emitcore.Value, retain bool, live_copy bool,
+                             state inout emitcore.Emitter)
     throws emitcore.Error {
     var required = emitvalues.c_false();
     switch state.frame.index_receiver_runtime_required {
@@ -331,8 +404,16 @@ func emit_index_receiver_arc(receiver emitcore.Value, retain bool, state inout e
     if retain {
         emitcore.position(borrow, inout state);
         let refs = emitcore.vec_field(receiver, 0, "i64", inout state);
-        let maximum = emitvalues.c_icmp("eq", "i64", refs.reference, "18446744073709551615", inout state);
-        emitcore.guard(maximum, 7, model.Span(snapshot: 0, begin_byte: 0, end_byte: 0), inout state);
+        var predicate = "eq";
+        var limit = "18446744073709551615";
+        // The first omitted copy still contributes one logical reference.
+        // Keep this guard at the second copy, after the first bounds checks.
+        if live_copy {
+            predicate = "uge";
+            limit = "18446744073709551614";
+        }
+        let saturated = emitvalues.c_icmp(predicate, "i64", refs.reference, limit, inout state);
+        emitcore.guard(saturated, 7, model.Span(snapshot: 0, begin_byte: 0, end_byte: 0), inout state);
         emitvalues.c_branch(next, inout state);
     }
     emitcore.position(next, inout state);
