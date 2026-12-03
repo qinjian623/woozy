@@ -91,6 +91,14 @@ func check_legacy() i32 {
     if vec.len(runes) != 2 || runes[0] != 0x4e2d || runes[1] != 0x1f600 {
         return 120;
     }
+    if vec.len(text.runes("")) != 0 { return 120; }
+    let rune_source = "中" + text.repeat("A\0z",3) + "😀";
+    let ascii_runes = text.runes(rune_source[1:text.len(rune_source)-1]);
+    if vec.len(ascii_runes) != 9 { return 120; }
+    for var index usize = 0; index < vec.len(ascii_runes); index += 3 {
+        if ascii_runes[index] != 65 || ascii_runes[index+1] != 0 ||
+           ascii_runes[index+2] != 122 { return 120; }
+    }
     try {
         if text.from_bytes_range(bytes,0,vec.len(bytes)) != "中\0😀" { return 121; }
         let selected = text.from_bytes_range(bytes,4,8);

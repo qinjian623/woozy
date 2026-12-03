@@ -87,13 +87,19 @@ pub func compact_cursor_slice(value string, first u64, end u64) string {
 }
 
 pub func runes(value string) Vec[u32] {
-    let out = vec.empty[u32]();
     let length = len(value);
-    vec.reserve(out,length);
+    if length == 0 { return vec.empty[u32](); }
+    let out = vec.make[u32](length,0);
+    if byte_len(value) == length {
+        for var index usize = 0; index < length; index += 1 {
+            out[index] = value[index];
+        }
+        return out;
+    }
     var cursor u64 = 0;
     for var index usize = 0; index < length; index += 1 {
         let read = __woozy_text_cursor_read(value,cursor);
-        vec.push(out,u32(read >> 32));
+        out[index] = u32(read >> 32);
         cursor += read & CURSOR_STEP_MASK;
     }
     return out;
