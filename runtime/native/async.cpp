@@ -237,6 +237,9 @@ struct Future {
   Future *scope_waiters;
   Future *next_scope_waiter;
   Future *scope_wait_group;
+  // Borrowed pointer to the link that points at this Future: g_all or
+  // its predecessor's next_all. Null once unlinked. Protected by g_lock.
+  Future **registry_link;
 };
 
 struct ScopeLink {
@@ -475,6 +478,9 @@ Future *new_future(uint32_t kind) noexcept;
 void registry_add(Future *future) noexcept {
   ExecutorLockGuard guard;
   future->next_all = g_all;
+  future->registry_link = &g_all;
+  if (g_all)
+    g_all->registry_link = &future->next_all;
   g_all = future;
   if (future->kind == kKindTask)
     ++g_live_tasks;
@@ -485,22 +491,26 @@ void registry_add(Future *future) noexcept {
 #endif
 }
 
-bool registry_remove(Future *future) noexcept {
-  ExecutorLockGuard guard;
-  Future **link = &g_all;
-  while (*link && *link != future)
-    link = &(*link)->next_all;
-  if (*link != future) {
-    // Already unregistered (completion happens before final release); do not
-    // decrement the pending-task counter twice.
-    future->next_all = nullptr;
+// The caller holds the executor lock. Completion and final release can
+// both try to unlink the same Future; only the first removes a live task.
+bool registry_remove_locked(Future *future) noexcept {
+  Future **link = future->registry_link;
+  if (!link)
     return false;
-  }
-  *link = future->next_all;
+  Future *next = future->next_all;
+  *link = next;
+  if (next)
+    next->registry_link = link;
   future->next_all = nullptr;
+  future->registry_link = nullptr;
   if (future->kind == kKindTask && g_live_tasks)
     --g_live_tasks;
   return true;
+}
+
+bool registry_remove(Future *future) noexcept {
+  ExecutorLockGuard guard;
+  return registry_remove_locked(future);
 }
 
 // Take a reference only when the strong count is already non-zero, decided by a
@@ -557,18 +567,12 @@ Future *registry_next_retained(Future *future) noexcept {
 // Future is freed only after this unlink, so a concurrent walk holding the lock
 // can still read a zero-count node's chain but never a freed node.
 void unlink_executor_tables_locked(Future *future) noexcept {
-  Future **link = &g_all;
-  while (*link && *link != future)
-    link = &(*link)->next_all;
-  if (*link == future) {
-    *link = future->next_all;
-    if (future->kind == kKindTask && g_live_tasks)
-      --g_live_tasks;
 #if defined(__APPLE__)
+  if (registry_remove_locked(future))
     wake_event_queue_locked();
+#else
+  (void)registry_remove_locked(future);
 #endif
-  }
-  future->next_all = nullptr;
   if (future->flags & kQueued) {
     Future *previous = nullptr;
     Future *current = g_ready_head;
@@ -1578,6 +1582,7 @@ Future *new_future(uint32_t kind) noexcept {
   future->scope_waiters = nullptr;
   future->next_scope_waiter = nullptr;
   future->scope_wait_group = nullptr;
+  future->registry_link = nullptr;
   // A timer or descriptor future has no frame metadata and no completion
   // handshake, so it is complete when constructed. The caller registers it once
   // its own fields are initialized. A task joins the registry in publish_v2,
