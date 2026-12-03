@@ -13,7 +13,7 @@ func execute(line string) string throws tz.Error {
     var instant i64 = 0;
     try { instant = strconv.parse_i64(parts[2]); }
     catch error strconv.Error { throw tz.Error.OutOfRange; }
-    if parts[0] == "data" {
+    if parts[0] == "data" || parts[0] == "data-offset" {
         let parsed = tz.load_from("fixtures",parts[1]);
         return tz.name(parsed);
     }
@@ -48,7 +48,13 @@ func main() i32 throws os.Error {
                         case tz.Error.Nonexistent: io.println("nonexistent");
                         case tz.Error.Ambiguous(first,last): io.println("ambiguous:"+strconv.format_i64(first)+","+strconv.format_i64(last));
                         case tz.Error.InvalidName: io.println("invalid-name");
-                        case tz.Error.InvalidData(offset): io.println("invalid-data");
+                        case tz.Error.InvalidData(offset): {
+                            if text.starts_with(line,"data-offset|") {
+                                io.println("invalid-data:"+strconv.format_u64(u64(offset)));
+                            } else {
+                                io.println("invalid-data");
+                            }
+                        }
                         case tz.Error.OutOfRange: io.println("out-of-range");
                         case tz.Error.UnsupportedLeapSeconds: io.println("leap-clock");
                         case tz.Error.Io(cause): io.println("io-error");

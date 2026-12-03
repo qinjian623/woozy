@@ -454,6 +454,10 @@ def make_synthetic(out: Path) -> tuple[dict[str, SyntheticFixture], dict[str, tu
         "bad_std_value",
         tzif.make_tzif(2, types=one_type, footer="AAA0", std=[2], ut=[0]),
     )
+    add_invalid(
+        "bad_ut_without_standard",
+        tzif.make_tzif(2, types=one_type, footer="AAA0", ut=[1]),
+    )
 
     footer_cases = [
         ("footer_shortname", 2, "AA0"),
@@ -833,6 +837,17 @@ def data_parse_cases(
     for name in sorted(invalid):
         lines.append(f"data|{name}|0")
         expected.append(invalid[name][1])
+    # A truncated integer read reports the first unavailable byte. For the
+    # indicator fixtures, the two flag bytes immediately precede the footer.
+    footer_size = len(b"\nAAA0\n")
+    for name, offset in (
+        ("truncated_header", len(invalid["truncated_header"][0])),
+        ("bad_std_value", len(invalid["bad_std_value"][0]) - footer_size - 2),
+        ("bad_std_ut", len(invalid["bad_std_ut"][0]) - footer_size - 1),
+        ("bad_ut_without_standard", len(invalid["bad_ut_without_standard"][0]) - footer_size - 1),
+    ):
+        lines.append(f"data-offset|{name}|0")
+        expected.append(f"invalid-data:{offset}")
     bad_names = [
         "/etc/passwd",
         "../etc/passwd",
