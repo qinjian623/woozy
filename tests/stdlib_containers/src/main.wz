@@ -958,6 +958,26 @@ func test_vec_api() i32 {
     box.set(taken_box, 70);
     if vec.len(boxes) != 2 || box.get(boxes[0]) != 70 ||
         box.get(boxes[1]) != 8 || box.get(cell) != 70 { return 434; }
+
+    let shared_tail = vec.empty[box.Box[i32]]();
+    var tail_link = weak.empty[box.Box[i32]]();
+    {
+        let owner = box.new[i32](31);
+        tail_link = weak.downgrade(owner);
+        vec.push(shared_tail, owner);
+        vec.push(shared_tail, owner);
+    }
+    {
+        let removed = vec.swap_remove(shared_tail, 1);
+        box.set(removed, 32);
+        if vec.len(shared_tail) != 1 || box.get(shared_tail[0]) != 32 { return 515; }
+    }
+    {
+        let removed = vec.swap_remove(shared_tail, 0);
+        if !vec.is_empty(shared_tail) || box.get(removed) != 32 { return 516; }
+        if option.is_none(weak.upgrade(tail_link)) { return 517; }
+    }
+    if option.is_some(weak.upgrade(tail_link)) { return 518; }
     return 0;
 }
 

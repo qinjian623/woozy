@@ -270,6 +270,7 @@ pub struct FunctionFrame {
     pub borrowed_pattern_slots Vec[bool];
     pub borrowed_text_patterns Vec[bool];
     pub transferred_pattern_subjects option.Option[map.Map[usize, usize]];
+    pub checked_pattern_transfers option.Option[map.Map[usize, usize]];
     pub borrowed_vec_read option.Option[VecReadBorrowPlan];
     pub projected_vec_reads Vec[bool];
     pub projected_vec_temporaries Vec[bool];
@@ -331,6 +332,7 @@ pub func empty_frame() FunctionFrame {
         function_values: [], slots: [],
         borrowed_pattern_copies: [], borrowed_pattern_slots: [], borrowed_text_patterns: [],
         transferred_pattern_subjects: option.Option[map.Map[usize, usize]].None,
+        checked_pattern_transfers: option.Option[map.Map[usize, usize]].None,
         borrowed_vec_read: option.Option[VecReadBorrowPlan].None,
         projected_vec_reads: [], projected_vec_temporaries: [],
         projected_vec_copies: [],

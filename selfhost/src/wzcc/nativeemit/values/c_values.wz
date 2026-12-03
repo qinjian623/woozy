@@ -1091,6 +1091,61 @@ pub func copy_value(type_id usize, value emitcore.Value, state inout emitcore.Em
     return value;
 }
 
+pub func c_copy_or_transfer_pattern_payload(type_id usize, value emitcore.Value,
+                                            subject usize, state inout emitcore.Emitter)
+                                            throws emitcore.Error {
+    var owner_id = type_id;
+    var owner = value;
+    if emitcore.b_kind_is(emitcore.type_of(state, type_id).kind, model.TypeKind.NominalStruct) {
+        let fields = emitcore.aggregate_fields(type_id, option.Option[usize].None, inout state);
+        if vec.len(fields) != 1 { throw emitcore.invalid("invalid pattern owner shape"); }
+        owner_id = fields[0].type_id;
+        owner = c_extract("ptr", value, 0, inout state);
+    }
+    let descriptor = emitcore.type_of(state, owner_id);
+    let compact = emitcore.b_kind_is(descriptor.kind, model.TypeKind.BoxCell) &&
+        compact_box_element(descriptor.type_args[0], inout state);
+
+    let runtime = vec_rc_requires_runtime(inout state);
+    let available = c_binop("xor", "i1", runtime.reference, "true", inout state);
+    let nonnull = c_icmp("ne", "ptr", owner.reference, "null", inout state);
+    var eligible = c_binop("and", "i1", available.reference, nonnull.reference, inout state);
+    if compact {
+        let marker = c_owner_marker(true, inout state);
+        let marked = c_icmp("ne", "ptr", marker.reference, "null", inout state);
+        eligible = c_binop("and", "i1", eligible.reference, marked.reference, inout state);
+    }
+    let fn = emitcore.current_function(state);
+    let inspect = emitcore.new_block(fn, "pattern.transfer.inspect", inout state);
+    let transfer = emitcore.new_block(fn, "pattern.transfer.move", inout state);
+    let copy = emitcore.new_block(fn, "pattern.transfer.copy", inout state);
+    let done = emitcore.new_block(fn, "pattern.transfer.done", inout state);
+    c_cond_branch(eligible, inspect, copy, inout state);
+
+    emitcore.position(inspect, inout state);
+    var refs = emitcore.Value(type_name: "i64", reference: "");
+    if compact {
+        refs = c_load("i64", owner, inout state);
+    } else {
+        let suffix = emitcore.vec_memory(true, inout state);
+        refs = emitcore.result("i64", "load i64, ptr " + owner.reference + suffix, inout state);
+    }
+    // Preserve the overflow check from the original single projection copy.
+    let adjusted = c_binop("sub", "i64", refs.reference, "1", inout state);
+    let room = c_icmp("ult", "i64", adjusted.reference, "18446744073709551614", inout state);
+    c_cond_branch(room, transfer, copy, inout state);
+
+    emitcore.position(transfer, inout state);
+    let active = c_slot_active(subject, state);
+    c_store(c_false(), active, inout state);
+    c_branch(done, inout state);
+
+    emitcore.position(copy, inout state);
+    let ignored = copy_value(type_id, value, inout state);
+    c_branch(done, inout state);
+    emitcore.position(done, inout state);
+}
+
 pub func c_slot_storage(slot usize, state emitcore.Emitter) emitcore.SlotStorage throws emitcore.Error {
     if slot >= vec.len(state.frame.slots) {
         throw emitcore.invalid("native slot index out of range");

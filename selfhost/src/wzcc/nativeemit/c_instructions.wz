@@ -757,6 +757,19 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
                         emit_index_receiver_arc(value, true, live_copy, inout state);
                         return option.Option[emitcore.Value].Some(value);
                     }
+                    switch state.frame.checked_pattern_transfers {
+                        case option.Option.Some(transfers): {
+                            switch map.get(transfers, id) {
+                                case option.Option.Some(subject): {
+                                    emitvalues.c_copy_or_transfer_pattern_payload(
+                                        instruction.type_id, value, subject, inout state);
+                                    return option.Option[emitcore.Value].Some(value);
+                                }
+                                case option.Option.None: {}
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
                     if patternborrow.marked(state.frame.borrowed_pattern_copies, id) ||
                        patternborrow.marked(state.frame.projected_vec_copies, id) {
                         return option.Option[emitcore.Value].Some(value);

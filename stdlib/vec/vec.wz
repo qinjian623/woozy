@@ -126,7 +126,8 @@ pub func swap_remove[T](values Vec[T], index usize) T {
     // and builds where a Vec observer can see the intermediate ARC operations.
     if !__woozy_vec_keep_copy_effects[T]() {
         if index == length - 1 {
-            switch pop(values) {
+            let popped = __woozy_vec_pop[T](values);
+            switch move popped {
                 case option.Option.Some(last): return move last;
                 case option.Option.None: return values[len(values)];
             }

@@ -7,6 +7,7 @@
   std::set<ValueId> borrowed_pattern_copies;
   std::set<LocalSlotId> borrowed_pattern_slots;
   std::map<LocalSlotId, LocalSlotId> transferred_pattern_subjects;
+  std::map<ValueId, LocalSlotId> checked_pattern_transfers;
   std::set<LocalSlotId> borrowed_text_patterns;
   std::map<size_t, std::vector<LocalSlotId>> restore_text_patterns_at_exit;
   std::map<const ir::Instruction *, std::vector<LocalSlotId>> restore_text_patterns_before;
@@ -60,10 +61,47 @@
     builder.SetInsertPoint(done);
   }
 
+  void copy_or_transfer_pattern_payload(TypeId payload, llvm::Value *value,
+                                        LocalSlotId subject) {
+    const auto compact = *vec_swap_take_compact_owner(payload);
+    const auto kind = type(payload).kind;
+    auto *owner = kind == hir::TypeKind::NominalStruct
+                      ? builder.CreateExtractValue(value, {0})
+                      : value;
+    auto *fn = builder.GetInsertBlock()->getParent();
+    auto *inspect = llvm::BasicBlock::Create(context, "pattern.transfer.inspect", fn);
+    auto *transfer = llvm::BasicBlock::Create(context, "pattern.transfer.move", fn);
+    auto *copy = llvm::BasicBlock::Create(context, "pattern.transfer.copy", fn);
+    auto *done = llvm::BasicBlock::Create(context, "pattern.transfer.done", fn);
+    auto *eligible = builder.CreateAnd(builder.CreateIsNotNull(owner),
+                                       builder.CreateNot(vec_rc_requires_runtime()));
+    if (compact)
+      eligible = builder.CreateAnd(eligible,
+          builder.CreateIsNotNull(single_thread_owner_marker(true)));
+    builder.CreateCondBr(eligible, inspect, copy);
+    builder.SetInsertPoint(inspect);
+    auto *refs = builder.CreateLoad(builder.getInt64Ty(), owner);
+    refs->setAlignment(llvm::Align(8));
+    if (!compact) vec_memory(refs, true);
+    // The original projection creates one extra strong reference. Preserve
+    // its overflow behavior before reusing the owned subject's reference.
+    auto *room = builder.CreateICmpULT(builder.CreateSub(refs, builder.getInt64(1)),
+                                       builder.getInt64(UINT64_MAX - 1));
+    builder.CreateCondBr(room, transfer, copy);
+    builder.SetInsertPoint(transfer);
+    builder.CreateStore(builder.getFalse(), active.at(subject.value));
+    builder.CreateBr(done);
+    builder.SetInsertPoint(copy);
+    copy_value(payload, value);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+  }
+
   void find_borrowed_vec_patterns(const ir::Function &f) {
     borrowed_pattern_copies.clear();
     borrowed_pattern_slots.clear();
     transferred_pattern_subjects.clear();
+    checked_pattern_transfers.clear();
     borrowed_text_patterns.clear();
     restore_text_patterns_at_exit.clear();
     restore_text_patterns_before.clear();
@@ -303,12 +341,14 @@
     };
 
     // Check an already owned Option whose only live payload is the selected
-    // field, then follow its exact defining ownership moves. Local uniqueness is
-    // insufficient for an aliased owner: this producer's Some arm independently
-    // proves no observable callbacks and room for the removed retain.
+    // field, then follow its exact defining ownership moves. The swap-take
+    // producer checks copy effects and refcount room itself. For an ordinary
+    // pop, the Copy instruction still needs those checks before transferring
+    // the subject's reference.
     auto guarded_option_transfer = [&](const Candidate &candidate,
                                        const ir::Instruction &subject_store,
-                                       const ir::Instruction *subject_move) {
+                                       const ir::Instruction *subject_move,
+                                       hir::SystemOperation expected) {
       if (!single_thread_vec_refs || !subject_move || subject_move->op != Op::move)
         return false;
       const auto subject = subject_store.slot;
@@ -341,7 +381,7 @@
       if (origin == definitions.end()) return false;
       const auto *producer = origin->second;
       if (producer->op != Op::system_call ||
-          producer->system != hir::SystemOperation::vec_try_swap_take ||
+          producer->system != expected ||
           uses[*producer->result].size() != 2)
         return false;
       const ir::Instruction *temporary_store = nullptr;
@@ -540,9 +580,13 @@
             // Vec projection masquerading as an owning enum.
             plan_text_comparison(candidate);
           }
-        } else if (!loaded_subject && guarded_option_transfer(candidate, i, load)) {
+        } else if (!loaded_subject && guarded_option_transfer(
+                       candidate, i, load, hir::SystemOperation::vec_try_swap_take)) {
           borrowed_pattern_copies.insert(*candidate.copy->result);
           transferred_pattern_subjects.emplace(candidate.binding, i.slot);
+        } else if (!loaded_subject && guarded_option_transfer(
+                       candidate, i, load, hir::SystemOperation::vec_pop)) {
+          checked_pattern_transfers.emplace(*candidate.copy->result, i.slot);
         } else if (type(candidate.copy->type).kind == hir::TypeKind::Vec &&
                    safe_arm(candidate, i.slot)) {
           borrowed_pattern_copies.insert(*candidate.copy->result);

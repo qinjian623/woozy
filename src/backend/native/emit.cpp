@@ -1971,6 +1971,10 @@ class Emitter {
         emit_index_receiver_arc(args[0], true,
             borrowed_index_receivers_with_live_copy.contains(*i.result));
         v = args[0];
+      } else if (auto transfer = checked_pattern_transfers.find(*i.result);
+                 transfer != checked_pattern_transfers.end()) {
+        copy_or_transfer_pattern_payload(i.type, args[0], transfer->second);
+        v = args[0];
       } else
         v = borrowed_pattern_copies.contains(*i.result) ||
                   projected_vec_copies.contains(*i.result)

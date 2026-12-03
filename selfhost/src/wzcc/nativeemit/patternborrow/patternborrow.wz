@@ -17,6 +17,7 @@ pub struct Plan {
     pub text_slots Vec[bool];
     pub text_restores Vec[Restore];
     pub transfers option.Option[map.Map[usize, usize]];
+    pub checked_transfers option.Option[map.Map[usize, usize]];
 }
 
 struct Point {
@@ -471,7 +472,7 @@ func prior_active(row Vec[ir.Instruction], before usize) option.Option[usize] {
 
 func guarded_option_transfer(body ir.Function, module hir.HirModule, index Index,
                              candidate Candidate, subject_store ir.Instruction,
-                             subject_position usize, test ir.Instruction) bool {
+                             subject_position usize, test ir.Instruction, operation u32) bool {
     let row = body.blocks[candidate.entry].instructions;
     let subject = subject_store.slot;
     let selected = body.blocks[candidate.selected].instructions;
@@ -498,7 +499,7 @@ func guarded_option_transfer(body ir.Function, module hir.HirModule, index Index
        !same_input(subject_store.inputs, test.inputs) || !op_is(source_store.op, ir.Op.Store) ||
        source_store.slot != moved.slot || !op_is(taken.op, ir.Op.Take) ||
        !op_is(temporary_store.op, ir.Op.Store) || taken.slot != temporary_store.slot ||
-       !op_is(producer.op, ir.Op.SystemCall) || option.unwrap_or(producer.system, u32(0)) != 275 ||
+       !op_is(producer.op, ir.Op.SystemCall) || option.unwrap_or(producer.system, u32(0)) != operation ||
        !input_is(source_store.inputs, producer.result) || !input_is(temporary_store.inputs, producer.result) {
         return false;
     }
@@ -525,13 +526,14 @@ func guarded_option_transfer(body ir.Function, module hir.HirModule, index Index
         case option.Option.None: return false;
     }
 }
-func mark_transfer(output inout Plan, binding usize, subject usize) {
-    switch output.transfers {
-        case option.Option.Some(transfers): map.insert(transfers, binding, subject);
+func mark_transfer(destination inout option.Option[map.Map[usize, usize]],
+                   key usize, subject usize) {
+    switch destination {
+        case option.Option.Some(transfers): map.insert(transfers, key, subject);
         case option.Option.None: {
             let transfers = map.new[usize, usize]();
-            map.insert(transfers, binding, subject);
-            output.transfers = option.Option[map.Map[usize, usize]].Some(transfers);
+            map.insert(transfers, key, subject);
+            destination = option.Option[map.Map[usize, usize]].Some(transfers);
         }
     }
 }
@@ -777,7 +779,7 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
                                            body.blocks[candidate.selected].instructions[0].type_id, test.variant) &&
                                        safe_transfer(body, module, index, candidate, i.slot, option.Option[usize].None) {
                                         mark(output.copies, id);
-                                        mark_transfer(inout output, candidate.binding, i.slot);
+                                        mark_transfer(inout output.transfers, candidate.binding, i.slot);
                                     } else if op_is(producer.op, ir.Op.VecRead) {
                                         switch defined(body, index, producer.inputs[0]) {
                                             case option.Option.Some(receiver): {
@@ -802,9 +804,13 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
                     }
                 } else if single_thread && !loaded_subject &&
                           compact_owner(module, copied.type_id) &&
-                          guarded_option_transfer(body, module, index, candidate, i, pos, test) {
+                          guarded_option_transfer(body, module, index, candidate, i, pos, test, 275) {
                     mark(output.copies, id);
-                    mark_transfer(inout output, candidate.binding, i.slot);
+                    mark_transfer(inout output.transfers, candidate.binding, i.slot);
+                } else if single_thread && !loaded_subject &&
+                          compact_owner(module, copied.type_id) &&
+                          guarded_option_transfer(body, module, index, candidate, i, pos, test, 40) {
+                    mark_transfer(inout output.checked_transfers, id, i.slot);
                 } else if model.type_kind_id(value_kind(module.types, copied.type_id)) ==
                           model.type_kind_id(model.TypeKind.Vec) &&
                           safe_arm(body, module.types, index, candidate, i.slot) {
@@ -822,7 +828,8 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
 pub func plan(body ir.Function, module hir.HirModule,
               comparisons option.Option[map.Map[usize, bool]], single_thread bool) Plan {
     var result = Plan(copies: [], slots: [], text_slots: [], text_restores: [],
-        transfers: option.Option[map.Map[usize, usize]].None);
+        transfers: option.Option[map.Map[usize, usize]].None,
+        checked_transfers: option.Option[map.Map[usize, usize]].None);
     let incoming = vec.make[usize](vec.len(body.blocks), 0);
     let predecessor = vec.make[usize](vec.len(body.blocks), 0);
     for var b usize = 0; b < vec.len(body.blocks); b += 1 {
