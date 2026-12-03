@@ -557,6 +557,10 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
        spec.operation == SystemOperation::text_append_unmarked_ascii ||
        spec.operation == SystemOperation::text_take_bytes ||
        spec.operation == SystemOperation::vec_new_reserved)) return true;
+  // Heap sifts use the same compile-time query as Map to preserve
+  // observable foreign-resource copies. The operation has no runtime ABI.
+  if (spec.operation == SystemOperation::map_probe_requires_copy &&
+      logical_path == "std/heap") return true;
   // Internal balanced Vec pins shared by the callback algorithms.
   return (spec.operation == SystemOperation::vec_pin_begin ||
           spec.operation == SystemOperation::vec_pin_end) &&

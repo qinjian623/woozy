@@ -172,6 +172,9 @@ pub func pop[T](values Heap[T]) option.Option[T] {
     // read from the comparator sees the same intermediate root as the original
     // swap-based implementation, then shift children up along the chosen path.
     let top = values.items[0];
+    // Last-use owners can move into their new slots. Keep the ordinary
+    // copies where a foreign retain or release can observe the sift.
+    let copy_effects = __woozy_map_probe_requires_copy[T](values.items);
     let last = vec.pop(values.items);
     switch last {
         case option.Option.Some(value): {
@@ -199,14 +202,19 @@ pub func pop[T](values Heap[T]) option.Option[T] {
                             let other = values.items[right];
                             if values.before(other, candidate) {
                                 best = right;
-                                candidate = other;
+                                if copy_effects { candidate = other; }
+                                else { candidate = move other; }
                             }
                         }
                         if !values.before(candidate, value) { break; }
-                        values.items[position] = candidate;
+                        if copy_effects { values.items[position] = candidate; }
+                        else { values.items[position] = move candidate; }
                         position = best;
                     }
-                    if position != 0 { values.items[position] = value; }
+                    if position != 0 {
+                        if copy_effects { values.items[position] = value; }
+                        else { values.items[position] = move value; }
+                    }
                 }
             }
         }
