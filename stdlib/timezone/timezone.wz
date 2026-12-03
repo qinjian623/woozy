@@ -299,15 +299,20 @@ pub func parse(name string, data Vec[u8]) Zone throws Error {
 }
 
 func valid_name(name string) bool {
-    if text.len(name) == 0 || name[0] == 47 { return false; }
-    for part in text.split(name,"/") {
-        if part == "" || part == "." || part == ".." { return false; }
-        for rune in part {
+    let length = text.byte_len(name);
+    var separator = true;
+    for var index usize = 0; index < length; index += 1 {
+        let rune = u32(text.byte_at(name,index));
+        if rune == 47 {
+            if separator { return false; }
+            separator = true;
+        } else {
             if !((rune >= 65 && rune <= 90) || (rune >= 97 && rune <= 122) ||
                  digit(rune) || rune == 95 || rune == 45 || rune == 43) { return false; }
+            separator = false;
         }
     }
-    return true;
+    return !separator;
 }
 pub func load_from(directory string, name string) Zone throws Error {
     if !valid_name(name) { throw Error.InvalidName; }
@@ -316,7 +321,8 @@ pub func load_from(directory string, name string) Zone throws Error {
     catch error os.Error { throw Error.Io(error); }
     defer { try { os.close(file); } catch ignored os.Error {} }
     let out = vec.empty[u8]();
-    let buffer = vec.make[u8](4096,0);
+    let chunk_size usize = 4096;
+    let buffer = vec.make[u8](chunk_size,0);
     for true {
         var count usize = 0;
         try { count = os.read(file,buffer,vec.len(buffer)); }
@@ -328,7 +334,9 @@ pub func load_from(directory string, name string) Zone throws Error {
         }
         if count == 0 { break; }
         if count > MAX_FILE-vec.len(out) { throw Error.InvalidData(vec.len(out)); }
-        for var index usize = 0; index < count; index += 1 { vec.push(out,buffer[index]); }
+        vec.resize(buffer,count,0);
+        vec.extend(out,buffer);
+        vec.resize(buffer,chunk_size,0);
     }
     return parse(name,out);
 }

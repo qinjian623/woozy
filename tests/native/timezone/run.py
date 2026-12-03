@@ -182,6 +182,17 @@ def make_synthetic(out: Path) -> tuple[dict[str, SyntheticFixture], dict[str, tu
 
     add_valid("fixed_v1", tzif.make_tzif(0, types=[(0, 0, "FIX")], footer=None))
     add_valid(
+        "multi_chunk",
+        tzif.make_tzif(
+            0,
+            transitions=range(1024),
+            type_indexes=[0] * 1024,
+            types=[(0, 0, "FIX")],
+            footer=None,
+        ),
+        "no-footer-transition",
+    )
+    add_valid(
         "fixed_v2",
         tzif.make_tzif(2, types=[(3600, 0, "ONE")], footer="ONE-1"),
     )
@@ -399,6 +410,7 @@ def make_synthetic(out: Path) -> tuple[dict[str, SyntheticFixture], dict[str, tu
     add_invalid("bad_version_5", base[:4] + b"5" + base[5:])
     add_invalid("bad_reserved", base[:5] + b"\x01" + base[6:])
     add_invalid("truncated_header", base[:30])
+    add_invalid("over_size_limit", base.ljust(1048577, b"\0"))
     add_invalid("truncated_block", base[:60])
     add_invalid("truncated_footer", base[:-1])
     add_invalid("footer_extra", base + b"X")
@@ -850,9 +862,11 @@ def data_parse_cases(
         expected.append(invalid[name][1])
     # A truncated integer read reports the first unavailable byte. For the
     # indicator fixtures, the two flag bytes immediately precede the footer.
+    # load_from reports the collected byte count when the next read exceeds the cap.
     footer_size = len(b"\nAAA0\n")
     for name, offset in (
         ("truncated_header", len(invalid["truncated_header"][0])),
+        ("over_size_limit", 1048576),
         ("bad_std_value", len(invalid["bad_std_value"][0]) - footer_size - 2),
         ("bad_std_ut", len(invalid["bad_std_ut"][0]) - footer_size - 1),
         ("bad_ut_without_standard", len(invalid["bad_ut_without_standard"][0]) - footer_size - 1),
@@ -868,6 +882,8 @@ def data_parse_cases(
         "",
         "a//b",
         "..",
+        "fixed.v1",
+        "时区/UTC",
         "zoneinfo/../etc/passwd",
     ]
     for name in bad_names:
