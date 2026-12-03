@@ -152,12 +152,16 @@ pub func push[T](values Heap[T], value T) {
     // at block exit; the only early return is above, before this registration.
     __woozy_vec_pin_begin[T](values.items);
     defer { __woozy_vec_pin_end[T](values.items); }
+    // The parent read already owns the value that will fill the hole.
+    // Preserve ordinary copies when the backend requires their effects.
+    let copy_effects = __woozy_vec_keep_copy_effects[T]();
     var index = start;
     for index > 0 {
         let parent = (index - 1) / 2;
         let candidate = values.items[parent];
         if !values.before(value, candidate) { break; }
-        values.items[index] = candidate;
+        if copy_effects { values.items[index] = candidate; }
+        else { values.items[index] = move candidate; }
         index = parent;
     }
     if index != start { values.items[index] = value; }

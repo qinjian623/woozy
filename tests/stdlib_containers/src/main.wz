@@ -1191,6 +1191,23 @@ func test_heap_alias_ownership() i32 {
     return 0;
 }
 
+func test_heap_vec_sift() bool {
+    let before = func(left Vec[u32], right Vec[u32]) bool { return left[0] < right[0]; };
+    let queue = heap.with_capacity[Vec[u32]](before,8);
+    let alias = queue;
+    let slots = [[u32(80)],[u32(50)],[u32(60)],[u32(7)],[u32(13)],[u32(21)],[u32(0)],[u32(7)]];
+    for var i usize = 0; i < vec.len(slots); i += 1 {
+        heap.push(alias,slots[i]);
+    }
+    for expected in [u32(0),7,7,13,21,50,60,80] {
+        switch heap.pop(queue) {
+            case option.Option.Some(value): { if value[0] != expected { return false; } }
+            case option.Option.None: return false;
+        }
+    }
+    return heap.is_empty(alias) && slots[0][0] == 80 && slots[3][0] == 7;
+}
+
 // pop must publish the removed last element at the root before the first
 // comparison. A comparator that peeks through an alias should observe the same
 // intermediate root as the original swap-based implementation.
@@ -1644,6 +1661,7 @@ func main() i32 {
     if failure != 0 { return failure; }
     failure = test_heap_alias_ownership();
     if failure != 0 { return failure; }
+    if !test_heap_vec_sift() { return 530; }
     failure = test_heap_pop_alias_root();
     if failure != 0 { return failure; }
     failure = test_set_algebra();
