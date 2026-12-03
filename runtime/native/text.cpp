@@ -182,20 +182,25 @@ static inline MatchLane matching_byte(const uint8_t *data,
   return lane == needle;
 }
 
-uint64_t find_byte(const uint8_t *data, uint64_t offset, uint64_t end,
-                   uint8_t needle) noexcept {
+[[gnu::always_inline]] static inline uint64_t
+find_byte(const uint8_t *data, uint64_t offset, uint64_t end,
+          uint8_t needle) noexcept {
   const MatchLane repeated = MatchLane{} + needle;
   constexpr auto lane = sizeof(MatchLane);
-  // Combine four consecutive lanes before branching. The comparisons are
-  // independent, and only a non-empty block needs the first matching lane.
-  while (end - offset >= 4 * lane) {
+  // Combine eight consecutive lanes before branching. On a long miss this
+  // halves the reduction and loop-control work per byte.
+  while (end - offset >= 8 * lane) {
     const auto a = matching_byte(data + offset, repeated);
     const auto b = matching_byte(data + offset + lane, repeated);
     const auto c = matching_byte(data + offset + 2 * lane, repeated);
     const auto d = matching_byte(data + offset + 3 * lane, repeated);
-    const auto full = byte_mask(a | b | c | d);
+    const auto e = matching_byte(data + offset + 4 * lane, repeated);
+    const auto f = matching_byte(data + offset + 5 * lane, repeated);
+    const auto g = matching_byte(data + offset + 6 * lane, repeated);
+    const auto h = matching_byte(data + offset + 7 * lane, repeated);
+    const auto full = byte_mask(((a | b) | (c | d)) | ((e | f) | (g | h)));
     if (full.first || full.second) {
-      const MatchLane matches_by_lane[] = {a, b, c, d};
+      const MatchLane matches_by_lane[] = {a, b, c, d, e, f, g, h};
       for (const auto matches : matches_by_lane) {
         const auto mask = byte_mask(matches);
         if (mask.first) return offset + first_match(mask.first);
@@ -203,7 +208,7 @@ uint64_t find_byte(const uint8_t *data, uint64_t offset, uint64_t end,
         offset += lane;
       }
     } else {
-      offset += 4 * lane;
+      offset += 8 * lane;
     }
   }
   while (end - offset >= lane) {
@@ -220,6 +225,24 @@ template <unsigned Width, bool First>
 uint64_t scan_rune_bytes(const uint8_t *data, uint64_t offset, uint64_t bytes,
                          const uint8_t *needle) noexcept {
   const auto end = bytes - (Width - 1);
+  if constexpr (First) {
+    // A complete UTF-8 encoding starts with its lead byte. Scan for that
+    // byte in bulk, then verify the short suffix only at candidates. Dense
+    // lead-byte matches fall back to the full-pattern vector scan so that
+    // repeated false candidates cannot make this path slower than before.
+    uint64_t at = offset;
+    unsigned rejected = 0;
+    while (at < end) {
+      const auto candidate = find_byte(data, at, end, needle[0]);
+      if (candidate == end) return end;
+      unsigned i = 1;
+      while (i < Width && data[candidate + i] == needle[i]) ++i;
+      if (i == Width) return candidate;
+      at = candidate + 1;
+      if (++rejected == 4) break;
+    }
+    offset = at;
+  }
   constexpr auto lane = sizeof(MatchLane);
   uint64_t total = 0;
   if (end - offset >= lane) {
@@ -446,16 +469,21 @@ extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
   if (!text || !scalar(rune)) panic(10);
   if (start > text->length) panic(9);
   if (start == text->length) return start;
-  const auto begin = offset_for(*text, start);
-  auto offset = begin;
-  uint32_t first;
-  if (!decode(text->data, text->bytes, offset, first)) panic(10);
-  if (first == rune) return start;
-
+  const auto begin = start ? offset_for(*text, start) : 0;
   const auto width = scalar_width(rune);
-  if (width > text->bytes - offset) return text->length;
   uint8_t encoded[4];
   write_scalar(encoded, rune, width);
+  auto offset = begin;
+  if (text->data[begin] == encoded[0]) {
+    uint32_t first;
+    if (!decode(text->data, text->bytes, offset, first)) panic(10);
+    if (first == rune) return start;
+  } else {
+    // The lead byte already differs, so no scalar at this position matches.
+    // Resume one byte later; a continuation byte cannot equal a lead byte.
+    offset = begin + 1;
+  }
+  if (width > text->bytes - offset) return text->length;
   const auto end = text->bytes - (width - 1);
   uint64_t found;
   switch (width) {

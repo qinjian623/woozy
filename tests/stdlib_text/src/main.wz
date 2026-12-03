@@ -229,6 +229,12 @@ func check_find_from() i32 {
     let nul = text.repeat("a",64) + "\0";
     if !some_u(text.find_from(nul,"\0",0),64) ||
         !none_u(text.find_from(nul[0:64],"\0",0)) { return 1324; }
+    // Four-byte scalars with the same lead and partial suffix can be
+    // rejected many times before a genuine match near the end.
+    let same_lead = text.repeat("😀",65);
+    let wide = "z" + same_lead + "😁";
+    if !some_u(text.find_from(wide,"😁",2),66) ||
+        !none_u(text.find_from(wide[1:66],"😁",1)) { return 1325; }
     return 0;
 }
 
