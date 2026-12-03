@@ -10,6 +10,13 @@ extern "C" void lang_process_init_v1(uint64_t, const char *const *,
                                       const char *const *) noexcept __attribute__((weak));
 
 #if defined(__x86_64__) && defined(__linux__)
+#include "vdso.hpp"
+
+extern "C" {
+__attribute__((visibility("hidden")))
+int (*lang_native_vdso_clock_gettime)(int, void *) = nullptr;
+}
+
 alignas(64) static uintptr_t initial_tcb[8];
 
 // This runtime does not introduce another thread that can access a Vec
@@ -74,7 +81,8 @@ void lang_native_clear_tid_cache() noexcept {
 
 extern "C" __attribute__((no_stack_protector, visibility("hidden")))
 void lang_init_tcb(const uintptr_t *stack) noexcept {
-  const uintptr_t canary = lang_runtime::startup_canary(stack);
+  const auto *auxv = lang_runtime::startup_auxv(stack);
+  const uintptr_t canary = lang_runtime::startup_canary_from_auxv(auxv);
   if (!canary) startup_failure();
   initial_tcb[0] = reinterpret_cast<uintptr_t>(initial_tcb);
   initial_tcb[1] = 0;
@@ -86,6 +94,12 @@ void lang_init_tcb(const uintptr_t *stack) noexcept {
     : "a"(__NR_arch_prctl), "D"(ARCH_SET_FS), "S"(initial_tcb)
     : "rcx", "r11", "memory");
   if (result != 0) startup_failure();
+  for (const auto *entry = auxv; entry[0] != AT_NULL; entry += 2) {
+    if (entry[0] != AT_SYSINFO_EHDR) continue;
+    const auto addr = lang_runtime::vdso_clock_address(entry[1]);
+    lang_native_vdso_clock_gettime = reinterpret_cast<int (*)(int, void *)>(addr);
+    break;
+  }
   if (lang_process_init_v1) {
     auto *argv = reinterpret_cast<const char *const *>(stack + 1);
     lang_process_init_v1(*stack, argv, argv + *stack + 1);

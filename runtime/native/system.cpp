@@ -10,6 +10,8 @@
 
 extern "C" uintptr_t lang_native_cached_tid() noexcept
     __attribute__((weak, visibility("hidden")));
+extern "C" int (*lang_native_vdso_clock_gettime)(int, void *)
+    __attribute__((weak, visibility("hidden")));
 
 // GCC at -O0 cannot see that the kernel writes through the output buffers
 // passed to syscall6 and reports a false -Wmaybe-uninitialized at the call.
@@ -539,10 +541,12 @@ int64_t lang_sys_clock_gettime_v1(int32_t clock_id,
   if (out == nullptr) return linux_abi::kErrorFault;
 
   KernelTimespec kernel_result;
-  const int64_t result =
-      sys2(kSysClockGettime, static_cast<long>(clock_id),
-           to_long(&kernel_result));
-  if (result < 0) return result;
+  if (!&lang_native_vdso_clock_gettime || !lang_native_vdso_clock_gettime ||
+      lang_native_vdso_clock_gettime(clock_id, &kernel_result) != 0) {
+    const auto result = sys2(kSysClockGettime, static_cast<long>(clock_id),
+                             to_long(&kernel_result));
+    if (result < 0) return result;
+  }
 
   out->seconds = kernel_result.seconds;
   out->nanoseconds = kernel_result.nanoseconds;
