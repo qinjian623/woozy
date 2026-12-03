@@ -656,21 +656,6 @@ pub func find_last(value string, needle string) option.Option[usize] {
     return option.Option[usize].None;
 }
 
-// An ASCII count needs neither a UTF-8 cursor nor the end of each match.
-func count_ascii_matches(value string, length usize, table Vec[SearchStep],
-    pattern_length usize) usize {
-    var matched usize = 0;
-    var total usize = 0;
-    for var index usize = 0; index < length; index += 1 {
-        matched = match_rune(table,matched,value[index]);
-        if matched == pattern_length {
-            total += 1;
-            matched = 0;
-        }
-    }
-    return total;
-}
-
 func count_one_rune_probe(value string, needle string, length usize, needle_length usize) option.Option[bool] {
     let last = needle_length-1;
     let anchor = needle[last];
@@ -714,6 +699,121 @@ func count_one_probe(value string, needle string, length usize, needle_length us
     return count_one_rune_probe(value,needle,length,needle_length);
 }
 
+// The needle's first byte does not occur anywhere else in it. Each
+// partial match therefore rules out every start up to its first mismatch.
+func count_unique_head(value string, needle string, width usize, head u8) usize {
+    let last_start = byte_len(value)-width;
+    var start = __woozy_text_find_byte_in_string(value,0,head);
+    var total usize = 0;
+    for start <= last_start {
+        var matched usize = 1;
+        var mismatch u8 = 0;
+        for matched < width {
+            let actual = byte_at(value,start+matched);
+            if actual != byte_at(needle,matched) {
+                mismatch = actual;
+                break;
+            }
+            matched += 1;
+        }
+        start += matched;
+        if matched == width {
+            total += 1;
+            if start <= last_start && byte_at(value,start) != head {
+                start = __woozy_text_find_byte_in_string(value,start+1,head);
+            }
+        } else if mismatch != head {
+            start = __woozy_text_find_byte_in_string(value,start+1,head);
+        }
+    }
+    return total;
+}
+
+// Critical factorization for the two-way byte search. Search both
+// lexicographic orders, then use the later of their maximal suffixes.
+struct CountFactor { cut usize; period usize; }
+func count_factor(needle string, width usize, descending bool) CountFactor {
+    var cut usize = 0;
+    var probe usize = 1;
+    var offset usize = 0;
+    var period usize = 1;
+    for probe < width - offset {
+        let candidate = byte_at(needle,probe+offset);
+        let active = byte_at(needle,cut+offset);
+        if candidate == active {
+            if offset+1 == period {
+                probe += period;
+                offset = 0;
+            } else {
+                offset += 1;
+            }
+        } else if (candidate < active) != descending {
+            probe += offset+1;
+            offset = 0;
+            period = probe-cut;
+        } else {
+            cut = probe;
+            probe += 1;
+            offset = 0;
+            period = 1;
+        }
+    }
+    return CountFactor(cut:cut, period:period);
+}
+
+// A complete UTF-8 byte pattern cannot match at a continuation byte. The
+// two-way search only keeps the position and the verified periodic prefix.
+func count_two_way(value string, needle string, width usize) usize {
+    let last_start = byte_len(value)-width;
+    var factor = count_factor(needle,width,false);
+    let reverse = count_factor(needle,width,true);
+    if reverse.cut > factor.cut { factor = reverse; }
+    let cut = factor.cut;
+    var period = factor.period;
+    var periodic_prefix usize = 0;
+    if period <= width-cut {
+        for periodic_prefix < cut && byte_at(needle,periodic_prefix) == byte_at(needle,periodic_prefix+period) {
+            periodic_prefix += 1;
+        }
+    }
+    var prefix_memory usize = 0;
+    if periodic_prefix == cut {
+        prefix_memory = width-period;
+    } else if cut > width-cut {
+        period = cut;
+    } else {
+        period = width-cut+1;
+    }
+    var start usize = 0;
+    var memory usize = 0;
+    var count usize = 0;
+    for start <= last_start {
+        var position = cut;
+        if memory > cut { position = memory; }
+        for position < width && byte_at(needle,position) == byte_at(value,start+position) {
+            position += 1;
+        }
+        if position < width {
+            start += position-cut+1;
+            memory = 0;
+        } else {
+            position = cut;
+            for position > memory && byte_at(needle,position-1) == byte_at(value,start+position-1) {
+                position -= 1;
+            }
+            if position <= memory {
+                count += 1;
+                start += width;
+                memory = 0;
+            } else {
+                start += period;
+                memory = prefix_memory;
+            }
+        }
+    }
+    return count;
+}
+
 pub func count(value string, needle string) usize {
     let length = len(value);
     let needle_length = len(needle);
@@ -735,12 +835,12 @@ pub func count(value string, needle string) usize {
             case option.Option.None: {}
         }
     }
-    let table = match_table(needle,false);
-    if byte_len(value) == length {
-        return count_ascii_matches(value,length,table,needle_length);
+    let width = byte_len(needle);
+    let head = byte_at(needle,0);
+    if __woozy_text_find_byte_in_string(needle,1,head) == width {
+        return count_unique_head(value,needle,width,head);
     }
-    var cursor = SearchCursor(offset:0,index:0);
-    return scan_matches(value,table,inout cursor,~usize(0),0);
+    return count_two_way(value,needle,width);
 }
 
 pub func split_n(value string, separator string, limit usize) Vec[string] {

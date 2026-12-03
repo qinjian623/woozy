@@ -791,6 +791,20 @@ func check_multi_counts() i32 {
     if text.count("ababababab","abab") != 2 { return 1115; }
     if text.count("abababa","aba") != 2 { return 1116; }
 
+    // Different scalars can share the pattern's first UTF-8 byte.
+    if text.count("éâXéâX", "éâX") != 2 ||
+       text.count("éééé中Xéé中X", "é中X") != 2 ||
+       text.count("中ééAéAééA中éA", "ééA") != 2 { return 1210; }
+    if text.count("Xbabab中abab","abab") != 2 ||
+       text.count("ababc中abc","abc") != 2 { return 1212; }
+    let long_prefix = text.repeat("😀中é",128);
+    let pattern = long_prefix + "X";
+    if text.count(text.repeat(long_prefix + "Y",6) + pattern,pattern) != 1 ||
+       text.count(text.repeat(pattern,3),pattern) != 3 ||
+       text.count(text.repeat("😀",2053),text.repeat("😀",512)) != 4 {
+        return 1211;
+    }
+
     let patterns = ["ab","a\0","\0a","\0\0","abc","ab\0","a\0c","\0bc",
         "abcd","abc\0","ab\0d","a\0cd","\0bcd","é","中","😀",
         "aa","aaa","abab","a\0a","中中","😀😀"];
