@@ -67,12 +67,35 @@ func native_function(blocks Vec[nativeir.BasicBlock]) nativeir.Function {
         handlers: []);
 }
 
+func check_box_c_resource(state inout emitcore.Emitter, scalar usize, failures Vec[string])
+    throws emitcore.Error {
+    try {
+        var resource = model.empty_type(model.TypeKind.CForeignResource);
+        resource.c_type = 1;
+        let resource_id = types.intern(inout state.storage_types, resource);
+        var owner = model.empty_type(model.TypeKind.BoxCell);
+        owner.type_args = [resource_id];
+        let owning_box = types.intern(inout state.storage_types, owner);
+        owner.type_args = [scalar];
+        let plain_box = types.intern(inout state.storage_types, owner);
+        if !emitvalues.type_owns_c_resource(owning_box, inout state) ||
+           !emitvalues.map_probe_requires_copy(owning_box, inout state) ||
+           emitvalues.type_owns_c_resource(plain_box, inout state) ||
+           emitvalues.map_probe_requires_copy(plain_box, inout state) {
+            vec.push(failures, "C resource reachability through BoxCell");
+        }
+    } catch error types.Error {
+        throw internal_error("BoxCell test type interning failed");
+    }
+}
+
 func checks() Vec[string] throws emitcore.Error {
     var failures = vec.empty[string]();
     var state = emitcore.new_emitter(input(), emitcore.Settings(
         triple: "x86_64-unknown-linux-gnu", cpu: "generic", features: "",
         optimization: 0, debug_info: false, standalone_executable: false));
     let ids = seed(inout state);
+    check_box_c_resource(inout state, ids[1], failures);
     let promise = emitvalues.promise_type(ids[2], inout state);
     var result_slot_ok = false;
     switch promise.result_slot {

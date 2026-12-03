@@ -49,6 +49,7 @@
     case hir::TypeKind::Vec: name = "Vec"; break;
     case hir::TypeKind::Slice: name = "Slice"; break;
     case hir::TypeKind::Weak: name = "Weak"; break;
+    case hir::TypeKind::BoxCell: name = "BoxCell"; break;
     case hir::TypeKind::Task: name = "Task"; break;
     case hir::TypeKind::Function: {
       name = "func(";
@@ -217,6 +218,9 @@
           {"refs", unsigned_type(64)}, {"kind", unsigned_type(64)},
           {"destroy", pointer(nullptr)}, {"weak_control", pointer(nullptr)}})),
           name, nullptr, 0, nullptr); break;
+    case hir::TypeKind::BoxCell:
+      result = pointer(di.createForwardDecl(llvm::dwarf::DW_TAG_structure_type,
+                                            name, nullptr, nullptr, 0)); break;
     case hir::TypeKind::Task:
       result = pointer(di.createForwardDecl(llvm::dwarf::DW_TAG_structure_type,
                                             name, nullptr, nullptr, 0)); break;

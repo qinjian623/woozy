@@ -407,8 +407,8 @@ func fixture() Setup {
         named(model.TypeKind.Vec, 0, [i32_id]));
     let vec_vec_id = add_type(inout context,
         named(model.TypeKind.Vec, 0, [vec_i32_id]));
-    let vec_param_id = add_type(inout context,
-        named(model.TypeKind.Vec, 0, [parameter_id]));
+    let box_cell_param_id = add_type(inout context,
+        named(model.TypeKind.BoxCell, 0, [parameter_id]));
     let slice_id = add_type(inout context,
         named(model.TypeKind.Slice, 0, [i32_id]));
     let weak_id = add_type(inout context,
@@ -484,7 +484,7 @@ func fixture() Setup {
         kind: model.TypeKind.NominalStruct, params: [
             hir.GenericParam(symbol: 90,
                 trait_ref: option.Option[hir.TraitRef].None, source: source())],
-        fields: [field(9, vec_param_id)], variants: [], source: source());
+        fields: [field(9, box_cell_param_id)], variants: [], source: source());
     let p_nominal = hir.NominalDecl(symbol: 17,
         kind: model.TypeKind.NominalStruct, params: [], fields: [
             field(21, i32_id)], variants: [], source: source());

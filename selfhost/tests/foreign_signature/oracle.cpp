@@ -948,6 +948,9 @@ void run_system_phase() {
     if (spec.type_arity >= 3) arguments.push_back(c_type);
     if (spec.type_arity >= 4) arguments.push_back(d_type);
     uint32_t operation = static_cast<uint32_t>(spec.operation);
+    // The private Box operations need a std/box fixture and are tested
+    // separately in selfhost/tests/box_cell.
+    if (operation >= 263 && operation <= 265) continue;
     case_operation("op." + num(operation) + ".module", context, base,
                    operation, arguments);
     case_operation("op." + num(operation) + ".none", context, std::nullopt,

@@ -295,6 +295,14 @@ func value_type(context inout types.Context,
             throw value_error();
         }
     }
+    if base == "__woozy_BoxCell" {
+        if vec.len(parameters) != 1 {
+            throw value_error();
+        }
+        value.kind = model.TypeKind.BoxCell;
+        value.type_args = parameters;
+        return intern_type(inout context, value);
+    }
     if base == "Vec" || base == "Slice" || base == "Weak" {
         if vec.len(parameters) != 1 {
             throw value_error();

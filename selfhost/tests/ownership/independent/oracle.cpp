@@ -26,35 +26,37 @@ void layout(bool infinite){auto m=fresh();auto t=add(m,TypeKind::TypeParameter,0
 
 void box_case(){auto m=fresh();std::string text=R"BOX(// A shared mutable value cell.
 //
-// Box[T] stores exactly one T in a private one-element Vec[T].  Copying a Box
-// copies the Vec handle by the ordinary value rules, so every copy refers to
+// Box[T] stores exactly one T in a private compiler-owned cell.  Copying a Box
+// copies the cell handle by the ordinary value rules, so every copy refers to
 // the same cell.  The field is private: callers can only observe the cell
 // through new, get and set.  There is no public API for its raw storage or for
 // changing the cell length.
+//
+// The private cell has one static representation selected by the compiler:
+// a compact fixed-payload allocation for value-only T, or the established
+// one-element Vec fallback for owning/GC-bearing T.  Both carry the normal ARC
+// and canonical Weak identity; the public API and value semantics are the same.
 package box;
 
-import "std/vec" as vec;
-
 pub struct Box[T] {
-    cell Vec[T];
+    cell __woozy_BoxCell[T];
 }
 
 // new creates a cell holding one ordinary copy of value.
 pub func new[T](value T) Box[T] {
-    return Box[T](cell: vec.make[T](1, value));
+    return __woozy_box_cell_new[T](value);
 }
 
 // get returns an ordinary owned copy of the current value.
 pub func get[T](value Box[T]) T {
-    return value.cell[0];
+    return __woozy_box_cell_get[T](value);
 }
 
-// set replaces the current value with an ordinary copy of next.  Vec element
-// assignment drops the previous element exactly once and installs that copy.
+// set replaces the current value with an ordinary copy of next.
 pub func set[T](value Box[T], next T) {
-    value.cell[0] = next;
+    __woozy_box_cell_set[T](value, next);
 }
-)BOX";auto s=std::make_shared<SourceSnapshot>(FileId(8),RevisionId(1),SourceSnapshotId(8),"stdlib/box/box.wz",text);auto l=lex(s);auto parsed=parse(*l.value);if(!parsed.success())throw std::runtime_error("Box parse");auto file=*parsed.value;size_t st=0,fd=0,gp=0;for(size_t i=0;i<file.nodes.size();++i){if(file.nodes[i].kind==AstKind::Struct)st=i;if(file.nodes[i].kind==AstKind::Field)fd=i;}for(auto ch:file.nodes[st].children)if(file.node(ch).kind==AstKind::GenericParameter)gp=ch.value;auto p=std::make_shared<modules::Project>();p->modules={{ModuleId(0),"app","app","app",{},{},{},{},{}},{ModuleId(1),"std/box","std/box","box",{std::make_shared<AstFile>(file)},{},{},{},{}}};auto r=std::make_shared<modules::ResolvedProject>();r->project=p;for(auto [name,kind,nd,exp]:{std::tuple{"i32",modules::SymbolKind::builtin_type,size_t(0),true},std::tuple{"Box",modules::SymbolKind::type,st,true},std::tuple{"cell",modules::SymbolKind::field,fd,false},std::tuple{"T",modules::SymbolKind::type_parameter,gp,false}}){modules::Symbol x;x.id=SymbolId(r->symbols.size());x.name=name;x.kind=kind;x.module=ModuleId(x.id.value?1:0);x.definition=modules::NodeRef{x.module,0,AstNodeId(nd)};x.exported=exp;r->symbols.push_back(x);}m.resolved=r;auto tp=add(m,TypeKind::TypeParameter,0,{},3);auto vec=add(m,TypeKind::Vec,0,{tp});auto box=add(m,TypeKind::NominalStruct,0,{TypeId(4)},1);auto weak=add(m,TypeKind::Weak,0,{box});NominalDecl d;d.symbol=SymbolId(1);d.kind=TypeKind::NominalStruct;d.params={{SymbolId(3),{},{}}};d.fields={{SymbolId(2),vec,false,{}}};m.nominals={d};auto size=m.types.size();auto ops=classify_value(m,box);std::cout<<"box.actual="<<weak_target(m,box)<<":"<<weak_target(m,weak)<<":"<<ordinary_copyable(m,box)<<":"<<owning_value(m,box)<<":"<<inout_data_type(m,box)<<":"<<unsigned(inout_slot(m,box))<<":"<<unsigned(ops.kind)<<":"<<ops.needs_drop<<":"<<ops.fields[0].type.value<<":"<<(size==m.types.size())<<"\n";p->modules[1].logical_path="app/box";std::cout<<"box.user="<<weak_target(m,box)<<"\n";}
+)BOX";auto s=std::make_shared<SourceSnapshot>(FileId(8),RevisionId(1),SourceSnapshotId(8),"stdlib/box/box.wz",text);auto l=lex(s);auto parsed=parse(*l.value);if(!parsed.success())throw std::runtime_error("Box parse");auto file=*parsed.value;size_t st=0,fd=0,gp=0;for(size_t i=0;i<file.nodes.size();++i){if(file.nodes[i].kind==AstKind::Struct)st=i;if(file.nodes[i].kind==AstKind::Field)fd=i;}for(auto ch:file.nodes[st].children)if(file.node(ch).kind==AstKind::GenericParameter)gp=ch.value;auto p=std::make_shared<modules::Project>();p->modules={{ModuleId(0),"app","app","app",{},{},{},{},{}},{ModuleId(1),"std/box","std/box","box",{std::make_shared<AstFile>(file)},{},{},{},{}}};auto r=std::make_shared<modules::ResolvedProject>();r->project=p;for(auto [name,kind,nd,exp]:{std::tuple{"i32",modules::SymbolKind::builtin_type,size_t(0),true},std::tuple{"Box",modules::SymbolKind::type,st,true},std::tuple{"cell",modules::SymbolKind::field,fd,false},std::tuple{"T",modules::SymbolKind::type_parameter,gp,false}}){modules::Symbol x;x.id=SymbolId(r->symbols.size());x.name=name;x.kind=kind;x.module=ModuleId(x.id.value?1:0);x.definition=modules::NodeRef{x.module,0,AstNodeId(nd)};x.exported=exp;r->symbols.push_back(x);}m.resolved=r;auto tp=add(m,TypeKind::TypeParameter,0,{},3);auto vec=add(m,TypeKind::Vec,0,{tp});auto cell=add(m,TypeKind::BoxCell,0,{tp});auto cell_i32=add(m,TypeKind::BoxCell,0,{TypeId(4)});auto box=add(m,TypeKind::NominalStruct,0,{TypeId(4)},1);auto weak=add(m,TypeKind::Weak,0,{box});NominalDecl d;d.symbol=SymbolId(1);d.kind=TypeKind::NominalStruct;d.params={{SymbolId(3),{},{}}};d.fields={{SymbolId(2),cell,false,{}}};m.nominals={d};auto size=m.types.size();auto ops=classify_value(m,box);std::cout<<"box.actual="<<weak_target(m,box)<<":"<<weak_target(m,weak)<<":"<<ordinary_copyable(m,box)<<":"<<owning_value(m,box)<<":"<<inout_data_type(m,box)<<":"<<unsigned(inout_slot(m,box))<<":"<<unsigned(ops.kind)<<":"<<ops.needs_drop<<":"<<ops.fields[0].type.value<<":"<<(size==m.types.size())<<"\n";d.fields={{SymbolId(2),vec,false,{}}};m.nominals={d};std::cout<<"box.legacy="<<weak_target(m,box)<<"\n";d.fields={{SymbolId(2),cell,false,{}}};m.nominals={d};p->modules[1].logical_path="app/box";std::cout<<"box.user="<<weak_target(m,box)<<"\n";}
 
 TypeId add_c(HirModule&m,TypeKind k,uint32_t c,std::vector<TypeId>a={}){Type t;t.kind=k;t.c_type=c;t.type_args=a;return m.types.intern(t);}
 NominalDecl enum_nominal(uint64_t sym,std::vector<GenericParam> params,std::vector<VariantDecl> variants){NominalDecl d;d.symbol=SymbolId(sym);d.kind=TypeKind::NominalEnum;d.params=params;d.fields={};d.variants=variants;return d;}

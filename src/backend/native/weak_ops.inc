@@ -24,8 +24,10 @@
     if (fields.size() != 1)
       fail("Weak target does not have the canonical private field");
     switch (type(fields.front().type).kind) {
-    case hir::TypeKind::Vec:
-      // std/box.Box[T]: the canonical target is the private cell Vec.
+    case hir::TypeKind::BoxCell:
+      // std/box.Box[T]: the canonical target is the private Box cell. The
+      // static element predicate decides its compact handle slot or the
+      // legacy one-element Vec fallback slot.
       return {WeakProjection::Kind::box, target};
     case hir::TypeKind::ThreadHandle:
     case hir::TypeKind::MutexHandle:
@@ -59,9 +61,14 @@
       return weak_vec_slot(value);
     }
     *object = builder.CreateExtractValue(value, {0});
-    return projection.kind == WeakProjection::Kind::box
-               ? weak_vec_slot(*object)
-               : weak_handle_slot(*object);
+    if (projection.kind == WeakProjection::Kind::box) {
+      const auto &box = type(projection.wrapper);
+      if (box.type_args.size() != 1)
+        fail("Box Weak target lost its element type");
+      return compact_box_element(box.type_args[0]) ? weak_handle_slot(*object)
+                                                  : weak_vec_slot(*object);
+    }
+    return weak_handle_slot(*object);
   }
   // LangWeak is exactly {control, code}.
   llvm::Value *weak_value(llvm::Value *control, llvm::Value *code) {

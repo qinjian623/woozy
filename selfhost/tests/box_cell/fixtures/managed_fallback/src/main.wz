@@ -1,0 +1,47 @@
+// Owning elements force the established one-element Vec fallback. string,
+// Vec[i32], a struct containing both, and a nested Box[i32] must keep the
+// ordinary checked Vec read/set and element retain/drop callbacks.
+package app;
+
+import "std/box" as box;
+
+struct Owned {
+    text string;
+    values Vec[i32];
+}
+
+func main() i32 {
+    let text = box.new[string]("alpha");
+    let text_alias = text;
+    let old_text = box.get(text_alias);
+    box.set(text, "beta");
+    if !(old_text == "alpha") { return 1; }
+    if !(box.get(text_alias) == "beta") { return 2; }
+
+    let values = box.new[Vec[i32]]([1, 2, 3]);
+    let values_alias = values;
+    let old_values = box.get(values_alias);
+    box.set(values, [4, 5, 6]);
+    if !(old_values[0] == 1 && old_values[2] == 3) { return 3; }
+    let current = box.get(values_alias);
+    if !(current[0] == 4 && current[2] == 6) { return 4; }
+
+    let owned = box.new[Owned](Owned(text: "first", values: [7, 8]));
+    let owned_alias = owned;
+    let old_owned = box.get(owned_alias);
+    box.set(owned, Owned(text: "second", values: [9]));
+    if !(old_owned.text == "first" && old_owned.values[1] == 8) { return 5; }
+    let owned_now = box.get(owned_alias);
+    if !(owned_now.text == "second" && owned_now.values[0] == 9) { return 6; }
+
+    let outer = box.new[box.Box[i32]](box.new[i32](3));
+    let outer_alias = outer;
+    let inner = box.get(outer_alias);
+    box.set(inner, 4);
+    if !(box.get(box.get(outer)) == 4) { return 7; }
+    box.set(outer_alias, box.new[i32](5));
+    if !(box.get(box.get(outer)) == 5) { return 8; }
+    if !(box.get(inner) == 4) { return 9; }
+
+    return 0;
+}

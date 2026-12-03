@@ -51,6 +51,7 @@ constexpr const char *builtin_types[] = {
     "Vec",       "Slice",     "Weak",       "Task",       "Result",
     "Ptr",       "PtrMut",    "Buffer",     "BufferMut",  "__woozy_Thread",
     "__woozy_Mutex", "__woozy_Condvar", "__woozy_AtomicI64", "__woozy_IpcHandle",
+    "__woozy_BoxCell",
 };
 
 std::string_view parameter(const SystemOperationSpec &spec, std::size_t i) {

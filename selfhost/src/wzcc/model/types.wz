@@ -33,6 +33,7 @@ pub enum TypeKind {
     Weak;
     Task;
     TraitObject;
+    BoxCell;
 }
 pub enum ParamMode { Ordinary; Inout; Move; }
 pub struct ParameterType { pub mode ParamMode; pub type_id usize; }
@@ -81,5 +82,6 @@ pub func type_kind_id(kind TypeKind) u32 {
         case TypeKind.Weak: return 28;
         case TypeKind.Task: return 29;
         case TypeKind.TraitObject: return 30;
+        case TypeKind.BoxCell: return 31;
     }
 }

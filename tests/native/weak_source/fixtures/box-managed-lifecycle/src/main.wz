@@ -1,0 +1,28 @@
+package app;
+
+import "std/box" as box;
+import "std/option" as option;
+import "std/weak" as weak;
+
+func main() i32 {
+    var watcher Weak[box.Box[string]] = weak.empty[box.Box[string]]();
+    {
+        let cell = box.new[string]("keep");
+        let alias = cell;
+        watcher = weak.downgrade(alias);
+        box.set(alias, "next");
+        switch weak.upgrade(watcher) {
+        case option.Option.Some(strong):
+            if !(box.get(strong) == "next") { return 1; }
+        case option.Option.None:
+            return 2;
+        }
+    }
+    switch weak.upgrade(watcher) {
+    case option.Option.Some(strong):
+        if box.get(strong) == "next" { return 3; }
+        return 4;
+    case option.Option.None:
+        return 0;
+    }
+}

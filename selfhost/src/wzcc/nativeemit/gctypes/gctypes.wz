@@ -48,6 +48,17 @@ func visit(id usize, proven Vec[bool], active Vec[usize],
                 return false;
             }
         }
+        case model.TypeKind.BoxCell: {
+            // The compact payload has no managed edge; a recursively compact
+            // nominal therefore still terminates below. The non-compact
+            // fallback is the one-element Vec and follows the same
+            // conservative element walk, including self-referential graphs.
+            if vec.len(value.type_args) != 1 { return false; }
+            vec.push(active, id);
+            if !visit(value.type_args[0], proven, active, inout aggregates) {
+                return false;
+            }
+        }
         case model.TypeKind.NominalStruct: {
             vec.push(active, id);
             if !visit_fields(id, option.Option[usize].None, proven, active,

@@ -245,7 +245,8 @@ pub func intern(state inout Context, value model.Type) usize throws Error {
         if vec.len(value.type_args) != 1 {
             throw invalid_error();
         }
-    } else if kind_is(kind, model.TypeKind.Weak) {
+    } else if kind_is(kind, model.TypeKind.Weak) ||
+              kind_is(kind, model.TypeKind.BoxCell) {
         if vec.len(value.type_args) != 1 {
             throw invalid_error();
         }
@@ -330,6 +331,7 @@ pub func intern(state inout Context, value model.Type) usize throws Error {
        !kind_is(kind, model.TypeKind.Vec) &&
        !kind_is(kind, model.TypeKind.Slice) &&
        !kind_is(kind, model.TypeKind.Weak) &&
+       !kind_is(kind, model.TypeKind.BoxCell) &&
        !kind_is(kind, model.TypeKind.Task) &&
        !kind_is(kind, model.TypeKind.TraitObject) &&
        !kind_is(kind, model.TypeKind.CForeignPointer) &&

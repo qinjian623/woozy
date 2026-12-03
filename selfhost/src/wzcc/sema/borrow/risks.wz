@@ -37,6 +37,7 @@ func may_hold_shared_visit(module hir.HirModule,
     if effects.b_type_kind_is(kind, model.TypeKind.Vec) ||
        effects.b_type_kind_is(kind, model.TypeKind.Slice) ||
        effects.b_type_kind_is(kind, model.TypeKind.Weak) ||
+       effects.b_type_kind_is(kind, model.TypeKind.BoxCell) ||
        effects.b_type_kind_is(kind, model.TypeKind.TraitObject) ||
        effects.b_type_kind_is(kind, model.TypeKind.Function) ||
        effects.b_type_kind_is(kind, model.TypeKind.TypeParameter) ||

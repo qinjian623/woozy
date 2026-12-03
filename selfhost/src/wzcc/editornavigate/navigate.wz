@@ -715,6 +715,11 @@ func type_spelling_inner(typed hir.HirModule, type_id usize,
             return "Weak[" + type_spelling_inner(typed, value.type_args[0],
                 depth + 1) + "]";
         }
+        case model.TypeKind.BoxCell: {
+            if vec.len(value.type_args) != 1 { return "__woozy_BoxCell"; }
+            return "__woozy_BoxCell[" +
+                type_spelling_inner(typed, value.type_args[0], depth + 1) + "]";
+        }
         case model.TypeKind.Task: {
             if vec.len(value.type_args) != 1 { return "Task"; }
             return "Task[" + type_spelling_inner(typed, value.type_args[0],

@@ -57,7 +57,13 @@ enum class TypeKind {
   // ordered generic trait arguments, so Trait[A] and Trait[B] have distinct
   // TypeIds. The native value is a fat pointer {data_ptr, vtable_ptr}; Python
   // uses a boxed dynamic proxy.
-  TraitObject
+  TraitObject,
+  // Compiler-private owning Box cell handle. Appended to preserve every
+  // published TypeKind value. type_args[0] is the element value. The runtime
+  // representation is one pointer: either a compact fixed-payload cell or the
+  // existing one-element Vec fallback, selected by one static predicate. It is
+  // spellable only by std/box and is never accepted by Vec operations.
+  BoxCell
 };
 enum class ParamMode { ordinary, inout, move };
 struct ParameterType {

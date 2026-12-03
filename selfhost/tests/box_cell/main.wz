@@ -1,0 +1,377 @@
+// Contract test for the private Box cell Wz port.
+//
+// This program is built by the stage-0 seed from the real production modules.
+// It checks the registry identity of operations 263/264/265, the appended
+// TypeKind value, intern arity, and the signature builder's acceptance and
+// rejection paths. It does not claim to run a Wz-built compiler; the fixture
+// projects under fixtures/ are built by the stage-1 Wz compiler later.
+package app;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/signature" as signature;
+import "app/wzcc/system" as system;
+import "app/wzcc/types" as types;
+import "app/wzcc/valueops" as valueops;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func num(value usize) string {
+    return strconv.format_u64(u64(value));
+}
+
+func num32(value u32) string {
+    return strconv.format_u64(u64(value));
+}
+
+func emit(line string) throws os.Error {
+    os.write_all_text(os.stdout(), line + "\n");
+}
+
+func fail(message string) throws os.Error {
+    emit("FAIL " + message);
+    throw os.Error.System(1, 0);
+}
+
+func expect(condition bool, message string) throws os.Error {
+    if !condition { fail(message); }
+}
+
+func empty_source() hir.HirSource {
+    return hir.HirSource(node: model.NodeRef(module: 0, file: 0, node: 0),
+        span: model.Span(snapshot: 0, begin_byte: 0, end_byte: 0));
+}
+
+func symbol(id usize, name string, kind model.SymbolKind) model.Symbol {
+    return model.Symbol(id: id, name: name, kind: kind, module: 0,
+        definition: option.Option[model.NodeRef].None,
+        declaration: option.Option[model.Span].None, exported: true,
+        target: option.Option[usize].None,
+        foreign: option.Option[model.ForeignExportRef].None);
+}
+
+func definition_symbol(id usize, name string, kind model.SymbolKind,
+                       exported bool) model.Symbol {
+    return model.Symbol(id: id, name: name, kind: kind, module: 0,
+        definition: option.Option[model.NodeRef].Some(
+            model.NodeRef(module: 0, file: 0, node: id)),
+        declaration: option.Option[model.Span].None, exported: exported,
+        target: option.Option[usize].None,
+        foreign: option.Option[model.ForeignExportRef].None);
+}
+
+func is_runtime_handle(kind hir.ValueKind) bool {
+    switch kind {
+        case hir.ValueKind.RuntimeHandle: return true;
+        case _: return false;
+    }
+}
+
+// Minimal std/box module with one public generic Box[T] declaration. The
+// signature builder resolves `std/box.Box[A]` only through this real nominal
+// identity, never through a look-alike record. The Box field and the Link
+// enum also exercise valueops weak-target and BoxCell ownership recursion.
+func box_module(context inout types.Context, box_cell_t usize,
+                box_cell_link usize) hir.HirModule {
+    let symbols = vec.empty[model.Symbol]();
+    vec.push(symbols, definition_symbol(0, "i32", model.SymbolKind.BuiltinType,
+        true));
+    vec.push(symbols, definition_symbol(1, "Box", model.SymbolKind.Type,
+        true));
+    vec.push(symbols, symbol(2, "T", model.SymbolKind.TypeParameter));
+    vec.push(symbols, definition_symbol(3, "cell", model.SymbolKind.Field,
+        false));
+    vec.push(symbols, definition_symbol(4, "Link", model.SymbolKind.Type,
+        true));
+    vec.push(symbols, definition_symbol(5, "End", model.SymbolKind.Variant,
+        false));
+    vec.push(symbols, definition_symbol(6, "Next", model.SymbolKind.Variant,
+        false));
+    vec.push(symbols, definition_symbol(7, "value", model.SymbolKind.Field,
+        false));
+    let modules = vec.empty[model.Module]();
+    vec.push(modules, model.Module(id: 0, logical_path: "std/box",
+        identity: "std/box", package_name: "box", files: [], imports: [],
+        foreign_exports: [],
+        binding: option.Option[model.BindingModuleRef].None,
+        c_binding: option.Option[usize].None));
+    var project = model.empty_project();
+    project.modules = modules;
+    let resolved = model.ResolvedProject(project: project, symbols: symbols,
+        occurrences: [], deferred_members: [], self_parameters: []);
+    var module = hir.empty_module(resolved, 0,
+        model.CheckConfig(backend: model.Backend.Native, word_bits: 64));
+    let params = vec.empty[hir.GenericParam]();
+    vec.push(params, hir.GenericParam(symbol: 2,
+        trait_ref: option.Option[hir.TraitRef].None, source: empty_source()));
+    let box_fields = vec.empty[hir.FieldDecl]();
+    vec.push(box_fields, hir.FieldDecl(symbol: 3, type_id: box_cell_t,
+        exported: false, source: empty_source()));
+    vec.push(module.nominals, hir.NominalDecl(symbol: 1,
+        kind: model.TypeKind.NominalStruct, params: params, fields: box_fields,
+        variants: [], source: empty_source()));
+    let variants = vec.empty[hir.VariantDecl]();
+    vec.push(variants, hir.VariantDecl(symbol: 5, payload: [],
+        source: empty_source()));
+    let next_fields = vec.empty[hir.FieldDecl]();
+    vec.push(next_fields, hir.FieldDecl(symbol: 7, type_id: box_cell_link,
+        exported: false, source: empty_source()));
+    vec.push(variants, hir.VariantDecl(symbol: 6, payload: next_fields,
+        source: empty_source()));
+    vec.push(module.nominals, hir.NominalDecl(symbol: 4,
+        kind: model.TypeKind.NominalEnum, params: [], fields: [],
+        variants: variants, source: empty_source()));
+    module.types = context;
+    return module;
+}
+
+func intern_i32(context inout types.Context) usize throws types.Error {
+    var value = model.empty_type(model.TypeKind.SignedInt);
+    value.bits = 32;
+    return types.intern(inout context, value);
+}
+
+func intern_box(context inout types.Context, element usize) usize throws types.Error {
+    var value = model.empty_type(model.TypeKind.BoxCell);
+    vec.push(value.type_args, element);
+    return types.intern(inout context, value);
+}
+
+func intern_box_arity(context inout types.Context, arity usize) usize
+    throws types.Error {
+    var value = model.empty_type(model.TypeKind.BoxCell);
+    let element = intern_i32(inout context);
+    for var index usize = 0; index < arity; index += 1 {
+        vec.push(value.type_args, element);
+    }
+    return types.intern(inout context, value);
+}
+
+func expect_invalid(condition bool, label string) throws os.Error {
+    if condition { fail(label + " unexpectedly accepted"); }
+    emit("reject " + label);
+}
+
+func main() i32 {
+    try {
+        emit("protocol woozy-selfhost-box-cell/1");
+        expect(model.type_kind_id(model.TypeKind.BoxCell) == 31,
+            "BoxCell TypeKind id");
+        emit("type-kind BoxCell 31");
+
+        var context = types.context();
+        let i32_type = intern_i32(inout context);
+        let box_i32 = intern_box(inout context, i32_type);
+        var parameter = model.empty_type(model.TypeKind.TypeParameter);
+        parameter.declaration = 2;
+        let parameter_type = types.intern(inout context, parameter);
+        let box_cell_t = intern_box(inout context, parameter_type);
+        var link_type = model.empty_type(model.TypeKind.NominalEnum);
+        link_type.declaration = 4;
+        let link_id = types.intern(inout context, link_type);
+        let box_cell_link = intern_box(inout context, link_id);
+        var box_i32_nominal = model.empty_type(model.TypeKind.NominalStruct);
+        box_i32_nominal.declaration = 1;
+        vec.push(box_i32_nominal.type_args, i32_type);
+        let box_i32_value = types.intern(inout context, box_i32_nominal);
+        var box_link_nominal = model.empty_type(model.TypeKind.NominalStruct);
+        box_link_nominal.declaration = 1;
+        vec.push(box_link_nominal.type_args, link_id);
+        let box_link_value = types.intern(inout context, box_link_nominal);
+        expect(box_i32 != 0, "BoxCell[i32] intern");
+        let box_i32_type = types.find(context, box_i32);
+        switch box_i32_type {
+            case option.Option.Some(value): {
+                expect(model.type_kind_id(value.kind) == 31, "interned kind");
+                expect(vec.len(value.type_args) == 1, "interned arity");
+            }
+            case option.Option.None: fail("BoxCell[i32] missing");
+        }
+        emit("intern BoxCell[i32] ok");
+        var zero_ok = true;
+        try { let ignored = intern_box_arity(inout context, 0); }
+        catch error types.Error { zero_ok = false; }
+        expect_invalid(zero_ok, "BoxCell[]");
+        var two_ok = true;
+        try { let ignored = intern_box_arity(inout context, 2); }
+        catch error types.Error { two_ok = false; }
+        expect_invalid(two_ok, "BoxCell[A,B]");
+
+        var seen = vec.empty[u32]();
+        var count u32 = 0;
+        for spec in system.operations() {
+            if spec.operation == 263 || spec.operation == 264 ||
+               spec.operation == 265 {
+                vec.push(seen, spec.operation);
+                count += 1;
+                expect(spec.owner == "std/box", "box operation owner");
+                expect(spec.type_arity == 1, "box operation type arity");
+                if spec.operation == 263 {
+                    expect(spec.name == "__woozy_box_cell_new", "new name");
+                    expect(spec.result == "std/box.Box[A]", "new result");
+                    expect(vec.len(spec.parameters) == 1, "new parameters");
+                    expect(spec.parameters[0] == "A", "new parameter type");
+                }
+                if spec.operation == 264 {
+                    expect(spec.name == "__woozy_box_cell_get", "get name");
+                    expect(spec.result == "A", "get result");
+                    expect(vec.len(spec.parameters) == 1, "get parameters");
+                    expect(spec.parameters[0] == "std/box.Box[A]",
+                        "get parameter type");
+                }
+                if spec.operation == 265 {
+                    expect(spec.name == "__woozy_box_cell_set", "set name");
+                    expect(spec.result == "Unit", "set result");
+                    expect(vec.len(spec.parameters) == 2, "set parameters");
+                    expect(spec.parameters[0] == "std/box.Box[A]",
+                        "set receiver type");
+                    expect(spec.parameters[1] == "A", "set value type");
+                }
+                emit("registry op." + num32(spec.operation) + " owner=" +
+                    spec.owner + " arity=" + num32(spec.type_arity));
+            }
+        }
+        expect(count == 3 && vec.len(seen) == 3, "box operation count");
+        expect(seen[0] == 263 && seen[1] == 264 && seen[2] == 265,
+            "box operation order");
+        let builtin = vec.empty[string]();
+        for name in system.builtin_types() { vec.push(builtin, name); }
+        var private_named = false;
+        for name in builtin {
+            if name == "__woozy_BoxCell" { private_named = true; }
+        }
+        expect(private_named, "builtin BoxCell spelling");
+        emit("builtin __woozy_BoxCell");
+
+        let module = box_module(inout context, box_cell_t, box_cell_link);
+        let new_sig = signature.system_operation_signature(inout context,
+            option.Option[hir.HirModule].Some(module), 263, [i32_type]);
+        let new_type = types.find(context, new_sig);
+        switch new_type {
+            case option.Option.Some(value): {
+                expect(model.type_kind_id(value.kind) == 8,
+                    "new signature is a function");
+                expect(vec.len(value.parameters) == 1,
+                    "new signature parameter count");
+                expect(value.parameters[0].type_id == i32_type,
+                    "new signature element parameter");
+                let result = types.find(context, value.result);
+                switch result {
+                    case option.Option.Some(found): {
+                        expect(model.type_kind_id(found.kind) == 9,
+                            "new result is Box struct");
+                        expect(found.declaration == 1,
+                            "new result Box declaration");
+                        expect(vec.len(found.type_args) == 1 &&
+                            found.type_args[0] == i32_type,
+                            "new result Box element");
+                    }
+                    case option.Option.None: fail("new result type missing");
+                }
+            }
+            case option.Option.None: fail("new signature missing");
+        }
+        emit("signature op.263 ok");
+
+        let get_sig = signature.system_operation_signature(inout context,
+            option.Option[hir.HirModule].Some(module), 264, [i32_type]);
+        let get_type = types.find(context, get_sig);
+        switch get_type {
+            case option.Option.Some(value): {
+                expect(value.result == i32_type, "get result element");
+                let parameter = types.find(context, value.parameters[0].type_id);
+                switch parameter {
+                    case option.Option.Some(found): {
+                        expect(model.type_kind_id(found.kind) == 9,
+                            "get parameter Box struct");
+                        expect(vec.len(found.type_args) == 1 &&
+                            found.type_args[0] == i32_type,
+                            "get parameter Box element");
+                    }
+                    case option.Option.None: fail("get parameter type missing");
+                }
+            }
+            case option.Option.None: fail("get signature missing");
+        }
+        emit("signature op.264 ok");
+
+        let set_sig = signature.system_operation_signature(inout context,
+            option.Option[hir.HirModule].Some(module), 265, [i32_type]);
+        let set_type = types.find(context, set_sig);
+        switch set_type {
+            case option.Option.Some(value): {
+                expect(vec.len(value.parameters) == 2,
+                    "set parameter count");
+                expect(value.parameters[1].type_id == i32_type,
+                    "set value parameter");
+                let result = types.find(context, value.result);
+                switch result {
+                    case option.Option.Some(found):
+                        expect(model.type_kind_id(found.kind) == 0,
+                            "set result Unit");
+                    case option.Option.None: fail("set result type missing");
+                }
+            }
+            case option.Option.None: fail("set signature missing");
+        }
+        emit("signature op.265 ok");
+
+        var missing_module_ok = true;
+        try {
+            let ignored = signature.system_operation_signature(inout context,
+                option.Option[hir.HirModule].None, 263, [i32_type]);
+        } catch error model.SupportError { missing_module_ok = false; }
+        expect_invalid(missing_module_ok, "new without std/box module");
+        var no_args_ok = true;
+        try {
+            let ignored = signature.system_operation_signature(inout context,
+                option.Option[hir.HirModule].Some(module), 263, []);
+        } catch error model.SupportError { no_args_ok = false; }
+        expect_invalid(no_args_ok, "new without element type");
+        var two_args_ok = true;
+        try {
+            let ignored = signature.system_operation_signature(inout context,
+                option.Option[hir.HirModule].Some(module), 263,
+                [i32_type, i32_type]);
+        } catch error model.SupportError { two_args_ok = false; }
+        expect_invalid(two_args_ok, "new with two element types");
+
+        expect(valueops.weak_target(module, box_i32_value),
+            "Weak Box[i32] target");
+        emit("weak Box[i32] target");
+        expect(valueops.weak_target(module, box_link_value),
+            "Weak Box[Link] target");
+        emit("weak Box[Link] target");
+        let i32_ops = valueops.classify_value(module, box_i32);
+        expect(is_runtime_handle(i32_ops.kind) && i32_ops.needs_drop,
+            "BoxCell[i32] ownership");
+        emit("classify BoxCell[i32] runtime-handle/drop");
+        let link_ops = valueops.classify_value(module, box_cell_link);
+        expect(is_runtime_handle(link_ops.kind) && link_ops.needs_drop,
+            "BoxCell[Link] ownership");
+        emit("classify BoxCell[Link] runtime-handle/drop");
+
+        // The pre-BoxCell one-element Vec spelling is not a canonical Box
+        // representation. Reusing the same canonical module identity with a
+        // Vec field must be rejected, matching the C++ weak-target table.
+        var vec_i32_value = model.empty_type(model.TypeKind.Vec);
+        vec.push(vec_i32_value.type_args, i32_type);
+        let vec_i32 = types.intern(inout context, vec_i32_value);
+        let legacy_module = box_module(inout context, vec_i32, box_cell_link);
+        expect(!valueops.weak_target(legacy_module, box_i32_value),
+            "legacy Vec canonical Box unexpectedly accepted");
+        emit("reject legacy Vec canonical Box");
+
+        emit("PASS box-cell contract");
+        return 0;
+    } catch error types.Error {
+        return 1;
+    } catch error model.SupportError {
+        return 1;
+    } catch error os.Error {
+        return 1;
+    }
+}

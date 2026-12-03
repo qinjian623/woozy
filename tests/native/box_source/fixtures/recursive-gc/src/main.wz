@@ -1,0 +1,27 @@
+package app;
+import "std/box" as box;
+import "std/weak" as weak;
+import "std/option" as option;
+
+enum Link {
+    End;
+    Next(value box.Box[Link]);
+}
+
+func cycle() Weak[box.Box[Link]] {
+    let cell = box.new[Link](Link.End);
+    let target = weak.downgrade(cell);
+    box.set(cell, Link.Next(cell));
+    return target;
+}
+
+func main() i32 {
+    let first = cycle();
+    for var i usize = 0; i < 4096; i += 1 {
+        let next = cycle();
+    }
+    switch weak.upgrade(first) {
+        case option.Option.Some(recovered): return 5;
+        case option.Option.None: return 0;
+    }
+}

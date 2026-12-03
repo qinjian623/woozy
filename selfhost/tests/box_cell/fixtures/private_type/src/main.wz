@@ -1,0 +1,12 @@
+// Ordinary application source must not spell the compiler-private cell type.
+package app;
+
+import "std/box" as box;
+
+func hidden(value __woozy_BoxCell[i32]) i32 {
+    return 0;
+}
+
+func main() i32 {
+    return 0;
+}

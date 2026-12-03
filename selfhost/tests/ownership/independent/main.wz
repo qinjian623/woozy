@@ -203,35 +203,37 @@ func sym(id usize,name string,kind model.SymbolKind,module usize,node usize,expo
 func module_record(id usize,path string,files Vec[usize]) model.Module {return model.Module(id:id,logical_path:path,identity:path,package_name:"box",files:files,imports:[],foreign_exports:[],binding:option.Option[model.BindingModuleRef].None,c_binding:non());}
 func box_case() throws os.Error {try {var m=fresh();let raw=`// A shared mutable value cell.
 //
-// Box[T] stores exactly one T in a private one-element Vec[T].  Copying a Box
-// copies the Vec handle by the ordinary value rules, so every copy refers to
+// Box[T] stores exactly one T in a private compiler-owned cell.  Copying a Box
+// copies the cell handle by the ordinary value rules, so every copy refers to
 // the same cell.  The field is private: callers can only observe the cell
 // through new, get and set.  There is no public API for its raw storage or for
 // changing the cell length.
+//
+// The private cell has one static representation selected by the compiler:
+// a compact fixed-payload allocation for value-only T, or the established
+// one-element Vec fallback for owning/GC-bearing T.  Both carry the normal ARC
+// and canonical Weak identity; the public API and value semantics are the same.
 package box;
 
-import "std/vec" as vec;
-
 pub struct Box[T] {
-    cell Vec[T];
+    cell __woozy_BoxCell[T];
 }
 
 // new creates a cell holding one ordinary copy of value.
 pub func new[T](value T) Box[T] {
-    return Box[T](cell: vec.make[T](1, value));
+    return __woozy_box_cell_new[T](value);
 }
 
 // get returns an ordinary owned copy of the current value.
 pub func get[T](value Box[T]) T {
-    return value.cell[0];
+    return __woozy_box_cell_get[T](value);
 }
 
-// set replaces the current value with an ordinary copy of next.  Vec element
-// assignment drops the previous element exactly once and installs that copy.
+// set replaces the current value with an ordinary copy of next.
 pub func set[T](value Box[T], next T) {
-    value.cell[0] = next;
+    __woozy_box_cell_set[T](value, next);
 }
-`;let p=parser.parse(lexer.lex(src.snapshot(8,1,8,"stdlib/box/box.wz",text.bytes(raw))));if !p.has_value || p.recovered {io.println("Box parse error");return;}var st usize=0;var fd usize=0;var param usize=0;for var i usize=0;i<vec.len(p.nodes);i+=1 {if model.ast_kind_id(p.nodes[i].kind)==model.ast_kind_id(model.AstKind.Struct) {st=i;}if model.ast_kind_id(p.nodes[i].kind)==model.ast_kind_id(model.AstKind.Field) {fd=i;}}for ch in p.nodes[st].children {if model.ast_kind_id(p.nodes[ch].kind)==model.ast_kind_id(model.AstKind.GenericParameter) {param=ch;}}var project=model.empty_project();project.modules=[module_record(0,"app",[]),module_record(1,"std/box",[0])];project.files=[p];m.resolved=model.ResolvedProject(project:project,symbols:[sym(0,"i32",model.SymbolKind.BuiltinType,0,0,true),sym(1,"Box",model.SymbolKind.Type,1,st,true),sym(2,"cell",model.SymbolKind.Field,1,fd,false),sym(3,"T",model.SymbolKind.TypeParameter,1,param,false)],occurrences:[],deferred_members:[],self_parameters:[]);let tp=add(inout m,model.TypeKind.TypeParameter,0,[],3);let v=add(inout m,model.TypeKind.Vec,0,[tp],0);let box=add(inout m,model.TypeKind.NominalStruct,0,[4],1);let weak=add(inout m,model.TypeKind.Weak,0,[box],0);m.nominals=[nominal(1,[gp(3)],[field(2,v)])];let size=types.size(m.types);let ops=valueops.classify_value(m,box);io.println("box.actual="+if_bool(valueops.weak_target(m,box))+":"+if_bool(valueops.weak_target(m,weak))+":"+if_bool(valueops.ordinary_copyable(m,box))+":"+if_bool(valueops.owning_value(m,box))+":"+if_bool(valueops.inout_data_type(m,box,[]))+":"+number(usize(classification_slot(valueops.inout_slot(m,box,[]))))+":"+number(usize(classification_kind(ops.kind)))+":"+if_bool(ops.needs_drop)+":"+number(ops.fields[0].type_id)+":"+if_bool(size==types.size(m.types)));m.resolved.project.modules[1].logical_path="app/box";io.println("box.user="+if_bool(valueops.weak_target(m,box)));}catch e model.SupportError {io.println("box.error="+support_message(e));}}
+`;let p=parser.parse(lexer.lex(src.snapshot(8,1,8,"stdlib/box/box.wz",text.bytes(raw))));if !p.has_value || p.recovered {io.println("Box parse error");return;}var st usize=0;var fd usize=0;var param usize=0;for var i usize=0;i<vec.len(p.nodes);i+=1 {if model.ast_kind_id(p.nodes[i].kind)==model.ast_kind_id(model.AstKind.Struct) {st=i;}if model.ast_kind_id(p.nodes[i].kind)==model.ast_kind_id(model.AstKind.Field) {fd=i;}}for ch in p.nodes[st].children {if model.ast_kind_id(p.nodes[ch].kind)==model.ast_kind_id(model.AstKind.GenericParameter) {param=ch;}}var project=model.empty_project();project.modules=[module_record(0,"app",[]),module_record(1,"std/box",[0])];project.files=[p];m.resolved=model.ResolvedProject(project:project,symbols:[sym(0,"i32",model.SymbolKind.BuiltinType,0,0,true),sym(1,"Box",model.SymbolKind.Type,1,st,true),sym(2,"cell",model.SymbolKind.Field,1,fd,false),sym(3,"T",model.SymbolKind.TypeParameter,1,param,false)],occurrences:[],deferred_members:[],self_parameters:[]);let tp=add(inout m,model.TypeKind.TypeParameter,0,[],3);let v=add(inout m,model.TypeKind.Vec,0,[tp],0);let cell=add(inout m,model.TypeKind.BoxCell,0,[tp],0);let cell_i32=add(inout m,model.TypeKind.BoxCell,0,[4],0);let box=add(inout m,model.TypeKind.NominalStruct,0,[4],1);let weak=add(inout m,model.TypeKind.Weak,0,[box],0);m.nominals=[nominal(1,[gp(3)],[field(2,cell)])];let size=types.size(m.types);let ops=valueops.classify_value(m,box);io.println("box.actual="+if_bool(valueops.weak_target(m,box))+":"+if_bool(valueops.weak_target(m,weak))+":"+if_bool(valueops.ordinary_copyable(m,box))+":"+if_bool(valueops.owning_value(m,box))+":"+if_bool(valueops.inout_data_type(m,box,[]))+":"+number(usize(classification_slot(valueops.inout_slot(m,box,[]))))+":"+number(usize(classification_kind(ops.kind)))+":"+if_bool(ops.needs_drop)+":"+number(ops.fields[0].type_id)+":"+if_bool(size==types.size(m.types)));m.nominals=[nominal(1,[gp(3)],[field(2,v)])];io.println("box.legacy="+if_bool(valueops.weak_target(m,box)));m.nominals=[nominal(1,[gp(3)],[field(2,cell)])];m.resolved.project.modules[1].logical_path="app/box";io.println("box.user="+if_bool(valueops.weak_target(m,box)));}catch e model.SupportError {io.println("box.error="+support_message(e));}}
 
 func add_c(m inout hir.HirModule, kind model.TypeKind, c_type u32,
             arguments Vec[usize]) usize throws model.SupportError {

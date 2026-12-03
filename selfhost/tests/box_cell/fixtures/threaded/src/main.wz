@@ -1,0 +1,26 @@
+// A thread spawn removes the closed single-thread proof. The compact Box
+// retain/release must stay on the shared runtime entry points, and the
+// independent single-thread marker must not be consulted in this build.
+package app;
+
+import "std/box" as box;
+import "std/os" as os;
+import "std/thread" as thread;
+
+func worker(argument i64) i64 {
+    return argument;
+}
+
+func main() i32 {
+    let cell = box.new[i32](1);
+    let alias = cell;
+    try {
+        let worker_thread = thread.spawn(worker, i64(0));
+        box.set(alias, 2);
+        let ignored = thread.join(worker_thread);
+    } catch error os.Error {
+        return 2;
+    }
+    if box.get(cell) != 2 { return 1; }
+    return 0;
+}

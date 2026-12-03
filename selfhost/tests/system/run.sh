@@ -75,8 +75,8 @@ fi
 sed -n '/for (const auto \*s : {"Unit"/,/builtin_type);/p' "$resolver" \
   | grep -o '"[^"]*"' | tr -d '"' > "$tmp/resolver_types.txt"
 resolver_count=$(wc -l < "$tmp/resolver_types.txt")
-if [ "$resolver_count" -eq 29 ] && [ "$(head -n 1 "$tmp/resolver_types.txt")" = "Unit" ] \
-   && [ "$(tail -n 1 "$tmp/resolver_types.txt")" = "__woozy_IpcHandle" ]; then
+if [ "$resolver_count" -eq 30 ] && [ "$(head -n 1 "$tmp/resolver_types.txt")" = "Unit" ] \
+   && [ "$(tail -n 1 "$tmp/resolver_types.txt")" = "__woozy_BoxCell" ]; then
   good "extracted resolver builtin prelude ($resolver_count types)"
 else
   bad "unexpected resolver builtin prelude extraction (count=$resolver_count)"

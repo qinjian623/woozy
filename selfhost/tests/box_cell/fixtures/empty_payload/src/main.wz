@@ -1,0 +1,19 @@
+// Unit and zero-sized structs keep the Vec fallback. LLVM assigns Unit one
+// storage byte. An empty struct instead has size zero and Vec stride one.
+package app;
+
+import "std/box" as box;
+
+func make_unit() Unit { return; }
+
+struct Empty {}
+
+func main() i32 {
+    let empty = box.new[Unit](make_unit());
+    box.set(empty, make_unit());
+    let copy = box.get(empty);
+    let aggregate = box.new[Empty](Empty());
+    box.set(aggregate, Empty());
+    let aggregate_copy = box.get(aggregate);
+    return 0;
+}

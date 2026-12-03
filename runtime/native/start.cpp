@@ -109,3 +109,5 @@ extern "C" __attribute__((naked, no_stack_protector, visibility("default"))) voi
     ::: "memory");
 }
 #endif
+
+extern "C" const unsigned char lang_box_cell_single_thread_inline_v1 = 1;

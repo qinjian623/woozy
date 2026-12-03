@@ -1015,6 +1015,9 @@ func run_system_phase() throws os.Error {
     let specs = system.operations();
     var operation_count u32 = 0;
     for spec in specs {
+        // The private Box operations need a std/box fixture and are tested
+        // separately in selfhost/tests/box_cell.
+        if spec.operation >= 263 && spec.operation <= 265 { continue; }
         let arguments = vec.empty[usize]();
         if spec.type_arity >= 1 {
             vec.push(arguments, a_type);

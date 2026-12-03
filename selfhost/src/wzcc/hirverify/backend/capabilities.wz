@@ -52,6 +52,14 @@ func capability_supported(state inout CapabilityState, module hir.HirModule,
         case option.Option.None: return false;
     }
     let t = hircore.option_usize_type(value);
+    if hircore.kind_is(t.kind, model.TypeKind.BoxCell) {
+        if !flags.ownership_values || vec.len(t.type_args) != 1 ||
+           !option.is_some(types.find(state.storage, t.type_args[0])) {
+            return false;
+        }
+        return capability_supported(inout state, module, flags, t.type_args[0],
+            depth + 1);
+    }
     if hircore.runtime_handle_kind(t.kind) {
         return flags.runtime_handle_values;
     }
@@ -178,7 +186,8 @@ func capability_supported(state inout CapabilityState, module hir.HirModule,
             }
             if hircore.kind_is(value.kind, model.TypeKind.Vec) ||
                hircore.kind_is(value.kind, model.TypeKind.Slice) ||
-               hircore.kind_is(value.kind, model.TypeKind.Weak) {
+               hircore.kind_is(value.kind, model.TypeKind.Weak) ||
+               hircore.kind_is(value.kind, model.TypeKind.BoxCell) {
                 if hircore.kind_is(value.kind, model.TypeKind.Slice) &&
                    !flags.slice_values {
                     return false;

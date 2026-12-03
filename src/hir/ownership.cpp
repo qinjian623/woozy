@@ -90,10 +90,11 @@ void intern_members(HirModule &m, TypeId id, std::set<uint64_t> &active,
     return;
   budget.account(id, depth);
   auto t = ty(m, id);
-  if (t.kind == TypeKind::Vec || t.kind == TypeKind::Slice) {
+  if (t.kind == TypeKind::Vec || t.kind == TypeKind::Slice ||
+      t.kind == TypeKind::BoxCell) {
     auto element = t.type_args.at(0);
-    // A Vec/Slice element that still contains a real TypeParameter is deferred
-    // to the concrete instance. Both already own retain/release work.
+    // A Vec/Slice/BoxCell element that still contains a real TypeParameter is
+    // deferred to the concrete instance. All already own retain/release work.
     if (!contains_type_parameter(m, element))
       intern_members(m, element, active, done, budget, depth + 1, stop);
     done.insert(id.value);
@@ -196,6 +197,7 @@ ValueKind provisional_kind(const Type &t) {
   case TypeKind::AtomicI64Handle:
   case TypeKind::IpcHandle:
   case TypeKind::Task:
+  case TypeKind::BoxCell:
     return ValueKind::runtime_handle;
   case TypeKind::Vec:
     return ValueKind::vec;
@@ -267,6 +269,18 @@ class Classifier {
       return {ValueKind::dependent, {}};
     if (t.kind == TypeKind::String)
       return {ValueKind::string, {}};
+    if (t.kind == TypeKind::BoxCell) {
+      if (t.type_args.size() != 1)
+        return {ValueKind::unsupported, "Box cell element arity"};
+      auto element = support(t.type_args[0], depth + 1, nullptr);
+      if (element.kind == ValueKind::unsupported ||
+          element.kind == ValueKind::foreign_callable)
+        return {ValueKind::unsupported,
+                element.reason.empty()
+                    ? "Box cell element ownership is unsupported"
+                    : element.reason};
+      return {ValueKind::runtime_handle, {}};
+    }
     if (t.kind == TypeKind::ThreadHandle ||
         t.kind == TypeKind::MutexHandle ||
         t.kind == TypeKind::CondvarHandle ||
@@ -382,7 +396,8 @@ class Classifier {
         t.kind == TypeKind::MutexHandle ||
         t.kind == TypeKind::CondvarHandle ||
         t.kind == TypeKind::AtomicI64Handle ||
-        t.kind == TypeKind::IpcHandle || t.kind == TypeKind::Task)
+        t.kind == TypeKind::IpcHandle || t.kind == TypeKind::Task ||
+        t.kind == TypeKind::BoxCell)
       return true;
     if (t.kind == TypeKind::ForeignOpaque ||
         t.kind == TypeKind::ForeignCallable)
@@ -447,6 +462,18 @@ public:
     }
     if (t.kind == TypeKind::String) {
       out.kind = ValueKind::string;
+      out.needs_drop = true;
+      return out;
+    }
+    if (t.kind == TypeKind::BoxCell) {
+      // The private cell is always an owning handle. Its element must still be
+      // a supported value; support() already reported the reason otherwise.
+      if (support_result.kind == ValueKind::unsupported) {
+        out.kind = ValueKind::unsupported;
+        out.reason = support_result.reason;
+        return out;
+      }
+      out.kind = ValueKind::runtime_handle;
       out.needs_drop = true;
       return out;
     }
@@ -2075,8 +2102,8 @@ bool weak_target(const HirModule &m, TypeId id) {
       {"std/sync", "Condvar", "state", TypeKind::CondvarHandle, 0},
       {"std/sync", "AtomicI64", "state", TypeKind::AtomicI64Handle, 0},
       {"std/ipc", "Memory", "handle", TypeKind::IpcHandle, 0},
-      // Box is the only wrapper whose canonical private field is a Vec cell.
-      {"std/box", "Box", "cell", TypeKind::Vec, 1},
+      // Box is the only wrapper whose canonical private field is a BoxCell.
+      {"std/box", "Box", "cell", TypeKind::BoxCell, 1},
   };
   const Canonical *canonical = nullptr;
   for (const auto &candidate : canonicals)
@@ -2115,12 +2142,14 @@ bool weak_target(const HirModule &m, TypeId id) {
   const auto *field_type = m.types.find(field.type);
   if (!field_type)
     return false;
-  if (canonical->handle != TypeKind::Vec) {
+  if (canonical->handle != TypeKind::Vec &&
+      canonical->handle != TypeKind::BoxCell) {
     // The wrapper's single private field is the exact compiler-private
     // runtime handle; a same-shaped user field is not accepted.
     return field_type->kind == canonical->handle;
   }
-  if (field_type->kind != TypeKind::Vec || field_type->type_args.size() != 1)
+  if (field_type->kind != canonical->handle ||
+      field_type->type_args.size() != 1)
     return false;
   const auto *element = m.types.find(field_type->type_args[0]);
   return element && element->kind == TypeKind::TypeParameter &&
@@ -2163,6 +2192,7 @@ bool ordinary_copyable(const HirModule &m, TypeId root,
     case TypeKind::AtomicI64Handle:
     case TypeKind::IpcHandle:
     case TypeKind::Task:
+    case TypeKind::BoxCell:
     case TypeKind::Function:
     case TypeKind::TraitObject:
     case TypeKind::ForeignOpaque:
@@ -2243,6 +2273,7 @@ bool owning_value(const HirModule &m, TypeId root, std::stop_token stop) {
     const Type t = *found;
     if (t.kind == TypeKind::Vec || t.kind == TypeKind::Slice ||
         t.kind == TypeKind::String || t.kind == TypeKind::Weak ||
+        t.kind == TypeKind::BoxCell ||
         t.kind == TypeKind::ForeignOpaque ||
         t.kind == TypeKind::ForeignCallable ||
         t.kind == TypeKind::CForeignResource ||
@@ -2468,6 +2499,7 @@ InoutSlot inout_slot(const HirModule &m, TypeId root,
     case TypeKind::CondvarHandle:
     case TypeKind::AtomicI64Handle:
     case TypeKind::IpcHandle:
+    case TypeKind::BoxCell:
       result = InoutSlot::allowed;
       break;
     case TypeKind::Vec:

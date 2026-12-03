@@ -3,6 +3,7 @@ package values;
 import "app/wzcc/hir" as hir;
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeir" as nativeir;
 import "app/wzcc/valueops" as valueops;
 import "std/option" as option;
@@ -364,6 +365,69 @@ pub func owning(type_id usize, state inout emitcore.Emitter) bool throws emitcor
     return c_contains_function(type_id, active, 0, inout state);
 }
 
+// One static predicate decides compact versus Vec fallback for every Box
+// site: construction, copy/drop, Weak projection, get/set and GC. A compact
+// element is a non-empty source value made only of scalars and recursively
+// compact nominal structs/enums, with ABI alignment at most 8. This excludes
+// every owning/GC edge, Weak owner, function, handle and C value, so compact
+// pointers can never enter the ordinary Vec/GC machinery.
+pub func compact_box_element(type_id usize,
+                             state inout emitcore.Emitter) bool throws emitcore.Error {
+    var active = vec.empty[usize]();
+    return c_compact_box_element(type_id, active, 0, inout state);
+}
+
+func c_compact_box_element(type_id usize, active Vec[usize], depth usize,
+                           state inout emitcore.Emitter) bool throws emitcore.Error {
+    if depth > 64 { return false; }
+    let value = emitcore.type_of(state, type_id);
+    if d_kind_is(value.kind, model.TypeKind.NominalStruct) ||
+       d_kind_is(value.kind, model.TypeKind.NominalEnum) {
+        for present in active {
+            if present == type_id { return false; }
+        }
+        var nested = c_copy_ids(active);
+        vec.push(nested, type_id);
+        var compact = true;
+        if d_kind_is(value.kind, model.TypeKind.NominalStruct) {
+            let fields = emitcore.aggregate_fields(type_id,
+                option.Option[usize].None, inout state);
+            for field in fields {
+                if !c_compact_box_element(field.type_id, nested, depth + 1,
+                                          inout state) {
+                    compact = false;
+                    break;
+                }
+            }
+        } else {
+            let declaration = emitcore.aggregate_declaration(state, type_id);
+            for variant in declaration.variants {
+                if !compact { break; }
+                let fields = emitcore.aggregate_fields(type_id,
+                    option.Option[usize].Some(variant.symbol), inout state);
+                for field in fields {
+                    if !c_compact_box_element(field.type_id, nested, depth + 1,
+                                              inout state) {
+                        compact = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !compact { return false; }
+    } else if !d_kind_is(value.kind, model.TypeKind.Bool) &&
+              !d_kind_is(value.kind, model.TypeKind.SignedInt) &&
+              !d_kind_is(value.kind, model.TypeKind.UnsignedInt) &&
+              !d_kind_is(value.kind, model.TypeKind.Float) &&
+              !d_kind_is(value.kind, model.TypeKind.Isize) &&
+              !d_kind_is(value.kind, model.TypeKind.Usize) {
+        return false;
+    }
+    let layout = emitdebug.debug_storage_layout(type_id, 0, inout state);
+    if !layout.known || layout.size == 0 { return false; }
+    return layout.alignment <= 8;
+}
+
 // ---- vec reference counting -------------------------------------------------
 
 func c_vec_rc_cached(retain bool, state emitcore.Emitter) option.Option[emitcore.Value] {
@@ -381,14 +445,28 @@ func c_vec_rc_remember(retain bool, value emitcore.Value, state inout emitcore.E
     }
 }
 
-func c_text_owner_rc_cached(retain bool, state emitcore.Emitter) option.Option[emitcore.Value] {
+func c_owner_rc_cached(retain bool, box bool,
+                       state emitcore.Emitter) option.Option[emitcore.Value] {
+    if box {
+        if retain { return state.c.box_retain_fast; }
+        return state.c.box_release_fast;
+    }
     if retain {
         return state.c.text_retain_fast;
     }
     return state.c.text_release_fast;
 }
 
-func c_text_owner_rc_remember(retain bool, value emitcore.Value, state inout emitcore.Emitter) {
+func c_owner_rc_remember(retain bool, box bool, value emitcore.Value,
+                         state inout emitcore.Emitter) {
+    if box {
+        if retain {
+            state.c.box_retain_fast = option.Option[emitcore.Value].Some(value);
+        } else {
+            state.c.box_release_fast = option.Option[emitcore.Value].Some(value);
+        }
+        return;
+    }
     if retain {
         state.c.text_retain_fast = option.Option[emitcore.Value].Some(value);
     } else {
@@ -398,11 +476,14 @@ func c_text_owner_rc_remember(retain bool, value emitcore.Value, state inout emi
 
 // The Vec marker only claims the LangVec descriptor layout.  String owners are
 // LangHandle objects, so their inline update needs a separate runtime
-// capability marker.  It stays an optional symbol: an unmarked runtime,
-// including the hosted and threaded link modes, keeps the atomic entry points.
-func c_text_owner_marker(state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
-    return emitcore.define_global("lang_text_owner_single_thread_inline_v1",
-        "extern_weak constant i8", inout state);
+// capability marker.  A compact Box cell is also a LangHandle but has its own
+// marker; the box path never accepts the text marker.  Both stay optional
+// symbols: an unmarked runtime, including the hosted and threaded link modes,
+// keeps the atomic entry points.
+func c_owner_marker(box bool, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    var name = "lang_text_owner_single_thread_inline_v1";
+    if box { name = "lang_box_cell_single_thread_inline_v1"; }
+    return emitcore.define_global(name, "extern_weak constant i8", inout state);
 }
 
 // The test-only Vec observer is a weak declaration in C++.  The text API has
@@ -612,54 +693,79 @@ func c_vec_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws e
 // and stores below are plain, naturally aligned accesses and carry no Vec TBAA
 // tag, because a LangHandle is not a LangVec descriptor.
 //
-// LangHandleKind::text from runtime/native/handle.hpp; the runtime static
-// assertions pin sizeof, alignof and every used offset of that prefix.
-func c_text_owner_rc(retain bool, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
-    switch c_text_owner_rc_cached(retain, state) {
+// LangHandleKind::text (5) and LangHandleKind::box_cell (7) from
+// runtime/native/handle.hpp; the runtime static assertions pin sizeof, alignof
+// and every used offset of that prefix.  The compact Box path has its own
+// marker and never accepts the text capability.
+func c_owner_rc(retain bool, box bool,
+                state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    switch c_owner_rc_cached(retain, box, state) {
         case option.Option.Some(cached): return cached;
         case option.Option.None: {}
     }
     var name = "lang.text.release";
-    if retain {
-        name = "lang.text.retain";
+    if retain { name = "lang.text.retain"; }
+    if box {
+        name = "lang.box.release";
+        if retain { name = "lang.box.retain"; }
     }
     let signature = emitcore.Signature(result: "void", parameters: ["ptr"]);
     let function_index = emitcore.new_function(name, signature, "internal", "", inout state);
     let value = emitcore.function_reference(state, function_index);
-    c_text_owner_rc_remember(retain, value, inout state);
+    c_owner_rc_remember(retain, box, value, inout state);
     let saved = emitcore.save_cursor(state);
     let entry = emitcore.new_block(function_index, "entry", inout state);
     let done = emitcore.new_block(function_index, "text.done", inout state);
-    let validate = emitcore.new_block(function_index, "text.validate", inout state);
+    // Keep the String validation block in its original creation position.
+    // The compact Box path omits it entirely; the unreachable else branch of
+    // the emitter-side `if box` never uses this initial reference.
+    var validate = done;
+    if !box {
+        validate = emitcore.new_block(function_index, "text.validate", inout state);
+    }
     let inspect = emitcore.new_block(function_index, "text.inspect", inout state);
     let update = emitcore.new_block(function_index, "text.update", inout state);
     let slow = emitcore.new_block(function_index, "text.runtime", inout state);
 
     emitcore.position(entry, inout state);
-    // The caller has already proved the owner nonnull for the null literal
-    // no-op.  A linked Vec observer or an unmarked runtime keeps the runtime
-    // path.
+    // A linked Vec observer or an unmarked runtime keeps the runtime path.
+    // The Box capability is separate from the String capability.
     let observer = c_vec_observer_declaration(inout state);
-    let marker = c_text_owner_marker(inout state);
+    let marker = c_owner_marker(box, inout state);
     let observed = c_icmp("ne", "ptr", observer.reference, "null", inout state);
     let missing = c_icmp("eq", "ptr", marker.reference, "null", inout state);
     let blocked = c_binop("or", "i1", observed.reference, missing.reference, inout state);
-    c_cond_branch(blocked, slow, validate, inout state);
-
-    emitcore.position(validate, inout state);
-    // LangHandle prefix: refs, kind, destroy, weak_control.  Check the text
-    // kind and destroy callback before touching the count.
     let argument = emitcore.parameter(state, function_index, 0);
-    let kind_address = c_gep(emitcore.HANDLE_TYPE, argument, 1, inout state);
-    let kind = emitcore.result("i64", "load i64, ptr " + kind_address.reference +
-        ", align 8", inout state);
-    let destroy_address = c_gep(emitcore.HANDLE_TYPE, argument, 2, inout state);
-    let destroy = c_load("ptr", destroy_address, inout state);
-    let is_text = c_icmp("eq", "i64", kind.reference, "5", inout state);
-    let has_destroy = c_icmp("ne", "ptr", destroy.reference, "null", inout state);
-    let well_formed = c_binop("and", "i1", is_text.reference,
-        has_destroy.reference, inout state);
-    c_cond_branch(well_formed, inspect, slow, inout state);
+    if box {
+        // Mirror the C++ typed path only under the same sealed conditions:
+        // BoxCell is compiler-private, the closed executable has no foreign
+        // producer or thread spawn, the runtime advertises the Box marker and
+        // no observer is linked. The constructor and Weak upgrade supply the
+        // exact LangHandle prefix. Null still reaches the runtime error path,
+        // and zero/overflow/final release still call the runtime below.
+        let is_null = c_icmp("eq", "ptr", argument.reference, "null", inout state);
+        let blocked_box = c_binop("or", "i1", blocked.reference, is_null.reference,
+            inout state);
+        c_cond_branch(blocked_box, slow, inspect, inout state);
+    } else {
+        // The caller has already proved the String owner nonnull for the null
+        // literal no-op.
+        c_cond_branch(blocked, slow, validate, inout state);
+
+        emitcore.position(validate, inout state);
+        // LangHandle prefix: refs, kind, destroy, weak_control.  Check the text
+        // kind and destroy callback before touching the count.
+        let kind_address = c_gep(emitcore.HANDLE_TYPE, argument, 1, inout state);
+        let kind = emitcore.result("i64", "load i64, ptr " + kind_address.reference +
+            ", align 8", inout state);
+        let destroy_address = c_gep(emitcore.HANDLE_TYPE, argument, 2, inout state);
+        let destroy = c_load("ptr", destroy_address, inout state);
+        let is_text = c_icmp("eq", "i64", kind.reference, "5", inout state);
+        let has_destroy = c_icmp("ne", "ptr", destroy.reference, "null", inout state);
+        let well_formed = c_binop("and", "i1", is_text.reference,
+            has_destroy.reference, inout state);
+        c_cond_branch(well_formed, inspect, slow, inout state);
+    }
 
     emitcore.position(inspect, inout state);
     let address = c_gep(emitcore.HANDLE_TYPE, argument, 0, inout state);
@@ -731,6 +837,26 @@ func c_value_op_body(type_id usize, copy bool, function_index usize,
             let operation = c_vec_rc(copy, inout state);
             let ignored = c_call(operation, [value], "void", inout state);
         }
+        case model.TypeKind.BoxCell: {
+            if vec.len(value_type.type_args) != 1 {
+                throw emitcore.invalid("Box cell ownership requires one element type");
+            }
+            let value = c_load("ptr", argument, inout state);
+            if compact_box_element(value_type.type_args[0], inout state) {
+                if state.c.single_thread_vec_refs {
+                    let operation = c_owner_rc(copy, true, inout state);
+                    let ignored = c_call(operation, [value], "void", inout state);
+                } else {
+                    var operation_name = "lang_handle_release_v1";
+                    if copy { operation_name = "lang_handle_retain_v1"; }
+                    let ignored = emitcore.runtime(operation_name, "void",
+                        [value], inout state);
+                }
+            } else {
+                let operation = c_vec_rc(copy, inout state);
+                let ignored = c_call(operation, [value], "void", inout state);
+            }
+        }
         case model.TypeKind.Function: {
             let value = c_load(emitcore.FN_TYPE, argument, inout state);
             let environment = c_extract("ptr", value, 1, inout state);
@@ -778,7 +904,7 @@ func c_value_op_body(type_id usize, copy bool, function_index usize,
             c_cond_branch(alive, present, done, inout state);
             emitcore.position(present, inout state);
             if state.c.single_thread_vec_refs {
-                let operation = c_text_owner_rc(copy, inout state);
+                let operation = c_owner_rc(copy, false, inout state);
                 let ignored = c_call(operation, [owner], "void", inout state);
             } else {
                 var operation_name = "lang_handle_release_v1";

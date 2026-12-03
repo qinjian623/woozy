@@ -309,6 +309,7 @@ pub func lower_type(type_id usize, state inout Emitter) string throws Error {
         case model.TypeKind.Weak: name = WEAK_TYPE;
         case model.TypeKind.TraitObject: name = DYN_TYPE;
         case model.TypeKind.Vec: name = "ptr";
+        case model.TypeKind.BoxCell: name = "ptr";
         case model.TypeKind.ThreadHandle: name = "ptr";
         case model.TypeKind.MutexHandle: name = "ptr";
         case model.TypeKind.CondvarHandle: name = "ptr";
@@ -411,6 +412,9 @@ pub func type_key(state Emitter, type_id usize) string throws Error {
         }
         case model.TypeKind.Weak: {
             return "Weak[" + type_key(state, b_type_arg(value, 0)) + "]";
+        }
+        case model.TypeKind.BoxCell: {
+            return "__woozy_BoxCell[" + type_key(state, b_type_arg(value, 0)) + "]";
         }
         case model.TypeKind.TraitObject: return b_nominal_key(state, value, "dyn ");
         case model.TypeKind.Function: return b_function_key(state, value);

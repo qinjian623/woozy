@@ -10,7 +10,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR
 endif()
 
 add_library(lang_darwin_core STATIC
-  ../native/alloc.cpp ../native/panic.cpp ../native/weak.cpp
+  ../native/alloc.cpp ../native/panic.cpp ../native/weak.cpp ../native/box_cell.cpp
   ../native/gc.cpp ../native/gc_world.cpp ../native/gc_runtime.cpp ../native/gc_program.cpp
   os.cpp system.cpp process.cpp network.cpp signals.cpp
   ../native/os_buffers.cpp ../native/system_buffers.cpp ../native/network_buffers.cpp
@@ -27,7 +27,7 @@ target_link_options(lang_darwin_core INTERFACE -Wl,-U,_lang_vec_observe_v1)
 
 include(CTest)
 if(BUILD_TESTING)
-  foreach(suite IN ITEMS os network async ipc signal)
+  foreach(suite IN ITEMS os network async ipc signal box_cell)
     add_executable(woozy_darwin_${suite}_test ../../tests/native/darwin_${suite}_runtime_test.cpp)
     target_compile_features(woozy_darwin_${suite}_test PRIVATE cxx_std_20)
     target_link_libraries(woozy_darwin_${suite}_test PRIVATE lang_darwin_core)

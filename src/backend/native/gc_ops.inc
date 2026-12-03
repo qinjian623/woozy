@@ -130,6 +130,16 @@
       if (acyclic) gc_acyclic_types.insert(id.value);
       return acyclic;
     }
+    case hir::TypeKind::BoxCell: {
+      if (found->type_args.size() != 1) return false;
+      if (compact_box_element(found->type_args[0])) return true;
+      active.insert(id.value);
+      const bool acyclic =
+          gc_type_graph_acyclic(found->type_args[0], active, depth + 1);
+      active.erase(id.value);
+      if (acyclic) gc_acyclic_types.insert(id.value);
+      return acyclic;
+    }
     case hir::TypeKind::NominalStruct:
     case hir::TypeKind::NominalEnum: {
       active.insert(id.value);
@@ -179,6 +189,16 @@
       // The trait box is itself a one-element Vec registered under its
       // descriptor address; tracing it reaches the boxed concrete value.
       return true;
+    case hir::TypeKind::BoxCell: {
+      if (t.type_args.size() != 1) return true;
+      // A compact cell is a closed fixed value with no managed edge. The
+      // non-compact fallback is the original one-element LangVec descriptor,
+      // so it must keep the original Vec conservative rule: always report a
+      // strong edge so the collector registers and traces it. Recursing into
+      // the element here would stop at the already-active recursive Link and
+      // incorrectly turn a pure fallback cycle into an unregistered leaf.
+      return !compact_box_element(t.type_args[0]);
+    }
     case hir::TypeKind::NominalStruct:
     case hir::TypeKind::NominalEnum: {
       if (!active.insert(id.value).second) return false;
@@ -245,6 +265,10 @@
     case hir::TypeKind::IpcHandle:
       builtin = true;
       break;
+    case hir::TypeKind::BoxCell:
+      builtin = found->type_args.size() == 1 &&
+                compact_box_element(found->type_args[0]);
+      break;
     case hir::TypeKind::NominalStruct:
     case hir::TypeKind::NominalEnum: {
       builtin = true;
@@ -302,6 +326,12 @@
     const auto &t = type(id);
     switch (t.kind) {
     case hir::TypeKind::Vec:
+      gc_visitor_call(builder.CreateLoad(builder.getPtrTy(), address), visitor,
+                      visit_context);
+      return;
+    case hir::TypeKind::BoxCell:
+      if (t.type_args.size() == 1 && compact_box_element(t.type_args[0]))
+        return;
       gc_visitor_call(builder.CreateLoad(builder.getPtrTy(), address), visitor,
                       visit_context);
       return;
@@ -374,6 +404,10 @@
   bool gc_external_vec_leaf(TypeId id) {
     for (;;) {
       const auto &t = type(id);
+      // A compact cell is not a LangVec and must never be read by the Vec
+      // leaf-shape proof. The fallback is conservative and keeps the normal
+      // per-element trace.
+      if (t.kind == hir::TypeKind::BoxCell) return false;
       if (t.kind == hir::TypeKind::Vec && t.type_args.size() == 1) {
         const auto kind = type(t.type_args[0]).kind;
         return kind == hir::TypeKind::SignedInt ||

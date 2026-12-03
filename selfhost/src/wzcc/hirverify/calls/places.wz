@@ -910,6 +910,7 @@ func may_hold_shared_visit(state inout hircore.Verifier, scratch inout types.Con
     if hircore.kind_is(value.kind, model.TypeKind.Vec) ||
        hircore.kind_is(value.kind, model.TypeKind.Slice) ||
        hircore.kind_is(value.kind, model.TypeKind.Weak) ||
+       hircore.kind_is(value.kind, model.TypeKind.BoxCell) ||
        hircore.kind_is(value.kind, model.TypeKind.TraitObject) ||
        hircore.kind_is(value.kind, model.TypeKind.Function) ||
        hircore.kind_is(value.kind, model.TypeKind.TypeParameter) ||

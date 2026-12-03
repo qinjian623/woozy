@@ -469,10 +469,18 @@ pub func a_impl_method(state inout Checker,target usize) bool throws Error {
 pub func a_private_runtime_type_name(name string) bool {
     return name=="__woozy_Thread" || name=="__woozy_Mutex" ||
         name=="__woozy_Condvar" || name=="__woozy_AtomicI64" ||
-        name=="__woozy_IpcHandle";
+        name=="__woozy_IpcHandle" || name=="__woozy_BoxCell";
 }
 pub func a_private_runtime_type_module(path string) bool {
-    return path=="std/thread" || path=="std/sync" || path=="std/ipc";
+    return path=="std/thread" || path=="std/sync" || path=="std/ipc" ||
+        path=="std/box";
+}
+// The private spellings are not interchangeable across modules. BoxCell
+// carries one element argument; the older handle spellings carry none.
+pub func a_private_runtime_type_owner(name string, path string) bool {
+    if name=="__woozy_IpcHandle" { return path=="std/ipc"; }
+    if name=="__woozy_BoxCell" { return path=="std/box"; }
+    return path=="std/thread" || path=="std/sync";
 }
 pub func a_module_path(state inout Checker,module_id usize) string throws Error {
     if module_id>=vec.len(state.m.resolved.project.modules) {throw internal_error("invalid sema module reference");}

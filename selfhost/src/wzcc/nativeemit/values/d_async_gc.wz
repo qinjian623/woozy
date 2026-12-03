@@ -190,7 +190,8 @@ func d_type_owns_c_resource(type_id usize, active Vec[usize], depth u32,
     let value = emitcore.type_of(state, type_id);
     if d_kind_is(value.kind, model.TypeKind.CForeignResource) { return true; }
     if d_kind_is(value.kind, model.TypeKind.Vec) ||
-       d_kind_is(value.kind, model.TypeKind.Slice) {
+       d_kind_is(value.kind, model.TypeKind.Slice) ||
+       d_kind_is(value.kind, model.TypeKind.BoxCell) {
         if vec.len(value.type_args) == 0 { throw emitcore.invalid("container type has no element type"); }
         return d_type_owns_c_resource(value.type_args[0], active, depth + 1, indirect, inout state);
     }
@@ -603,6 +604,16 @@ func d_has_strong_edge(type_id usize, active Vec[usize], depth u32,
                        state inout emitcore.Emitter) bool throws emitcore.Error {
     if depth > 64 { return true; }
     let value = emitcore.type_of(state, type_id);
+    if d_kind_is(value.kind, model.TypeKind.BoxCell) {
+        // A compact cell is a closed fixed value with no managed edge. The
+        // non-compact fallback is the original one-element LangVec descriptor,
+        // so it must keep the original Vec conservative rule: always report a
+        // strong edge so the collector registers and traces it. Recursing into
+        // the element here would stop at the already-active recursive Link and
+        // incorrectly turn a pure fallback cycle into an unregistered leaf.
+        if vec.len(value.type_args) != 1 { return true; }
+        return !compact_box_element(value.type_args[0], inout state);
+    }
     if d_kind_is(value.kind, model.TypeKind.Vec) ||
        d_kind_is(value.kind, model.TypeKind.Function) ||
        d_kind_is(value.kind, model.TypeKind.Slice) ||
@@ -648,6 +659,15 @@ pub func gc_trace_value(type_id usize, address emitcore.Value, visitor emitcore.
     if d_kind_is(value.kind, model.TypeKind.Vec) {
         let vec_target = d_load("ptr", address, inout state);
         d_gc_visitor_call(vec_target, visitor, visit_context, inout state);
+        return;
+    }
+    if d_kind_is(value.kind, model.TypeKind.BoxCell) {
+        if vec.len(value.type_args) == 1 &&
+           compact_box_element(value.type_args[0], inout state) {
+            return;
+        }
+        let cell_target = d_load("ptr", address, inout state);
+        d_gc_visitor_call(cell_target, visitor, visit_context, inout state);
         return;
     }
     if d_kind_is(value.kind, model.TypeKind.Function) {
@@ -741,6 +761,10 @@ func d_gc_external_vec_leaf(type_id usize, state inout emitcore.Emitter) bool th
     var current = type_id;
     for {
         let value = emitcore.type_of(state, current);
+        // A compact cell is not a LangVec and must never be read by the Vec
+        // leaf-shape proof. The fallback is conservative and keeps the normal
+        // per-element trace.
+        if d_kind_is(value.kind, model.TypeKind.BoxCell) { return false; }
         if d_kind_is(value.kind, model.TypeKind.Vec) {
             if vec.len(value.type_args) != 1 { return false; }
             let element = emitcore.type_of(state, value.type_args[0]);

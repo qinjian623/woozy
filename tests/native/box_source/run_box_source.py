@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -24,16 +25,31 @@ TARGET_FLAGS = (
     "--target=x86_64-unknown-linux-gnu", "-march=x86-64", "-mtune=generic",
     "-fno-fast-math", "-ffp-contract=off", "-fno-lto",
 )
-SHARED = ("core", "cleanup", "dropcount")
+SHARED = ("core", "cleanup", "dropcount", "compact-values", "managed-fallback",
+          "recursive-gc")
 NATIVE_ONLY = ("mutex",)
-OBSERVED = ("core", "cleanup", "dropcount")
+OBSERVED = ("core", "cleanup", "dropcount", "compact-values", "managed-fallback",
+            "recursive-gc")
 NEGATIVE = {
     "private-field": "E_PRIVATE_ACCESS",
     "private-constructor": "E_PRIVATE_ACCESS",
     "no-extra-api": "E_NAME_NOT_FOUND",
 }
-REQUIRED_IR = ("lang_vec_new_v1",)
+# Every positive fixture creates at least one Box. The compact cell is a
+# private runtime symbol; no general Box get/set helper is invented. Fixtures
+# that also hold owning values keep the established one-element Vec fallback.
+COMPACT_IR = ("lang_box_cell_new_v1",)
+VEC_IR = ("lang_vec_new_v1",)
 OWNING_IR = ("lang_vec_at_v1", "lang_vec_set_v1")
+COMPACT_ONLY = {"cleanup", "compact-values"}
+# Pure fallback fixtures have no compact cell at all; Box[Link] exercises the
+# recursive Vec fallback cycle.
+FALLBACK_ONLY = {"recursive-gc"}
+FALLBACK_IR = {"core", "dropcount", "managed-fallback", "recursive-gc"}
+# recursive-gc follows the audit fixture exactly: it creates/sets a fallback
+# Box[Link] but never reads it, so it has no Vec element-read symbol.
+FALLBACK_AT_IR = {"core", "dropcount", "managed-fallback"}
+VEC_INDEX_IR = {"core", "dropcount", "managed-fallback"}
 
 
 def child_setup():
@@ -231,8 +247,11 @@ def main():
                 need("interp" not in nir.lower() and
                      "interp" not in llvm.lower(),
                      f"{name} O{opt} contains an interpreter marker")
-                need("lang_box_" not in nir and "lang_box_" not in llvm,
-                     f"{name} O{opt} invented a Box runtime ABI")
+                box_symbols = set(re.findall(r"lang_box_[a-z0-9_]*",
+                                             nir + llvm))
+                need(box_symbols <= {"lang_box_cell_new_v1"},
+                     f"{name} O{opt} invented a public Box runtime ABI: "
+                     f"{sorted(box_symbols)}")
                 ir_all += nir + llvm
                 for artifact in ("program", "program.o"):
                     path = out / "cli" / artifact
@@ -247,15 +266,29 @@ def main():
                     "program_sha256": sha256(program),
                     "nir": str(out / "ir" / f"O{opt}.nir"),
                 }
-            for symbol in REQUIRED_IR:
-                need(symbol in ir_all,
-                     f"{name} IR lacks real Vec operation {symbol}")
-            need("vec_read" in ir_all and "vec_set" in ir_all,
-                 f"{name} IR lacks the checked Vec read/set operations")
-            if name in ("core", "dropcount"):
-                for symbol in OWNING_IR:
+            if name in FALLBACK_ONLY:
+                need("lang_box_cell_new_v1" not in ir_all,
+                     f"{name} fallback-only IR unexpectedly uses a compact cell")
+            else:
+                for symbol in COMPACT_IR:
                     need(symbol in ir_all,
-                         f"{name} IR lacks owned-element Vec operation {symbol}")
+                         f"{name} IR lacks the compact Box cell operation {symbol}")
+            if name in FALLBACK_IR:
+                for symbol in VEC_IR:
+                    need(symbol in ir_all,
+                         f"{name} IR lacks fallback Vec operation {symbol}")
+                for symbol in OWNING_IR:
+                    if symbol == "lang_vec_at_v1" and name not in FALLBACK_AT_IR:
+                        continue
+                    need(symbol in ir_all,
+                         f"{name} IR lacks fallback owned-element operation {symbol}")
+            if name in COMPACT_ONLY:
+                for symbol in (*VEC_IR, *OWNING_IR):
+                    need(symbol not in ir_all,
+                         f"{name} compact-only IR unexpectedly uses {symbol}")
+            if name in VEC_INDEX_IR:
+                need("vec_read" in ir_all and "vec_set" in ir_all,
+                     f"{name} IR lacks the checked Vec read/set operations")
 
         # Real allocation/Vec observer for single-threaded Native fixtures.
         for name in OBSERVED:
@@ -278,10 +311,18 @@ def main():
                      f"{name} O{opt} observer run: {observed}")
                 need(not observed["stdout"], f"{name} O{opt} observer stdout")
                 record = parse_observer(observed["stderr"])
-                need(record["events"][1] > 0 and record["events"][5] > 0,
-                     f"{name} O{opt} no Vec create/free")
-                need(record["events"][2] > 0 and record["events"][3] > 0,
-                     f"{name} O{opt} no Vec retain/release")
+                if name in COMPACT_ONLY:
+                    # A pure compact Box allocates/frees the one cell through
+                    # the real allocator, but never creates a LangVec.
+                    need(record["allocations"] > 0,
+                         f"{name} O{opt} allocated no compact cell")
+                    need(record["events"][1] == 0 and record["events"][5] == 0,
+                         f"{name} O{opt} compact-only fixture created a Vec")
+                else:
+                    need(record["events"][1] > 0 and record["events"][5] > 0,
+                         f"{name} O{opt} no Vec create/free")
+                    need(record["events"][2] > 0 and record["events"][3] > 0,
+                         f"{name} O{opt} no Vec retain/release")
                 if name == "dropcount":
                     need(record["peak_live_vecs"] <= 16 and
                          record["peak_live_vecs"] * 4 <= record["events"][1],

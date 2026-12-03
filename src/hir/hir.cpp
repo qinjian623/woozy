@@ -136,6 +136,10 @@ TypeId TypeContext::intern(Type t) {
     if (t.type_args.size() != 1)
       bad();
     break;
+  case TypeKind::BoxCell:
+    if (t.type_args.size() != 1)
+      bad();
+    break;
   // Weak[T] is part of the published reference-values schema, but no source
   // expression can construct it yet. Keep the shape check here; HIR
   // verification rejects the kind itself.
@@ -209,7 +213,8 @@ TypeId TypeContext::intern(Type t) {
     bad();
   if (t.kind != TypeKind::NominalStruct && t.kind != TypeKind::NominalEnum &&
       t.kind != TypeKind::Vec && t.kind != TypeKind::Slice &&
-      t.kind != TypeKind::Weak && t.kind != TypeKind::Task &&
+      t.kind != TypeKind::Weak && t.kind != TypeKind::BoxCell &&
+      t.kind != TypeKind::Task &&
       t.kind != TypeKind::TraitObject &&
       t.kind != TypeKind::CForeignPointer &&
       t.kind != TypeKind::CForeignBuffer && !t.type_args.empty())
@@ -708,11 +713,12 @@ class Verifier {
         valid_type(a, allowed, depth + 1);
     }
     if (t.kind == TypeKind::Vec || t.kind == TypeKind::Slice ||
-        t.kind == TypeKind::Weak) {
+        t.kind == TypeKind::Weak || t.kind == TypeKind::BoxCell) {
       need(t.type_args.size() == 1,
            t.kind == TypeKind::Vec ? "Vec element arity"
            : t.kind == TypeKind::Slice ? "Slice element arity"
-                                       : "Weak target arity");
+           : t.kind == TypeKind::Weak ? "Weak target arity"
+                                      : "BoxCell element arity");
       valid_type(t.type_args[0], allowed, depth + 1);
       if (t.kind == TypeKind::Weak &&
           !type_contains_parameter(m, t.type_args[0]))
@@ -1954,7 +1960,8 @@ class Verifier {
         return true;
       const Type t = *found;
       if (t.kind == TypeKind::Vec || t.kind == TypeKind::Slice ||
-          t.kind == TypeKind::Weak || t.kind == TypeKind::TraitObject ||
+          t.kind == TypeKind::Weak || t.kind == TypeKind::BoxCell ||
+          t.kind == TypeKind::TraitObject ||
           t.kind == TypeKind::Function ||
           t.kind == TypeKind::TypeParameter || t.kind == TypeKind::Task)
         return true;
@@ -3872,23 +3879,37 @@ class Verifier {
            "type syntax symbol kind");
       if (private_runtime_type_name(s.name)) {
         const auto &owner = m.resolved->project->module(r.module).logical_path;
-        need(s.name == "__woozy_IpcHandle" ? owner == "std/ipc"
-                                          : private_runtime_type_module(owner),
+        need(private_runtime_type_owner(s.name, owner),
              "private runtime type spelled outside its std module");
         const bool type_arguments =
             (n.kind == AstKind::NeutralBracket && n.children.size() > 1) ||
             (n.kind == AstKind::NamedType && !n.children.empty());
-        need(!type_arguments, "private runtime type does not accept arguments");
-        if (s.name == "__woozy_Thread")
-          t.kind = TypeKind::ThreadHandle;
-        else if (s.name == "__woozy_Mutex")
-          t.kind = TypeKind::MutexHandle;
-        else if (s.name == "__woozy_Condvar")
-          t.kind = TypeKind::CondvarHandle;
-        else if (s.name == "__woozy_IpcHandle")
-          t.kind = TypeKind::IpcHandle;
-        else
-          t.kind = TypeKind::AtomicI64Handle;
+        if (s.name == "__woozy_BoxCell") {
+          need(type_arguments,
+               "private Box cell type requires one element type");
+          if (n.kind == AstKind::NeutralBracket)
+            for (size_t i = 1; i < n.children.size(); ++i)
+              t.type_args.push_back(source_type(cr(n.children[i])));
+          else
+            for (auto c : n.children)
+              if (n.kind == AstKind::NamedType)
+                t.type_args.push_back(source_type(cr(c)));
+          need(t.type_args.size() == 1, "private Box cell type arity");
+          t.kind = TypeKind::BoxCell;
+        } else {
+          need(!type_arguments,
+               "private runtime type does not accept arguments");
+          if (s.name == "__woozy_Thread")
+            t.kind = TypeKind::ThreadHandle;
+          else if (s.name == "__woozy_Mutex")
+            t.kind = TypeKind::MutexHandle;
+          else if (s.name == "__woozy_Condvar")
+            t.kind = TypeKind::CondvarHandle;
+          else if (s.name == "__woozy_IpcHandle")
+            t.kind = TypeKind::IpcHandle;
+          else
+            t.kind = TypeKind::AtomicI64Handle;
+        }
       } else if (s.name == "Vec" || s.name == "Slice" ||
                  s.name == "Weak") {
         t.kind = s.name == "Vec" ? TypeKind::Vec
@@ -8097,6 +8118,13 @@ PhaseResult<std::monostate> check_backend_capabilities(const HirModule &m,
       if (!found)
         return false;
       const auto t = *found;
+      if (t.kind == TypeKind::BoxCell) {
+        if (!ownership_values || t.type_args.size() != 1)
+          return false;
+        if (!storage_types.find(t.type_args.at(0)))
+          return false;
+        return supported(t.type_args.at(0), depth + 1);
+      }
       if (runtime_handle(t.kind))
         return runtime_handle_values;
       if (t.kind == TypeKind::ForeignOpaque || t.kind == TypeKind::ForeignCallable)
@@ -8181,7 +8209,8 @@ PhaseResult<std::monostate> check_backend_capabilities(const HirModule &m,
             continue;
           }
           if (value.kind == TypeKind::Vec || value.kind == TypeKind::Slice ||
-              value.kind == TypeKind::Weak) {
+              value.kind == TypeKind::Weak ||
+              value.kind == TypeKind::BoxCell) {
             if (value.kind == TypeKind::Slice && !slice_values)
               return false;
             if (value.kind == TypeKind::Weak && !weak_values)

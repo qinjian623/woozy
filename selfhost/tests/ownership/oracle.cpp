@@ -143,8 +143,8 @@ int main() {
       add(named(TypeKind::NominalEnum, SymbolId{5}));
   const TypeId vec_i32 = add(named(TypeKind::Vec, SymbolId{0}, {ints}));
   const TypeId vec_vec = add(named(TypeKind::Vec, SymbolId{0}, {vec_i32}));
-  const TypeId vec_param =
-      add(named(TypeKind::Vec, SymbolId{0}, {parameter_id}));
+  const TypeId box_cell_param =
+      add(named(TypeKind::BoxCell, SymbolId{0}, {parameter_id}));
   const TypeId slice_id =
       add(named(TypeKind::Slice, SymbolId{0}, {ints}));
   const TypeId weak_id = add(named(TypeKind::Weak, SymbolId{0}, {vec_i32}));
@@ -206,7 +206,7 @@ int main() {
   box_nominal.symbol = SymbolId{8};
   box_nominal.kind = TypeKind::NominalStruct;
   box_nominal.params = {GenericParam{SymbolId{90}, std::nullopt, source()}};
-  box_nominal.fields = {field(SymbolId{9}, vec_param)};
+  box_nominal.fields = {field(SymbolId{9}, box_cell_param)};
   NominalDecl p_nominal;
   p_nominal.symbol = SymbolId{17};
   p_nominal.kind = TypeKind::NominalStruct;

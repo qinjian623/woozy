@@ -17,7 +17,7 @@ import "std/vec" as vec;
 // and function fields can consequently refer back to Node without new state.
 
 
-struct DebugTypeLayout {
+pub struct DebugTypeLayout {
     pub known bool;
     pub size usize;
     pub alignment usize;
@@ -50,7 +50,7 @@ func debug_fields_layout(fields Vec[hir.FieldDecl], depth usize,
     result.size = debug_align(result.size, result.alignment);
     return result;
 }
-func debug_storage_layout(type_id usize, depth usize,
+pub func debug_storage_layout(type_id usize, depth usize,
                           state inout emitcore.Emitter) DebugTypeLayout throws emitcore.Error {
     if depth > 128 { return debug_layout_unknown(); }
     let value = emitcore.type_of(state, type_id);
@@ -87,6 +87,7 @@ func debug_storage_layout(type_id usize, depth usize,
         case model.TypeKind.AtomicI64Handle: return debug_layout_value(8, 8);
         case model.TypeKind.IpcHandle: return debug_layout_value(8, 8);
         case model.TypeKind.Task: return debug_layout_value(8, 8);
+        case model.TypeKind.BoxCell: return debug_layout_value(8, 8);
         case model.TypeKind.NominalStruct: {
             let fields = emitcore.aggregate_fields(type_id, option.Option[usize].None, inout state);
             return debug_fields_layout(fields, depth, inout state);
@@ -120,6 +121,7 @@ func debug_type_name(type_id usize, state emitcore.Emitter) string throws emitco
     var prefix = "";
     switch value.kind {
         case model.TypeKind.Task: prefix = "Task";
+        case model.TypeKind.BoxCell: prefix = "BoxCell";
         case model.TypeKind.Vec: prefix = "Vec";
         case model.TypeKind.Slice: prefix = "Slice";
         case model.TypeKind.Weak: prefix = "Weak";

@@ -227,10 +227,12 @@ func valid_type_depth(state inout Verifier, id usize, allowed Vec[usize],
     }
     if kind_is(value.kind, model.TypeKind.Vec) ||
        kind_is(value.kind, model.TypeKind.Slice) ||
-       kind_is(value.kind, model.TypeKind.Weak) {
+       kind_is(value.kind, model.TypeKind.Weak) ||
+       kind_is(value.kind, model.TypeKind.BoxCell) {
         var arity_message = "Weak target arity";
         if kind_is(value.kind, model.TypeKind.Vec) { arity_message = "Vec element arity"; }
         if kind_is(value.kind, model.TypeKind.Slice) { arity_message = "Slice element arity"; }
+        if kind_is(value.kind, model.TypeKind.BoxCell) { arity_message = "BoxCell element arity"; }
         need(vec.len(value.type_args) == 1, arity_message);
         valid_type_depth(inout state, value.type_args[0], allowed, depth + 1);
         if kind_is(value.kind, model.TypeKind.Weak) &&

@@ -1,0 +1,63 @@
+package app;
+
+import "std/box" as box;
+
+struct Pod {
+    flag bool;
+    small u16;
+    wide i64;
+    ratio f64;
+}
+
+enum Code {
+    Zero;
+    Small(value u32);
+}
+
+func main() i32 {
+    let flag = box.new[bool](true);
+    let flag_alias = flag;
+    if !(box.get(flag) == true) { return 1; }
+    box.set(flag_alias, false);
+    if box.get(flag) != false { return 2; }
+
+    let small = box.new[u16](65535);
+    box.set(small, u16(7));
+    if !(box.get(small) == 7) { return 3; }
+
+    let wide = box.new[i64](-9223372036854775807);
+    box.set(wide, 42);
+    if !(box.get(wide) == 42) { return 4; }
+
+    let real = box.new[f64](1.5);
+    box.set(real, -2.25);
+    if !(box.get(real) == -2.25) { return 5; }
+
+    let pod = box.new[Pod](Pod(
+        flag: true, small: 9, wide: -3, ratio: 0.25));
+    let pod_alias = pod;
+    let pod_copy = box.get(pod_alias);
+    box.set(pod, Pod(flag: false, small: 10, wide: 11, ratio: 12.5));
+    let current = box.get(pod_alias);
+    if !(current.flag == false && current.small == 10 &&
+         current.wide == 11 && current.ratio == 12.5) { return 6; }
+    if !(pod_copy.flag == true && pod_copy.small == 9 &&
+         pod_copy.wide == -3 && pod_copy.ratio == 0.25) { return 7; }
+
+    let code = box.new[Code](Code.Zero);
+    let code_alias = code;
+    let old_code = box.get(code_alias);
+    box.set(code, Code.Small(value: 77));
+    switch old_code {
+        case Code.Zero:
+        case Code.Small(value):
+            return 8;
+    }
+    switch box.get(code_alias) {
+        case Code.Zero:
+            return 9;
+        case Code.Small(value):
+            if !(value == 77) { return 10; }
+    }
+    return 0;
+}

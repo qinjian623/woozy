@@ -277,6 +277,9 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 225, name: "__woozy_async_scope_wait", result: "Task[Unit,Unit]", parameters: [], owner: "std/async", type_arity: 0),
         OperationSpec(operation: 226, name: "__woozy_async_task_status", result: "i32", parameters: ["Task[A,B]"], owner: "std/async", type_arity: 2),
         OperationSpec(operation: 227, name: "__woozy_io_vec_append_bytes", result: "Unit", parameters: ["Vec[u8]", "Vec[u8]", "usize", "usize"], owner: "std/io", type_arity: 0),
+        OperationSpec(operation: 263, name: "__woozy_box_cell_new", result: "std/box.Box[A]", parameters: ["A"], owner: "std/box", type_arity: 1),
+        OperationSpec(operation: 264, name: "__woozy_box_cell_get", result: "A", parameters: ["std/box.Box[A]"], owner: "std/box", type_arity: 1),
+        OperationSpec(operation: 265, name: "__woozy_box_cell_set", result: "Unit", parameters: ["std/box.Box[A]", "A"], owner: "std/box", type_arity: 1),
         OperationSpec(operation: 266, name: "__woozy_text_take_bytes", result: "Result[string,i64]", parameters: ["move Vec[u8]"], owner: "std/text", type_arity: 0),
     ];
 }
@@ -312,5 +315,6 @@ pub func builtin_types() Vec[string] {
         "__woozy_Condvar",
         "__woozy_AtomicI64",
         "__woozy_IpcHandle",
+        "__woozy_BoxCell",
     ];
 }

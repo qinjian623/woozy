@@ -1,0 +1,10 @@
+// The public API stays new/get/set; no length or raw-storage helper is added.
+package app;
+
+import "std/box" as box;
+
+func main() i32 {
+    let cell = box.new[i32](1);
+    let length = box.len(cell);
+    return 0;
+}

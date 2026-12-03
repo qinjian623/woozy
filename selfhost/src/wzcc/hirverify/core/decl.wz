@@ -391,11 +391,20 @@ func foreign_c_type_id(state inout Verifier, reference model.CTypeRef) usize
 func private_runtime_type_name(name string) bool {
     return name == "__woozy_Thread" || name == "__woozy_Mutex" ||
            name == "__woozy_Condvar" || name == "__woozy_AtomicI64" ||
-           name == "__woozy_IpcHandle";
+           name == "__woozy_IpcHandle" || name == "__woozy_BoxCell";
 }
 
 func private_runtime_type_module(path string) bool {
-    return path == "std/thread" || path == "std/sync" || path == "std/ipc";
+    return path == "std/thread" || path == "std/sync" || path == "std/ipc" ||
+           path == "std/box";
+}
+
+// The private type spellings are not interchangeable across modules. BoxCell
+// carries one element argument; the older handle spellings carry none.
+func private_runtime_type_owner(name string, path string) bool {
+    if name == "__woozy_IpcHandle" { return path == "std/ipc"; }
+    if name == "__woozy_BoxCell" { return path == "std/box"; }
+    return path == "std/thread" || path == "std/sync";
 }
 
 func source_type_arguments(state inout Verifier, reference model.NodeRef,
@@ -425,14 +434,16 @@ func builtin_source_type(state inout Verifier, reference model.NodeRef,
     let name = symbol.name;
     if private_runtime_type_name(name) {
         let owner = verifier_module(state, reference.module).logical_path;
-        if name == "__woozy_IpcHandle" {
-            need(owner == "std/ipc",
-                "private runtime type spelled outside its std module");
-        } else {
-            need(private_runtime_type_module(owner),
-                "private runtime type spelled outside its std module");
-        }
+        need(private_runtime_type_owner(name, owner),
+            "private runtime type spelled outside its std module");
         let arguments = source_type_arguments(inout state, reference, syntax);
+        if name == "__woozy_BoxCell" {
+            need(vec.len(arguments) == 1,
+                "private Box cell type requires one element type");
+            value.kind = model.TypeKind.BoxCell;
+            value.type_args = arguments;
+            return value;
+        }
         need(vec.len(arguments) == 0,
             "private runtime type does not accept arguments");
         if name == "__woozy_Thread" {

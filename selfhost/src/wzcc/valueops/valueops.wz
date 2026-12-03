@@ -640,7 +640,8 @@ func inout_slot_visit(module hir.HirModule, scratch inout PrivateContext,
               kind_is(value.kind, model.TypeKind.MutexHandle) ||
               kind_is(value.kind, model.TypeKind.CondvarHandle) ||
               kind_is(value.kind, model.TypeKind.AtomicI64Handle) ||
-              kind_is(value.kind, model.TypeKind.IpcHandle) {
+              kind_is(value.kind, model.TypeKind.IpcHandle) ||
+              kind_is(value.kind, model.TypeKind.BoxCell) {
         result = hir.InoutSlot.Allowed;
     } else if kind_is(value.kind, model.TypeKind.Vec) ||
               kind_is(value.kind, model.TypeKind.Slice) ||
@@ -839,7 +840,7 @@ func canonical_for(path string, name string, arity usize) option.Option[Canonica
         Canonical(path: "std/ipc", name: "Memory", field: "handle",
             handle: model.TypeKind.IpcHandle, arity: 0),
         Canonical(path: "std/box", name: "Box", field: "cell",
-            handle: model.TypeKind.Vec, arity: 1),
+            handle: model.TypeKind.BoxCell, arity: 1),
     ];
     for candidate in table {
         if candidate.path == path && candidate.name == name &&
@@ -943,11 +944,16 @@ pub func weak_target(module hir.HirModule, type_id usize) bool {
         case option.Option.Some(found): field_type = found;
         case option.Option.None: return false;
     }
-    if !kind_is(canonical.handle, model.TypeKind.Vec) {
+    if !kind_is(canonical.handle, model.TypeKind.BoxCell) {
         return kind_is(field_type.kind, canonical.handle);
     }
-    if !kind_is(field_type.kind, model.TypeKind.Vec) ||
-       vec.len(field_type.type_args) != 1 {
+    // std/box.Box has exactly one canonical private BoxCell[T] field. The
+    // pre-BoxCell one-element Vec shape is not a supported mixed version and
+    // is rejected here, matching the C++ canonical weak-target table.
+    if !kind_is(field_type.kind, model.TypeKind.BoxCell) {
+        return false;
+    }
+    if vec.len(field_type.type_args) != 1 {
         return false;
     }
     var element = model.empty_type(model.TypeKind.Error);
@@ -994,6 +1000,7 @@ func copyable_visit(module hir.HirModule, state inout CopyState, id usize,
        kind_is(value.kind, model.TypeKind.Vec) ||
        kind_is(value.kind, model.TypeKind.Slice) ||
        kind_is(value.kind, model.TypeKind.Weak) ||
+       kind_is(value.kind, model.TypeKind.BoxCell) ||
        kind_is(value.kind, model.TypeKind.ThreadHandle) ||
        kind_is(value.kind, model.TypeKind.MutexHandle) ||
        kind_is(value.kind, model.TypeKind.CondvarHandle) ||
@@ -1124,6 +1131,7 @@ func owning_visit(module hir.HirModule, state inout DropState, id usize,
        kind_is(value.kind, model.TypeKind.Slice) ||
        kind_is(value.kind, model.TypeKind.String) ||
        kind_is(value.kind, model.TypeKind.Weak) ||
+       kind_is(value.kind, model.TypeKind.BoxCell) ||
        kind_is(value.kind, model.TypeKind.ForeignOpaque) ||
        kind_is(value.kind, model.TypeKind.ForeignCallable) ||
        kind_is(value.kind, model.TypeKind.CForeignResource) ||
@@ -1204,7 +1212,8 @@ func provisional_kind(value model.Type) hir.ValueKind {
        kind_is(value.kind, model.TypeKind.CondvarHandle) ||
        kind_is(value.kind, model.TypeKind.AtomicI64Handle) ||
        kind_is(value.kind, model.TypeKind.IpcHandle) ||
-       kind_is(value.kind, model.TypeKind.Task) {
+       kind_is(value.kind, model.TypeKind.Task) ||
+       kind_is(value.kind, model.TypeKind.BoxCell) {
         return hir.ValueKind.RuntimeHandle;
     }
     if kind_is(value.kind, model.TypeKind.Vec) { return hir.ValueKind.Vec; }
@@ -1275,6 +1284,20 @@ func support(module hir.HirModule, state inout Classifier, id usize,
     }
     if kind_is(value.kind, model.TypeKind.String) {
         return Support(kind: hir.ValueKind.String, reason: "");
+    }
+    if kind_is(value.kind, model.TypeKind.BoxCell) {
+        if vec.len(value.type_args) != 1 {
+            throw model.SupportError.Invalid("Box cell element arity");
+        }
+        let nested = support(module, inout state, value.type_args[0],
+            depth + 1, false, vec.empty[hir.ValueField]());
+        if kind_is_value(nested.kind, hir.ValueKind.Unsupported) ||
+           kind_is_value(nested.kind, hir.ValueKind.ForeignCallable) {
+            return Support(kind: hir.ValueKind.Unsupported,
+                reason: fallback_reason(nested.reason,
+                    "Box cell element ownership is unsupported"));
+        }
+        return Support(kind: hir.ValueKind.RuntimeHandle, reason: "");
     }
     if kind_is(value.kind, model.TypeKind.ThreadHandle) ||
        kind_is(value.kind, model.TypeKind.MutexHandle) ||
@@ -1565,7 +1588,8 @@ func needs_drop_visit(module hir.HirModule, state inout Classifier, id usize,
     let value = type_of(module, id);
     if kind_is(value.kind, model.TypeKind.Vec) ||
        kind_is(value.kind, model.TypeKind.Slice) ||
-       kind_is(value.kind, model.TypeKind.String) {
+       kind_is(value.kind, model.TypeKind.String) ||
+       kind_is(value.kind, model.TypeKind.BoxCell) {
         return true;
     }
     if kind_is(value.kind, model.TypeKind.ThreadHandle) ||
@@ -1664,6 +1688,19 @@ pub func classify_value(module hir.HirModule, type_id usize) hir.ValueOps
     }
     if kind_is(value.kind, model.TypeKind.String) {
         out.kind = hir.ValueKind.String;
+        out.needs_drop = true;
+        return out;
+    }
+    if kind_is(value.kind, model.TypeKind.BoxCell) {
+        // The private cell is always an owning handle. Its element must still
+        // be a supported value; support() already reported the reason
+        // otherwise.
+        if kind_is_value(support_result.kind, hir.ValueKind.Unsupported) {
+            out.kind = hir.ValueKind.Unsupported;
+            out.reason = support_result.reason;
+            return out;
+        }
+        out.kind = hir.ValueKind.RuntimeHandle;
         out.needs_drop = true;
         return out;
     }

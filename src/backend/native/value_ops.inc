@@ -3,6 +3,7 @@
   std::map<uint64_t, llvm::Function *> trait_drop_fns, trait_clone_fns;
   llvm::Function *vec_retain_fast = nullptr, *vec_release_fast = nullptr;
   llvm::Function *text_retain_fast = nullptr, *text_release_fast = nullptr;
+  llvm::Function *box_retain_fast = nullptr, *box_release_fast = nullptr;
   bool single_thread_vec_refs = false;
   std::vector<llvm::Value *> active;
   bool uses_thread_spawn() const {
@@ -131,6 +132,59 @@
     return hir::classify_value(input.hir.module(), id).needs_drop ||
            contains_function(id, active, 0);
   }
+  // One static predicate decides compact versus Vec fallback for every Box
+  // site: construction, copy/drop, Weak projection, get/set and GC. A compact
+  // element is a non-empty source value made only of scalars and recursively
+  // compact nominal structs/enums, with ABI alignment at most 8. This excludes
+  // every owning/GC edge, Weak owner, function, handle and C value, so compact
+  // pointers can never enter the ordinary Vec/GC machinery.
+  bool compact_box_element(TypeId id, std::set<uint64_t> &active,
+                           unsigned depth) {
+    if (depth > 64) return false;
+    const auto *found = aggregates.types.find(id);
+    if (!found) return false;
+    const auto kind = found->kind;
+    if (kind == hir::TypeKind::NominalStruct ||
+        kind == hir::TypeKind::NominalEnum) {
+      if (!active.insert(id.value).second) return false;
+      bool compact = true;
+      if (kind == hir::TypeKind::NominalStruct) {
+        for (auto field : aggregates.fields(id))
+          if (!compact_box_element(field.type, active, depth + 1)) {
+            compact = false;
+            break;
+          }
+      } else {
+        for (const auto &variant : aggregates.declaration(id).variants) {
+          if (!compact) break;
+          for (auto field : aggregates.fields(id, variant.symbol))
+            if (!compact_box_element(field.type, active, depth + 1)) {
+              compact = false;
+              break;
+            }
+        }
+      }
+      active.erase(id.value);
+      if (!compact) return false;
+    } else if (kind != hir::TypeKind::Bool &&
+               kind != hir::TypeKind::SignedInt &&
+               kind != hir::TypeKind::UnsignedInt &&
+               kind != hir::TypeKind::Float &&
+               kind != hir::TypeKind::Isize &&
+               kind != hir::TypeKind::Usize) {
+      return false;
+    }
+    auto *layout = lower_type(id);
+    if (!layout->isSized()) return false;
+    const auto &data_layout = module.getDataLayout();
+    const auto bytes = data_layout.getTypeAllocSize(layout);
+    if (bytes.isScalable() || bytes.getFixedValue() == 0) return false;
+    return data_layout.getABITypeAlign(layout).value() <= 8;
+  }
+  bool compact_box_element(TypeId id) {
+    std::set<uint64_t> active;
+    return compact_box_element(id, active, 0);
+  }
   llvm::Value *runtime(const char *name, llvm::Type *result,
                        std::vector<llvm::Value *> args) {
     std::vector<llvm::Type *> types;
@@ -162,8 +216,9 @@
   // capability marker. It stays a weak optional declaration: an unmarked
   // runtime, including the hosted and threaded link modes, keeps the atomic
   // entry points.
-  llvm::GlobalVariable *single_thread_text_owner_marker() {
-    constexpr auto name = "lang_text_owner_single_thread_inline_v1";
+  llvm::GlobalVariable *single_thread_owner_marker(bool box) {
+    const auto name = box ? "lang_box_cell_single_thread_inline_v1"
+                          : "lang_text_owner_single_thread_inline_v1";
     auto *supported = module.getNamedGlobal(name);
     if (!supported)
       supported = new llvm::GlobalVariable(
@@ -267,14 +322,16 @@
   // LangHandleKind::text from runtime/native/handle.hpp; the runtime static
   // assertions pin sizeof, alignof and every used offset of that prefix.
   static constexpr uint64_t text_owner_kind = 5;
-  llvm::Function *text_owner_rc(bool retain) {
-    auto *&cached = retain ? text_retain_fast : text_release_fast;
+  llvm::Function *single_thread_owner_rc(bool retain, bool box = false) {
+    auto *&cached = box ? (retain ? box_retain_fast : box_release_fast)
+                        : (retain ? text_retain_fast : text_release_fast);
     if (cached) return cached;
     auto *fn = llvm::Function::Create(
         llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()},
                                 false),
         llvm::GlobalValue::InternalLinkage,
-        retain ? "lang.text.retain" : "lang.text.release", module);
+        box ? (retain ? "lang.box.retain" : "lang.box.release")
+            : (retain ? "lang.text.retain" : "lang.text.release"), module);
     cached = fn;
     llvm::IRBuilderBase::InsertPointGuard debug_guard(builder);
     builder.SetCurrentDebugLocation({});
@@ -286,7 +343,8 @@
                                 false));
     auto *done = llvm::BasicBlock::Create(context, "text.done", fn);
     auto *null = llvm::ConstantPointerNull::get(builder.getPtrTy());
-    auto *validate = llvm::BasicBlock::Create(context, "text.validate", fn);
+    auto *validate = box ? nullptr :
+        llvm::BasicBlock::Create(context, "text.validate", fn);
     auto *inspect = llvm::BasicBlock::Create(context, "text.inspect", fn);
     auto *update = llvm::BasicBlock::Create(context, "text.update", fn);
     auto *slow = llvm::BasicBlock::Create(context, "text.runtime", fn);
@@ -295,20 +353,28 @@
     // path.
     auto *blocked = builder.CreateOr(
         builder.CreateICmpNE(vec_observer(), null),
-        builder.CreateICmpEQ(single_thread_text_owner_marker(), null));
-    builder.CreateCondBr(blocked, slow, validate);
-    builder.SetInsertPoint(validate);
-    // LangHandle prefix: refs, kind, destroy, weak_control. Check the text
-    // kind and destroy callback before touching the count.
-    auto *kind = builder.CreateLoad(
-        builder.getInt64Ty(), builder.CreateStructGEP(handle_type, owner, 1));
-    kind->setAlignment(llvm::Align(8));
-    auto *destroy = builder.CreateLoad(
-        builder.getPtrTy(), builder.CreateStructGEP(handle_type, owner, 2));
-    auto *well_formed = builder.CreateAnd(
-        builder.CreateICmpEQ(kind, builder.getInt64(text_owner_kind)),
-        builder.CreateICmpNE(destroy, null));
-    builder.CreateCondBr(well_formed, inspect, slow);
+        builder.CreateICmpEQ(single_thread_owner_marker(box), null));
+    if (box) {
+      // BoxCell is a sealed compiler-private type, and the closed executable
+      // has no foreign producers. Its constructor and Weak upgrade both
+      // supply the exact marked LangHandle prefix. Null still reaches the
+      // runtime error path, and the final release uses the normal callback.
+      blocked = builder.CreateOr(blocked, builder.CreateICmpEQ(owner, null));
+      builder.CreateCondBr(blocked, slow, inspect);
+    } else {
+      builder.CreateCondBr(blocked, slow, validate);
+      builder.SetInsertPoint(validate);
+      // Keep the original validation for String owners.
+      auto *kind = builder.CreateLoad(
+          builder.getInt64Ty(), builder.CreateStructGEP(handle_type, owner, 1));
+      kind->setAlignment(llvm::Align(8));
+      auto *destroy = builder.CreateLoad(
+          builder.getPtrTy(), builder.CreateStructGEP(handle_type, owner, 2));
+      auto *well_formed = builder.CreateAnd(
+          builder.CreateICmpEQ(kind, builder.getInt64(text_owner_kind)),
+          builder.CreateICmpNE(destroy, null));
+      builder.CreateCondBr(well_formed, inspect, slow);
+    }
     builder.SetInsertPoint(inspect);
     auto *address = builder.CreateStructGEP(handle_type, owner, 0);
     auto *refs = builder.CreateLoad(builder.getInt64Ty(), address);
@@ -401,7 +467,7 @@
           llvm::ConstantPointerNull::get(builder.getPtrTy())), present, done);
       builder.SetInsertPoint(present);
       if (single_thread_vec_refs)
-        builder.CreateCall(text_owner_rc(copy), {owner});
+        builder.CreateCall(single_thread_owner_rc(copy), {owner});
       else
         runtime(copy ? "lang_handle_retain_v1" : "lang_handle_release_v1",
                 builder.getVoidTy(), {owner});
@@ -458,6 +524,19 @@
             llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()},
                                     false),
             callback, {data});
+      }
+    } else if (t.kind == hir::TypeKind::BoxCell) {
+      if (t.type_args.size() != 1)
+        fail("Box cell ownership requires one element type");
+      auto *value = builder.CreateLoad(builder.getPtrTy(), address);
+      if (compact_box_element(t.type_args[0])) {
+        if (single_thread_vec_refs)
+          builder.CreateCall(single_thread_owner_rc(copy, true), {value});
+        else
+          runtime(copy ? "lang_handle_retain_v1" : "lang_handle_release_v1",
+                  builder.getVoidTy(), {value});
+      } else {
+        builder.CreateCall(vec_rc(copy), {value});
       }
     } else if (t.kind == hir::TypeKind::NominalStruct) {
       auto fields = aggregates.fields(id);

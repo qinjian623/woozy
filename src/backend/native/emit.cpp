@@ -240,6 +240,7 @@ class Emitter {
       return true;
     case hir::TypeKind::Vec:
     case hir::TypeKind::Slice:
+    case hir::TypeKind::BoxCell:
       return type_owns_c_resource(t.type_args.at(0), active, depth + 1, indirect);
     case hir::TypeKind::NominalStruct:
     case hir::TypeKind::NominalEnum: {
@@ -511,6 +512,7 @@ class Emitter {
     case hir::TypeKind::AtomicI64Handle:
     case hir::TypeKind::IpcHandle:
     case hir::TypeKind::Task:
+    case hir::TypeKind::BoxCell:
       return builder.getPtrTy();
     case hir::TypeKind::String: {
       auto *layout = llvm::StructType::get(
@@ -682,6 +684,8 @@ class Emitter {
       return "Slice[" + type_key(t.type_args[0]) + "]";
     case hir::TypeKind::Weak:
       return "Weak[" + type_key(t.type_args.at(0)) + "]";
+    case hir::TypeKind::BoxCell:
+      return "__woozy_BoxCell[" + type_key(t.type_args.at(0)) + "]";
     case hir::TypeKind::TraitObject: {
       const auto &resolved = *input.hir.module().resolved;
       const auto &symbol = resolved.symbols.at(t.declaration.value);
@@ -975,6 +979,7 @@ class Emitter {
 #include "text_values.inc"
 #include "weak_ops.inc"
 #include "gc_ops.inc"
+#include "box_cell_ops.inc"
   std::string id_list(const std::vector<TypeId> &fields) const {
     std::string key;
     for (auto id : fields) {
@@ -1348,6 +1353,7 @@ class Emitter {
     if (auto *value = process_system_call(i, args)) return value;
     if (auto *value = extra_system_call(i, args)) return value;
     if (auto *value = weak_system_call(i, args)) return value;
+    if (auto *value = box_system_call(i, args)) return value;
     for (const auto &spec : hir::value_system_operations)
       if (spec.operation == *i.system) return value_system_call(i, args);
     for (const auto &spec : hir::text_transfer_system_operations)

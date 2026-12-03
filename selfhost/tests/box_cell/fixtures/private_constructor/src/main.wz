@@ -1,0 +1,9 @@
+// Box may only be created through new, not by naming the private cell.
+package app;
+
+import "std/box" as box;
+
+func main() i32 {
+    let cell = box.Box[i32](cell: box.new[i32](1));
+    return 0;
+}

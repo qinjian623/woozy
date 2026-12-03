@@ -108,9 +108,11 @@ enum class SystemOperation : uint16_t {
   net_prepare_lookup = 260,
   net_dns_buffer = 261,
   net_dns_transfer = 262,
-  // Private std/text operation used only by the CSV serializer. IDs 263-265
-  // are reserved for the independent std/box BoxCell work, so this operation
-  // stays at 266 and does not renumber either change.
+  // Private std/box operations on the compiler-selected cell representation.
+  box_cell_new = 263,
+  box_cell_get = 264,
+  box_cell_set = 265,
+  // Private std/text operation used by the CSV serializer.
   text_take_bytes = 266,
   text_match_at = 270,
   text_find_byte_in_string = 271
@@ -486,9 +488,18 @@ inline constexpr std::array<SystemOperationSpec, 3> weak_system_operations{{
   {SystemOperation::weak_downgrade, "__woozy_weak_downgrade", "Weak[A]", {"A"}, 1, "std/weak", 1},
   {SystemOperation::weak_upgrade, "__woozy_weak_upgrade", "Option[A]", {"Weak[A]"}, 1, "std/weak", 1},
 }};
+// std/box owns the only spellings of the private Box cell type and the three
+// operations that create, read and replace its payload. The operations take
+// the public Box[A] value directly so no source field access is needed; the
+// backend addresses the single private cell field.
+inline constexpr std::array<SystemOperationSpec, 3> box_system_operations{{
+  {SystemOperation::box_cell_new, "__woozy_box_cell_new", "std/box.Box[A]", {"A"}, 1, "std/box", 1},
+  {SystemOperation::box_cell_get, "__woozy_box_cell_get", "A", {"std/box.Box[A]"}, 1, "std/box", 1},
+  {SystemOperation::box_cell_set, "__woozy_box_cell_set", "Unit", {"std/box.Box[A]", "A"}, 2, "std/box", 1},
+}};
 inline constexpr auto all_system_operations = [] {
   std::array<SystemOperationSpec, system_operations.size() +
-      concurrency_system_operations.size() + value_system_operations.size() + os_system_operations.size() + network_system_operations.size() + process_system_operations.size() + ffi_system_operations.size() + slice_system_operations.size() + weak_system_operations.size() + async_system_operations.size() + io_system_operations.size() + text_transfer_system_operations.size()> all{};
+      concurrency_system_operations.size() + value_system_operations.size() + os_system_operations.size() + network_system_operations.size() + process_system_operations.size() + ffi_system_operations.size() + slice_system_operations.size() + weak_system_operations.size() + async_system_operations.size() + io_system_operations.size() + box_system_operations.size() + text_transfer_system_operations.size()> all{};
   std::size_t index = 0;
   for (const auto &spec : system_operations) all[index++] = spec;
   for (const auto &spec : concurrency_system_operations) all[index++] = spec;
@@ -501,6 +512,7 @@ inline constexpr auto all_system_operations = [] {
   for (const auto &spec : weak_system_operations) all[index++] = spec;
   for (const auto &spec : async_system_operations) all[index++] = spec;
   for (const auto &spec : io_system_operations) all[index++] = spec;
+  for (const auto &spec : box_system_operations) all[index++] = spec;
   for (const auto &spec : text_transfer_system_operations) all[index++] = spec;
   return all;
 }();
@@ -556,10 +568,20 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
 // resulting handles without naming these spellings.
 inline bool private_runtime_type_name(std::string_view name) {
   return name == "__woozy_Thread" || name == "__woozy_Mutex" ||
-         name == "__woozy_Condvar" || name == "__woozy_AtomicI64" || name == "__woozy_IpcHandle";
+         name == "__woozy_Condvar" || name == "__woozy_AtomicI64" ||
+         name == "__woozy_IpcHandle" || name == "__woozy_BoxCell";
 }
 inline bool private_runtime_type_module(std::string_view logical_path) {
-  return logical_path == "std/thread" || logical_path == "std/sync" || logical_path == "std/ipc";
+  return logical_path == "std/thread" || logical_path == "std/sync" ||
+         logical_path == "std/ipc" || logical_path == "std/box";
+}
+// The private type spellings are not interchangeable across modules. BoxCell
+// carries one element argument; the older handle spellings carry none.
+inline bool private_runtime_type_owner(std::string_view name,
+                                       std::string_view logical_path) {
+  if (name == "__woozy_IpcHandle") return logical_path == "std/ipc";
+  if (name == "__woozy_BoxCell") return logical_path == "std/box";
+  return logical_path == "std/thread" || logical_path == "std/sync";
 }
 inline bool system_operation_has_type_arguments(SystemOperation operation) {
   const auto *spec = system_operation_spec(operation);

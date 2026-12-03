@@ -178,6 +178,12 @@ REJECT_CASES = (
         "purpose": "direct async C-resource frame owner is rejected before output",
     },
     {
+        "id": "async-c-box-resource-reject",
+        "code": "E_CAPABILITY_UNAVAILABLE",
+        "message": "external C resource",
+        "purpose": "async frame ownership through Box still rejects external C release",
+    },
+    {
         "id": "async-c-closure-dyn-order",
         "code": "E_CAPABILITY_UNAVAILABLE",
         "message": "external C resource",

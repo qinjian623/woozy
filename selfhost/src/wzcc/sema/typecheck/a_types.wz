@@ -1225,11 +1225,16 @@ pub func parse_type(state inout semacore.Checker,r model.NodeRef,trait_self opti
     let name=semacore.symbol(inout state,symbol_id).name;
     if semacore.a_private_runtime_type_name(name) {
         let owner=semacore.a_module_path(inout state,r.module);
-        var allowed=false;
-        if name=="__woozy_IpcHandle" {allowed=owner=="std/ipc";}
-        else {allowed=semacore.a_private_runtime_type_module(owner);}
-        if !allowed {
+        if !semacore.a_private_runtime_type_owner(name,owner) {
             throw semacore.reject(inout state,r,"private runtime type is only available to its std module","E_PRIVATE_ACCESS");
+        }
+        if name=="__woozy_BoxCell" {
+            if vec.len(args)!=1 {
+                throw semacore.reject(inout state,r,"private Box cell type requires one element type","E_CALL_ARGUMENT");
+            }
+            var box_cell=model.empty_type(model.TypeKind.BoxCell);
+            box_cell.type_args=args;
+            return semacore.intern_type(inout state,box_cell);
         }
         if vec.len(args)>0 {
             throw semacore.reject(inout state,r,"private runtime type does not accept type arguments","E_CALL_ARGUMENT");

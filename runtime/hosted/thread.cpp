@@ -81,7 +81,7 @@ void destroy_thread(LangHandle *handle) noexcept;
 
 void validate_handle(const LangHandle *handle) noexcept {
   if (!handle || !handle->destroy || handle->kind < LangHandleKind::thread ||
-      handle->kind > LangHandleKind::ipc)
+      handle->kind > LangHandleKind::box_cell)
     lang_handle_panic_v1();
 }
 

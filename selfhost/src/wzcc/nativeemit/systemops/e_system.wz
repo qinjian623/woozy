@@ -2,6 +2,7 @@ package systemops;
 
 import "app/wzcc/model" as model;
 import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeemit/values" as emitvalues;
 import "app/wzcc/nativeir" as nativeir;
 import "std/option" as option;
@@ -2299,6 +2300,186 @@ func e_main_system_call(operation u32, instruction nativeir.Instruction,
     throw emitcore.invalid("unknown system operation");
 }
 
+// Private std/box operations. The public Box[A] value carries exactly one
+// private BoxCell[A] handle. A single static predicate decides whether the
+// handle is a compact fixed-payload cell or the legacy one-element Vec, and
+// the same predicate is used by copy/drop, Weak and GC. The fallback path
+// keeps the real Vec element callbacks, checked access and registration; the
+// compact path is a direct payload load/store at handle + 32.
+func e_box_element(box usize, state inout emitcore.Emitter) usize throws emitcore.Error {
+    let box_type = emitcore.type_of(state, box);
+    if !emitcore.b_kind_is(box_type.kind, model.TypeKind.NominalStruct) ||
+       vec.len(box_type.type_args) != 1 {
+        throw emitcore.invalid("Box cell operation received a non-Box value");
+    }
+    let element = box_type.type_args[0];
+    if emitcore.b_kind_is(emitcore.type_of(state, element).kind,
+                          model.TypeKind.TypeParameter) {
+        throw emitcore.invalid("Box cell operation requires a concrete element type");
+    }
+    // The operation is private to the canonical Box shape: exactly one
+    // private field of BoxCell[T]. This prevents a same-named or future
+    // multi-field Box from being addressed as a single cell.
+    let fields = emitcore.aggregate_fields(box, option.Option[usize].None,
+        inout state);
+    if vec.len(fields) != 1 {
+        throw emitcore.invalid("Box cell operation target is not the canonical Box shape");
+    }
+    let cell = emitcore.type_of(state, fields[0].type_id);
+    if !emitcore.b_kind_is(cell.kind, model.TypeKind.BoxCell) ||
+       vec.len(cell.type_args) != 1 || cell.type_args[0] != element {
+        throw emitcore.invalid("Box cell operation target field is not BoxCell[T]");
+    }
+    return element;
+}
+
+// The offset and alignment limit mirror runtime/native/box_cell.hpp.
+const BOX_PAYLOAD_OFFSET usize = 32;
+const BOX_MAX_PAYLOAD_ALIGN usize = 8;
+
+func e_box_compact_layout(element usize,
+                          state inout emitcore.Emitter) emitdebug.DebugTypeLayout throws emitcore.Error {
+    let layout = emitdebug.debug_storage_layout(element, 0, inout state);
+    if !layout.known || layout.size == 0 || layout.alignment == 0 ||
+       layout.alignment > BOX_MAX_PAYLOAD_ALIGN || BOX_PAYLOAD_OFFSET % layout.alignment != 0 {
+        throw emitcore.invalid("compact Box element violates the fixed cell ABI");
+    }
+    return layout;
+}
+
+func e_box_payload(cell emitcore.Value,
+                   state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    return emitcore.result("ptr", "getelementptr i8, ptr " + cell.reference +
+        ", i64 " + emitcore.number(BOX_PAYLOAD_OFFSET), inout state);
+}
+
+func e_box_system_call(instruction nativeir.Instruction,
+                       args Vec[emitcore.Value],
+                       state inout emitcore.Emitter) option.Option[emitcore.Value] throws emitcore.Error {
+    if !option.is_some(instruction.system) { return option.Option[emitcore.Value].None; }
+    var operation u32 = 0;
+    switch instruction.system {
+        case option.Option.Some(value): operation = value;
+        case option.Option.None: return option.Option[emitcore.Value].None;
+    }
+    if operation != 263 && operation != 264 && operation != 265 {
+        return option.Option[emitcore.Value].None;
+    }
+    let signature = emitcore.type_of(state, instruction.signature);
+    if !emitcore.b_kind_is(signature.kind, model.TypeKind.Function) ||
+       option.is_some(signature.throws_type) {
+        throw emitcore.invalid("Box cell operation signature is invalid");
+    }
+    let i64_type = "i64";
+    let i8_type = "i8";
+
+    if operation == 263 {
+        if vec.len(args) != 1 || vec.len(signature.parameters) != 1 {
+            throw emitcore.invalid("Box cell new requires one value");
+        }
+        let element = e_box_element(instruction.type_id, inout state);
+        var cell = emitvalues.c_null();
+        if emitvalues.compact_box_element(element, inout state) {
+            let layout = e_box_compact_layout(element, inout state);
+            var call_args = vec.empty[emitcore.Value]();
+            vec.push(call_args, emitcore.Value(type_name: i64_type,
+                reference: emitcore.number(layout.size)));
+            vec.push(call_args, emitcore.Value(type_name: i64_type,
+                reference: emitcore.number(layout.alignment)));
+            cell = emitcore.runtime("lang_box_cell_new_v1", "ptr", call_args,
+                inout state);
+            let payload_address = e_box_payload(cell, inout state);
+            emitcore.append("store " + emitcore.typed(args[0]) + ", ptr " +
+                payload_address.reference + ", align " +
+                emitcore.number(layout.alignment), inout state);
+        } else {
+            var copy_op = emitvalues.c_null();
+            var drop_op = emitvalues.c_null();
+            if emitvalues.owning(element, inout state) {
+                copy_op = emitvalues.value_op(element, true, inout state);
+                drop_op = emitvalues.value_op(element, false, inout state);
+            }
+            var call_args = vec.empty[emitcore.Value]();
+            vec.push(call_args, emitcore.Value(type_name: i64_type, reference: "1"));
+            vec.push(call_args, emitcore.stride(element, inout state));
+            vec.push(call_args, copy_op);
+            vec.push(call_args, drop_op);
+            let value = emitcore.runtime("lang_vec_new_v1", "ptr", call_args,
+                inout state);
+            let data = emitcore.vec_field(value, 5, "ptr", inout state);
+            let copied = emitvalues.copy_value(element, args[0], inout state);
+            let source = emitcore.element_storage(element, copied, inout state);
+            // LLVM knows the allocation size for C types that have no debug
+            // layout. The Vec stride may exceed that size for empty values.
+            let type_name = emitcore.lower_type(element, inout state);
+            emitvalues.c_memcpy(data, source, emitcore.allocation_size(type_name), inout state);
+            let header = emitvalues.c_gep(emitcore.VEC_TYPE, value, 2, inout state);
+            let suffix = emitcore.vec_memory(true, inout state);
+            emitcore.append("store i64 1, ptr " + header.reference + suffix,
+                inout state);
+            emitvalues.gc_register_vec(value, element, true, inout state);
+            cell = value;
+        }
+        let box_layout = emitcore.lower_type(instruction.type_id, inout state);
+        let zero = emitcore.Value(type_name: box_layout, reference: "zeroinitializer");
+        let result = emitvalues.e_insert_value(box_layout, zero, cell, "0", inout state);
+        return option.Option[emitcore.Value].Some(result);
+    }
+
+    if vec.len(signature.parameters) == 0 {
+        throw emitcore.invalid("Box cell operation has no Box argument");
+    }
+    let element = e_box_element(signature.parameters[0].type_id, inout state);
+    let cell = emitvalues.c_extract("ptr", args[0], 0, inout state);
+    if operation == 264 {
+        if vec.len(args) != 1 {
+            throw emitcore.invalid("Box cell get requires one Box value");
+        }
+        let element_layout_name = emitcore.lower_type(element, inout state);
+        if emitvalues.compact_box_element(element, inout state) {
+            let layout = e_box_compact_layout(element, inout state);
+            let payload_address = e_box_payload(cell, inout state);
+            let loaded = emitcore.result(element_layout_name,
+                "load " + element_layout_name + ", ptr " +
+                payload_address.reference + ", align " +
+                emitcore.number(layout.alignment), inout state);
+            return option.Option[emitcore.Value].Some(
+                emitvalues.copy_value(element, loaded, inout state));
+        }
+        let address = emitcore.runtime("lang_vec_at_v1", "ptr",
+            [cell, emitcore.Value(type_name: i64_type, reference: "0")],
+            inout state);
+        let loaded = emitcore.result(element_layout_name,
+            "load " + element_layout_name + ", ptr " + address.reference,
+            inout state);
+        return option.Option[emitcore.Value].Some(
+            emitvalues.copy_value(element, loaded, inout state));
+    }
+
+    // box_cell_set
+    if vec.len(args) != 2 {
+        throw emitcore.invalid("Box cell set requires a Box and a value");
+    }
+    if emitvalues.compact_box_element(element, inout state) {
+        let layout = e_box_compact_layout(element, inout state);
+        let stored = emitvalues.copy_value(element, args[1], inout state);
+        let payload_address = e_box_payload(cell, inout state);
+        emitcore.append("store " + emitcore.typed(stored) + ", ptr " +
+            payload_address.reference + ", align " +
+            emitcore.number(layout.alignment), inout state);
+    } else {
+        let copied = emitvalues.copy_value(element, args[1], inout state);
+        let address = emitcore.element_storage(element, copied, inout state);
+        var set_args = vec.empty[emitcore.Value]();
+        vec.push(set_args, cell);
+        vec.push(set_args, emitcore.Value(type_name: i64_type, reference: "0"));
+        vec.push(set_args, address);
+        emitcore.runtime("lang_vec_set_v1", "void", set_args, inout state);
+    }
+    return option.Option[emitcore.Value].Some(
+        emitcore.Value(type_name: i8_type, reference: "0"));
+}
+
 pub func system_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
                  state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     switch instruction.system {
@@ -2309,6 +2490,12 @@ pub func system_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
             }
             if operation == 201 || operation == 202 || operation == 203 {
                 switch weak_system_call(instruction, args, inout state) {
+                    case option.Option.Some(value): return value;
+                    case option.Option.None: {}
+                }
+            }
+            if operation == 263 || operation == 264 || operation == 265 {
+                switch e_box_system_call(instruction, args, inout state) {
                     case option.Option.Some(value): return value;
                     case option.Option.None: {}
                 }

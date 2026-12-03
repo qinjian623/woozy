@@ -38,6 +38,7 @@ ROOT_POSITIVE = (
 )
 ADDITIONAL_POSITIVE = (
     "alias-liveness",
+    "box-managed-lifecycle",
     "canonical-handles",
     "generic-fields",
 )
@@ -53,8 +54,12 @@ ADDITIONAL_REJECT = {
     "weak-32bit": "E_CAPABILITY_UNAVAILABLE",
 }
 NON_EMPTY_POSITIVE = set(ROOT_POSITIVE) - {"root-weak-empty-upgrade-none"}
-VEC_SLOT_FIXTURES = {"root-weak-vec-lifecycle", "root-weak-box-lifecycle", "alias-liveness", "generic-fields"}
-HANDLE_FIXTURES = {"canonical-handles"}
+# Vec Weak slots stay on the established LangVec descriptor. Box[i32] is a
+# compact cell, so it uses the LangHandle slot at +24 exactly like the
+# canonical handle wrappers; alias-liveness contains both shapes.
+VEC_SLOT_FIXTURES = {"root-weak-vec-lifecycle", "alias-liveness", "generic-fields",
+                       "box-managed-lifecycle"}
+HANDLE_FIXTURES = {"canonical-handles", "root-weak-box-lifecycle", "alias-liveness"}
 
 
 def child_setup():

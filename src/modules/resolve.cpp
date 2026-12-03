@@ -483,7 +483,8 @@ public:
                            "u32", "u64", "isize", "usize", "f32", "f64", "string", "Vec", "Slice", "Weak", "Task", "Result", "Ptr", "PtrMut",
                            "Buffer", "BufferMut",
                            "__woozy_Thread", "__woozy_Mutex", "__woozy_Condvar",
-                           "__woozy_AtomicI64", "__woozy_IpcHandle"})
+                           "__woozy_AtomicI64", "__woozy_IpcHandle",
+                           "__woozy_BoxCell"})
         add(prelude, s, SymbolKind::builtin_type);
       for (const auto *s : {"assert", "panic", "share"}) add(prelude, s, SymbolKind::builtin_function);
       for (const auto &spec : hir::all_system_operations)

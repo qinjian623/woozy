@@ -1,10 +1,12 @@
 package app;
 import "fixture/lib" as fixture;
+import "std/box" as box;
 import "std/ffi" as ffi;
 import "std/hash" as hash;
 import "std/map" as map;
 import "std/option" as option;
 import "std/vec" as vec;
+import "std/weak" as weak;
 
 func callback(value i32, context u64) i32 {
     return value + i32(context);
@@ -176,6 +178,49 @@ func check_resource_swap_removal() i32 {
     return 0;
 }
 
+enum BoxResourcePayload {
+    Resource(value fixture.OwnedResource);
+}
+
+func box_resource_number(value BoxResourcePayload) i32 {
+    switch value {
+        case BoxResourcePayload.Resource(resource): return fixture.cf_resource_value(resource);
+    }
+}
+
+func check_box_resource_lifecycle() i32 {
+    let retained_before = fixture.cf_resource_retain_calls();
+    let released_before = fixture.cf_resource_release_calls();
+    var watcher = weak.empty[box.Box[BoxResourcePayload]]();
+    {
+        let holder = box.new[BoxResourcePayload](BoxResourcePayload.Resource(fixture.cf_resource_new(101)));
+        let alias = holder;
+        watcher = weak.downgrade(alias);
+        if fixture.cf_resource_live() != 1 { return 88; }
+        {
+            let first = box.get(alias);
+            if box_resource_number(first) != 101 { return 89; }
+            box.set(holder, BoxResourcePayload.Resource(fixture.cf_resource_new(202)));
+            if fixture.cf_resource_live() != 2 { return 90; }
+            if box_resource_number(first) != 101 || box_resource_number(box.get(alias)) != 202 { return 91; }
+        }
+        if fixture.cf_resource_live() != 1 { return 92; }
+        switch weak.upgrade(watcher) {
+            case option.Option.Some(strong): if box_resource_number(box.get(strong)) != 202 { return 93; }
+            case option.Option.None: return 94;
+        }
+    }
+    if fixture.cf_resource_live() != 0 { return 95; }
+    switch weak.upgrade(watcher) {
+        case option.Option.Some(strong): return 96;
+        case option.Option.None: {}
+    }
+    let retained = fixture.cf_resource_retain_calls() - retained_before;
+    let released = fixture.cf_resource_release_calls() - released_before;
+    if released != retained + 2 { return 97; }
+    return 0;
+}
+
 func main() i32 {
     if fixture.cf_i8(-5) != -4 { return 1; }
     if fixture.cf_i16(-1000) != -1002 { return 2; }
@@ -271,6 +316,8 @@ func main() i32 {
     let parameter_field = check_parameter_field_resource();
     if parameter_field != 0 { return parameter_field; }
     if fixture.cf_resource_live() != 0 { return 79; }
+    let box_resources = check_box_resource_lifecycle();
+    if box_resources != 0 { return box_resources; }
 
     if fixture.cf_apply(callback, 100, 23) != 123 { return 39; }
     if fixture.cf_apply_point(point_cb, 7) != 2211 { return 54; }

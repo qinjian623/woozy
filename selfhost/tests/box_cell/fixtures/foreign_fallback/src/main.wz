@@ -1,0 +1,51 @@
+package app;
+
+import "fixture/lib" as fixture;
+import "std/box" as box;
+
+enum ResourcePayload { Resource(value fixture.OwnedResource); }
+
+func resource_value(value ResourcePayload) i32 {
+    switch value {
+        case ResourcePayload.Resource(resource): return fixture.cf_resource_value(resource);
+    }
+}
+
+func check_point() i32 {
+    let cell = box.new[fixture.Point](fixture.cf_point_make(11, 22, 1.5));
+    let alias = cell;
+    let original = box.get(alias);
+    if original.x != 11 || original.y != 22 || original.weight != 1.5 { return 1; }
+    box.set(cell, fixture.cf_point_make(42, 33, 2.5));
+    let replacement = box.get(alias);
+    if replacement.x != 42 || replacement.y != 33 || replacement.weight != 2.5 { return 2; }
+    if original.x != 11 || original.y != 22 || original.weight != 1.5 { return 3; }
+    return 0;
+}
+
+func check_resource() i32 {
+    let retains = fixture.cf_resource_retain_calls();
+    let releases = fixture.cf_resource_release_calls();
+    {
+        let cell = box.new[ResourcePayload](ResourcePayload.Resource(fixture.cf_resource_new(11)));
+        let alias = cell;
+        if fixture.cf_resource_live() != 1 { return 4; }
+        {
+            let original = box.get(alias);
+            box.set(cell, ResourcePayload.Resource(fixture.cf_resource_new(42)));
+            if fixture.cf_resource_live() != 2 { return 5; }
+            if resource_value(original) != 11 || resource_value(box.get(alias)) != 42 { return 6; }
+        }
+        if fixture.cf_resource_live() != 1 { return 7; }
+    }
+    if fixture.cf_resource_live() != 0 { return 8; }
+    if fixture.cf_resource_release_calls() - releases !=
+       fixture.cf_resource_retain_calls() - retains + 2 { return 9; }
+    return 0;
+}
+
+func main() i32 {
+    let point_result = check_point();
+    if point_result != 0 { return point_result; }
+    return check_resource();
+}

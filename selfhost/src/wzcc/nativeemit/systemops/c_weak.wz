@@ -27,6 +27,9 @@ struct CWeakProjection {
     // Canonical wrapper carrying the shared private field; zero for a direct
     // Vec identity.
     wrapper usize;
+    // True only for the canonical std/box.Box private BoxCell field. Direct
+    // Vec targets use CWeakKind.Vec and never set this.
+    box_cell bool;
 }
 
 struct CWeakSlotAddress {
@@ -38,7 +41,8 @@ func c_weak_projection(target usize, state inout emitcore.Emitter) CWeakProjecti
     let value = emitcore.type_of(state, target);
     switch value.kind {
         case model.TypeKind.Vec: {
-            return CWeakProjection(kind: CWeakKind.Vec, wrapper: 0);
+            return CWeakProjection(kind: CWeakKind.Vec, wrapper: 0,
+                box_cell: false);
         }
         case model.TypeKind.NominalStruct: {}
         default: {
@@ -57,24 +61,32 @@ func c_weak_projection(target usize, state inout emitcore.Emitter) CWeakProjecti
     }
     let private_type = emitcore.type_of(state, fields[0].type_id);
     switch private_type.kind {
-        // std/box.Box[T]: the canonical target is the private cell Vec.
-        case model.TypeKind.Vec: {
-            return CWeakProjection(kind: CWeakKind.Box, wrapper: target);
+        // std/box.Box[T]: the only canonical private field is BoxCell[T]. The
+        // static element predicate decides its compact handle slot or the
+        // one-element Vec fallback slot used internally for owning elements.
+        case model.TypeKind.BoxCell: {
+            return CWeakProjection(kind: CWeakKind.Box, wrapper: target,
+                box_cell: true);
         }
         case model.TypeKind.ThreadHandle: {
-            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target);
+            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target,
+                box_cell: false);
         }
         case model.TypeKind.MutexHandle: {
-            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target);
+            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target,
+                box_cell: false);
         }
         case model.TypeKind.CondvarHandle: {
-            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target);
+            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target,
+                box_cell: false);
         }
         case model.TypeKind.AtomicI64Handle: {
-            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target);
+            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target,
+                box_cell: false);
         }
         case model.TypeKind.IpcHandle: {
-            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target);
+            return CWeakProjection(kind: CWeakKind.Handle, wrapper: target,
+                box_cell: false);
         }
         default: {
             throw emitcore.invalid("Weak target private field is not a canonical runtime identity");
@@ -101,9 +113,19 @@ func c_weak_slot_address(projection CWeakProjection, value emitcore.Value,
             let slot = c_weak_vec_slot(value, inout state);
             return CWeakSlotAddress(object: value, slot: slot);
         }
+        // Vec projection has no wrapper; box_cell is only meaningful for the
+        // Box wrapper below.
         case CWeakKind.Box: {
             let object = emitvalues.c_extract("ptr", value, 0, inout state);
-            let slot = c_weak_vec_slot(object, inout state);
+            let box = emitcore.type_of(state, projection.wrapper);
+            if vec.len(box.type_args) != 1 {
+                throw emitcore.invalid("Box Weak target lost its element type");
+            }
+            var slot = c_weak_vec_slot(object, inout state);
+            if projection.box_cell &&
+               emitvalues.compact_box_element(box.type_args[0], inout state) {
+                slot = c_weak_handle_slot(object, inout state);
+            }
             return CWeakSlotAddress(object: object, slot: slot);
         }
         case CWeakKind.Handle: {
@@ -247,7 +269,8 @@ func c_weak_payload(target usize, projection option.Option[CWeakProjection],
         }
         default: {}
     }
-    var projection_value = CWeakProjection(kind: CWeakKind.Box, wrapper: target);
+    var projection_value = CWeakProjection(kind: CWeakKind.Box, wrapper: target,
+        box_cell: false);
     switch projection {
         case option.Option.Some(value): { projection_value = value; }
         case option.Option.None: {

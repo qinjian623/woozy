@@ -1,0 +1,34 @@
+// Recursive fallback graph. Link contains a Box[Link], so Box[Link] is not a
+// compact element and must use the one-element Vec fallback. The cell is made
+// self-referential through box.set. A Weak downgrade must observe the original
+// fallback identity (Vec weak_control at offset 72), and the closed-world
+// collector must register the fallback Box instead of treating the active Link
+// recursion as a managed leaf.
+package app;
+
+import "std/box" as box;
+import "std/option" as option;
+import "std/weak" as weak;
+
+enum Link {
+    End;
+    Next(value box.Box[Link]);
+}
+
+func cycle() Weak[box.Box[Link]] {
+    let cell = box.new[Link](Link.End);
+    let target = weak.downgrade(cell);
+    box.set(cell, Link.Next(cell));
+    return target;
+}
+
+func main() i32 {
+    let first = cycle();
+    for var i usize = 0; i < 4096; i += 1 {
+        let next = cycle();
+    }
+    switch weak.upgrade(first) {
+        case option.Option.Some(recovered): return 5;
+        case option.Option.None: return 0;
+    }
+}

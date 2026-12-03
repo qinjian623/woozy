@@ -1023,7 +1023,7 @@ class Checker {
       const auto t = type(id);
       if (t.kind == TypeKind::TypeParameter)
         continue;
-      if (t.kind == TypeKind::Vec) {
+      if (t.kind == TypeKind::Vec || t.kind == TypeKind::BoxCell) {
         if (!visited_args.insert(id.value).second)
           continue;
         for (auto a : t.type_args)
@@ -1315,10 +1315,18 @@ class Checker {
     const auto name = symbol(*s).name;
     if (private_runtime_type_name(name)) {
       const auto &owner = m.resolved->project->module(r.module).logical_path;
-      if (name == "__woozy_IpcHandle" ? owner != "std/ipc"
-                                     : !private_runtime_type_module(owner))
+      if (!private_runtime_type_owner(name, owner))
         reject(r, "private runtime type is only available to its std module",
                "E_PRIVATE_ACCESS");
+      if (name == "__woozy_BoxCell") {
+        if (args.size() != 1)
+          reject(r, "private Box cell type requires one element type",
+                 "E_CALL_ARGUMENT");
+        Type t;
+        t.kind = TypeKind::BoxCell;
+        t.type_args = std::move(args);
+        return m.types.intern(t);
+      }
       if (!args.empty())
         reject(r, "private runtime type does not accept type arguments",
                "E_CALL_ARGUMENT");
