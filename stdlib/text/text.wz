@@ -477,29 +477,75 @@ func byte_match_table(needle string) Vec[SearchStep] {
     return table;
 }
 
+func replace_multi_append(out Vec[u8], value string, replacement string,
+                          start usize, stop usize, inserted_size usize) {
+    if start < stop { __woozy_text_append_utf8_range(out,value,start,stop); }
+    if inserted_size != 0 {
+        __woozy_text_append_utf8_range(out,replacement,0,inserted_size);
+    }
+}
+
+// When the leading byte occurs nowhere else in the pattern, a partial match
+// rules out every start up to its first mismatch. The next leading byte is
+// therefore at or past that point, so the search remains linear.
+func replace_multi_unique(value string, old string, replacement string,
+                          width usize, first u8, end usize) string {
+    let inserted_size = byte_len(replacement);
+    var out = option.Option[Vec[u8]].None;
+    var start usize = 0;
+    var candidate = __woozy_text_find_byte_in_string(value,0,first);
+    for candidate < end {
+        if __woozy_text_match_at(value,candidate,old) {
+            if start == 0 {
+                let created = vec.empty[u8]();
+                if inserted_size >= width { vec.reserve(created,end); }
+                out = option.Option[Vec[u8]].Some(created);
+            }
+            switch out {
+                case option.Option.Some(buffer): {
+                    replace_multi_append(buffer,value,replacement,start,candidate,inserted_size);
+                }
+                case option.Option.None: {}
+            }
+            start = candidate+width;
+            candidate = __woozy_text_find_byte_in_string(value,start,first);
+        } else {
+            candidate = __woozy_text_find_byte_in_string(value,candidate+1,first);
+        }
+    }
+    if start == 0 { return value; }
+    switch out {
+        case option.Option.Some(buffer): {
+            if start < end { __woozy_text_append_utf8_range(buffer,value,start,end); }
+            return text_from_buffer(buffer);
+        }
+        case option.Option.None: { return value; }
+    }
+}
+
 // Valid UTF-8 is canonical. A nonempty pattern starts with a leading byte,
 // so a complete byte match starts and ends at scalar boundaries.
 func replace_multi(value string, old string, replacement string) string {
+    let width = byte_len(old);
+    let first = byte_at(old,0);
+    let end = byte_len(value);
+    if __woozy_text_find_byte_in_string(old,1,first) == width {
+        return replace_multi_unique(value,old,replacement,width,first,end);
+    }
     let table = byte_match_table(old);
-    let width = vec.len(table);
-    let first = u8(table[0].rune);
-    let data = bytes(value);
-    let end = vec.len(data);
     let inserted_size = byte_len(replacement);
-    let out = vec.empty[u8]();
+    var out = option.Option[Vec[u8]].None;
     var start usize = 0;
     var index usize = 0;
     var matched usize = 0;
     for index < end {
-        let byte = data[index];
+        let byte = byte_at(value,index);
         index += 1;
         let step = table[matched];
         if step.rune == u32(byte) {
             matched += 1;
         } else if matched == 0 {
-            // A short tail is cheaper to scan here than to call the bulk
-            // search, which compares 16 bytes at a time.
-            if end-index >= 16 { index = __woozy_text_find_byte(data,index,first); }
+            if end-index >= 16 { index = __woozy_text_find_byte_in_string(value,index,first); }
             continue;
         } else if step.fallback == 0 {
             matched = 0;
@@ -508,17 +554,29 @@ func replace_multi(value string, old string, replacement string) string {
             matched = match_rune(table,step.fallback,u32(byte));
         }
         if matched == width {
-            if start == 0 && inserted_size >= width { vec.reserve(out,end); }
-            let stop = index-width;
-            if start < stop { __woozy_text_append_utf8_range(out,value,start,stop); }
-            append_text(out,replacement);
+            if start == 0 {
+                let created = vec.empty[u8]();
+                if inserted_size >= width { vec.reserve(created,end); }
+                out = option.Option[Vec[u8]].Some(created);
+            }
+            switch out {
+                case option.Option.Some(buffer): {
+                    replace_multi_append(buffer,value,replacement,start,index-width,inserted_size);
+                }
+                case option.Option.None: {}
+            }
             start = index;
             matched = 0;
         }
     }
     if start == 0 { return value; }
-    if start < end { __woozy_text_append_utf8_range(out,value,start,end); }
-    return text_from_buffer(out);
+    switch out {
+        case option.Option.Some(buffer): {
+            if start < end { __woozy_text_append_utf8_range(buffer,value,start,end); }
+            return text_from_buffer(buffer);
+        }
+        case option.Option.None: { return value; }
+    }
 }
 
 pub func replace(value string, old string, replacement string) string {
