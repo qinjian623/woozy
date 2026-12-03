@@ -568,15 +568,20 @@ func valid_number(token string) bool {
     }
 }
 
-// Integer conversions accept only tokens without a fraction or exponent.
-// parse_i64/parse_u64 deliberately reject those as InvalidSyntax.
-func integer_token(token string) bool {
-    let bytes = text.bytes(token);
-    for var index usize = 0; index < vec.len(bytes); index += 1 {
-        let byte = bytes[index];
-        if byte == 46 || byte == 101 || byte == 69 { return false; }
+// strconv checks every digit and gives syntax errors precedence over overflow.
+// Add only the stricter JSON rules for signs and leading zeros.
+func integer_is_negative(token string) bool throws Error {
+    let size = text.len(token);
+    if size == 0 { throw Error.InvalidNumber; }
+    let first = token[0];
+    if first == 43 { throw Error.InvalidNumber; }
+    let negative = first == 45;
+    var start usize = 0;
+    if negative { start = 1; }
+    if start == size || (size > start + 1 && token[start] == 48) {
+        throw Error.InvalidNumber;
     }
-    return true;
+    return negative;
 }
 
 func write_number(out Vec[u8], token string) Unit throws Error {
@@ -750,8 +755,7 @@ pub func number_text(value Value) option.Option[string] {
 pub func as_i64(value Value) i64 throws Error {
     switch value {
         case Value.Number(token): {
-            if !valid_number(token) { throw Error.InvalidNumber; }
-            if !integer_token(token) { throw Error.InvalidNumber; }
+            integer_is_negative(token);
             try {
                 return strconv.parse_i64(token);
             } catch error strconv.Error {
@@ -768,13 +772,14 @@ pub func as_i64(value Value) i64 throws Error {
 pub func as_u64(value Value) u64 throws Error {
     switch value {
         case Value.Number(token): {
-            if !valid_number(token) { throw Error.InvalidNumber; }
-            if !integer_token(token) { throw Error.InvalidNumber; }
-            // parse_u64 reports a leading minus as InvalidSyntax. Any negative
-            // integer token (including the -0 spelling) is outside the u64
-            // domain, so it is a range failure rather than a malformed number.
-            if token[0] == 45 { throw Error.NumberRange; }
+            let negative = integer_is_negative(token);
             try {
+                if negative {
+                    // A negative integer, including -0, is outside u64.
+                    // Validate its full spelling before returning a range error.
+                    strconv.parse_i64(token);
+                    throw Error.NumberRange;
+                }
                 return strconv.parse_u64(token);
             } catch error strconv.Error {
                 switch error {

@@ -161,7 +161,9 @@ func check_conversions() i32 {
             case option.Option.None: return 504;
         }
     }
-    for token in ["", "-01", "-1.", "-1e", "99999999999999999999999999x"] {
+    for token in ["", "+1", "-", "01", "00", "-01", "-00", "--1", "-+1",
+                  "-1.", "-1e", "１", "-1\0", "-99999999999999999999999x",
+                  "99999999999999999999999999x"] {
         let value = json.Value.Number(token);
         if i64_error(value) != "invalid" { return 519; }
         if u64_error(value) != "invalid" { return 520; }
