@@ -505,6 +505,12 @@ func test_called_vec_index() i32 {
     } catch error GatherIndexError {
         if alias[0] != 23 || values[1] != 29 { return 188; }
     }
+    let less_at = func(left usize, right usize) bool {
+        return values[left] < values[right];
+    };
+    if !less_at(0, 1) || less_at(1, 1) { return 194; }
+    alias[0] = 30;
+    if less_at(0, 1) || !less_at(1, 0) { return 195; }
     return 0;
 }
 

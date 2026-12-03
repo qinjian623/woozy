@@ -419,8 +419,33 @@ func b_rpo(function nativeir.Function) Vec[usize] {
 func emit_function(native_index usize, comparisons option.Option[map.Map[usize, bool]],
     string_reads option.Option[StringReadProof], push_wrappers option.Option[map.Map[usize, bool]],
     state inout emitcore.Emitter) throws emitcore.Error {
+    var source = emitcore.b_source_by_native(state, native_index);
+    switch state.b.capture_arc_entries {
+        case option.Option.Some(entries): {
+            switch map.get(entries, source.symbol) {
+                case option.Option.Some(fallback): {
+                    emit_function_body(source, option.Option[bool].Some(false),
+                        comparisons, string_reads, push_wrappers, inout state);
+                    source.text_index = fallback;
+                    emit_function_body(source, option.Option[bool].Some(true),
+                        comparisons, string_reads, push_wrappers, inout state);
+                    return;
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    emit_function_body(source, option.Option[bool].None, comparisons, string_reads,
+        push_wrappers, inout state);
+}
+
+func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option[bool],
+    comparisons option.Option[map.Map[usize, bool]],
+    string_reads option.Option[StringReadProof], push_wrappers option.Option[map.Map[usize, bool]],
+    state inout emitcore.Emitter) throws emitcore.Error {
+    let native_index = source.native_index;
     let function = emitcore.b_native_function(state, native_index);
-    let source = emitcore.b_source_by_native(state, native_index);
     b_reset_frame(native_index, inout state);
     if state.options.optimization == 2 && !state.options.debug_info &&
        !function.is_async && !emitcore.b_capturing(state,function.symbol) {
@@ -531,7 +556,15 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
         let first = state.frame.blocks[0];
         emitcore.position(first, inout state);
         if vec.len(state.frame.borrowed_index_receivers) != 0 {
-            let required = emitvalues.vec_rc_requires_runtime(inout state);
+            var required = emitvalues.c_false();
+            switch forced_arc {
+                case option.Option.Some(owned): {
+                    if owned { required.reference = "true"; }
+                }
+                case option.Option.None: {
+                    required = emitvalues.vec_rc_requires_runtime(inout state);
+                }
+            }
             state.frame.index_receiver_runtime_required = option.Option[emitcore.Value].Some(required);
         }
         if state.options.debug_info {

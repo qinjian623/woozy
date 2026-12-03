@@ -119,6 +119,7 @@ pub struct TryOutput {
 }
 pub struct BState {
     pub layouts Vec[TypeLayout];
+    pub capture_arc_entries option.Option[map.Map[usize, usize]];
     pub enum_payload_slots option.Option[map.Map[usize, Vec[usize]]];
     pub source_functions Vec[SourceFunction];
     pub vec_header_tag option.Option[string];
@@ -363,6 +364,7 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
         vec_getter_projections: option.Option[map.Map[usize, VecGetterProjection]].None,
         fixed_cell_getters: option.Option[map.Map[usize, usize]].None,
         b: BState(layouts: [], enum_payload_slots: option.Option[map.Map[usize, Vec[usize]]].None,
+            capture_arc_entries: option.Option[map.Map[usize, usize]].None,
             source_functions: [], vec_header_tag: option.Option[string].None,
             vec_data_tag: option.Option[string].None),
         c: CState(value_ops: [], thunks: [], environment_types: [], environment_ops: [],

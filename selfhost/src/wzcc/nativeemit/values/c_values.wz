@@ -6,6 +6,7 @@ import "app/wzcc/nativeemit/core" as emitcore;
 import "app/wzcc/nativeemit/debug" as emitdebug;
 import "app/wzcc/nativeir" as nativeir;
 import "app/wzcc/valueops" as valueops;
+import "std/map" as map;
 import "std/option" as option;
 import "std/text" as text;
 import "std/vec" as vec;
@@ -1521,6 +1522,22 @@ pub func function_value(instruction nativeir.Instruction, args Vec[emitcore.Valu
             code = bound_adapter(schema_value, inout state);
         } else {
             code = emitcore.source_function(state, symbol).code;
+            switch state.b.capture_arc_entries {
+                case option.Option.Some(entries): {
+                    switch map.get(entries, symbol) {
+                        case option.Option.Some(index): {
+                            // Linked capabilities are fixed. Store the chosen
+                            // entry alongside this same captured environment.
+                            let fallback = emitcore.function_reference(state, index);
+                            let runtime = vec_rc_requires_runtime(inout state);
+                            code = emitcore.result("ptr", "select i1 " + runtime.reference +
+                                ", ptr " + fallback.reference + ", ptr " + code.reference, inout state);
+                        }
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
         }
         let environment = make_environment(fields, args, inout state);
         let with_code = c_insert(emitcore.FN_TYPE, value, code, 0, inout state);

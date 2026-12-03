@@ -26,6 +26,7 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <mutex>
 #include <set>
 
@@ -3735,6 +3736,9 @@ public:
         load->replaceAllUsesWith(builder.getInt64(1));
         load->eraseFromParent();
       }
+    if (options.optimization == 2 && !debug)
+      for (auto *function : paired_capture_read_functions)
+        version_paired_capture_reads(*function);
     if (debug) debug->finalize();
     // The runtime either panics or returns a live, 16-byte aligned descriptor.
     for (const char *name : {"lang_vec_new_v1", "lang_vec_new_reserved_v1",

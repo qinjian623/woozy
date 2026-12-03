@@ -2,6 +2,7 @@
   std::set<ValueId> borrowed_index_receivers_with_live_copy;
   std::map<LocalSlotId, ValueId> borrowed_index_temporary;
   llvm::Value *index_receiver_runtime_required = nullptr;
+  std::vector<llvm::Function *> paired_capture_read_functions;
 
   static bool index_integer(hir::TypeKind kind) {
     return kind == hir::TypeKind::SignedInt || kind == hir::TypeKind::UnsignedInt ||
@@ -253,6 +254,64 @@
       mark(first);
       mark(second);
       borrowed_index_receivers_with_live_copy.insert(second.copy);
+    }
+    if (borrowed_index_receivers.size() == 2 &&
+        borrowed_index_receivers_with_live_copy.size() == 1)
+      paired_capture_read_functions.push_back(functions.at(f.symbol));
+  }
+
+  void version_paired_capture_reads(llvm::Function &f) {
+    if (!f.hasLocalLinkage() || f.arg_empty() || !f.getReturnType()->isIntegerTy() ||
+        std::any_of(std::next(f.arg_begin()), f.arg_end(),
+                    [](const auto &arg) { return !arg.getType()->isIntegerTy(); }))
+      return;
+    llvm::SmallVector<llvm::InsertValueInst *, 4> constructions;
+    for (auto &use : f.uses()) {
+      auto *insert = llvm::dyn_cast<llvm::InsertValueInst>(use.getUser());
+      if (!insert || insert->getInsertedValueOperand() != &f ||
+          insert->getNumIndices() != 1 || insert->getIndices().front() != 0)
+        return;
+      constructions.push_back(insert);
+    }
+    if (constructions.empty()) return;
+    llvm::SmallVector<llvm::BranchInst *, 4> arcs;
+    for (auto &block : f) {
+      for (auto &i : block) {
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(&i)) {
+          auto *target = call->getCalledFunction();
+          if (!target ||
+              (target->getName() != "lang_gc_runtime_poll_v1" &&
+               target->getName() != "lang_native_panic_v1" &&
+               target->getName() != "lang_vec_retain_v1" &&
+               target->getName() != "lang_vec_release_v1"))
+            return;
+        }
+        if (auto *branch = llvm::dyn_cast<llvm::BranchInst>(&i);
+            branch && branch->getMetadata("lang.vec.index.arc"))
+          arcs.push_back(branch);
+      }
+    }
+    if (arcs.size() != 4) return;
+
+    // Keep the original observer/atomic path out of the leaf. The borrow
+    // path keeps its two saturation checks and exact Panic order while LLVM
+    // can reuse the first read's bounds and data when there are no callbacks.
+    llvm::ValueToValueMapTy clone;
+    auto *fallback = llvm::CloneFunction(&f, clone);
+    fallback->setName(f.getName() + ".capture.arc");
+    fallback->setLinkage(llvm::GlobalValue::InternalLinkage);
+    fallback->addFnAttr(llvm::Attribute::Cold);
+    fallback->addFnAttr(llvm::Attribute::NoInline);
+    for (auto *branch : arcs) {
+      llvm::cast<llvm::BranchInst>(clone[branch])->setCondition(builder.getTrue());
+      branch->setCondition(builder.getFalse());
+    }
+    // Weak capability and observer addresses are fixed by the link. Select
+    // the code pointer here, with the original environment and function ABI.
+    for (auto *value : constructions) {
+      builder.SetInsertPoint(value);
+      auto *code = builder.CreateSelect(vec_rc_requires_runtime(), fallback, &f);
+      value->setOperand(1, code);
     }
   }
 

@@ -79,6 +79,7 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
     // A closed executable with no thread spawn has no concurrent Vec owner.
     state.c.single_thread_vec_refs = state.d.closed_gc_world &&
         vec.len(project.c_libraries) == 0 && !uses_thread_spawn(input);
+    declare_paired_capture_entries(inout state);
     var comparisons = option.Option[map.Map[usize, bool]].None;
     var string_reads = option.Option[StringReadProof].None;
     var push_wrappers = option.Option[map.Map[usize, bool]].None;

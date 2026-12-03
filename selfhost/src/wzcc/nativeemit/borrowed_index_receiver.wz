@@ -375,6 +375,101 @@ func identify_borrowed_index_receivers(body ir.Function,
     }
 }
 
+func capture_version_scalar(type_id usize, state emitcore.Emitter) bool
+    throws emitcore.Error {
+    let kind = emitcore.type_of(state, type_id).kind;
+    return index_integer(kind) || emitcore.b_kind_is(kind, model.TypeKind.Bool);
+}
+
+func capture_version_body(body ir.Function, captures Vec[hir.CaptureBinding],
+    state emitcore.Emitter) bool throws emitcore.Error {
+    if body.is_async || vec.len(body.blocks) != 1 || vec.len(body.handlers) != 0 {
+        return false;
+    }
+    let signature = emitcore.type_of(state, body.signature);
+    if option.is_some(signature.throws_type) || !capture_version_scalar(signature.result, state) {
+        return false;
+    }
+    for param in signature.parameters {
+        switch param.mode {
+            case model.ParamMode.Ordinary: {}
+            default: return false;
+        }
+        if !capture_version_scalar(param.type_id, state) { return false; }
+    }
+    var vec_captures usize = 0;
+    for capture in captures {
+        let type = emitcore.type_of(state, capture.type_id);
+        if emitcore.b_kind_is(type.kind, model.TypeKind.Vec) &&
+           vec.len(type.type_args) == 1 && index_integer(emitcore.type_of(state, type.type_args[0]).kind) {
+            vec_captures += 1;
+        } else if !capture_version_scalar(capture.type_id, state) { return false; }
+    }
+    if vec_captures != 1 { return false; }
+    var copies usize = 0;
+    var reads usize = 0;
+    var destroys usize = 0;
+    for instruction in body.blocks[0].instructions {
+        switch instruction.op {
+            case ir.Op.Copy: copies += 1;
+            case ir.Op.VecRead: reads += 1;
+            case ir.Op.Destroy: destroys += 1;
+            case ir.Op.Constant: {}
+            case ir.Op.Load: {}
+            case ir.Op.Store: {}
+            case ir.Op.Borrow: {}
+            case ir.Op.BeginBorrow: {}
+            case ir.Op.EndBorrow: {}
+            case ir.Op.OwnershipBegin: {}
+            case ir.Op.OwnershipEnd: {}
+            case ir.Op.ExitBegin: {}
+            case ir.Op.CleanupBegin: {}
+            case ir.Op.CleanupEnd: {}
+            case ir.Op.Unary: {}
+            case ir.Op.Binary: {}
+            case ir.Op.Convert: {}
+            default: return false;
+        }
+    }
+    return copies == 2 && reads == 2 && destroys == 2;
+}
+
+// Declare both entries before emitting any closure construction. Capturing
+// entries have only the checked function-value ABI, never a direct call.
+func declare_paired_capture_entries(state inout emitcore.Emitter)
+    throws emitcore.Error {
+    if !state.c.single_thread_vec_refs || state.options.optimization != 2 ||
+       state.options.debug_info { return; }
+    let entries = map.new[usize, usize]();
+    for index in state.source_order {
+        let body = emitcore.b_native_function(state, index);
+        if !emitcore.owns_function(state, body.symbol) { continue; }
+        let hf = emitcore.find_hir_function(state, body.symbol);
+        switch hf {
+            case option.Option.Some(function): {
+                if vec.len(function.captures) == 0 ||
+                   !capture_version_body(body, function.captures, state) { continue; }
+            }
+            case option.Option.None: continue;
+        }
+        b_reset_frame(index, inout state);
+        identify_borrowed_index_receivers(body, hf, inout state);
+        var paired = false;
+        for live in state.frame.borrowed_index_receivers_with_live_copy {
+            if live { paired = true; break; }
+        }
+        if !paired { continue; }
+        let source = emitcore.b_source_by_native(state, index);
+        let entry = state.functions[source.text_index];
+        let fallback = emitcore.new_function(entry.name + ".capture.arc", entry.signature,
+            "internal", "cold noinline", inout state);
+        map.insert(entries, body.symbol, fallback);
+    }
+    if map.len(entries) != 0 {
+        state.b.capture_arc_entries = option.Option[map.Map[usize, usize]].Some(entries);
+    }
+}
+
 func borrowed_index_temporary(slot usize, state emitcore.Emitter) option.Option[usize] {
     switch state.frame.borrowed_index_temporaries {
         case option.Option.Some(temporaries): return map.get(temporaries, slot);
