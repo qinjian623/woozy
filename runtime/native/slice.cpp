@@ -69,29 +69,27 @@ template <bool Ordinary> void unpin_and_release(LangVec *owner) noexcept {
   lang_vec_release_v1(owner);
 }
 
-// Pin after the strong retain. The caller must already synchronize structural
-// Vec changes; rechecking against the pinned length makes an unsynchronized
-// structural change fail rather than silently relocate the slice's data.
+// Pin after the strong retain. Atomic and observer calls keep the post-pin
+// checks. An ordinary counter update touches only the counters, so the
+// caller's validated range stays valid there.
 template <bool Ordinary>
 void retain_and_pin(LangVec *owner, uint64_t end) noexcept {
-  uint64_t pinned_length;
   if constexpr (Ordinary) {
     if (owner->refs == kMaxU64) slice_panic(7);
     ++owner->refs;
     if (owner->iterations == kMaxU64) slice_panic(8);
     ++owner->iterations;
-    pinned_length = owner->length;
   } else {
     lang_vec_retain_v1(owner);
-    pinned_length = lang_vec_begin_v1(owner);
-  }
-  if (end > pinned_length) {
-    unpin_and_release<Ordinary>(owner);
-    slice_panic(9);
-  }
-  if (end > owner->initialized) {
-    unpin_and_release<Ordinary>(owner);
-    slice_panic(4);
+    const uint64_t pinned_length = lang_vec_begin_v1(owner);
+    if (end > pinned_length) {
+      unpin_and_release<false>(owner);
+      slice_panic(9);
+    }
+    if (end > owner->initialized) {
+      unpin_and_release<false>(owner);
+      slice_panic(4);
+    }
   }
 }
 
@@ -157,23 +155,16 @@ void slice_sub(LangSlice *out, const LangSlice *source,
 
   validate_range(owner, base_start, base_length, true);
   if (start > end || end > base_length) slice_panic(9);
-  // Check the absolute endpoint before adding: a malformed source must not
-  // make start + index wrap into a valid-looking Vec element.
-  if (base_start > kMaxU64 - start || base_start > kMaxU64 - end)
-    slice_panic(9);
+  // The validated parent end bounds both additions and the child range.
   const uint64_t absolute_start = base_start + start;
   const uint64_t absolute_end = base_start + end;
-  if (absolute_end < absolute_start) slice_panic(9);
+  retain_and_pin<Ordinary>(owner, absolute_end);
   if (out == source) {
     // Replace an in-place source without leaking its old pin/reference. The
     // new view is fully pinned before the old view is released.
-    LangSlice result{};
-    slice_new<Ordinary>(&result, owner, absolute_start, absolute_end);
     unpin_and_release<Ordinary>(owner);
-    *out = result;
-    return;
   }
-  slice_new<Ordinary>(out, owner, absolute_start, absolute_end);
+  *out = {owner, absolute_start, end - start};
 }
 
 } // namespace
