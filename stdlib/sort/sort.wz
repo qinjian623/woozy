@@ -170,8 +170,13 @@ pub func sort_by_key[T, K](values Vec[T], key func(T) K,
 // result is vec.len(values). With a strict weak order this is the first
 // position in the equivalence class of value.
 pub func lower_bound_by[T](values Vec[T], value T, less func(T, T) bool) usize {
-    var low usize = 0;
-    var high usize = vec.len(values);
+    return lower_bound_in(values, value, less, 0, vec.len(values));
+}
+
+func lower_bound_in[T](values Vec[T], value T, less func(T, T) bool,
+    start usize, end usize) usize {
+    var low = start;
+    var high = end;
     for low < high {
         let middle = low + (high - low) / 2;
         if less(values[middle], value) {
@@ -189,8 +194,13 @@ pub func lower_bound_by[T](values Vec[T], value T, less func(T, T) bool) usize {
 // the result is vec.len(values). With a strict weak order the result is in
 // [lower_bound_by(values, value, less), vec.len(values)].
 pub func upper_bound_by[T](values Vec[T], value T, less func(T, T) bool) usize {
-    var low usize = 0;
-    var high usize = vec.len(values);
+    return upper_bound_from(values, value, less, 0, vec.len(values));
+}
+
+func upper_bound_from[T](values Vec[T], value T, less func(T, T) bool,
+    start usize, end usize) usize {
+    var low = start;
+    var high = end;
     for low < high {
         let middle = low + (high - low) / 2;
         // value is not after values[middle] exactly when the comparator
@@ -215,8 +225,23 @@ pub struct Range {
 // equivalent to value. Both endpoints are found in O(log n) comparisons.
 pub func equal_range_by[T](values Vec[T], value T,
     less func(T, T) bool) Range {
-    return Range(start: lower_bound_by(values, value, less),
-        end: upper_bound_by(values, value, less));
+    var low usize = 0;
+    var high = vec.len(values);
+    for low < high {
+        let middle = low + (high - low) / 2;
+        let element = values[middle];
+        if less(element, value) {
+            low = middle + 1;
+        } else if less(value, element) {
+            high = middle;
+        } else {
+            // The equivalent midpoint separates the searches. The lower
+            // bound is at or before it, and the upper bound is after it.
+            return Range(start: lower_bound_in(values, value, less, low, middle),
+                end: upper_bound_from(values, value, less, middle + 1, high));
+        }
+    }
+    return Range(start: low, end: low);
 }
 
 // binary_search_by returns the first equivalent position in a Vec sorted by

@@ -5,6 +5,7 @@ package app;
 import "std/option" as option;
 import "std/sort" as sort;
 import "std/vec" as vec;
+import "std/weak" as weak;
 
 struct Item {
     key i32;
@@ -645,6 +646,50 @@ func test_pin_release_prefix() i32 {
     return 0;
 }
 
+func test_equal_range() i32 {
+    let values = [Item(key: 9, tag: 1), Item(key: 6, tag: 2),
+        Item(key: 6, tag: 3), Item(key: 6, tag: 4), Item(key: 1, tag: 5)];
+    // The comparator ignores tag. Every key still belongs to a distinct
+    // group in descending order, even when the probe differs as a value.
+    let run = sort.equal_range_by(values, Item(key: 6, tag: 99), greater_item);
+    if run.start != 1 || run.end != 4 { return 230; }
+    let missing_key = sort.equal_range_by(values, Item(key: 8, tag: 99), greater_item);
+    if missing_key.start != 1 || missing_key.end != 1 { return 231; }
+    let last = sort.equal_range_by(values, Item(key: 1, tag: 99), greater_item);
+    if last.start != 4 || last.end != 5 { return 232; }
+    let past_end = sort.equal_range_by(values, Item(key: 0, tag: 99), greater_item);
+    if past_end.start != 5 || past_end.end != 5 { return 233; }
+    let empty = sort.equal_range_by(vec.empty[i32](), 0, less_i32);
+    if empty.start != 0 || empty.end != 0 { return 234; }
+    let tail = [Item(key: 9, tag: 1),
+        Item(key: 1, tag: 2), Item(key: 1, tag: 3)];
+    let tail_range = sort.equal_range_by(tail, Item(key: 1, tag: 99), greater_item);
+    if tail_range.start != 1 || tail_range.end != 3 { return 235; }
+    let single = sort.equal_range_by([i32(5)], 5, less_i32);
+    if single.start != 0 || single.end != 1 { return 236; }
+    return 0;
+}
+
+func test_equal_range_owned() i32 {
+    var watch = weak.empty[Vec[i32]]();
+    {
+        let first = [i32(5), i32(1)];
+        watch = weak.downgrade(first);
+        let equal = [first, [i32(5), i32(2)], [i32(5), i32(3)]];
+        let key_column usize = 0;
+        let by_key = func(left Vec[i32], right Vec[i32]) bool {
+            return left[key_column] < right[key_column];
+        };
+        let range = sort.equal_range_by(equal, [i32(5), i32(99)], by_key);
+        if range.start != 0 || range.end != 3 { return 237; }
+        if equal[0][1] != 1 || equal[2][1] != 3 { return 238; }
+    }
+    switch weak.upgrade(watch) {
+        case option.Option.Some(unexpected): return 239;
+        case option.Option.None: return 0;
+    }
+}
+
 func main() i32 {
     var failure = test_empty();
     if failure != 0 { return failure; }
@@ -675,6 +720,10 @@ func main() i32 {
     failure = test_short_equal_runs();
     if failure != 0 { return failure; }
     failure = test_merge_alias_reads();
+    if failure != 0 { return failure; }
+    failure = test_equal_range();
+    if failure != 0 { return failure; }
+    failure = test_equal_range_owned();
     if failure != 0 { return failure; }
     return 0;
 }
