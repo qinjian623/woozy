@@ -478,11 +478,10 @@ pub func parser_finish(p Parser) option.Option[Vec[string]] throws Error {
 }
 
 func delimiter_byte(value string) u8 throws Error {
-    let data = text.bytes(value);
-    if vec.len(data) != 1 {
+    if text.byte_len(value) != 1 {
         throw Error.InvalidDelimiter(value);
     }
-    let byte = data[0];
+    let byte = text.byte_at(value, 0);
     if byte == QUOTE || byte == 10 || byte == 13 || byte == 0 ||
         !((byte >= 32 && byte <= 126) || byte == 9) {
         throw Error.InvalidDelimiter(value);

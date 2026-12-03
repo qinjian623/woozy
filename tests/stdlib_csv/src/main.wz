@@ -247,9 +247,14 @@ func check_custom_delimiter() i32 throws csv.Error {
     if !same_rows(csv.parse_with("a\tb\n", "\t"), [["a", "b"]]) {
         return 63;
     }
+    if !same_rows(csv.parse_with("a b\n", " "), [["a", "b"]]) ||
+       !same_rows(csv.parse_with("a~b\n", "~"), [["a", "b"]]) {
+        return 65;
+    }
     if !rejects_delimiter("") || !rejects_delimiter("\"") ||
        !rejects_delimiter("ab") || !rejects_delimiter("中") ||
-       !rejects_delimiter("\n") || !rejects_delimiter("\r") {
+       !rejects_delimiter("\n") || !rejects_delimiter("\r") ||
+       !rejects_delimiter("\0") || !rejects_delimiter("\u{7f}") {
         return 64;
     }
     return 0;
