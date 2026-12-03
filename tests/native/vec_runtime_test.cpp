@@ -126,18 +126,22 @@ static void test_trivial_range_move() {
         lang_vec_init_v1(v, original.data() + i * stride);
       const uint64_t destination = right ? 2 : 0;
       const uint64_t source = right ? 0 : 2;
-      constexpr uint64_t count = length - 2;
       const auto before = allocation;
-      if (!lang_vec_try_move_trivial_v1(v, destination, source, count) ||
-          !lang_vec_try_move_trivial_v1(v, length, length, 0) ||
-          allocation != before || v->length != length || v->initialized != length)
-        std::abort();
-      for (uint64_t i = 0; i < length; ++i) {
-        const uint64_t expected = i >= destination && i - destination < count
-            ? source + i - destination : i;
-        if (memcmp(lang_vec_at_v1(v, i), original.data() + expected * stride,
-                   stride) != 0)
+      // Vary the byte count through every sub-lane remainder and include
+      // both overlap and disjoint ranges.
+      for (uint64_t count = 1; count <= length - 2; ++count) {
+        std::memcpy(v->data, original.data(), original.size());
+        if (!lang_vec_try_move_trivial_v1(v, destination, source, count) ||
+            !lang_vec_try_move_trivial_v1(v, length, length, 0) ||
+            allocation != before || v->length != length || v->initialized != length)
           std::abort();
+        for (uint64_t i = 0; i < length; ++i) {
+          const uint64_t expected = i >= destination && i - destination < count
+              ? source + i - destination : i;
+          if (memcmp(lang_vec_at_v1(v, i), original.data() + expected * stride,
+                     stride) != 0)
+            std::abort();
+        }
       }
       lang_vec_release_v1(v);
     }
