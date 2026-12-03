@@ -561,12 +561,16 @@ Future *next_live_locked(Future *future) noexcept {
   return nullptr;
 }
 
-Future *registry_first_retained() noexcept {
-  ExecutorLockGuard guard;
+Future *first_live_locked() noexcept {
   for (Future *first = g_all; first; first = first->next_all)
     if (try_retain_nonzero(first))
       return first;
   return nullptr;
+}
+
+Future *registry_first_retained() noexcept {
+  ExecutorLockGuard guard;
+  return first_live_locked();
 }
 
 Future *registry_next_retained(Future *future) noexcept {
@@ -1386,35 +1390,31 @@ bool has_pending_tasks() noexcept {
 }
 
 bool has_event_source() noexcept {
-  bool found = false;
-  Future *future = registry_first_retained();
-  while (future) {
-    Future *next = registry_next_retained(future);
-    if (!found && load_status(future) == kPending &&
+  // These queries only read the registry. The lock keeps the borrowed nodes
+  // alive until the scan is done, with no per-node reference acquisition.
+  ExecutorLockGuard guard;
+  for (const Future *future = g_all; future; future = future->next_all) {
+    if (load_status(future) == kPending &&
         (future->kind == kKindTimer ||
          (future->kind == kKindFd && (future->flags & kFdRegistered))))
-      found = true;
-    release(future);
-    future = next;
+      return true;
   }
-  return found;
+  return false;
 }
 
 int next_timeout_ms() noexcept {
   const uint64_t now = now_ns();
   bool found = false;
   uint64_t nearest = 0;
-  Future *future = registry_first_retained();
-  while (future) {
-    Future *next = registry_next_retained(future);
-    if (load_status(future) == kPending && future->kind == kKindTimer) {
-      if (!found || future->deadline < nearest) {
+  {
+    ExecutorLockGuard guard;
+    for (const Future *future = g_all; future; future = future->next_all) {
+      if (future->kind == kKindTimer && load_status(future) == kPending &&
+          (!found || future->deadline < nearest)) {
         nearest = future->deadline;
         found = true;
       }
     }
-    release(future);
-    future = next;
   }
   if (!found)
     return -1;
@@ -1430,8 +1430,21 @@ int next_timeout_ms() noexcept {
 
 bool expire_timers() noexcept {
   const uint64_t now = now_ns();
+  Future *first = nullptr;
+  {
+    ExecutorLockGuard guard;
+    for (const Future *timer = g_all; timer; timer = timer->next_all) {
+      if (timer->kind == kKindTimer && timer->deadline <= now &&
+          load_status(timer) == kPending) {
+        // Once a timer can complete, keep the original retained walk. Any
+        // completion may cancel a later timer or release a coroutine frame.
+        first = first_live_locked();
+        break;
+      }
+    }
+  }
   bool expired = false;
-  Future *future = registry_first_retained();
+  Future *future = first;
   while (future) {
     Future *next = registry_next_retained(future);
     if (load_status(future) == kPending && future->kind == kKindTimer &&
@@ -1446,16 +1459,11 @@ bool expire_timers() noexcept {
 }
 
 bool registry_has_pending() noexcept {
-  bool found = false;
-  Future *future = registry_first_retained();
-  while (future) {
-    Future *next = registry_next_retained(future);
+  ExecutorLockGuard guard;
+  for (const Future *future = g_all; future; future = future->next_all)
     if (load_status(future) == kPending)
-      found = true;
-    release(future);
-    future = next;
-  }
-  return found;
+      return true;
+  return false;
 }
 
 void run_one(Future *future) noexcept {

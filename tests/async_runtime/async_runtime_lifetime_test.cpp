@@ -780,6 +780,41 @@ void scenario_timer_expires_then_release() noexcept {
   check_clean("after shutdown");
 }
 
+// Completing one timer can destroy a scoped frame and cancel another timer
+// in the same list. An intervening pending node must still lead to later timers.
+void scenario_timer_completion_cancels_later_timer() noexcept {
+  g_scenario = "timer-completion-cancels-later-timer";
+  struct GroupFrame {
+    uint32_t status = kPending;
+    Future *cancelled = nullptr;
+  } frame;
+  void *group = lang_async_task_new_v1();
+  lang_async_publish_v2(
+      group, &frame,
+      [](void *raw) noexcept { static_cast<GroupFrame *>(raw)->status = kDone; },
+      [](void *raw) noexcept { lang_async_cancel_v1(static_cast<GroupFrame *>(raw)->cancelled); },
+      &frame.status, nullptr, nullptr);
+  Future *last = make_timer(0);
+  Future *cancelled = make_timer(0);
+  Future *later = make_timer(60000);
+  Future *first = make_timer(0);
+  frame.cancelled = cancelled;
+  lang_async_scope_begin_v1(group);
+  lang_async_scope_add_v1(group, first);
+  lang_async_spawn_v1(group);
+  lang_async_task_release_v1(group);
+  lang_async_run_until_v1(first);
+  expect_equal(lang_async_status_v1(cancelled), kCancelled, "cleanup cancelled second due timer");
+  expect_equal(lang_async_status_v1(last), kDone, "last due timer completed in this pass");
+  expect_equal(lang_async_status_v1(later), kPending, "later deadline remains pending");
+  lang_async_task_release_v1(first);
+  lang_async_task_release_v1(later);
+  lang_async_task_release_v1(cancelled);
+  lang_async_task_release_v1(last);
+  lang_async_shutdown_v1();
+  check_clean("after timer cleanup cancelled its successor");
+}
+
 // shutdown twice is idempotent and does not touch freed state.
 void scenario_shutdown_twice() noexcept {
   g_scenario = "shutdown-twice";
@@ -1213,6 +1248,7 @@ const Scenario kScenarios[] = {
     {"fd-ready", scenario_fd_ready},
     {"timer-dropped-before-expiry", scenario_timer_dropped_before_expiry},
     {"timer-expires-then-release", scenario_timer_expires_then_release},
+    {"timer-completion-cancels-later-timer", scenario_timer_completion_cancels_later_timer},
     {"shutdown-twice", scenario_shutdown_twice},
     {"promise-readable-after-completion", scenario_promise_readable_after_completion},
     {"source-cancel-fixture-ownership", scenario_source_cancel_fixture_ownership},
