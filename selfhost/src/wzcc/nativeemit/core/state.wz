@@ -278,6 +278,9 @@ pub struct FunctionFrame {
     pub borrowed_index_receivers_with_live_copy Vec[bool];
     pub borrowed_index_temporaries option.Option[map.Map[usize, usize]];
     pub index_receiver_runtime_required option.Option[Value];
+    pub borrowed_slice_receivers Vec[bool];
+    pub borrowed_slice_temporaries option.Option[map.Map[usize, usize]];
+    pub slice_receiver_borrowed option.Option[map.Map[usize, Value]];
     pub borrowed_getter_calls option.Option[map.Map[usize, VecGetterProjection]];
     pub immediate_fixed_cell_reads Vec[bool];
     pub fused_fixed_cell_reads option.Option[map.Map[usize, usize]];
@@ -335,6 +338,9 @@ pub func empty_frame() FunctionFrame {
         borrowed_index_receivers_with_live_copy: [],
         borrowed_index_temporaries: option.Option[map.Map[usize, usize]].None,
         index_receiver_runtime_required: option.Option[Value].None,
+        borrowed_slice_receivers: [],
+        borrowed_slice_temporaries: option.Option[map.Map[usize, usize]].None,
+        slice_receiver_borrowed: option.Option[map.Map[usize, Value]].None,
         borrowed_getter_calls: option.Option[map.Map[usize, VecGetterProjection]].None,
         immediate_fixed_cell_reads: [],
         fused_fixed_cell_reads: option.Option[map.Map[usize, usize]].None,

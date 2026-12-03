@@ -13,6 +13,11 @@ func pass_through(value Slice[i32]) Slice[i32] {
 func measure[T](value Slice[T]) usize {
     return slice.len(value);
 }
+func rebind(view inout Slice[i32], replacement Slice[i32], result usize) usize {
+    view = replacement;
+    return result;
+}
+
 func main() i32 {
     let v Vec[i32] = [10, 20, 30, 40, 50];
     let s Slice[i32] = slice.view[i32](v, 1, 4);
@@ -49,5 +54,14 @@ func main() i32 {
     let copied Vec[i32] = slice.to_vec(outlives);
     copied[0] = 99;
     if outlives[0] != 21 || copied[0] != 99 { return 13; }
+    let index = usize(1);
+    let local_child = outlives[index:index+1];
+    if slice.len(local_child) != 1 || local_child[0] != 30 { return 14; }
+    let replacement_owner Vec[i32] = [101, 102, 103, 104];
+    let replacement = slice.view(replacement_owner,0,4);
+    var selected = outlives;
+    let previous = selected[rebind(inout selected,replacement,1):3];
+    if previous[0] != 30 || previous[1] != 40 || selected[0] != 101 { return 15; }
+
     return 0;
 }

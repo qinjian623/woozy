@@ -1,0 +1,254 @@
+package nativeemit;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/values" as emitvalues;
+import "app/wzcc/nativeir" as ir;
+import "std/map" as map;
+import "std/option" as option;
+import "std/vec" as vec;
+
+struct SliceReceiver { copy usize; temporary usize; }
+
+func slice_bound_instruction(i ir.Instruction, state emitcore.Emitter)
+    bool throws emitcore.Error {
+    switch i.op {
+        case ir.Op.Constant: return index_integer(emitcore.type_of(state, i.type_id).kind);
+        case ir.Op.Load: return index_integer(emitcore.type_of(state, i.type_id).kind);
+        case ir.Op.Binary: {
+            if !index_integer(emitcore.type_of(state, i.type_id).kind) { return false; }
+            switch i.binary {
+                case hir.BinaryOp.Add: return true;
+                case hir.BinaryOp.Subtract: return true;
+                case hir.BinaryOp.Multiply: return true;
+                case hir.BinaryOp.BitAnd: return true;
+                case hir.BinaryOp.BitOr: return true;
+                case hir.BinaryOp.BitXor: return true;
+                default: return false;
+            }
+        }
+        default: return false;
+    }
+}
+
+// A signed dynamic endpoint could Panic before the child runtime call, which
+// would move it ahead of the parent validation in the original receiver copy.
+func slice_bound_no_conversion_panic(row Vec[ir.Instruction], first usize, end usize,
+                                     value usize, state emitcore.Emitter)
+    bool throws emitcore.Error {
+    for var at = first; at < end; at += 1 {
+        let i = row[at];
+        if option.is_none(i.result) || read_id(i.result) != value { continue; }
+        let type = emitcore.type_of(state, i.type_id);
+        if !index_integer(type.kind) { return false; }
+        let width = emitcore.b_integer_width(state, i.type_id);
+        if width == 0 || width > 64 { return false; }
+        if !emitcore.b_signed(type) { return true; }
+        return read_op(i.op, ir.Op.Constant) && (i.bits & (u64(1) << u64(width - 1))) == 0;
+    }
+    return false;
+}
+
+func slice_receiver_candidate(body ir.Function, row Vec[ir.Instruction], first usize,
+                              state emitcore.Emitter)
+    option.Option[SliceReceiver] throws emitcore.Error {
+    let none = option.Option[SliceReceiver].None;
+    let load = row[first];
+    let copy = row[first + 1];
+    let store = row[first + 2];
+    if !read_op(load.op, ir.Op.Load) || option.is_none(load.result) ||
+       !read_op(copy.op, ir.Op.Copy) || option.is_none(copy.result) || option.is_none(copy.origin) ||
+       !emitcore.b_kind_is(emitcore.type_of(state, copy.type_id).kind, model.TypeKind.Slice) ||
+       vec.len(copy.inputs) != 1 || copy.inputs[0] != read_id(load.result) ||
+       !read_op(store.op, ir.Op.Store) || vec.len(store.inputs) != 1 ||
+       store.inputs[0] != read_id(copy.result) { return none; }
+
+    let anchor = body.slots[load.slot];
+    let temporary = body.slots[store.slot];
+    if option.is_some(anchor.parameter) || anchor.is_inout ||
+       !read_owner(anchor, hir.OwnerKind.Binding) || !read_owner(temporary, hir.OwnerKind.Temporary) {
+        return none;
+    }
+    switch temporary.owner {
+        case option.Option.Some(owner): {
+            if owner.identity != u64(read_id(copy.origin)) { return none; }
+        }
+        case option.Option.None: return none;
+    }
+
+    var at = first + 3;
+    for at < vec.len(row) && slice_bound_instruction(row[at], state) { at += 1; }
+    if at >= vec.len(row) { return none; }
+    let slice = row[at];
+    if !read_op(slice.op, ir.Op.VecSlice) || option.is_none(slice.result) ||
+       vec.len(slice.inputs) == 0 || slice.inputs[0] != read_id(copy.result) ||
+       slice.type_id != copy.type_id { return none; }
+    for var bound usize = 1; bound < vec.len(slice.inputs); bound += 1 {
+        if !slice_bound_no_conversion_panic(row, first + 3, at, slice.inputs[bound], state) {
+            return none;
+        }
+    }
+    at += 1;
+
+    var last_store = option.Option[usize].None;
+    for at < vec.len(row) {
+        let i = row[at];
+        at += 1;
+        switch i.op {
+            case ir.Op.Destroy: {
+                if i.slot == store.slot {
+                    return option.Option[SliceReceiver].Some(
+                        SliceReceiver(copy: read_id(copy.result), temporary: store.slot));
+                }
+            }
+            case ir.Op.OwnershipBegin: continue;
+            case ir.Op.OwnershipEnd: continue;
+            case ir.Op.Store: {
+                if vec.len(i.inputs) == 1 && i.inputs[0] == read_id(slice.result) &&
+                   i.slot != load.slot && i.slot != store.slot &&
+                   !body.slots[i.slot].is_inout && option.is_none(body.slots[i.slot].parameter) {
+                    last_store = option.Option[usize].Some(i.slot);
+                    continue;
+                }
+            }
+            case ir.Op.Take: {
+                if option.is_some(last_store) && i.slot == read_id(last_store) { continue; }
+            }
+            default: {}
+        }
+        break;
+    }
+    return none;
+}
+
+func identify_borrowed_slice_receivers(body ir.Function, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    if !state.c.single_thread_vec_refs || body.is_async { return; }
+    let sites = vec.empty[SliceReceiver]();
+    for block in body.blocks {
+        for var at usize = 0; at + 3 < vec.len(block.instructions); at += 1 {
+            switch slice_receiver_candidate(body, block.instructions, at, state) {
+                case option.Option.Some(site): vec.push(sites, site);
+                case option.Option.None: {}
+            }
+        }
+    }
+    if vec.len(sites) == 0 { return; }
+
+    let uses = map.new[usize, usize]();
+    let accesses = vec.make[usize](vec.len(body.slots), 0);
+    for site in sites { map.insert(uses, site.copy, 0); }
+    for block in body.blocks {
+        for i in block.instructions {
+            for value in i.inputs { projected_count_use(uses, value); }
+            if projected_slot_access(i.op) || read_op(i.op, ir.Op.Destroy) ||
+               read_op(i.op, ir.Op.EndBorrow) { accesses[i.slot] += 1; }
+        }
+        for value in block.terminator.inputs { projected_count_use(uses, value); }
+    }
+    let temporaries = map.new[usize, usize]();
+    for site in sites {
+        if read_id(map.get(uses, site.copy)) == 2 && accesses[site.temporary] == 2 {
+            read_mark(state.frame.borrowed_slice_receivers, site.copy);
+            map.insert(temporaries, site.temporary, site.copy);
+        }
+    }
+    if vec.len(state.frame.borrowed_slice_receivers) != 0 {
+        state.frame.borrowed_slice_temporaries = option.Option[map.Map[usize, usize]].Some(temporaries);
+        state.frame.slice_receiver_borrowed =
+            option.Option[map.Map[usize, emitcore.Value]].Some(map.new[usize, emitcore.Value]());
+    }
+}
+
+func borrowed_slice_temporary(slot usize, state emitcore.Emitter) option.Option[usize] {
+    switch state.frame.borrowed_slice_temporaries {
+        case option.Option.Some(temporaries): return map.get(temporaries, slot);
+        case option.Option.None: return option.Option[usize].None;
+    }
+}
+
+func slice_hook_available(name string, parameters Vec[string], state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let hook = emitcore.declare_weak_function(name,
+        emitcore.Signature(result: "void", parameters: parameters), inout state);
+    return emitvalues.c_icmp("ne", "ptr", hook.reference, "null", inout state);
+}
+
+func slice_receiver_room(owner emitcore.Value, field u32, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let count = emitcore.vec_field(owner, field, "i64", inout state);
+    let adjusted = emitvalues.c_binop("sub", "i64", count.reference, "1", inout state);
+    return emitvalues.c_icmp("ult", "i64", adjusted.reference, "-3", inout state);
+}
+
+func emit_slice_receiver_copy(type_id usize, id usize, value emitcore.Value,
+                              state inout emitcore.Emitter) throws emitcore.Error {
+    let fn = emitcore.current_function(state);
+    let inspect = emitcore.new_block(fn, "slice.receiver.inspect", inout state);
+    let copy = emitcore.new_block(fn, "slice.receiver.copy", inout state);
+    let borrow = emitcore.new_block(fn, "slice.receiver.borrow", inout state);
+    let done = emitcore.new_block(fn, "slice.receiver.done", inout state);
+    let owner = emitvalues.c_extract("ptr", value, 0, inout state);
+    let owned = emitvalues.c_icmp("ne", "ptr", owner.reference, "null", inout state);
+    let required = emitvalues.vec_rc_requires_runtime(inout state);
+    let unobserved = emitvalues.c_icmp("eq", "i1", required.reference, "false", inout state);
+    let copy_hook = slice_hook_available("lang_slice_copy_single_thread_v1", ["ptr"], inout state);
+    let drop_hook = slice_hook_available("lang_slice_drop_single_thread_v1", ["ptr"], inout state);
+    let sub_hook = slice_hook_available("lang_slice_sub_single_thread_v1",
+        ["ptr", "ptr", "i64", "i64"], inout state);
+    var allowed = emitvalues.c_binop("and", "i1", owned.reference, unobserved.reference, inout state);
+    allowed = emitvalues.c_binop("and", "i1", allowed.reference, copy_hook.reference, inout state);
+    allowed = emitvalues.c_binop("and", "i1", allowed.reference, drop_hook.reference, inout state);
+    allowed = emitvalues.c_binop("and", "i1", allowed.reference, sub_hook.reference, inout state);
+    emitvalues.c_cond_branch(allowed, inspect, copy, inout state);
+
+    emitcore.position(inspect, inout state);
+    // The original receiver copy and the resulting sub-slice each take one
+    // strong reference and pin. Preserve their failure order at saturation.
+    let refs = slice_receiver_room(owner, 0, inout state);
+    let pins = slice_receiver_room(owner, 4, inout state);
+    let room = emitvalues.c_binop("and", "i1", refs.reference, pins.reference, inout state);
+    emitvalues.c_cond_branch(room, borrow, copy, inout state);
+    emitcore.position(copy, inout state);
+    let ignored = emitvalues.copy_value(type_id, value, inout state);
+    let copied = emitcore.here(state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(borrow, inout state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(done, inout state);
+    let skipped = emitcore.result("i1", "phi i1 [ false, " + copied.reference +
+        " ], [ true, " + borrow.reference + " ]", inout state);
+    switch state.frame.slice_receiver_borrowed {
+        case option.Option.Some(choices): map.insert(choices, id, skipped);
+        case option.Option.None: throw emitcore.invalid("Slice receiver plan has no copy state");
+    }
+}
+
+func emit_slice_receiver_destroy(slot usize, id usize, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    var skipped = option.Option[emitcore.Value].None;
+    switch state.frame.slice_receiver_borrowed {
+        case option.Option.Some(choices): { skipped = map.get(choices, id); }
+        case option.Option.None: {}
+    }
+    switch skipped {
+        case option.Option.Some(value): {
+            let fn = emitcore.current_function(state);
+            let drop = emitcore.new_block(fn, "slice.receiver.drop", inout state);
+            let done = emitcore.new_block(fn, "slice.receiver.clean", inout state);
+            emitvalues.c_cond_branch(value, done, drop, inout state);
+            emitcore.position(drop, inout state);
+            let type_id = c_native_slot_type(slot, state);
+            emitvalues.destroy_slot(slot, type_id, inout state);
+            emitvalues.c_branch(done, inout state);
+            emitcore.position(done, inout state);
+            let entry = emitvalues.c_slot_storage(slot, state);
+            switch entry.active {
+                case option.Option.Some(active): emitvalues.c_store(emitvalues.c_false(), active, inout state);
+                case option.Option.None: throw emitcore.invalid("Slice receiver temporary has no active flag");
+            }
+        }
+        case option.Option.None: throw emitcore.invalid("Slice receiver temporary has no copy state");
+    }
+}

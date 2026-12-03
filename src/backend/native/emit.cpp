@@ -1950,6 +1950,7 @@ class Emitter {
 #include "borrowed_vec_pattern.inc"
 #include "borrowed_vec_reads.inc"
 #include "borrowed_index_receiver.inc"
+#include "borrowed_slice_receiver.inc"
 #include "borrowed_box_access.inc"
 #include "owned_vec_push.inc"
 
@@ -1963,7 +1964,10 @@ class Emitter {
     llvm::Value *v = nullptr;
     switch (i.op) {
     case ir::Op::copy:
-      if (borrowed_index_receivers.contains(*i.result)) {
+      if (slice_receiver_copies.contains(*i.result)) {
+        emit_slice_receiver_copy(i, args[0]);
+        v = args[0];
+      } else if (borrowed_index_receivers.contains(*i.result)) {
         emit_index_receiver_arc(args[0], true,
             borrowed_index_receivers_with_live_copy.contains(*i.result));
         v = args[0];
@@ -1985,7 +1989,10 @@ class Emitter {
     case ir::Op::take:
       builder.CreateStore(builder.getFalse(), active.at(i.slot.value)); break;
     case ir::Op::destroy:
-      if (auto receiver = borrowed_index_temporary.find(i.slot);
+      if (auto slice = slice_receiver_temporaries.find(i.slot);
+          slice != slice_receiver_temporaries.end())
+        emit_slice_receiver_destroy(i.slot, slice->second);
+      else if (auto receiver = borrowed_index_temporary.find(i.slot);
           receiver != borrowed_index_temporary.end())
         emit_index_receiver_arc(values.at(receiver->second), false);
       else if (borrowed_pattern_slots.contains(i.slot) ||
@@ -2676,6 +2683,7 @@ class Emitter {
     identify_transferred_vec_pushes(f);
     identify_borrowed_getter_calls(f);
     identify_borrowed_index_receivers(f);
+    identify_borrowed_slice_receivers(f);
     identify_borrowed_box_elements(f);
     identify_fused_box_reads(f);
     auto drop_async_parameters = [&] {

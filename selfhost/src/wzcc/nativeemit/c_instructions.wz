@@ -747,6 +747,10 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             let value = emitvalues.c_argument(args, 0);
             switch instruction.result {
                 case option.Option.Some(id): {
+                    if read_plan_marks(state.frame.borrowed_slice_receivers, id) {
+                        emit_slice_receiver_copy(instruction.type_id, id, value, inout state);
+                        return option.Option[emitcore.Value].Some(value);
+                    }
                     if read_plan_marks(state.frame.borrowed_index_receivers, id) {
                         let live_copy = read_plan_marks(
                             state.frame.borrowed_index_receivers_with_live_copy, id);
@@ -810,6 +814,13 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
             return emitvalues.c_none_result();
         }
         case nativeir.Op.Destroy: {
+            switch borrowed_slice_temporary(instruction.slot, state) {
+                case option.Option.Some(id): {
+                    emit_slice_receiver_destroy(instruction.slot, id, inout state);
+                    return emitvalues.c_none_result();
+                }
+                case option.Option.None: {}
+            }
             switch borrowed_index_temporary(instruction.slot, state) {
                 case option.Option.Some(id): {
                     let receiver = emitcore.b_value_binding(state, id).value;

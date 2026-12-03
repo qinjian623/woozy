@@ -495,6 +495,7 @@ func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option
     if vec.len(text_restores) == 0 { identify_immediate_fixed_cell_reads(function, inout state); }
     let hf = emitcore.find_hir_function(state, function.symbol);
     identify_borrowed_index_receivers(function, hf, inout state);
+    identify_borrowed_slice_receivers(function, inout state);
     if state.options.debug_info { emitdebug.debug_function(function, source, inout state); }
     let sig = emitcore.type_of(state, function.signature);
     var capturing = false;
