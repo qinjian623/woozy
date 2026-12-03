@@ -640,9 +640,15 @@ def scenario_fixed_and_framing(program, opt):
         server.close()
 
 
-def read_closed_response(reader, method="GET"):
+def read_closed_response(reader, method="GET", *, allow_reset=False):
     response = read_response(reader, method)
-    check(reader.at_eof(timeout=2.0), "connection stayed open after response")
+    try:
+        closed = reader.at_eof(timeout=2.0)
+    except ConnectionResetError:
+        if not allow_reset:
+            raise
+        closed = True
+    check(closed, "connection stayed open after response")
     check(not reader.buffer, "unexpected bytes after response: %r" %
           bytes(reader.buffer[:160]))
     return response, reader.received
@@ -695,7 +701,9 @@ def scenario_chunked_connection_close(program, opt):
         send_request(connection, "/chunked-close")
         # The followup is already on the wire when the first response closes.
         send_request(connection, "/fast")
-        response, chunked_bytes = read_closed_response(reader)
+        # Closing with an unread request can cause a TCP reset. Require the
+        # full first response before accepting it as the end of the stream.
+        response, chunked_bytes = read_closed_response(reader, allow_reset=True)
         check((response["status"], response["body"]) == (200, b"closing"),
               "chunked close response: %r" % response)
         check(response["headers"].get("connection") == [b"close"],
