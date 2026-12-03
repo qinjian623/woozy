@@ -2,33 +2,27 @@
     auto *function = builder.GetInsertBlock()->getParent();
     auto *inspect = llvm::BasicBlock::Create(context, "atomic.inspect", function);
     auto *read = llvm::BasicBlock::Create(context, "atomic.read", function);
-    auto *slow = llvm::BasicBlock::Create(context, "atomic.runtime", function);
-    auto *done = llvm::BasicBlock::Create(context, "atomic.done", function);
+    auto *invalid = llvm::BasicBlock::Create(context, "atomic.invalid", function);
     auto *i64 = builder.getInt64Ty();
     auto address = [&](uint64_t offset) {
       return builder.CreateGEP(builder.getInt8Ty(), handle, builder.getInt64(offset));
     };
 
-    builder.CreateCondBr(builder.CreateIsNotNull(handle), inspect, slow);
+    builder.CreateCondBr(builder.CreateIsNotNull(handle), inspect, invalid);
     builder.SetInsertPoint(inspect);
     auto *kind = builder.CreateAlignedLoad(i64, address(LANG_NATIVE_HANDLE_KIND_OFFSET_V1),
                                            llvm::Align(8));
     builder.CreateCondBr(builder.CreateICmpEQ(kind, builder.getInt64(
-        static_cast<uint64_t>(LangHandleKind::atomic_i64))), read, slow);
+        static_cast<uint64_t>(LangHandleKind::atomic_i64))), read, invalid);
+    builder.SetInsertPoint(invalid);
+    // The runtime load uses this same terminal path for either failed check.
+    runtime("lang_handle_panic_v1", builder.getVoidTy(), {});
+    builder.CreateUnreachable();
     builder.SetInsertPoint(read);
     auto *value = builder.CreateAlignedLoad(i64, address(LANG_NATIVE_ATOMIC_I64_VALUE_OFFSET_V1),
                                             llvm::Align(8));
     value->setAtomic(llvm::AtomicOrdering::SequentiallyConsistent);
-    builder.CreateBr(done);
-    builder.SetInsertPoint(slow);
-    // Preserve the runtime's Panic for invalid or null handles.
-    auto *fallback = runtime("lang_atomic_i64_load_v1", i64, {handle});
-    builder.CreateBr(done);
-    builder.SetInsertPoint(done);
-    auto *result = builder.CreatePHI(i64, 2);
-    result->addIncoming(value, read);
-    result->addIncoming(fallback, slow);
-    return result;
+    return value;
   }
 
   struct ThreadBridge {
