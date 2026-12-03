@@ -500,7 +500,27 @@ func check_many_keys() i32 {
     return 0;
 }
 
+func check_utf8_byte_spans() i32 {
+    let source = "[\"é😀plain中\",\"é\\t中\\uD83D\\uDE00\",1.2300E+004,-0]";
+    let expected = "[\"é😀plain中\",\"é\\t中😀\",1.2300E+004,-0]";
+    try {
+        if json.serialize(json.parse(source)) != expected { return 751; }
+    } catch error json.Error { return 752; }
+    try {
+        if json.serialize(json.parse("[\"é😀bad\\X\"]")) == "" { return 753; }
+        return 754;
+    } catch error json.Error {
+        switch error {
+            case json.Error.Syntax(offset): if offset != 8 { return 755; }
+            default: return 756;
+        }
+    }
+    return 0;
+}
+
 func main() i32 {
+    let utf8 = check_utf8_byte_spans();
+    if utf8 != 0 { return utf8; }
     let compact = check_compact();
     if compact != 0 { return compact; }
     let pretty = check_pretty();

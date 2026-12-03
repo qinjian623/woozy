@@ -86,6 +86,13 @@ pub func compact_cursor_slice(value string, first u64, end u64) string {
     return __woozy_text_cursor_compact(value,first,end);
 }
 
+// Copy the half-open UTF-8 byte range [first, end) without keeping dynamic
+// source storage alive. Bounds outside the string or inside a scalar panic.
+pub func compact_byte_slice(value string, first usize, end usize) string {
+    // Native cursor positions are byte offsets at UTF-8 scalar boundaries.
+    return __woozy_text_cursor_compact(value,u64(first),u64(end));
+}
+
 pub func runes(value string) Vec[u32] {
     let length = len(value);
     if length == 0 { return vec.empty[u32](); }

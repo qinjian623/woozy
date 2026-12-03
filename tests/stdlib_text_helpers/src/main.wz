@@ -412,8 +412,28 @@ func check_format_errors() i32 {
     return 0;
 }
 
+func detached_byte_slice() string throws text.Error {
+    let source = text.from_bytes([120,195,169,0,228,184,173,121]);
+    return text.compact_byte_slice(source,1,7);
+}
+
+func check_byte_slice() i32 {
+    try {
+        let source = text.from_bytes([120,195,169,0,228,184,173,121]);
+        if text.compact_byte_slice(source,3,3) != "" { return 1881; }
+        if text.compact_byte_slice(source,8,8) != "" { return 1882; }
+        if text.compact_byte_slice(source,0,8) != source { return 1883; }
+        if text.compact_byte_slice("xé😀y",1,7) != "é😀" { return 1884; }
+        let piece = detached_byte_slice();
+        if piece != "é\0中" || text.len(piece) != 3 || text.byte_len(piece) != 6 { return 1885; }
+    } catch problem text.Error { return 1886; }
+    return 0;
+}
+
 func main() i32 {
-    var code = check_split_whitespace();
+    var code = check_byte_slice();
+    if code != 0 { return code; }
+    code = check_split_whitespace();
     if code != 0 { return code; }
     code = check_padding();
     if code != 0 { return code; }
