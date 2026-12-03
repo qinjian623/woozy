@@ -782,6 +782,11 @@ func test_deque_reserve_wrapped_owned() i32 {
     return 0;
 }
 
+func replace_first_and_index(values Vec[i32]) usize {
+    values[0] = 19;
+    return 0;
+}
+
 func test_heap_captured_comparator() i32 {
     let priority = make_scaled_heap();
     let alias = priority;
@@ -797,6 +802,9 @@ func test_heap_captured_comparator() i32 {
     }
     if !none_i32(heap.pop(priority)) { return 253; }
     if !heap.is_empty(alias) { return 254; }
+    // An index expression may call code that changes the captured Vec.
+    let read_after_change = func() i32 { return values[replace_first_and_index(values)]; };
+    if read_after_change() != 19 { return 255; }
     return 0;
 }
 

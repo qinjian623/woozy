@@ -57,6 +57,53 @@
 
     struct Candidate { ValueId copy; LocalSlotId temporary; };
     std::vector<Candidate> candidates;
+    // Captures are borrowed from a closure environment that owns them for the
+    // call. Only the final scalar read can use this small straight-line proof:
+    // an earlier live copy must retain its normal saturation effect.
+    const auto hf = hir_functions.find(f.symbol);
+    if (hf != hir_functions.end() && !hf->second->captures.empty() &&
+        f.blocks.size() == 1 && f.handlers.empty()) {
+      const auto &row = f.blocks.front().instructions;
+      for (size_t p = 0; p + 4 < row.size(); ++p) {
+        const auto &load = row[p], &copy = row[p+1], &store = row[p+2];
+        const auto &index = row[p+3], &read = row[p+4];
+        if (load.op != Op::load || !load.result || copy.op != Op::copy ||
+            !copy.result || !copy.origin || copy.inputs.size() != 1 ||
+            copy.inputs[0] != *load.result || type(copy.type).kind != hir::TypeKind::Vec ||
+            store.op != Op::store || store.inputs.size() != 1 ||
+            store.inputs[0] != *copy.result || index.op != Op::constant || !index.result ||
+            read.op != Op::vec_read || !index_integer(type(read.type).kind) ||
+            read.inputs.size() != 2 || read.inputs[0] != *copy.result ||
+            read.inputs[1] != *index.result) continue;
+        const auto &anchor = f.slots[load.slot.value];
+        const auto &temp = f.slots[store.slot.value];
+        if (anchor.owner || anchor.parameter || anchor.inout || !anchor.binding ||
+            !temp.owner || temp.owner->kind != hir::OwnerKind::temporary ||
+            temp.owner->identity != copy.origin->value) continue;
+        bool capture = false;
+        for (const auto &c : hf->second->captures)
+          if (anchor.binding == c.local && anchor.type == c.type) capture = true;
+        if (!capture) continue;
+        for (size_t n = p + 5; n < row.size(); ++n) {
+          const auto &i = row[n];
+          if (i.op == Op::destroy && i.slot == store.slot) {
+            candidates.push_back({*copy.result, store.slot});
+            break;
+          }
+          switch (i.op) {
+          case Op::constant: case Op::load: case Op::borrow:
+          case Op::begin_borrow: case Op::end_borrow:
+          case Op::ownership_begin: case Op::ownership_end: case Op::exit_begin:
+            continue;
+          case Op::unary: case Op::binary: case Op::convert:
+            if (!owning(i.type)) continue;
+            break;
+          default: break;
+          }
+          break;
+        }
+      }
+    }
     for (const auto &block : f.blocks) {
       const auto &row = block.instructions;
       if (std::none_of(row.begin(), row.end(), [&](const auto &i) { return scalar_index_call(i); }))
