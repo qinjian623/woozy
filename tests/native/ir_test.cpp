@@ -25,6 +25,42 @@ int main(int argc, char **argv) {
         std::cerr << d.message << '\n';
     require(lowered.success(), "CFG verification failed");
     auto original = lowered.value->module();
+    // A C opaque descriptor can exist in verified HIR as a pointer target.
+    // Native IR must still reject a slot using the descriptor itself as a value.
+    auto opaque_hir = checked.value->module();
+    auto opaque_project =
+        std::make_shared<modules::Project>(*opaque_hir.resolved->project);
+    modules::CTypeDecl opaque_decl;
+    opaque_decl.id = static_cast<uint32_t>(opaque_project->c_types.size() + 1);
+    opaque_decl.kind = modules::CDeclKind::opaque;
+    opaque_project->c_types.push_back(opaque_decl);
+    auto opaque_resolved =
+        std::make_shared<modules::ResolvedProject>(*opaque_hir.resolved);
+    opaque_resolved->project = opaque_project;
+    opaque_hir.resolved = opaque_resolved;
+    hir::Type opaque;
+    opaque.kind = hir::TypeKind::CForeignOpaque;
+    opaque.c_type = opaque_decl.id;
+    const auto opaque_type = opaque_hir.types.intern(opaque);
+    hir::Type pointer;
+    pointer.kind = hir::TypeKind::CForeignPointer;
+    pointer.type_args = {opaque_type};
+    const auto pointer_type = opaque_hir.types.intern(pointer);
+    auto checked_opaque = hir::verify(opaque_hir);
+    require(checked_opaque.success(), "opaque pointee descriptor in HIR");
+    ir::Module opaque_ir{*checked_opaque.value, original.functions};
+    opaque_ir.functions[0].slots.push_back(ir::Slot{pointer_type});
+    require(ir::verify(opaque_ir).success(), "opaque pointer slot");
+    opaque_ir.functions[0].slots.back().type = opaque_type;
+    auto rejected_opaque = ir::verify(opaque_ir);
+    require(!rejected_opaque.success(), "raw opaque slot accepted");
+    require(!rejected_opaque.value &&
+                rejected_opaque.failure == FailureKind::internal &&
+                !rejected_opaque.diagnostics.empty() &&
+                rejected_opaque.diagnostics.front().code == "E_IR_INVALID" &&
+                rejected_opaque.diagnostics.front().message ==
+                    "C opaque type must be used behind a pointer",
+            "raw opaque slot diagnostic");
     size_t rejected = 0;
     auto bad = [&](auto mutate) {
       auto m = original;

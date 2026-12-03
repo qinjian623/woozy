@@ -91,6 +91,14 @@ pub func require_type(h hir.HirModule, id usize, span model.Span) model.Type
     }
 }
 
+pub func require_value_type(h hir.HirModule, id usize, span model.Span)
+    throws VerifyError {
+    let value = require_type(h, id, span);
+    if type_is(value.kind, model.TypeKind.CForeignOpaque) {
+        throw bad("C opaque type must be used behind a pointer", span);
+    }
+}
+
 // std::vector::at / std::map::at in the C++ verifier throw std::out_of_range,
 // which the outer handler reports as E_IR_INVALID without a primary span.
 pub func hir_node(h hir.HirModule, id usize) hir.HirNode throws VerifyError {

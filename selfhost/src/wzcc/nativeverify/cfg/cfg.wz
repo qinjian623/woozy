@@ -70,7 +70,7 @@ pub func check_slots(state inout nvstate.Body) throws nvsupport.VerifyError {
     var parameters = nvcontainers.bool_set(vec.len(signature.parameters));
     let slots = state.f.slots;
     for slot in slots {
-        nvsupport.require_type(state.m.h, slot.type_id, span);
+        nvsupport.require_value_type(state.m.h, slot.type_id, span);
         var parameter usize = 0;
         var is_parameter = false;
         switch slot.parameter {
@@ -211,6 +211,8 @@ pub func collect_definitions(state inout nvstate.Body) throws nvsupport.VerifyEr
             nvcontainers.bool_set_add(inout state.predecessors[dest], b);
         }
         for parameter in bb.parameters {
+            nvsupport.require_value_type(state.m.h, parameter.type_id,
+                terminator.source);
             nvsupport.need(nvcontainers.definition_insert(inout state.definitions, parameter.value,
                      nvcontainers.Definition(block: b, position: 0,
                          type_id: parameter.type_id, address: false,
@@ -219,7 +221,8 @@ pub func collect_definitions(state inout nvstate.Body) throws nvsupport.VerifyEr
         }
         for var p usize = 0; p < vec.len(bb.instructions); p += 1 {
             let instruction = bb.instructions[p];
-            nvsupport.require_type(state.m.h, instruction.type_id, instruction.source);
+            nvsupport.require_value_type(state.m.h, instruction.type_id,
+                instruction.source);
             nvsupport.need(option.is_some(instruction.result) ==
                      nvsupport.op_writes_result(instruction.op),
                  "invalid instruction result", instruction.source);

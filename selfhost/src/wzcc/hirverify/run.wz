@@ -67,8 +67,14 @@ func run_verification(state inout hircore.Verifier, externals Vec[ExternalFuncti
     let declared = hircore.declared_parameters(state);
     let type_count = types.size(state.m.types);
     for var index usize = 1; index <= type_count; index += 1 {
-        hircore.valid_type(inout state, index, declared);
         let value = hircore.verifier_type(state, index);
+        // An opaque descriptor can be interned as a pointer's pointee.
+        // Checking its declaration does not validate it as a value.
+        if hircore.kind_is(value.kind, model.TypeKind.CForeignOpaque) {
+            hircore.valid_c_opaque_descriptor(state, value);
+            continue;
+        }
+        hircore.valid_type(inout state, index, declared);
         if hircore.kind_is(value.kind, model.TypeKind.NominalStruct) ||
            hircore.kind_is(value.kind, model.TypeKind.NominalEnum) {
             let nominal = hircore.nominal_type(state, index);

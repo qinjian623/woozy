@@ -124,6 +124,21 @@ pub func valid_type(state inout Verifier, id usize, allowed Vec[usize])
     valid_type_depth(inout state, id, allowed, 0);
 }
 
+pub func valid_c_opaque_descriptor(state Verifier, value model.Type)
+    throws Invalid {
+    need(value.c_type >= 1 &&
+         usize(value.c_type) <= vec.len(state.m.resolved.project.c_types) &&
+         vec.len(value.type_args) == 0 && vec.len(value.parameters) == 0 &&
+         value.result == 0 && !option.is_some(value.throws_type) &&
+         value.bits == 0 && value.declaration == 0 && value.binding == 0,
+        "C opaque type descriptor");
+    let declaration = state.m.resolved.project.c_types[usize(value.c_type) - 1];
+    switch declaration.kind {
+        case model.CDeclKind.Opaque: return;
+        default: need(false, "C opaque type declaration kind");
+    }
+}
+
 func valid_type_depth(state inout Verifier, id usize, allowed Vec[usize],
                       depth usize) throws Invalid {
     need(depth < 128, "type nesting exceeds verification budget");
@@ -163,16 +178,7 @@ func valid_type_depth(state inout Verifier, id usize, allowed Vec[usize],
                 "C buffer element type");
         }
         if kind_is(element.kind, model.TypeKind.CForeignOpaque) {
-            need(element.c_type >= 1 &&
-                 usize(element.c_type) <= vec.len(state.m.resolved.project.c_types),
-                "C opaque pointee");
-            let declaration = state.m.resolved.project.c_types[usize(element.c_type) - 1];
-            var opaque = false;
-            switch declaration.kind {
-                case model.CDeclKind.Opaque: opaque = true;
-                default: {}
-            }
-            need(opaque, "C opaque pointee");
+            valid_c_opaque_descriptor(state, element);
         } else {
             valid_type_depth(inout state, value.type_args[0], allowed,
                 depth + 1);

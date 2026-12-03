@@ -631,6 +631,16 @@ class Verifier {
       fail("function identity has no HIR definition");
     return *it->second;
   }
+  void valid_c_opaque_descriptor(const Type &t) const {
+    need(t.c_type && t.c_type <= m.resolved->project->c_types.size() &&
+             t.type_args.empty() && t.parameters.empty() && !t.result.value &&
+             !t.throws_type && !t.bits && !t.declaration.value &&
+             !t.binding.value,
+         "C opaque type descriptor");
+    need(m.resolved->project->c_type(t.c_type).kind ==
+             modules::CDeclKind::opaque,
+         "C opaque type declaration kind");
+  }
   void valid_type(TypeId id, const std::set<uint64_t> &allowed,
                   size_t depth = 0) const {
     need(depth < 128, "type nesting exceeds verification budget");
@@ -662,11 +672,7 @@ class Verifier {
                  element.kind == TypeKind::TypeParameter,
              "C buffer element type");
       if (element.kind == TypeKind::CForeignOpaque) {
-        need(element.c_type && element.c_type <=
-                                    m.resolved->project->c_types.size() &&
-                 m.resolved->project->c_type(element.c_type).kind ==
-                     modules::CDeclKind::opaque,
-             "C opaque pointee");
+        valid_c_opaque_descriptor(element);
       } else {
         valid_type(t.type_args[0], allowed, depth + 1);
       }
@@ -675,8 +681,7 @@ class Verifier {
          "C opaque type must be used behind a pointer");
     if (t.kind == TypeKind::CForeignRecord ||
         t.kind == TypeKind::CForeignResource ||
-        t.kind == TypeKind::CForeignCallback ||
-        t.kind == TypeKind::CForeignOpaque) {
+        t.kind == TypeKind::CForeignCallback) {
       need(t.c_type && t.c_type <= m.resolved->project->c_types.size() &&
                t.type_args.empty() && !t.bits && !t.declaration.value &&
                !t.binding.value,
@@ -7813,8 +7818,14 @@ public:
         declared_parameters.insert(sym.id.value);
       }
     for (size_t i = 1; i <= m.types.size(); ++i) {
-      valid_type(TypeId{i}, declared_parameters);
       auto t = type(TypeId{i});
+      // Opaque descriptors are interned for pointer types. Keep their table
+      // checks separate from value checks and the validated_types cache.
+      if (t.kind == TypeKind::CForeignOpaque) {
+        valid_c_opaque_descriptor(t);
+        continue;
+      }
+      valid_type(TypeId{i}, declared_parameters);
       if (t.kind == TypeKind::NominalStruct || t.kind == TypeKind::NominalEnum)
         constraints(nominal_type(TypeId{i}).params, t.type_args);
     }

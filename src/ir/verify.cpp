@@ -53,6 +53,10 @@ class Verifier {
     need(t != nullptr, "invalid TypeId", s);
     return *t;
   }
+  void require_value_type(TypeId id, SourceSpan s) const {
+    if (type(id, s).kind == hir::TypeKind::CForeignOpaque)
+      throw Bad{"C opaque type must be used behind a pointer", s};
+  }
   const hir::HirFunction *hir_function_for(SymbolId symbol) const {
     auto it = hir_functions.find(symbol.value);
     return it != hir_functions.end() ? it->second : nullptr;
@@ -65,7 +69,7 @@ class Verifier {
     need(!f.blocks.empty(), "function has no entry block", s);
     std::set<uint32_t> parameters;
     for (auto &slot : f.slots) {
-      type(slot.type, s);
+      require_value_type(slot.type, s);
       if (slot.parameter) {
         auto p = *slot.parameter;
         need(p < sig.parameters.size() && parameters.insert(p).second,
@@ -169,14 +173,16 @@ class Verifier {
              "invalid branch target or edge into entry", t.source);
         predecessors[dest.value].insert(b);
       }
-      for (const auto &param : bb.parameters)
+      for (const auto &param : bb.parameters) {
+        require_value_type(param.type, t.source);
         need(defs.emplace(param.value,
                           Def{b, 0, param.type, false, f.source})
                  .second,
              "duplicate block parameter", t.source);
+      }
       for (size_t p = 0; p < bb.instructions.size(); ++p) {
         auto &i = bb.instructions[p];
-        type(i.type, i.source);
+        require_value_type(i.type, i.source);
         need(i.result.has_value() ==
                  (i.op != Op::store && i.op != Op::store_indirect &&
                   i.op != Op::exit_begin && i.op != Op::cleanup_begin &&
