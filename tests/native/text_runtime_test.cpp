@@ -210,6 +210,12 @@ void values() {
   panic("vec-slice", [&]{lang_text_find_rune_v1(&value, value.length + 1, 'a');});
   panic("runtime-handle-misuse", [&]{lang_text_find_rune_v1(&value, 0, 0xd800);});
   panic("runtime-handle-misuse", [&]{lang_text_find_rune_v1(&value, 0, 0x110000);});
+  // Search validates the initial scalar before using raw byte comparisons.
+  const LangText missing_bytes{nullptr, 0, 1, nullptr};
+  panic("runtime-handle-misuse", [&]{lang_text_find_rune_v1(&missing_bytes, 0, 'a');});
+  constexpr uint8_t truncated[] = {0xf0, 0x9f};
+  const LangText bad_first{truncated, sizeof(truncated), 1, nullptr};
+  panic("runtime-handle-misuse", [&]{lang_text_find_rune_v1(&bad_first, 0, 'a');});
   need(lang_text_compare_v1(&value, &literal) == 0, "literal/dynamic comparison differs");
   equal_bytes(value, {mixed, mixed + sizeof(mixed)});
   for (uint64_t i = 0; i < 7; ++i)

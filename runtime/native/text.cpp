@@ -470,20 +470,15 @@ extern "C" uint64_t lang_text_find_rune_v1(const LangText *text,
   if (start > text->length) panic(9);
   if (start == text->length) return start;
   const auto begin = start ? offset_for(*text, start) : 0;
+  auto offset = begin;
+  uint32_t first;
+  if (!decode(text->data, text->bytes, offset, first)) panic(10);
+  if (first == rune) return start;
+
   const auto width = scalar_width(rune);
+  if (width > text->bytes - offset) return text->length;
   uint8_t encoded[4];
   write_scalar(encoded, rune, width);
-  auto offset = begin;
-  if (text->data[begin] == encoded[0]) {
-    uint32_t first;
-    if (!decode(text->data, text->bytes, offset, first)) panic(10);
-    if (first == rune) return start;
-  } else {
-    // The lead byte already differs, so no scalar at this position matches.
-    // Resume one byte later; a continuation byte cannot equal a lead byte.
-    offset = begin + 1;
-  }
-  if (width > text->bytes - offset) return text->length;
   const auto end = text->bytes - (width - 1);
   uint64_t found;
   switch (width) {
