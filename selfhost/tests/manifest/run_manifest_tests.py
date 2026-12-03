@@ -35,6 +35,8 @@ COUNT_RE = re.compile(r"MANIFEST_COUNTS passed=(\d+) failed=(\d+)")
 # output and change-only snapshots are not independent projects.
 CORPUS_ROOTS = ("examples", "selfhost", "tests")
 PARENTS = {
+    "selfhost/tests/box_cell/lang.toml":
+        "selfhost/tests/box_cell/run.py",
     "selfhost/tests/cffi_forged/lang.toml":
         "selfhost/tests/cffi_forged/run.py",
     "selfhost/tests/foreign_signature/lang.toml":
@@ -113,10 +115,10 @@ def _stage_one(root: pathlib.Path, relative: str, work: pathlib.Path) -> dict:
         source_gate = _gate(module, source_root, "EXPECTED_SOURCE116")
         method = "inline copy lines from cffi_forged/run.py main()"
         project = component
-    elif runner.endswith("foreign_signature/run.py"):
+    elif runner.endswith(("box_cell/run.py", "foreign_signature/run.py")):
         project = work / "project"
         module.copy_modules(project)
-        method = "foreign_signature.copy_modules"
+        method = f"{pathlib.PurePosixPath(runner).parent.name}.copy_modules"
     elif runner.endswith("hirdump/run.py"):
         project = module.copy_project(work)
         method = "hirdump.copy_project"
