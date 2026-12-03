@@ -658,41 +658,6 @@ func runner_for(compiled Pattern, value string) Runner {
     return make_runner(compiled.nfa, text.runes(value));
 }
 
-// rune_byte_len is only called for scalar values from a valid source string.
-func rune_byte_len(rune u32) usize {
-    if rune < 0x80 { return 1; }
-    if rune < 0x800 { return 2; }
-    if rune < 0x10000 { return 3; }
-    return 4;
-}
-
-// byte_offsets maps every code point boundary to its UTF-8 byte offset.  It
-// lets replace copy byte ranges without calling a code-point slice,
-// whose runtime implementation rescans from the start of the string.
-func byte_offsets(input Vec[u32]) Vec[usize] {
-    let offsets = vec.make[usize](vec.len(input) + 1, 0);
-    var offset usize = 0;
-    for var index usize = 0; index < vec.len(input); index += 1 {
-        offset += rune_byte_len(input[index]);
-        offsets[index + 1] = offset;
-    }
-    return offsets;
-}
-
-func text_from_byte_vec(data Vec[u8]) string {
-    try {
-        return text.from_bytes(data);
-    } catch error text.Error {
-        return "";
-    }
-}
-
-func append_byte_range(out Vec[u8], data Vec[u8], start usize, end usize) {
-    for var index usize = start; index < end; index += 1 {
-        vec.push(out, data[index]);
-    }
-}
-
 // A one-shot search reads only the requested suffix. Its decoded input
 // starts at from, while assertions and match spans use the original indexes.
 func find_input(value string, from usize, count usize) Vec[u32] {
@@ -957,12 +922,10 @@ func replace_core(compiled Pattern, value string, replacement string,
     let runner = runner_for(compiled, value);
     let scratch = make_scratch();
     let count = vec.len(runner.input);
-    let data = text.bytes(value);
-    let offsets = byte_offsets(runner.input);
-    let replacement_data = text.bytes(replacement);
-    let out = vec.empty[u8]();
-    vec.reserve(out, vec.len(data));
-    var piece_start usize = 0;
+    let ranges = vec.empty[u64]();
+    var cursor u64 = 0;
+    var decoded usize = 0;
+    var piece_start u64 = 0;
     var search usize = 0;
     var replaced usize = 0;
     var done = false;
@@ -972,19 +935,20 @@ func replace_core(compiled Pattern, value string, replacement string,
         } else {
             switch search_runner_with_scratch(runner, search, count, scratch) {
                 case option.Option.Some(found): {
-                    append_byte_range(out, data, offsets[piece_start],
-                        offsets[found.start]);
-                    vec.extend(out, replacement_data);
+                    advance_split_cursor(value,found.start-decoded,inout cursor);
+                    vec.push(ranges,piece_start);
+                    vec.push(ranges,cursor);
+                    advance_split_cursor(value,found.end-found.start,inout cursor);
+                    decoded = found.end;
+                    piece_start = cursor;
                     replaced += 1;
                     if found.start == found.end {
-                        piece_start = found.start;
                         if found.start >= count {
                             done = true;
                         } else {
                             search = found.start + 1;
                         }
                     } else {
-                        piece_start = found.end;
                         search = found.end;
                     }
                 }
@@ -992,11 +956,10 @@ func replace_core(compiled Pattern, value string, replacement string,
             }
         }
     }
-    if replaced == 0 {
-        return value;
-    }
-    append_byte_range(out, data, offsets[piece_start], offsets[count]);
-    return text_from_byte_vec(out);
+    if replaced == 0 { return value; }
+    vec.push(ranges,piece_start);
+    vec.push(ranges,text.cursor_end(value));
+    return text.join_cursor_ranges(value,ranges,replacement);
 }
 
 pub func replace_all(compiled Pattern, value string, replacement string) string {

@@ -351,6 +351,8 @@ func check_replace() bool throws regex.Error {
     if regex.replace_n(regex.compile(""), "abc", "-", 2) != "-a-bc" { return false; }
     if regex.replace_n(regex.compile(""), "abc", "-", 3) != "-a-b-c" { return false; }
     if regex.replace_n(regex.compile(""), "abc", "", 99) != "abc" { return false; }
+    if regex.replace_n(regex.compile("a+"), "𐀀a\0aaaa😀", "é\0", 1) != "𐀀é\0\0aaaa😀" { return false; }
+    if regex.replace_n(regex.compile("^|$"), "中\0😀", "𐀀", 1) != "𐀀中\0😀" { return false; }
     return true;
 }
 
