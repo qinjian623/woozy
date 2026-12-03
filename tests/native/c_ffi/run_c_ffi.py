@@ -200,6 +200,7 @@ def load_strict_json(path: Path, label: str) -> dict:
 
 def parse_json_record(record: dict) -> dict:
     """Parse the CLI's strict JSON stdout, accepting the original last line."""
+    require_process(record)
     label = str(record.get("label", "command"))
     text = record.get("stdout", "")
     stdout_path = record.get("stdout_path")

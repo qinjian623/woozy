@@ -118,6 +118,16 @@ def check_timeout_and_json(runner) -> None:
     for text in ("nan", "inf", "-inf", "0", "-1", "1e1000"):
         expect_raises(lambda text=text: runner.finite_timeout(text),
                       f"timeout {text}")
+    for record, expected in (
+            (base_record(exit=-9, timed_out=True), "timed out after 60.0s"),
+            (base_record(exit=-9), "terminated by signal 9")):
+        try:
+            runner.parse_json_record(record)
+        except runner.RunnerError as error:
+            if expected not in str(error):
+                raise AssertionError(str(error)) from error
+        else:
+            raise AssertionError(f"expected {expected}")
     for text in ('{"x":NaN}', '{"x":Infinity}', '{"x":-Infinity}',
                  '{"x":1e1000}', '{"x":'):
         expect_raises(
