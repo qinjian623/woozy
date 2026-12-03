@@ -401,10 +401,12 @@ func wz_normalize_single_scalar(value string, compat bool) string {
 // allocates the exact nine bytes and copies them.
 func wz_normalize_single_hangul(rune u32) string {
     let index = rune - 0xac00;
-    let prefix = usize((index / 588) * 21 + (index % 588) / 28) * 6;
+    // Each leading and vowel pair covers 28 consecutive tail choices.
+    let pair = index / 28;
+    let prefix = usize(pair) * 6;
     let head = text.compact_byte_slice(WZ_NORMALIZE_HANGUL_PREFIXES,
                                        prefix,prefix + 6);
-    let tail = index % 28;
+    let tail = index - pair * 28;
     if tail == 0 { return head; }
     let tail_offset = usize(tail - 1) * 3;
     let end = text.compact_byte_slice(WZ_NORMALIZE_HANGUL_TAILS,
