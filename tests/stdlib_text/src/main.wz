@@ -53,6 +53,8 @@ func check_legacy() i32 {
     if text.repeat("中", 3) != "中中中" { return 109; }
     if text.repeat("a", 0) != "" || text.repeat("", ~usize(0)) != "" ||
        text.repeat("中😀", 1) != "中😀" { return 109; }
+    if text.repeat("_\0_"[1:2],5) != "\0\0\0\0\0" ||
+       text.repeat("z",9) != "zzzzzzzzz" { return 109; }
     let interior = "_a\0b_"[1:4];
     if text.repeat(interior, 7) != "a\0ba\0ba\0ba\0ba\0ba\0ba\0b" {
         return 109;

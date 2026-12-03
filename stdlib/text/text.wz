@@ -624,6 +624,10 @@ pub func repeat(value string, count usize) string {
     }
     // Leave room for a rounded Vec capacity and its header.
     if count > (~usize(0) >> 2) / size { return repeat_concatenated(value,count); }
+    if size == 1 {
+        let filled = vec.make[u8](count,byte_at(value,0));
+        return text_from_buffer(move filled);
+    }
     let out = vec.empty[u8]();
     vec.reserve(out,count * size);
     var bit usize = 1;
