@@ -231,9 +231,7 @@ func find_after_byte_mismatch(value string, needle string, start usize,
                               width usize, last usize, first u8, tail u8) option.Option[usize] {
     let following = __woozy_text_find_byte_in_string(value,start+1,first);
     if following > last { return option.Option[usize].Some(byte_len(value)); }
-    // An overlapping lead can still match. Keep the periodic matcher when
-    // there is no room to pay for another full-width byte comparison.
-    if following - start < width { return option.Option[usize].None; }
+    let overlapping = following - start < width;
     var difference usize = 1;
     for difference < width && byte_at(value,start+difference) == byte_at(needle,difference) {
         difference += 1;
@@ -242,14 +240,22 @@ func find_after_byte_mismatch(value string, needle string, start usize,
     let anchor = byte_at(needle,difference);
     let last_anchor = last + difference;
     var search = following + difference;
+    if overlapping && byte_at(value,search) == anchor {
+        return option.Option[usize].None;
+    }
     var compared = start;
     for search <= last_anchor {
         let position = __woozy_text_find_byte_in_string(value,search,anchor);
         if position > last_anchor { break; }
         let candidate = position - difference;
-        if byte_at(value,candidate) == first && byte_at(value,candidate+width-1) == tail {
+        let matching_ends = byte_at(value,candidate) == first &&
+            byte_at(value,candidate+width-1) == tail;
+        // If raw heads overlap, require an entire skipped span between anchor
+        // checks as well. A common interior byte would otherwise cause repeated
+        // short byte-search calls on inputs handled efficiently by the cursor.
+        if overlapping || matching_ends {
             if candidate - compared < width { return option.Option[usize].None; }
-            if __woozy_text_match_at(value,candidate,needle) {
+            if matching_ends && __woozy_text_match_at(value,candidate,needle) {
                 return option.Option[usize].Some(candidate);
             }
             compared = candidate;
@@ -278,22 +284,26 @@ func find_byte_candidates(value string, needle string, start usize,
         let tail_at = __woozy_text_find_byte_in_string(value,found+width-1,tail);
         if tail_at == size { return option.Option[usize].Some(value_length); }
         let next_start = tail_at - (width-1);
-        if next_start == found {
+        var needs_retry = true;
+        if next_start != found {
+            // Finding a later ending ruled out every start before next_start.
+            found = __woozy_text_find_byte_in_string(value,next_start,first);
+            if found > last { return option.Option[usize].Some(value_length); }
+            needs_retry = !__woozy_text_match_at(value,found,needle);
+            if needs_retry {
+                if found == last { return option.Option[usize].Some(value_length); }
+                if found != next_start && byte_at(value,found+width-1) != tail {
+                    return option.Option[usize].None;
+                }
+            }
+        }
+        if needs_retry {
             switch find_after_byte_mismatch(value,needle,found,width,last,first,tail) {
                 case option.Option.Some(candidate): {
                     if candidate == size { return option.Option[usize].Some(value_length); }
                     found = candidate;
                 }
                 case option.Option.None: return option.Option[usize].None;
-            }
-        } else {
-            // Finding a later ending ruled out every start before next_start.
-            // Try one new candidate before falling back to the linear matcher.
-            found = __woozy_text_find_byte_in_string(value,next_start,first);
-            if found > last { return option.Option[usize].Some(value_length); }
-            if !__woozy_text_match_at(value,found,needle) {
-                if found == last { return option.Option[usize].Some(value_length); }
-                return option.Option[usize].None;
             }
         }
     }

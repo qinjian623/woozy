@@ -341,6 +341,30 @@ func check_find_from() i32 {
     if !some_u(text.find_from(overlapping_retry,inside_pattern,0),text.len(first_wrong)+2) {
         return 1337;
     }
+
+    let overlap_tail = text.repeat("ab",16) + "QZ";
+    let overlap_needle = "QY" + overlap_tail;
+    let overlap_wrong = text.repeat("QX" + overlap_tail,8);
+    let overlap_hit = overlap_wrong + overlap_needle;
+    if !some_u(text.find_from(overlap_hit,overlap_needle,0),text.len(overlap_wrong)) ||
+       !some_u(text.find_from(overlap_hit,overlap_needle,1),text.len(overlap_wrong)) ||
+       !none_u(text.find_from(overlap_wrong,overlap_needle,1)) { return 1338; }
+
+    let unicode_tail = text.repeat("Q中",21) + "Q";
+    let unicode_needle = "Q京" + unicode_tail;
+    let unicode_wrong = text.repeat("Q中",44);
+    let unicode_hit = ("前" + unicode_wrong + unicode_needle + "尾")[1:text.len(unicode_wrong+unicode_needle)+1];
+    if !some_u(text.find_from(unicode_hit,unicode_needle,0),text.len(unicode_wrong)) ||
+       !some_u(text.find_from(unicode_hit,unicode_needle,1),text.len(unicode_wrong)) ||
+       !none_u(text.find_from(unicode_wrong,unicode_needle,0)) { return 1339; }
+
+    // The first mismatch may fall past many overlapping lead bytes.
+    let deep_prefix = text.repeat("a",40);
+    let deep_suffix = text.repeat("a",9);
+    let deep_needle = deep_prefix + "b" + deep_suffix;
+    let deep_wrong = text.repeat("a",130);
+    if !some_u(text.find_from(deep_wrong+deep_needle,deep_needle,1),text.len(deep_wrong)) ||
+       !none_u(text.find_from(deep_wrong,deep_needle,0)) { return 1340; }
     return 0;
 }
 
