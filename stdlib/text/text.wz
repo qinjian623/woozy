@@ -225,6 +225,40 @@ func exceeds_utf8_budget(value string, length usize, needle string, needle_lengt
     return (remaining_bytes - 1) / 4 >= remaining_points;
 }
 
+// After comparing one candidate, use its first differing byte as another
+// anchor. Charge each complete comparison to a non-overlapping range.
+func find_after_byte_mismatch(value string, needle string, start usize,
+                              width usize, last usize, first u8, tail u8) option.Option[usize] {
+    let following = __woozy_text_find_byte_in_string(value,start+1,first);
+    if following > last { return option.Option[usize].Some(byte_len(value)); }
+    // An overlapping lead can still match. Keep the periodic matcher when
+    // there is no room to pay for another full-width byte comparison.
+    if following - start < width { return option.Option[usize].None; }
+    var difference usize = 1;
+    for difference < width && byte_at(value,start+difference) == byte_at(needle,difference) {
+        difference += 1;
+    }
+    if difference == width { return option.Option[usize].Some(start); }
+    let anchor = byte_at(needle,difference);
+    let last_anchor = last + difference;
+    var search = following + difference;
+    var compared = start;
+    for search <= last_anchor {
+        let position = __woozy_text_find_byte_in_string(value,search,anchor);
+        if position > last_anchor { break; }
+        let candidate = position - difference;
+        if byte_at(value,candidate) == first && byte_at(value,candidate+width-1) == tail {
+            if candidate - compared < width { return option.Option[usize].None; }
+            if __woozy_text_match_at(value,candidate,needle) {
+                return option.Option[usize].Some(candidate);
+            }
+            compared = candidate;
+        }
+        search = position+1;
+    }
+    return option.Option[usize].Some(byte_len(value));
+}
+
 // Some(value_length) means that no start can match. None means that
 // the cursor matcher still needs to try later positions.
 func find_byte_candidates(value string, needle string, start usize,
@@ -244,14 +278,23 @@ func find_byte_candidates(value string, needle string, start usize,
         let tail_at = __woozy_text_find_byte_in_string(value,found+width-1,tail);
         if tail_at == size { return option.Option[usize].Some(value_length); }
         let next_start = tail_at - (width-1);
-        if next_start == found { return option.Option[usize].None; }
-        // Finding a later ending ruled out every start before next_start.
-        // Try one new candidate before falling back to the linear matcher.
-        found = __woozy_text_find_byte_in_string(value,next_start,first);
-        if found > last { return option.Option[usize].Some(value_length); }
-        if !__woozy_text_match_at(value,found,needle) {
-            if found == last { return option.Option[usize].Some(value_length); }
-            return option.Option[usize].None;
+        if next_start == found {
+            switch find_after_byte_mismatch(value,needle,found,width,last,first,tail) {
+                case option.Option.Some(candidate): {
+                    if candidate == size { return option.Option[usize].Some(value_length); }
+                    found = candidate;
+                }
+                case option.Option.None: return option.Option[usize].None;
+            }
+        } else {
+            // Finding a later ending ruled out every start before next_start.
+            // Try one new candidate before falling back to the linear matcher.
+            found = __woozy_text_find_byte_in_string(value,next_start,first);
+            if found > last { return option.Option[usize].Some(value_length); }
+            if !__woozy_text_match_at(value,found,needle) {
+                if found == last { return option.Option[usize].Some(value_length); }
+                return option.Option[usize].None;
+            }
         }
     }
     if found == offset { return option.Option[usize].Some(start); }

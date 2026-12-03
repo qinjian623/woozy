@@ -315,6 +315,32 @@ func check_find_from() i32 {
     if !some_u(text.find_from(wrong_middle+"中"+same_tail,same_tail,0),text.len(wrong_middle)+1) {
         return 1332;
     }
+
+    let wrong_runs = text.repeat(wrong_middle,4);
+    if !none_u(text.find_from(wrong_runs,same_tail,0)) ||
+       !some_u(text.find_from(wrong_runs+same_tail+wrong_middle,same_tail,1),text.len(wrong_runs)) {
+        return 1334;
+    }
+    // The retry byte may be a UTF-8 continuation, including in an unrelated scalar.
+    let mixed_needle = "Q京\0ab日é";
+    let mixed_wrong = "Q中\0ab日é";
+    let mixed_source = "前🌱" + mixed_wrong + "亮" + mixed_wrong + mixed_needle + "尾";
+    let mixed_retry_view = mixed_source[1:text.len(mixed_source)-1];
+    let mixed_hit = 2 + 2*text.len(mixed_wrong);
+    if !some_u(text.find_from(mixed_retry_view,mixed_needle,1),mixed_hit) ||
+       !none_u(text.find_from(mixed_retry_view,mixed_needle,mixed_hit+1)) { return 1335; }
+
+    // The first genuine match overlaps the first byte candidate.
+    let repeated_head = "ééé" + text.repeat("a",16) + "éé";
+    let shifted = "é" + repeated_head + "é";
+    if !some_u(text.find_from(shifted,repeated_head,0),1) { return 1336; }
+
+    let inside_pattern = "QY" + text.repeat("a",17) + "ZaZ";
+    let first_wrong = "QX" + inside_pattern[2:];
+    let overlapping_retry = first_wrong + "QY" + inside_pattern;
+    if !some_u(text.find_from(overlapping_retry,inside_pattern,0),text.len(first_wrong)+2) {
+        return 1337;
+    }
     return 0;
 }
 
