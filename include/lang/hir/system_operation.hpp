@@ -564,6 +564,7 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
        spec.operation == SystemOperation::text_append_doubled_ascii ||
        spec.operation == SystemOperation::text_append_unmarked_ascii ||
        spec.operation == SystemOperation::text_take_bytes ||
+       spec.operation == SystemOperation::text_find_ascii_markers ||
        spec.operation == SystemOperation::vec_new_reserved)) return true;
   // Heap sifts use the same compile-time query as Map to preserve
   // observable foreign-resource copies. The operation has no runtime ABI.

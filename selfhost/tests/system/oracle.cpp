@@ -143,7 +143,8 @@ void validate_csv_access() {
   using enum lang::hir::SystemOperation;
   for (const auto operation : {text_classify_ascii, text_append_utf8_range,
                                text_append_doubled_ascii, text_append_unmarked_ascii,
-                               text_take_bytes, vec_new_reserved}) {
+                               text_take_bytes, text_find_ascii_markers,
+                               vec_new_reserved}) {
     const std::string_view owner = operation == vec_new_reserved ? "std/vec" : "std/text";
     const std::string_view other = operation == vec_new_reserved ? "std/text" : "std/vec";
     const auto *spec = lang::hir::system_operation_spec(operation);

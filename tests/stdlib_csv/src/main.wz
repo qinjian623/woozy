@@ -189,6 +189,13 @@ func check_limits() i32 throws csv.Error {
                    [["a\"b"]]) { return 166; }
     if !expect_field_limit("\"a\"\"b\"", csv.limits(2, 100, 4),
                            4, 1, 1, 2) { return 167; }
+    let adjacent_escapes = "\"a\"\"\"\"b\"";
+    if !same_rows(csv.parse_limited(adjacent_escapes, csv.limits(4, 8, 2)),
+                   [["a\"\"b"]]) { return 240; }
+    if !expect_row_limit(adjacent_escapes, csv.limits(2, 5, 2),
+                         5, 1, 1, 5) { return 241; }
+    if !expect_field_limit(adjacent_escapes, csv.limits(2, 6, 2),
+                           4, 1, 1, 2) { return 242; }
 
     // Row bytes count original encoded bytes, including quoted CR/LF, but not
     // the terminating newline.

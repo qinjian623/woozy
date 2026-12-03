@@ -673,170 +673,169 @@ pub func parser_feed_chunk(p Parser, data Vec[u8], cursor inout usize,
     return option.Option[Vec[string]].None;
 }
 
-func parse_state(data Vec[u8], parser Parser) Vec[Vec[string]] throws Error {
-    let rows = vec.empty[Vec[string]]();
-    let end = vec.len(data);
-    var cursor usize = 0;
-    for cursor < end {
-        switch parser_feed_chunk(parser, data, inout cursor, end) {
-            case option.Option.Some(row): vec.push(rows, row);
-            case option.Option.None: {}
-        }
-    }
-    switch parser_finish(parser) {
-        case option.Option.Some(row): vec.push(rows, row);
-        case option.Option.None: {}
-    }
-    return rows;
+const QUOTE_MARKERS u32 = u32(QUOTE) * 0x01010101;
+
+struct RowPosition {
+    row usize;
+    column usize;
+    end usize;
+    limit usize;
 }
 
-// The first escaped quote is already present at cursor - 2. Scan the
-// remaining quoted bytes once, writing only to the consumed scratch prefix.
-func scan_escaped(data Vec[u8], cursor inout usize, end usize,
-    row_end usize, field_end usize) option.Option[usize] {
-    var write = cursor - 1;
-    var scan_end = row_end;
-    if field_end - write < row_end - cursor {
-        scan_end = cursor + (field_end - write);
+func row_too_large(row RowPosition, offset usize) Error {
+    return Error.RowTooLarge(offset, row.row, row.column, row.limit);
+}
+
+// Try an immediate quote before entering the word scanner. The latter
+// handles long unquoted spans and long runs between quoted markers.
+func find_quote(value string, first usize, end usize) usize {
+    if first < end && text.byte_at(value, first) == QUOTE { return first; }
+    return __woozy_text_find_ascii_markers(value, first, end, QUOTE_MARKERS);
+}
+
+// Start one byte after the opening quote. The first escape creates a byte
+// builder. Copy the spans between doubled quotes, then consume the builder.
+func scan_quoted(value string, first usize, end usize, row RowPosition,
+    max_field_bytes usize, cursor inout usize) string throws Error {
+    var remaining = max_field_bytes;
+    var start = first;
+    var scan_end = row.end;
+    if remaining < row.end - start { scan_end = start + remaining; }
+    var quote = find_quote(value, start, scan_end);
+    if quote == end { throw Error.Syntax(end, row.row, row.column); }
+    if quote == row.end { throw row_too_large(row, quote); }
+    if text.byte_at(value, quote) != QUOTE {
+        throw Error.FieldTooLarge(quote, row.row, row.column, max_field_bytes);
     }
-    for cursor < scan_end {
-        let byte = data[cursor];
-        cursor += 1;
-        if byte == QUOTE {
-            if cursor == end || data[cursor] != QUOTE {
-                return option.Option[usize].Some(write);
+    var next = quote + 1;
+    if next == end || text.byte_at(value, next) != QUOTE {
+        cursor = next;
+        return text.compact_byte_slice(value, first, quote);
+    }
+
+    let field = vec.empty[u8]();
+    for true {
+        // Row length is checked at the second quote before appending its
+        // decoded byte. A field-limit error identifies the first quote.
+        if next == row.end { throw row_too_large(row, next); }
+        let plain = quote - start;
+        if remaining == plain {
+            throw Error.FieldTooLarge(quote, row.row, row.column, max_field_bytes);
+        }
+        __woozy_text_append_utf8_range(field, value, start, next);
+        remaining -= plain + 1;
+        start = next + 1;
+
+        // Adjacent escaped pairs decode to a run of identical bytes. Grow
+        // once for the run instead of appending each quote separately.
+        var repeats usize = 0;
+        for start < row.end && start + 1 < end &&
+            text.byte_at(value, start) == QUOTE && text.byte_at(value, start + 1) == QUOTE {
+            if start + 1 == row.end { throw row_too_large(row, start + 1); }
+            if remaining == 0 {
+                throw Error.FieldTooLarge(start, row.row, row.column, max_field_bytes);
             }
-            if cursor == row_end { return option.Option[usize].None; }
-            cursor += 1;
-            // A doubled quote consumes one extra raw byte without using
-            // another byte of the decoded field limit.
-            if scan_end < row_end { scan_end += 1; }
+            remaining -= 1;
+            repeats += 1;
+            start += 2;
         }
-        data[write] = byte;
-        write += 1;
+        if repeats != 0 { vec.resize(field, vec.len(field) + repeats, QUOTE); }
+
+        scan_end = row.end;
+        if remaining < row.end - start { scan_end = start + remaining; }
+        quote = find_quote(value, start, scan_end);
+        if quote == end { throw Error.Syntax(end, row.row, row.column); }
+        if quote == row.end { throw row_too_large(row, quote); }
+        if text.byte_at(value, quote) != QUOTE {
+            throw Error.FieldTooLarge(quote, row.row, row.column, max_field_bytes);
+        }
+        next = quote + 1;
+        if next == end || text.byte_at(value, next) != QUOTE {
+            __woozy_text_append_utf8_range(field, value, start, quote);
+            cursor = next;
+            return encoded_text(move field);
+        }
     }
-    // The decoded field may have exactly filled its limit. A closing quote
-    // fits here as long as the raw row still has room.
-    if cursor < row_end && data[cursor] == QUOTE &&
-        (cursor + 1 == end || data[cursor + 1] != QUOTE) {
-        cursor += 1;
-        return option.Option[usize].Some(write);
-    }
-    return option.Option[usize].None;
 }
 
-// The input is valid UTF-8 and all CSV punctuation is ASCII. Byte offsets
-// therefore identify the same field ranges without decoding each scalar.
-func parse_spans(value string, data Vec[u8], delimiter u8, constraints Limits)
-    result.Result[Vec[Vec[string]], bool] {
-    // Fallback needs the original bytes if any earlier field changed data.
-    var changed = false;
+// The input is already valid UTF-8. ASCII punctuation identifies field
+// boundaries, including after doubled ASCII quotes are reduced.
+func parse_text(value string, delimiter u8, constraints Limits)
+    Vec[Vec[string]] throws Error {
     let rows = vec.empty[Vec[string]]();
-    let end = vec.len(data);
+    let end = text.byte_len(value);
+    let markers = u32(delimiter) | (u32(QUOTE) << 8) | (10 << 16) | (13 << 24);
     var cursor usize = 0;
     for cursor < end {
+        let row_number = vec.len(rows) + 1;
         var row_end = end;
         if constraints.max_row_bytes < end - cursor {
             row_end = cursor + constraints.max_row_bytes;
         }
         let row = vec.empty[string]();
         for true {
-            let quoted = cursor < end && data[cursor] == QUOTE;
+            let fields = vec.len(row);
+            let column = fields + 1;
+            let row_position = RowPosition(row: row_number, column: column,
+                end: row_end, limit: constraints.max_row_bytes);
+            let quoted = cursor < end && text.byte_at(value, cursor) == QUOTE;
             if quoted {
-                if cursor == row_end { return result.Result[Vec[Vec[string]],bool].Err(changed); }
+                if cursor == row_end { throw row_too_large(row_position, cursor); }
                 cursor += 1;
             }
             let first = cursor;
-            var field_end = row_end;
-            if constraints.max_field_bytes < row_end - first {
-                field_end = first + constraints.max_field_bytes;
-            }
             var stop = cursor;
-            var unescaped_in_data = false;
+            var quoted_field = "";
             if quoted {
-                for cursor < field_end && data[cursor] != QUOTE { cursor += 1; }
-                if cursor == row_end || data[cursor] != QUOTE {
-                    return result.Result[Vec[Vec[string]],bool].Err(changed);
-                }
-                stop = cursor;
-                cursor += 1;
-                if cursor < end && data[cursor] == QUOTE {
-                    if cursor == row_end || stop == field_end {
-                        return result.Result[Vec[Vec[string]],bool].Err(changed);
-                    }
-                    cursor += 1;
-                    changed = true;
-                    unescaped_in_data = true;
-                    switch scan_escaped(data, inout cursor, end, row_end, field_end) {
-                        case option.Option.Some(last): stop = last;
-                        case option.Option.None: return result.Result[Vec[Vec[string]],bool].Err(true);
-                    }
-                }
+                quoted_field = scan_quoted(value, first, end, row_position,
+                    constraints.max_field_bytes, inout cursor);
             } else {
-                for cursor < field_end {
-                    let byte = data[cursor];
-                    if byte == delimiter || byte == 10 || byte == 13 { break; }
-                    if byte == QUOTE { return result.Result[Vec[Vec[string]],bool].Err(changed); }
-                    cursor += 1;
+                var field_end = row_end;
+                if constraints.max_field_bytes < row_end - first {
+                    field_end = first + constraints.max_field_bytes;
                 }
+                cursor = __woozy_text_find_ascii_markers(value, cursor, field_end, markers);
                 stop = cursor;
             }
 
-            // EOF and record terminators use no additional row bytes. A
-            // delimiter does, while any other byte here requires exact
-            // syntax or limit diagnostics from parse_state.
+            // A terminator consumes no row bytes. For any other byte, the
+            // streaming parser checks the raw row length before field rules.
             var marker u8 = 10;
+            let boundary = cursor;
             if cursor < end {
-                marker = data[cursor];
-                if (marker == delimiter && cursor == row_end) ||
-                    (marker != delimiter && marker != 10 && marker != 13) {
-                    return result.Result[Vec[Vec[string]],bool].Err(changed);
+                marker = text.byte_at(value, cursor);
+                if marker != 10 && marker != 13 {
+                    if cursor == row_end { throw row_too_large(row_position, cursor); }
+                    if marker != delimiter {
+                        if quoted || marker == QUOTE {
+                            throw Error.Syntax(cursor, row_number, column);
+                        }
+                        throw Error.FieldTooLarge(cursor, row_number, column,
+                            constraints.max_field_bytes);
+                    }
                 }
                 cursor += 1;
             }
-            let fields = vec.len(row);
             if quoted || first != stop || marker == delimiter || fields != 0 {
-                // A delimiter starts one more field, even at EOF. Stop here
-                // so the fallback need not scan the next field to find it.
-                if fields >= constraints.max_row_fields ||
-                    (marker == delimiter && constraints.max_row_fields - fields == 1) {
-                    return result.Result[Vec[Vec[string]],bool].Err(changed);
+                if fields >= constraints.max_row_fields {
+                    throw Error.TooManyFields(boundary, row_number, column,
+                        constraints.max_row_fields);
                 }
-                if !unescaped_in_data {
-                    // CSV punctuation lies on UTF-8 boundaries in the original string.
-                    vec.push(row, text.compact_byte_slice(value, first, stop));
-                } else {
-                    try {
-                        vec.push(row, text.from_bytes_range(data, first, stop));
-                    } catch invalid text.Error { return result.Result[Vec[Vec[string]],bool].Err(changed); }
+                if marker == delimiter && constraints.max_row_fields - fields == 1 {
+                    throw Error.TooManyFields(boundary, row_number, column + 1,
+                        constraints.max_row_fields);
                 }
+                if quoted { vec.push(row, quoted_field); }
+                else { vec.push(row, text.compact_byte_slice(value, first, stop)); }
             }
             if marker != delimiter {
                 vec.push(rows,row);
-                if marker == 13 && cursor < end && data[cursor] == 10 { cursor += 1; }
+                if marker == 13 && cursor < end && text.byte_at(value, cursor) == 10 { cursor += 1; }
                 break;
             }
         }
     }
-    return result.Result[Vec[Vec[string]],bool].Ok(rows);
-}
-
-func parse_text(value string, delimiter u8, constraints Limits)
-    Vec[Vec[string]] throws Error {
-    if text.len(value) == 0 { return vec.empty[Vec[string]](); }
-    // Leave limit and syntax errors to the streaming parser so it retains
-    // the original diagnostic precedence.
-    {
-        let data = text.bytes(value);
-        switch parse_spans(value,data,delimiter,constraints) {
-            case result.Result.Ok(rows): return rows;
-            case result.Result.Err(changed): {
-                if !changed { return parse_state(data,parser_byte(delimiter,constraints)); }
-            }
-        }
-    }
-    // The streaming parser needs the original bytes for syntax and offsets.
-    return parse_state(text.bytes(value),parser_byte(delimiter,constraints));
+    return rows;
 }
 
 pub func parse(value string) Vec[Vec[string]] throws Error {
