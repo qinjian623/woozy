@@ -42,8 +42,7 @@ pub func new[T]() Deque[T] {
 pub func with_capacity[T](minimum usize) Deque[T] {
     var capacity = INITIAL_CAPACITY;
     if minimum > capacity { capacity = minimum; }
-    let slots = vec.make[option.Option[T]](capacity, option.Option[T].None);
-    return Deque[T](slots:slots,
+    return Deque[T](slots:vec.make[option.Option[T]](capacity, option.Option[T].None),
                     cursor:[Cursor(head:0,length:0,capacity:capacity)]);
 }
 
