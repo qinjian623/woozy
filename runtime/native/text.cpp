@@ -252,7 +252,11 @@ uint64_t cursor_span_length(const LangText &text, uint64_t start,
   uint64_t length = end - start;
   if (text.bytes != text.length) {
     // Count leading bytes in the already validated UTF-8 span.
-    for (auto offset = start; offset < end; ++offset)
+    auto offset = start;
+    constexpr auto word_bytes = sizeof(uint64_t);
+    for (; end - offset >= word_bytes; offset += word_bytes)
+      length -= word_bytes - scalar_starts_word(text.data + offset);
+    for (; offset < end; ++offset)
       length -= (text.data[offset] & 0xc0) == 0x80;
   }
   return length;

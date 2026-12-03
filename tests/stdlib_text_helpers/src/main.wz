@@ -432,6 +432,15 @@ func check_byte_slice() i32 {
         if text.compact_byte_slice(source,8,8) != "" { return 1882; }
         if text.compact_byte_slice(source,0,8) != source { return 1883; }
         if text.compact_byte_slice("xé😀y",1,7) != "é😀" { return 1884; }
+        // The first eight bytes of this slice end inside a scalar.
+        let mixed = "q中😀é\u{301}\0😀中z";
+        let expected = "中😀é\u{301}\0😀中";
+        let borrowed = text.cursor_slice(mixed,1,20);
+        let compact = text.compact_byte_slice(mixed,1,20);
+        if borrowed != expected || text.len(borrowed) != 7 ||
+           text.byte_len(borrowed) != 19 { return 1888; }
+        if compact != expected || text.len(compact) != 7 ||
+           text.byte_len(compact) != 19 { return 1889; }
         let raw = vec.empty[u8]();
         vec.push(raw,7);
         text.append_byte_range(raw,source,2,5);
