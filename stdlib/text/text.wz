@@ -597,17 +597,33 @@ pub func replace(value string, old string, replacement string) string {
     if length == 1 { return replace_scalar(value,old,replacement,needle,first); }
     return replace_multi(value,old,replacement);
 }
+// A join range has two u64 endpoints. The table is initialized, checked,
+// and read while copying. A repeat join needs at least two ranges.
+const REPEAT_RANGE_BYTES usize = 16;
+const REPEAT_RANGE_TRAFFIC usize = 3 * REPEAT_RANGE_BYTES;
+const REPEAT_MIN_JOIN_BYTES usize = 2 * REPEAT_RANGE_TRAFFIC;
+
 pub func repeat(value string, count usize) string {
     if count == 0 { return ""; }
     if count == 1 { return value; }
     let size = byte_len(value);
     if size == 0 { return ""; }
-    // At most two concatenations are needed for these counts. Use the
-    // previous path for non-ASCII strings to avoid decoding known text
-    // again. Leave room for the Vec's rounded capacity and its header.
-    if count <= 4 || size != len(value) || count > (~usize(0) >> 2) / size {
-        return repeat_concatenated(value,count);
+    if count == 2 { return value + value; }
+    if count == 3 { return (value + value) + value; }
+    if count == 4 {
+        let pair = value + value;
+        return pair + pair;
     }
+    if size != len(value) {
+        // Test small products before the capacity division. Both factors
+        // are less than REPEAT_MIN_JOIN_BYTES, so they cannot overflow.
+        if count < REPEAT_MIN_JOIN_BYTES && size < REPEAT_MIN_JOIN_BYTES &&
+           count * size < REPEAT_MIN_JOIN_BYTES { return repeat_concatenated(value,count); }
+        if count > (~usize(0) >> 2) / size { return repeat_concatenated(value,count); }
+        return repeat_known_text(value,size,count);
+    }
+    // Leave room for a rounded Vec capacity and its header.
+    if count > (~usize(0) >> 2) / size { return repeat_concatenated(value,count); }
     let out = vec.empty[u8]();
     vec.reserve(out,count * size);
     var bit usize = 1;
@@ -622,14 +638,43 @@ pub func repeat(value string, count usize) string {
     }
     return text_from_buffer(move out);
 }
+func repeat_known_text(value string, size usize, count usize) string {
+    var copies usize = 1;
+    var width = size;
+    var groups = (count - 1) / copies;
+    // Form a larger separator only when the extra bytes copied to double it
+    // fit within the range-table bytes saved by replacing two runs with one.
+    for copies <= count / 2 {
+        let next_groups = groups / 2;
+        if width > (groups - next_groups) * (REPEAT_RANGE_BYTES / 2) { break; }
+        copies *= 2;
+        width *= 2;
+        groups = next_groups;
+    }
+    if groups == 0 { return repeat_concatenated(value,count); }
+    let range_count = groups + 1;
+    if range_count > (count * size) / REPEAT_RANGE_TRAFFIC { return repeat_concatenated(value,count); }
+    let tail = (count - groups * copies) * size;
+    let block = repeat_concatenated(value,copies);
+    let ranges = vec.make[u64](range_count * 2,0);
+    ranges[range_count * 2 - 1] = u64(tail);
+    return join_cursor_ranges(block,ranges,block);
+}
 func repeat_concatenated(value string, count usize) string {
-    var out = "";
     var block = value;
     var remaining = count;
+    // The caller supplies a nonzero count. Find the first included block
+    // without concatenating it with an empty accumulator.
+    for (remaining & 1) == 0 {
+        block += block;
+        remaining >>= 1;
+    }
+    var out = block;
+    remaining >>= 1;
     for remaining != 0 {
+        block += block;
         if (remaining & 1) != 0 { out += block; }
-        remaining = remaining >> 1;
-        if remaining != 0 { block += block; }
+        remaining >>= 1;
     }
     return out;
 }
