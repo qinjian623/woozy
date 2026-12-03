@@ -110,34 +110,47 @@ def validate_hangul(nfd, nfkd):
 
 
 def hangul_utf8_literals(mapping):
-    """Return the shared leading+vowel prefixes and tail-jamo suffixes.
+    """Return the shared leading+vowel prefixes and all tailed rows.
 
     Every leading Jamo is a three-byte scalar and every vowel Jamo is a
     three-byte scalar, so all 19*21 = 399 leading+vowel pairs share one
-    2394-byte table.  The 27 nonzero tails are another 81 bytes.  The scalar
-    fast path returns a prefix view directly and concatenates a prefix view
-    with a tail view once, so the table must match the algorithmic
-    decomposition exactly.
+    2394-byte table.  A syllable with a nonzero tail has one immutable
+    nine-byte row in a second contiguous table.  Rows are ordered by
+    leading+vowel pair and then by tail 1..27, so the fast path can derive
+    the row ordinal from the pair and tail without another lookup.  Both
+    tables must match the algorithmic decomposition exactly.
     """
     prefixes = bytearray()
-    tails = bytearray()
-    for lead in range(HANGUL_LCOUNT):
-        for vowel in range(HANGUL_VCOUNT):
-            cp = HANGUL_SBASE + (lead * HANGUL_VCOUNT + vowel) * HANGUL_TCOUNT
+    tailed = bytearray()
+    pair_count = HANGUL_LCOUNT * HANGUL_VCOUNT
+    tail_count = HANGUL_TCOUNT - 1
+    for pair in range(pair_count):
+        lead = pair // HANGUL_VCOUNT
+        vowel = pair % HANGUL_VCOUNT
+        prefix = (HANGUL_LBASE + lead, HANGUL_VBASE + vowel)
+        cp = HANGUL_SBASE + pair * HANGUL_TCOUNT
+        targets = mapping.get(cp)
+        if targets != prefix:
+            raise RuntimeError("Hangul prefix mismatch at U+%04X" % cp)
+        prefix_bytes = encode_row(prefix)
+        prefixes.extend(prefix_bytes)
+        for tail in range(1, HANGUL_TCOUNT):
+            cp = HANGUL_SBASE + pair * HANGUL_TCOUNT + tail
+            expected = prefix + (HANGUL_TBASE + tail,)
             targets = mapping.get(cp)
-            if targets != (HANGUL_LBASE + lead, HANGUL_VBASE + vowel):
-                raise RuntimeError("Hangul prefix mismatch at U+%04X" % cp)
-            prefixes.extend(encode_row(targets))
-    for trail in range(1, HANGUL_TCOUNT):
-        targets = mapping.get(HANGUL_SBASE + trail)
-        if targets != (HANGUL_LBASE, HANGUL_VBASE, HANGUL_TBASE + trail):
-            raise RuntimeError("Hangul tail mismatch at U+%04X" %
-                               (HANGUL_SBASE + trail))
-        tails.extend(encode_row((HANGUL_TBASE + trail,)))
-    if (len(prefixes) != HANGUL_LCOUNT * HANGUL_VCOUNT * 6 or
-            len(tails) != (HANGUL_TCOUNT - 1) * 3):
-        raise RuntimeError("unexpected Hangul literal sizes")
-    return bytes(prefixes), bytes(tails)
+            if targets != expected:
+                raise RuntimeError("Hangul tailed row mismatch at U+%04X" % cp)
+            row = encode_row(targets)
+            if (len(row) != 9 or row[:6] != prefix_bytes or
+                    row[6:] != encode_row((HANGUL_TBASE + tail,))):
+                raise RuntimeError("unexpected Hangul tailed row bytes at U+%04X" %
+                                   cp)
+            tailed.extend(row)
+    if len(prefixes) != pair_count * 6:
+        raise RuntimeError("unexpected Hangul prefix literal size")
+    if len(tailed) != pair_count * tail_count * 9:
+        raise RuntimeError("unexpected Hangul tailed literal size")
+    return bytes(prefixes), bytes(tailed)
 
 
 def normalize_rows(mapping):
@@ -576,14 +589,16 @@ def render(source_digest, nfd, nfkd, ccc, composition,
     lines.append("const WZ_NORMALIZE_DECOMP_POOL string = %s;" %
                  wz_string_literal(pool))
     lines.append("")
-    prefixes, tails = hangul
-    lines.append("// Hangul scalar fast path: 19*21 leading+vowel Jamo pairs in")
-    lines.append("// L-major then V-major order (six UTF-8 bytes each), followed")
-    lines.append("// by the 27 nonzero tail Jamo (three UTF-8 bytes each).")
+    prefixes, tailed = hangul
+    lines.append("// Hangul scalar fast path.  The 19*21 leading+vowel Jamo")
+    lines.append("// pairs are stored in L-major then V-major order, six UTF-8")
+    lines.append("// bytes each.  The second table holds every nonzero-tail")
+    lines.append("// syllable as one contiguous nine-byte row, ordered by pair")
+    lines.append("// and then tail 1..27.")
     lines.append("const WZ_NORMALIZE_HANGUL_PREFIXES string = %s;" %
                  wz_string_literal(prefixes))
-    lines.append("const WZ_NORMALIZE_HANGUL_TAILS string = %s;" %
-                 wz_string_literal(tails))
+    lines.append("const WZ_NORMALIZE_HANGUL_TAILED string = %s;" %
+                 wz_string_literal(tailed))
     lines.append("")
 
     for label, attr, max_length, title in TABLES:
