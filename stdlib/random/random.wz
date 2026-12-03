@@ -46,7 +46,23 @@ pub func bytes(count usize) Vec[u8] throws os.Error {
     var first = count;
     if first > ENTROPY_BATCH_SIZE { first = ENTROPY_BATCH_SIZE; }
     let completed = receive_random(data,first,0);
-    if completed < count { random_suffix(data,completed); }
+    if completed == count { return data; }
+    // Only the completed prefix needs to remain live. Keep the original
+    // capacity and append the following completed chunks as contiguous bytes.
+    vec.resize(data,completed,0);
+    var chunk = count-completed;
+    if chunk > ENTROPY_BATCH_SIZE { chunk = ENTROPY_BATCH_SIZE; }
+    let buffer = vec.make[u8](chunk,0);
+    var offset = completed;
+    for offset < count {
+        var request = count-offset;
+        if request > chunk { request = chunk; }
+        vec.resize(buffer,request,0);
+        let received = receive_random(buffer,request,offset);
+        vec.resize(buffer,received,0);
+        vec.extend(data,buffer);
+        offset += received;
+    }
     return data;
 }
 pub func secure_u64() u64 throws os.Error {
