@@ -92,6 +92,45 @@
     builder.SetInsertPoint(done);
     return true;
   }
+  void update_vec_pin(llvm::Value *vec, bool begin) {
+    auto call_runtime = [&] {
+      if (begin) runtime("lang_vec_begin_v1", builder.getInt64Ty(), {vec});
+      else runtime("lang_vec_end_v1", builder.getVoidTy(), {vec});
+    };
+    if (!single_thread_vec_refs) {
+      call_runtime();
+      return;
+    }
+
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto *check = llvm::BasicBlock::Create(context, "vec.pin.check", function);
+    auto *update = llvm::BasicBlock::Create(context, "vec.pin.update", function);
+    auto *fallback = llvm::BasicBlock::Create(context, "vec.pin.runtime", function);
+    auto *done = llvm::BasicBlock::Create(context, "vec.pin.done", function);
+    // The layout marker and lack of an observer are required for the same
+    // ordinary counter update used by retain and release.
+    builder.CreateCondBr(vec_rc_requires_runtime(), fallback, check);
+    builder.SetInsertPoint(check);
+    auto *iterations = builder.CreateStructGEP(vec_type, vec, 4);
+    auto *count = builder.CreateLoad(builder.getInt64Ty(), iterations);
+    count->setAlignment(llvm::Align(8));
+    vec_memory(count, true);
+    // Keep the original Panic and event path for invalid counts.
+    auto *limit = builder.getInt64(begin ? ~uint64_t{0} : 0);
+    builder.CreateCondBr(builder.CreateICmpEQ(count, limit), fallback, update);
+    builder.SetInsertPoint(update);
+    auto *next = begin ? builder.CreateAdd(count, builder.getInt64(1))
+                       : builder.CreateSub(count, builder.getInt64(1));
+    auto *store = builder.CreateStore(next, iterations);
+    store->setAlignment(llvm::Align(8));
+    vec_memory(store, true);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(fallback);
+    call_runtime();
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+  }
+
   llvm::Value *value_address(TypeId id, llvm::Value *value) {
     auto *address = storage(lower_type(id));
     builder.CreateStore(value, address);
@@ -1183,10 +1222,8 @@
       return runtime("lang_vec_rotate_right_one_v1", builder.getInt1Ty(),
                      {args[0], args[1], args[2]});
     }
-    case SystemOperation::vec_pin_begin:
-      runtime("lang_vec_begin_v1", builder.getInt64Ty(), {args[0]}); break;
-    case SystemOperation::vec_pin_end:
-      runtime("lang_vec_end_v1", builder.getVoidTy(), {args[0]}); break;
+    case SystemOperation::vec_pin_begin: update_vec_pin(args[0], true); break;
+    case SystemOperation::vec_pin_end: update_vec_pin(args[0], false); break;
     default: fail("invalid verified value operation");
     }
     return builder.getInt8(0);

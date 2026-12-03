@@ -1045,6 +1045,48 @@ func e_vec_iterations_acquire(vec emitcore.Value, state inout emitcore.Emitter) 
         " acquire, align 8" + suffix, inout state);
 }
 
+// Inline private begin/end only when the existing single-thread Vec proof and
+// runtime marker permit ordinary header access. Invalid counters stay on the
+// original runtime path, which reports active-iteration with its original span.
+func e_vec_private_pin(value emitcore.Value, begin bool, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    var name = "lang_vec_end_v1";
+    var result_type = "void";
+    if begin { name = "lang_vec_begin_v1"; result_type = "i64"; }
+    if !state.c.single_thread_vec_refs {
+        emitcore.runtime(name, result_type, [value], inout state);
+        return;
+    }
+    let function = emitcore.current_function(state);
+    let slow = emitcore.new_block(function, "vec.pin.runtime", inout state);
+    let check = emitcore.new_block(function, "vec.pin.check", inout state);
+    let update = emitcore.new_block(function, "vec.pin.update", inout state);
+    let done = emitcore.new_block(function, "vec.pin.done", inout state);
+    let requires_runtime = emitvalues.vec_rc_requires_runtime(inout state);
+    emitvalues.c_cond_branch(requires_runtime, slow, check, inout state);
+
+    emitcore.position(check, inout state);
+    let count = emitcore.vec_field(value, 4, "i64", inout state);
+    var limit = "0";
+    if begin { limit = "18446744073709551615"; }
+    let invalid = emitvalues.c_icmp("eq", "i64", count.reference, limit, inout state);
+    emitvalues.c_cond_branch(invalid, slow, update, inout state);
+
+    emitcore.position(update, inout state);
+    var op = "sub";
+    if begin { op = "add"; }
+    let next = emitvalues.c_binop(op, "i64", count.reference, "1", inout state);
+    let address = emitvalues.c_gep(emitcore.VEC_TYPE, value, 4, inout state);
+    let suffix = emitcore.vec_memory(true, inout state);
+    emitcore.append("store i64 " + next.reference + ", ptr " + address.reference + suffix, inout state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(slow, inout state);
+    emitcore.runtime(name, result_type, [value], inout state);
+    emitvalues.c_branch(done, inout state);
+    emitcore.position(done, inout state);
+}
+
 // One reserved Vec slot append shared by the public vec_push operation (op 39)
 // and by the replaced transferred-push call path. Returns false without
 // emitting when the slot shape or the ownership proof is not matched, so the
@@ -2422,17 +2464,8 @@ func e_value_system_call(instruction nativeir.Instruction,
                         reference: "0"));
                 }
             }
-            if operation == 231 {
-                var actual Vec[emitcore.Value] = [];
-                vec.push(actual, args[0]);
-                emitcore.runtime("lang_vec_begin_v1", "i64", actual, inout state);
-                return option.Option[emitcore.Value].Some(emitcore.Value(type_name: "i8",
-                    reference: "0"));
-            }
-            if operation == 232 {
-                var actual Vec[emitcore.Value] = [];
-                vec.push(actual, args[0]);
-                emitcore.runtime("lang_vec_end_v1", "void", actual, inout state);
+            if operation == 231 || operation == 232 {
+                e_vec_private_pin(args[0], operation == 231, inout state);
                 return option.Option[emitcore.Value].Some(emitcore.Value(type_name: "i8",
                     reference: "0"));
             }
