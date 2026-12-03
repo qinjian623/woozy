@@ -323,10 +323,11 @@ pub func join(values Vec[string], separator string) string {
     if count == 0 { return ""; }
     if count == 1 { return values[0]; }
     let out = vec.empty[u8]();
-    let gap = bytes(separator);
-    for var index usize = 0; index < count; index += 1 {
-        if index != 0 { append_bytes(out,gap); }
-        append_text(out,values[index]);
+    let gap = byte_len(separator);
+    append_text(out, values[0]);
+    for var index usize = 1; index < count; index += 1 {
+        if gap != 0 { __woozy_text_append_utf8_range(out, separator, 0, gap); }
+        append_text(out, values[index]);
     }
     return text_from_buffer(out);
 }
@@ -913,9 +914,6 @@ func ascii_shift(value string, source_first u8, source_last u8,
     }
     if !changed { return value; }
     return text_from_buffer(data);
-}
-func append_bytes(out Vec[u8], source Vec[u8]) {
-    vec.extend(out,source);
 }
 func append_text(out Vec[u8], value string) {
     let size = byte_len(value);
