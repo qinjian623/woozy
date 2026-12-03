@@ -7,6 +7,7 @@ package app;
 import "std/fs" as fs;
 import "std/io" as io;
 import "std/os" as os;
+import "std/text" as text;
 import "std/vec" as vec;
 
 func same_bytes(left Vec[u8], right Vec[u8]) bool {
@@ -38,8 +39,10 @@ func test_new_file(scratch string) i32 throws os.Error {
     if entry_count(directory) != 1 { return 103; }
 
     let unicode_name = directory+"/文本😀.txt";
-    fs.write_text_atomic(unicode_name,"alpha中😀",0o600);
-    if fs.read_text(unicode_name) != "alpha中😀" { return 104; }
+    let wrapped = "ß" + text.repeat("alpha\0中😀", 3) + "界";
+    let payload = wrapped[1:text.len(wrapped)-1];
+    fs.write_text_atomic(unicode_name,payload,0o600);
+    if !same_bytes(fs.read_file(unicode_name),text.bytes(payload)) { return 104; }
     if (os.stat(unicode_name).mode & 0o777) != 0o600 { return 105; }
     if entry_count(directory) != 2 { return 106; }
 
