@@ -780,6 +780,7 @@ func e_vec_pop_value_layout(type_id usize, owners bool, state inout emitcore.Emi
         case model.TypeKind.Usize: return true;
         case model.TypeKind.Float: return true;
         case model.TypeKind.Vec: return owners;
+        case model.TypeKind.BoxCell: return owners;
         case model.TypeKind.String: return owners;
         case model.TypeKind.Function: return owners;
         case model.TypeKind.Weak: return owners;
