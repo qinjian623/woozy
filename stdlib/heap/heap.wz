@@ -62,7 +62,7 @@ pub func from_vec[T](source Vec[T], before func(T, T) bool) Heap[T] {
             case option.Option.Some(cloned):
                 // The clone is private until return, including to the
                 // comparator. The fast path declines with a Vec observer.
-                heapify(cloned, before, false);
+                if vec.len(cloned) > 1 { heapify(cloned, before, false); }
                 return Heap[T](items: cloned, before: before);
             case option.Option.None: {}
         }
