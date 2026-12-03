@@ -258,7 +258,7 @@ void suite(const fs::path &root) {
       found.insert(*call->system);
       const auto &mod =
           good.resolved->project->module(node.source.node.module);
-      need(mod.logical_path == spec->owner,
+      need(system_operation_allows_module(*spec, mod.logical_path),
            "system operation came from the wrong owner module");
       need(call->direct_symbol && !call->callee,
            "system operation lost its direct builtin target");

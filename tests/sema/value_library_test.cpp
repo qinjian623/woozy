@@ -101,6 +101,7 @@ func main() i32 throws text.Error {
     }
     vec.clear[string](values);
     let bytes = text.bytes(joined);
+    let byte_index = text.fixture_find_byte(bytes, 0, 65);
     let decoded = text.from_bytes(bytes);
     let rune = text.from_rune(0x1f600);
     let encoded = csv.serialize([[decoded, rune]]);
@@ -155,12 +156,15 @@ void suite(const fs::path &root) {
   Fixture fixture;
   const auto stdlib = fixture.path / "stdlib";
   fs::copy(root / "stdlib", stdlib, fs::copy_options::recursive);
-  // The fused CSV path no longer calls the standalone classifier in Wz.
-  // Exercise its HIR in a temporary package with the real std/text owner.
+  // CSV and text replacement no longer call these operations directly.
+  // Exercise them in a temporary package with the real std/text owner.
   fixture.write("stdlib/text/value_library_fixture.wz", R"wz(package text;
 import "std/option" as option;
 pub func fixture_classify_ascii(value string, markers u32) option.Option[u64] {
     return __woozy_text_classify_ascii(value, markers);
+}
+pub func fixture_find_byte(value Vec[u8], start usize, needle u8) usize {
+    return __woozy_text_find_byte(value, start, needle);
 }
 )wz");
   auto checked=fixture.check(program,stdlib);
