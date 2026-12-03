@@ -112,7 +112,10 @@ def build_case(label, root, level, ir=None, hosted=False, async_ir=False, adapte
     trace_path = WORK / (label + '.strace')
     if trace:
         argv = [STRACE, '-f', '-s', '65535', '-e', 'trace=execve', '-o', trace_path, *argv]
-    environment = {'WOOZY_NATIVEBUILD_TEST_TOOL': tool_mode} if tool_mode else None
+    # Exercise the bundled tools even when the seed uses an external LLVM.
+    environment = {'WOOZY_LLVM_BIN': ''}
+    if tool_mode:
+        environment['WOOZY_NATIVEBUILD_TEST_TOOL'] = tool_mode
     result = json.loads(command(label, argv, expected, environment))
     if expected == 0:
         assert result['status'] == 'ok' and result['diagnostics'] == [], result
