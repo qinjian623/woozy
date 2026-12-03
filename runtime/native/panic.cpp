@@ -231,7 +231,23 @@ void copy_bytes_variable(void *destination, const void *source,
       copy_block(dst + i, src + i);
     for (; count - i >= sizeof(CopyLane); i += sizeof(CopyLane))
       copy_word<CopyLane>(dst + i, src + i);
-    for (; i < count; ++i) dst[i] = src[i];
+    if (i == count) return;
+    // Finish the sub-lane remainder with whole words instead of a byte loop.
+    // Each copy loads its source before storing, so neither sweep direction
+    // reads a byte that an earlier store has already overwritten.
+    if (count - i >= sizeof(uint64_t)) {
+      copy_word<uint64_t>(dst + i, src + i);
+      i += sizeof(uint64_t);
+    }
+    if (count - i >= sizeof(uint32_t)) {
+      copy_word<uint32_t>(dst + i, src + i);
+      i += sizeof(uint32_t);
+    }
+    if (count - i >= sizeof(uint16_t)) {
+      copy_word<uint16_t>(dst + i, src + i);
+      i += sizeof(uint16_t);
+    }
+    if (i < count) copy_word<uint8_t>(dst + i, src + i);
   } else {
     while (count >= kCopyBlockBytes) {
       count -= kCopyBlockBytes;
@@ -241,7 +257,20 @@ void copy_bytes_variable(void *destination, const void *source,
       count -= sizeof(CopyLane);
       copy_word<CopyLane>(dst + count, src + count);
     }
-    for (uint64_t i = count; i > 0; --i) dst[i - 1] = src[i - 1];
+    if (!count) return;
+    if (count >= sizeof(uint64_t)) {
+      count -= sizeof(uint64_t);
+      copy_word<uint64_t>(dst + count, src + count);
+    }
+    if (count >= sizeof(uint32_t)) {
+      count -= sizeof(uint32_t);
+      copy_word<uint32_t>(dst + count, src + count);
+    }
+    if (count >= sizeof(uint16_t)) {
+      count -= sizeof(uint16_t);
+      copy_word<uint16_t>(dst + count, src + count);
+    }
+    if (count) copy_word<uint8_t>(dst, src);
   }
 }
 
