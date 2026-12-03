@@ -17,6 +17,11 @@ pub func byte_len(value string) usize { return __woozy_text_byte_len(value); }
 pub func byte_at(value string, offset usize) u8 {
     return __woozy_text_byte_at(value,offset);
 }
+// Append the half-open UTF-8 byte range [first, end) to out. Endpoints
+// may be inside a scalar. Reversed or out-of-bounds ranges panic.
+pub func append_byte_range(out Vec[u8], value string, first usize, end usize) {
+    __woozy_text_append_utf8_range(out,value,first,end);
+}
 pub func from_bytes(value Vec[u8]) string throws Error {
     switch __woozy_text_from_bytes(value) {
         case result.Result.Ok(text): return move text;

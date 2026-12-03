@@ -199,6 +199,7 @@ func main() throws os.Error {
 | `byte_len(value string) usize` | UTF-8 字节数 |
 | `byte_at(value string, offset usize) u8` | 返回指定字节偏移处的原始 UTF-8 存储字节，包括多字节码点的续字节；不按码点解码。`offset >= byte_len(value)` 时 Panic |
 | `compact_byte_slice(value string, first usize, end usize) string` | 取 UTF-8 字节区间 `[first, end)`，结果不持有原字符串的堆内存。端点越界、顺序颠倒或落在多字节码点内部时 Panic |
+| `append_byte_range(out Vec[u8], value string, first usize, end usize)` | 向 `out` 追加 UTF-8 原始字节区间 `[first, end)`。端点可以落在多字节码点内部。端点越界、顺序颠倒或追加非空区间时 Vec 已被迭代借用，都会 Panic |
 | `bytes(value string) Vec[u8]` | 取得字节容器；修改它不改变字符串 |
 | `from_bytes(value Vec[u8]) string throws Error` | 严格按 UTF-8 建立字符串 |
 | `from_bytes_range(value Vec[u8], start usize, end usize) string throws Error` | 严格按 UTF-8 从字节区间建立字符串；区间不满足 `0 <= start <= end <= len(value)` 时 Panic，不保留输入 Vec 视图 |

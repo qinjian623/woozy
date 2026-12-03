@@ -572,8 +572,7 @@ func integer_is_negative(token string) bool throws Error {
 }
 
 func write_number(out Vec[u8], token string) Unit throws Error {
-    let bytes = text.bytes(token);
-    let count = vec.len(bytes);
+    let count = text.byte_len(token);
     if count == 0 { throw Error.InvalidNumber; }
     var cursor usize = 0;
     var valid = false;
@@ -584,7 +583,7 @@ func write_number(out Vec[u8], token string) Unit throws Error {
         valid = false;
     }
     if !valid { throw Error.InvalidNumber; }
-    vec.extend(out, bytes);
+    text.append_byte_range(out,token,0,count);
 }
 
 func write_hex_digit(out Vec[u8], digit u8) {
@@ -595,14 +594,13 @@ func write_hex_digit(out Vec[u8], digit u8) {
 func write_string(out Vec[u8], value string) {
     vec.push(out, 34);
     // No byte of a multibyte UTF-8 scalar can match the ASCII escape set.
-    let bytes = text.bytes(value);
-    let count = vec.len(bytes);
+    let count = text.byte_len(value);
+    var first usize = 0;
     for var index usize = 0; index < count; index += 1 {
-        let byte = bytes[index];
-        if byte >= 32 && byte != 34 && byte != 92 {
-            vec.push(out, byte);
-            continue;
-        }
+        let byte = text.byte_at(value,index);
+        if byte >= 32 && byte != 34 && byte != 92 { continue; }
+        if first < index { text.append_byte_range(out,value,first,index); }
+        first = index + 1;
         vec.push(out, 92);
         switch byte {
             case 34: vec.push(out, 34);
@@ -621,6 +619,7 @@ func write_string(out Vec[u8], value string) {
             }
         }
     }
+    if first < count { text.append_byte_range(out,value,first,count); }
     vec.push(out, 34);
 }
 

@@ -515,6 +515,13 @@ func check_utf8_byte_spans() i32 {
             default: return 756;
         }
     }
+    let run = text.repeat("é中x",96);
+    let value = json.Value.String(run + "\u{0}\"\\\n尾" + run);
+    let serialized = "\"" + run + "\\u0000\\\"\\\\\\n尾" + run + "\"";
+    try {
+        if json.serialize(value) != serialized { return 757; }
+        if json.serialize_pretty(value) != serialized { return 758; }
+    } catch error json.Error { return 759; }
     return 0;
 }
 
