@@ -224,12 +224,12 @@ literally. Nonempty literal separators also use `std/text` for splitting,
 and literal `replace_all` uses `std/text.replace`.
 For an empty literal, `find_all` builds the code-point boundaries directly.
 
-With the ordinary runner, split and replace convert the input to UTF-8
-bytes plus code-point-to-byte offsets once and reuse the runner across
-matches. Pieces and replacement output are copied from byte ranges, avoiding the
-code-point slice runtime's repeated scan from the beginning of the string. A
-short separator therefore costs O(segment length * NFA size) per search and
-O(n * NFA size) overall for a linear scan of pieces.
+Ordinary single searches read code points on demand through a UTF-8 cursor.
+Repeated searches in split and replace decode the code points once and reuse
+the runner across matches. A separate cursor tracks the source ranges used to
+produce the pieces and replacements. A short separator therefore costs
+O(segment length * NFA size) per search and O(n * NFA size) overall for a
+linear scan of pieces.
 
 Remaining worst case: an ambiguous pattern can keep a same-start thread alive
 across a long suffix. For example, `a.*b|a` on a long input with many `a`
@@ -252,16 +252,16 @@ length * NFA size * capture groups); an early match can stop after the prefix
 that determines the leftmost-longest result. It does not change the ordinary
 runner.
 
-Each `find_captures` or `find_captures_from` call still converts the complete
-input string to code points before matching. Repeating those calls over one
-long fixed-size input therefore retains an O(input length) per-call floor even
-when the matcher stops early. The benchmark below reports that conversion-only
-cost separately, so the matcher pruning is not confused with input decoding.
+`find_captures` and `find_captures_from` also decode on demand. The cursor
+starts at the requested suffix and advances only while a thread can improve
+the match. Captured positions refer to the original input. Only deferred
+alternatives need a traversal stack entry.
 
-A fixed-size benchmark used a 4096-code-point `"a"` input, 400 iterations,
-`compile_captures`, and a checksum over the returned spans. Input construction
-was outside the measured loops. Values are medians of three pinned Linux
-x86_64 runs; old is the pre-pruning capture runner:
+Before on-demand decoding, a benchmark measured capture pruning on a
+4096-code-point `"a"` input, with 400 iterations and a checksum over the returned
+spans. Input construction was outside the measured loops. Values are medians
+of three pinned Linux x86_64 runs. The old runner did a full scan, and both
+versions decoded the input before matching.
 
 | Scenario | old O0 | new O0 | old O2 | new O2 |
 | --- | ---: | ---: | ---: | ---: |

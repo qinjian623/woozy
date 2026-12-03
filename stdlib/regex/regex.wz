@@ -176,10 +176,10 @@ struct CaptureFrame {
 
 struct CaptureRunner {
     compiled Nfa;
-    input Vec[u32];
     seen Vec[bool];
     touched Vec[usize];
     active Vec[CaptureThread];
+    matched option.Option[CaptureThread];
 }
 
 func at_end(pattern Vec[u32], cursor usize) bool {
@@ -679,14 +679,6 @@ func reset_runner(runner Runner) {
     vec.clear(runner.active);
 }
 
-// A one-shot capture search reads only the requested suffix. Its decoded input
-// starts at from, while assertions and match spans use the original indexes.
-func find_input(value string, from usize, count usize) Vec[u32] {
-    if from == count { return []; }
-    if from == 0 { return text.runes(value); }
-    return text.runes(value[from:]);
-}
-
 // Find the earliest start at or after from, then its longest end.
 // add_thread drains the stack. Each completed scan step clears both seed
 // vectors before advancing, so searches always return with empty scratch.
@@ -1030,21 +1022,23 @@ pub func replace_n(compiled Pattern, value string, replacement string,
 // position, a final zero-length repetition is not re-entered; a group that
 // would only participate in that final empty iteration keeps its last
 // non-empty capture or stays None.  Overall spans are unaffected.
-func make_capture_runner(compiled Nfa, input Vec[u32]) CaptureRunner {
+func make_capture_runner(compiled Nfa) CaptureRunner {
     return CaptureRunner(
         compiled:compiled,
-        input:input,
         seen:vec.make[bool](vec.len(compiled.states), false),
         touched:vec.empty[usize](),
-        active:vec.empty[CaptureThread]());
+        active:vec.empty[CaptureThread](),
+        matched:option.Option[CaptureThread].None);
 }
 
-func reset_capture_runner(runner CaptureRunner) {
-    for state in runner.touched {
-        runner.seen[state] = false;
+func reset_capture_runner(runner inout CaptureRunner) {
+    let touched = vec.len(runner.touched);
+    for var index usize = 0; index < touched; index += 1 {
+        runner.seen[runner.touched[index]] = false;
     }
     vec.clear(runner.touched);
     vec.clear(runner.active);
+    runner.matched = option.Option[CaptureThread].None;
 }
 
 func copy_tags(tags Vec[usize]) Vec[usize] {
@@ -1055,39 +1049,46 @@ func copy_tags(tags Vec[usize]) Vec[usize] {
 // treated as immutable handles: a tag state clones before writing, so split
 // branches can share the old vector safely.  The seen map deduplicates both
 // epsilon states and consuming states; the first thread in priority order wins.
-func add_capture_thread(runner CaptureRunner, stack Vec[CaptureFrame],
+func add_capture_thread(runner inout CaptureRunner, stack Vec[CaptureFrame],
     seed usize, start usize, position usize, count usize, tags Vec[usize]) {
-    vec.push(stack, CaptureFrame(state:seed, tags:tags));
-    for vec.len(stack) != 0 {
-        let frame = stack[vec.len(stack) - 1];
-        let discarded = vec.pop(stack);
-        let state = frame.state;
-        if runner.seen[state] {
-            continue;
+    var state = seed;
+    var current_tags = tags;
+    for true {
+        // Visit the preferred edge first. Only alternatives need a stack
+        // entry, and each keeps the tags from before following that edge.
+        for !runner.seen[state] {
+            runner.seen[state] = true;
+            vec.push(runner.touched, state);
+            let inst = runner.compiled.states[state];
+            if inst.kind == KIND_SPLIT {
+                vec.push(stack, CaptureFrame(state:inst.alt, tags:current_tags));
+            } else if inst.kind == KIND_TAG_START || inst.kind == KIND_TAG_END {
+                let updated = copy_tags(current_tags);
+                updated[usize(inst.value)] = position;
+                current_tags = move updated;
+            } else if inst.kind == KIND_START {
+                if position != 0 { break; }
+            } else if inst.kind == KIND_END {
+                if position != count { break; }
+            } else if inst.kind != KIND_JUMP {
+                if inst.kind == KIND_MATCH {
+                    runner.matched = option.Option[CaptureThread].Some(
+                        CaptureThread(state:state, start:start, tags:current_tags));
+                } else if position < count {
+                    vec.push(runner.active, CaptureThread(state:state, start:start,
+                        tags:current_tags));
+                }
+                break;
+            }
+            state = inst.next;
         }
-        runner.seen[state] = true;
-        vec.push(runner.touched, state);
-        let inst = runner.compiled.states[state];
-        if inst.kind == KIND_SPLIT {
-            vec.push(stack, CaptureFrame(state:inst.alt, tags:frame.tags));
-            vec.push(stack, CaptureFrame(state:inst.next, tags:frame.tags));
-        } else if inst.kind == KIND_JUMP {
-            vec.push(stack, CaptureFrame(state:inst.next, tags:frame.tags));
-        } else if inst.kind == KIND_TAG_START || inst.kind == KIND_TAG_END {
-            let updated = copy_tags(frame.tags);
-            updated[usize(inst.value)] = position;
-            vec.push(stack, CaptureFrame(state:inst.next, tags:updated));
-        } else if inst.kind == KIND_START {
-            if position == 0 {
-                vec.push(stack, CaptureFrame(state:inst.next, tags:frame.tags));
+        if vec.len(stack) == 0 { return; }
+        switch vec.pop(stack) {
+            case option.Option.Some(next): {
+                state = next.state;
+                current_tags = next.tags;
             }
-        } else if inst.kind == KIND_END {
-            if position == count {
-                vec.push(stack, CaptureFrame(state:inst.next, tags:frame.tags));
-            }
-        } else if inst.kind == KIND_MATCH || position < count {
-            vec.push(runner.active, CaptureThread(state:state, start:start,
-                tags:frame.tags));
+            case option.Option.None: return;
         }
     }
 }
@@ -1109,46 +1110,31 @@ func make_captures(source string, start usize, end usize, tags Vec[usize],
     return Captures(source:source, start:start, end:end, groups:spans);
 }
 
-// Like the ordinary search, tagged matching prunes later starts. A MATCH thread is
-// terminal, and a thread whose start is later than the best match cannot
-// improve the leftmost start or its captures.
-func capture_can_extend(runner CaptureRunner, best_start usize) bool {
-    for thread in runner.active {
-        if thread.start <= best_start &&
-           runner.compiled.states[thread.state].kind != KIND_MATCH {
-            return true;
-        }
-    }
-    return false;
-}
-
 // search_captures uses the same leftmost-match pruning as search_runner, but
 // keeps the highest-priority tagged path for a fixed overall span.  Once a
 // match exists, later starts are discarded and not spawned; if no live thread
 // with the best start (or an earlier one) can consume another code point, the
 // remaining suffix cannot change the result.
-func search_captures(runner CaptureRunner, from usize, count usize,
+func search_captures(runner inout CaptureRunner, input inout CursorInput, from usize, count usize,
     source string) option.Option[Captures] {
-    reset_capture_runner(runner);
     if from > count {
         return option.Option[Captures].None;
     }
     let groups = runner.compiled.groups;
     var best_start = NO_STATE;
     var best_end usize = 0;
-    var best_tags = vec.empty[usize]();
-    let input_start = count - vec.len(runner.input);
     var position usize = from;
     // Tags are immutable outside the clone made on a tag write.
     let initial_tags = vec.make[usize](groups * 2, NO_STATE);
+    var best_tags = initial_tags;
     let stack = vec.empty[CaptureFrame]();
     let seeds = vec.empty[CaptureThread]();
-    add_capture_thread(runner, stack, runner.compiled.start, position, position,
+    let entry = runner.compiled.start;
+    add_capture_thread(inout runner, stack, entry, position, position,
         count, initial_tags);
     for true {
-        for var index usize = 0; index < vec.len(runner.active); index += 1 {
-            let thread = runner.active[index];
-            if runner.compiled.states[thread.state].kind == KIND_MATCH {
+        switch runner.matched {
+            case option.Option.Some(thread): {
                 let start = thread.start;
                 if start < best_start || (start == best_start && position > best_end) {
                     best_start = start;
@@ -1156,43 +1142,40 @@ func search_captures(runner CaptureRunner, from usize, count usize,
                     best_tags = thread.tags;
                 }
             }
+            case option.Option.None: {}
         }
         if position == count {
             break;
         }
-        // Kept identical to the ordinary runner: only threads that can still
-        // tie or improve the earliest start survive, and an all-terminal state
-        // set ends the suffix scan.
-        if best_start != NO_STATE && !capture_can_extend(runner, best_start) {
+        // The single MATCH state is kept outside the consuming frontier.
+        // Active threads retain their start order, just as in ordinary search.
+        let active = vec.len(runner.active);
+        if best_start != NO_STATE &&
+           (active == 0 || runner.active[0].start > best_start) {
             break;
         }
-        let rune = runner.input[position - input_start];
-        for thread in runner.active {
+        let rune = CursorInput.read(inout input, position);
+        for var index usize = 0; index < active; index += 1 {
+            let thread = runner.active[index];
             if best_start != NO_STATE && thread.start > best_start {
-                continue;
+                break;
             }
             let inst = runner.compiled.states[thread.state];
-            var matched = false;
-            if inst.kind == KIND_CHAR {
-                matched = rune == inst.value;
-            } else if inst.kind == KIND_ANY {
-                matched = rune != 10;
-            } else if inst.kind == KIND_CLASS || inst.kind == KIND_NEG_CLASS {
-                matched = class_matches(runner.compiled, inst, rune);
-            }
-            if matched {
+            if consumes(runner.compiled, inst, rune) {
                 vec.push(seeds, CaptureThread(state:inst.next,
                     start:thread.start, tags:thread.tags));
             }
         }
-        reset_capture_runner(runner);
-        for seed in seeds {
-            add_capture_thread(runner, stack, seed.state, seed.start,
+        reset_capture_runner(inout runner);
+        let seed_count = vec.len(seeds);
+        for var index usize = 0; index < seed_count; index += 1 {
+            let seed = seeds[index];
+            add_capture_thread(inout runner, stack, seed.state, seed.start,
                 position + 1, count, seed.tags);
         }
         vec.clear(seeds);
         if best_start == NO_STATE {
-            add_capture_thread(runner, stack, runner.compiled.start, position + 1,
+            add_capture_thread(inout runner, stack, entry, position + 1,
                 position + 1, count, initial_tags);
         }
         position += 1;
@@ -1224,8 +1207,13 @@ pub func find_captures_from(compiled Pattern, value string,
     }
     let count = text.len(value);
     if from > count { return option.Option[Captures].None; }
-    let runner = make_capture_runner(nfa, find_input(value,from,count));
-    return search_captures(runner, from, count, value);
+    // Decode only the examined suffix. Tags and anchors still use the
+    // original code-point positions, and captures retain the original text.
+    var subject = value;
+    if from != 0 && from < count { subject = value[from:]; }
+    var input = CursorInput(subject:subject, offset:0);
+    var runner = make_capture_runner(nfa);
+    return search_captures(inout runner, inout input, from, count, value);
 }
 
 // group_count returns the number of capture groups in a result.  A Pattern

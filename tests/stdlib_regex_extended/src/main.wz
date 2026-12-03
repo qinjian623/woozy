@@ -843,9 +843,7 @@ func pathological() bool throws regex.Error {
     return true;
 }
 
-// Fixed-size inputs exercise the capture runner's suffix pruning.  These are
-// bounded correctness regressions; the README records separate timings and
-// keeps conversion of the full input distinct from the matcher scan.
+// Exercise suffix pruning without depending on timing.
 func check_capture_early_stop() bool throws regex.Error {
     let early_input = text.repeat("a", 20000);
     let early = regex.compile("(a)");
@@ -868,6 +866,17 @@ func check_capture_early_stop() bool throws regex.Error {
         case option.Option.Some(found):
             if found.start != 2000 || found.end != 2003 { return false; }
             if !some_span(regex.group(found, 1), 2000, 2003) { return false; }
+        case option.Option.None: return false;
+    }
+    let branch = regex.compile_captures("((a)a|aa)(Z?)");
+    let suffix_input = "😀中aaZx" + early_input;
+    switch capture_supported_from(branch, suffix_input, 2) {
+        case option.Option.Some(found): {
+            if found.start != 2 || found.end != 5 { return false; }
+            if !some_span(regex.group(found, 1), 2, 4) { return false; }
+            if !some_span(regex.group(found, 2), 2, 3) { return false; }
+            if !some_text(regex.group_text(found, 3), "Z") { return false; }
+        }
         case option.Option.None: return false;
     }
     return true;
