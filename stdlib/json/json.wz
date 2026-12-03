@@ -571,14 +571,14 @@ func valid_number(token string) bool {
 // strconv checks every digit and gives syntax errors precedence over overflow.
 // Add only the stricter JSON rules for signs and leading zeros.
 func integer_is_negative(token string) bool throws Error {
-    let size = text.len(token);
+    let size = text.byte_len(token);
     if size == 0 { throw Error.InvalidNumber; }
-    let first = token[0];
+    let first = text.byte_at(token, 0);
     if first == 43 { throw Error.InvalidNumber; }
     let negative = first == 45;
     var start usize = 0;
     if negative { start = 1; }
-    if start == size || (size > start + 1 && token[start] == 48) {
+    if start == size || (size > start + 1 && text.byte_at(token, start) == 48) {
         throw Error.InvalidNumber;
     }
     return negative;
@@ -773,13 +773,18 @@ pub func as_u64(value Value) u64 throws Error {
     switch value {
         case Value.Number(token): {
             let negative = integer_is_negative(token);
-            try {
-                if negative {
-                    // A negative integer, including -0, is outside u64.
-                    // Validate its full spelling before returning a range error.
-                    strconv.parse_i64(token);
-                    throw Error.NumberRange;
+            if negative {
+                // Only syntax matters here: every negative integer,
+                // including -0, is outside the u64 range.
+                let size = text.byte_len(token);
+                if size != text.len(token) { throw Error.InvalidNumber; }
+                for var index usize = 1; index < size; index += 1 {
+                    let digit = text.byte_at(token, index);
+                    if digit < 48 || digit > 57 { throw Error.InvalidNumber; }
                 }
+                throw Error.NumberRange;
+            }
+            try {
                 return strconv.parse_u64(token);
             } catch error strconv.Error {
                 switch error {

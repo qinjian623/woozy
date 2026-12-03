@@ -17,11 +17,8 @@ func checked[T](value result.Result[T,i32]) T throws Error {
 //
 // The magnitude is accumulated in u64 with a guard derived from U64_MAX. Once
 // overflow is seen, further digits are still validated but not accumulated, so
-// the range decision never depends on the token length. The direct string
-// index is a Unicode scalar read; the Native emitter may lower it to a byte
-// load only when the string is ASCII and otherwise falls back to the runtime
-// accessor. Every scalar is compared with '0'..'9', so a non-ASCII scalar or
-// an embedded NUL is InvalidSyntax on either path.
+// the range decision never depends on the token length. Decimal digits
+// are ASCII, so a byte read suffices once the input is known to be ASCII.
 const U64_MAX u64 = 18_446_744_073_709_551_615;
 const SIGNED_LIMIT u64 = U64_MAX / 2 + 1;
 func parse_magnitude(value string, start usize, size usize) u64 throws Error {
@@ -36,9 +33,9 @@ func parse_magnitude(value string, start usize, size usize) u64 throws Error {
     var prefix_end = start + 19;
     if prefix_end > size { prefix_end = size; }
     for index < prefix_end {
-        let scalar = value[index];
-        if scalar < 48 || scalar > 57 { throw Error.InvalidSyntax; }
-        magnitude = magnitude * 10 + u64(scalar - 48);
+        let digit_byte = text.byte_at(value, index);
+        if digit_byte < 48 || digit_byte > 57 { throw Error.InvalidSyntax; }
+        magnitude = magnitude * 10 + u64(digit_byte - 48);
         index += 1;
     }
 
@@ -46,9 +43,9 @@ func parse_magnitude(value string, start usize, size usize) u64 throws Error {
     // seen, keep validating suffixes so InvalidSyntax still wins.
     var overflow = false;
     for index < size {
-        let scalar = value[index];
-        if scalar < 48 || scalar > 57 { throw Error.InvalidSyntax; }
-        let digit = u64(scalar - 48);
+        let digit_byte = text.byte_at(value, index);
+        if digit_byte < 48 || digit_byte > 57 { throw Error.InvalidSyntax; }
+        let digit = u64(digit_byte - 48);
         if !overflow {
             if magnitude > cutoff || (magnitude == cutoff && digit > last_digit) {
                 overflow = true;

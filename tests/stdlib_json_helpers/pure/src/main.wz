@@ -162,7 +162,8 @@ func check_conversions() i32 {
         }
     }
     for token in ["", "+1", "-", "01", "00", "-01", "-00", "--1", "-+1",
-                  "-1.", "-1e", "１", "-1\0", "-99999999999999999999999x",
+                  "-1.", "-1e", "１", "-1\0", "-23中", "-18446744073709551616中",
+                  "-99999999999999999999999x",
                   "99999999999999999999999999x"] {
         let value = json.Value.Number(token);
         if i64_error(value) != "invalid" { return 519; }
@@ -195,7 +196,7 @@ func check_conversions() i32 {
         }
     }
     let u64_ranges = ["18446744073709551616", "-1", "-0",
-        "-18446744073709551616"];
+        "-18446744073709551616", "-999999999999999999999999999999999999999"];
     for token in u64_ranges {
         let value = json.Value.Number(token);
         if u64_error(value) != "range" { return 516; }
