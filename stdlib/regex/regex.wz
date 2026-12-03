@@ -131,10 +131,27 @@ struct ParserState {
 
 struct Runner {
     compiled Nfa;
-    input Vec[u32];
     starts Vec[usize];
     touched Vec[usize];
     active Vec[usize];
+}
+
+trait MatchInput {
+    func read(input inout Self, position usize) u32;
+}
+
+struct RuneInput { runes Vec[u32]; }
+
+impl MatchInput for RuneInput {
+    func read(input inout Self, position usize) u32 { return input.runes[position]; }
+}
+
+struct CursorInput { subject string; offset u64; }
+
+impl MatchInput for CursorInput {
+    func read(input inout Self, position usize) u32 {
+        return text.cursor_next(input.subject, inout input.offset);
+    }
 }
 
 // Scratch holds the three frontiers used by one ordinary search.  A fresh
@@ -638,10 +655,9 @@ func add_thread(runner Runner, stack Vec[usize], seed usize, start usize,
     }
 }
 
-func make_runner(compiled Nfa, input Vec[u32]) Runner {
+func make_runner(compiled Nfa) Runner {
     return Runner(
         compiled:compiled,
-        input:input,
         starts:vec.make[usize](vec.len(compiled.states), NO_STATE),
         touched:vec.empty[usize](),
         active:vec.empty[usize]());
@@ -663,11 +679,7 @@ func reset_runner(runner Runner) {
     vec.clear(runner.active);
 }
 
-func runner_for(compiled Pattern, value string) Runner {
-    return make_runner(compiled.nfa, text.runes(value));
-}
-
-// A one-shot search reads only the requested suffix. Its decoded input
+// A one-shot capture search reads only the requested suffix. Its decoded input
 // starts at from, while assertions and match spans use the original indexes.
 func find_input(value string, from usize, count usize) Vec[u32] {
     if from == count { return []; }
@@ -678,15 +690,14 @@ func find_input(value string, from usize, count usize) Vec[u32] {
 // Find the earliest start at or after from, then its longest end.
 // add_thread drains the stack. Each completed scan step clears both seed
 // vectors before advancing, so searches always return with empty scratch.
-func search_runner_with_scratch(runner Runner, from usize, count usize,
-    scratch Scratch) option.Option[Match] {
+func search_runner_with_scratch[T MatchInput](runner Runner, input inout T,
+    from usize, count usize, scratch Scratch) option.Option[Match] {
     reset_runner(runner);
     if from > count {
         return option.Option[Match].None;
     }
     var best_start = NO_STATE;
     var best_end usize = 0;
-    let input_start = count - vec.len(runner.input);
     var position usize = from;
     // compile_pattern appends the sole MATCH instruction after all others.
     let match_state = vec.len(runner.compiled.states) - 1;
@@ -707,7 +718,7 @@ func search_runner_with_scratch(runner Runner, from usize, count usize,
            (vec.len(runner.active) == 0 || runner.starts[runner.active[0]] > best_start) {
             break;
         }
-        let rune = runner.input[position - input_start];
+        let rune = T.read(inout input, position);
         let active = vec.len(runner.active);
         for var index usize = 0; index < active; index += 1 {
             let state = runner.active[index];
@@ -762,14 +773,19 @@ pub func find_from(compiled Pattern, value string, from usize) option.Option[Mat
     }
     let count = text.len(value);
     if from > count { return option.Option[Match].None; }
-    let runner = make_runner(compiled.nfa, find_input(value,from,count));
+    let runner = make_runner(compiled.nfa);
     if from == count {
         add_thread(runner, vec.empty[usize](), compiled.nfa.start, count, count, count);
         let match_state = vec.len(compiled.nfa.states) - 1;
         if runner.starts[match_state] == NO_STATE { return option.Option[Match].None; }
         return option.Option[Match].Some(Match(start:count, end:count));
     }
-    return search_runner_with_scratch(runner, from, count, make_scratch());
+    // The cursor reads the suffix lazily; the NFA still sees absolute
+    // positions, so anchors and result spans refer to the original subject.
+    var subject = value;
+    if from != 0 { subject = value[from:]; }
+    var input = CursorInput(subject:subject, offset:0);
+    return search_runner_with_scratch(runner, inout input, from, count, make_scratch());
 }
 
 pub func is_match(compiled Pattern, value string) bool {
@@ -779,7 +795,7 @@ pub func is_match(compiled Pattern, value string) bool {
     }
     let count = text.len(value);
     let nfa = compiled.nfa;
-    let runner = make_runner(nfa, []);
+    let runner = make_runner(nfa);
     let stack = vec.empty[usize]();
     let seeds = vec.empty[usize]();
     let match_state = vec.len(nfa.states) - 1;
@@ -831,13 +847,14 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
         case option.Option.None: {}
     }
     let out = vec.empty[Match]();
-    let runner = runner_for(compiled, value);
+    var input = RuneInput(runes:text.runes(value));
+    let runner = make_runner(compiled.nfa);
     let scratch = make_scratch();
-    let count = vec.len(runner.input);
+    let count = vec.len(input.runes);
     var search usize = 0;
     var done = false;
     for !done {
-        switch search_runner_with_scratch(runner, search, count, scratch) {
+        switch search_runner_with_scratch(runner, inout input, search, count, scratch) {
             case option.Option.Some(found): {
                 vec.push(out, found);
                 if found.start == found.end {
@@ -888,9 +905,10 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
         case option.Option.None: {}
     }
     let out = vec.empty[string]();
-    let runner = runner_for(compiled, value);
+    var input = RuneInput(runes:text.runes(value));
+    let runner = make_runner(compiled.nfa);
     let scratch = make_scratch();
-    let count = vec.len(runner.input);
+    let count = vec.len(input.runes);
     var cursor u64 = 0;
     var decoded usize = 0;
     var piece_start u64 = 0;
@@ -900,7 +918,7 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
         if bounded && vec.len(out) + 1 >= limit {
             done = true;
         } else {
-            switch search_runner_with_scratch(runner, search, count, scratch) {
+            switch search_runner_with_scratch(runner, inout input, search, count, scratch) {
                 case option.Option.Some(found): {
                     advance_split_cursor(value,found.start-decoded,inout cursor);
                     vec.push(out, text.compact_cursor_slice(value,piece_start,cursor));
@@ -949,9 +967,10 @@ func replace_core(compiled Pattern, value string, replacement string,
             case option.Option.None: {}
         }
     }
-    let runner = runner_for(compiled, value);
+    var input = RuneInput(runes:text.runes(value));
+    let runner = make_runner(compiled.nfa);
     let scratch = make_scratch();
-    let count = vec.len(runner.input);
+    let count = vec.len(input.runes);
     let ranges = vec.empty[u64]();
     var cursor u64 = 0;
     var decoded usize = 0;
@@ -963,7 +982,7 @@ func replace_core(compiled Pattern, value string, replacement string,
         if bounded && replaced >= limit {
             done = true;
         } else {
-            switch search_runner_with_scratch(runner, search, count, scratch) {
+            switch search_runner_with_scratch(runner, inout input, search, count, scratch) {
                 case option.Option.Some(found): {
                     advance_split_cursor(value,found.start-decoded,inout cursor);
                     vec.push(ranges,piece_start);
