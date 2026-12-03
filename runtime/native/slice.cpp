@@ -138,6 +138,44 @@ template <bool Ordinary> void slice_drop(void *storage) noexcept {
   // End the pin before final element cleanup can call back into Woozy.
   unpin_and_release<Ordinary>(owner);
 }
+template <bool Ordinary>
+void slice_sub(LangSlice *out, const LangSlice *source,
+               uint64_t start, uint64_t end) noexcept {
+  if (!out || !source) slice_panic(10);
+  LangVec *owner = source->owner;
+  const uint64_t base_start = source->start;
+  const uint64_t base_length = source->length;
+
+  if (!owner) {
+    if (base_start || base_length) slice_panic(10);
+    if (start > end || end > base_length) slice_panic(9);
+    out->owner = nullptr;
+    out->start = 0;
+    out->length = 0;
+    return;
+  }
+
+  validate_range(owner, base_start, base_length, true);
+  if (start > end || end > base_length) slice_panic(9);
+  // Check the absolute endpoint before adding: a malformed source must not
+  // make start + index wrap into a valid-looking Vec element.
+  if (base_start > kMaxU64 - start || base_start > kMaxU64 - end)
+    slice_panic(9);
+  const uint64_t absolute_start = base_start + start;
+  const uint64_t absolute_end = base_start + end;
+  if (absolute_end < absolute_start) slice_panic(9);
+  if (out == source) {
+    // Replace an in-place source without leaking its old pin/reference. The
+    // new view is fully pinned before the old view is released.
+    LangSlice result{};
+    slice_new<Ordinary>(&result, owner, absolute_start, absolute_end);
+    unpin_and_release<Ordinary>(owner);
+    *out = result;
+    return;
+  }
+  slice_new<Ordinary>(out, owner, absolute_start, absolute_end);
+}
+
 } // namespace
 
 extern "C" void lang_slice_new_v1(LangSlice *out, LangVec *owner,
@@ -171,44 +209,17 @@ extern "C" void lang_slice_drop_single_thread_v1(void *storage) noexcept {
   if (use_ordinary_counters()) slice_drop<true>(storage);
   else slice_drop<false>(storage);
 }
+
+extern "C" void lang_slice_sub_single_thread_v1(
+    LangSlice *out, const LangSlice *source, uint64_t start, uint64_t end) noexcept {
+  if (use_ordinary_counters()) slice_sub<true>(out, source, start, end);
+  else slice_sub<false>(out, source, start, end);
+}
 #endif
 
 extern "C" void lang_slice_sub_v1(LangSlice *out, const LangSlice *source,
                                   uint64_t start, uint64_t end) noexcept {
-  if (!out || !source) slice_panic(10);
-  LangVec *owner = source->owner;
-  const uint64_t base_start = source->start;
-  const uint64_t base_length = source->length;
-
-  if (!owner) {
-    if (base_start || base_length) slice_panic(10);
-    if (start > end || end > base_length) slice_panic(9);
-    out->owner = nullptr;
-    out->start = 0;
-    out->length = 0;
-    return;
-  }
-
-  validate_range(owner, base_start, base_length, true);
-  if (start > end || end > base_length) slice_panic(9);
-  // Check the absolute endpoint before adding: a malformed source must not
-  // make start + index wrap into a valid-looking Vec element.
-  if (base_start > kMaxU64 - start || base_start > kMaxU64 - end)
-    slice_panic(9);
-  const uint64_t absolute_start = base_start + start;
-  const uint64_t absolute_end = base_start + end;
-  if (absolute_end < absolute_start) slice_panic(9);
-  if (out == source) {
-    // Replace an in-place source without leaking its old pin/reference. The
-    // new view is fully pinned before the old view is released.
-    LangSlice result{};
-    lang_slice_new_v1(&result, owner, absolute_start, absolute_end);
-    lang_vec_end_v1(owner);
-    lang_vec_release_v1(owner);
-    *out = result;
-    return;
-  }
-  lang_slice_new_v1(out, owner, absolute_start, absolute_end);
+  slice_sub<false>(out, source, start, end);
 }
 
 extern "C" void *lang_slice_at_v1(const LangSlice *slice,

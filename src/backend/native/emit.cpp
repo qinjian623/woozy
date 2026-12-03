@@ -1392,8 +1392,7 @@ class Emitter {
       if (*i.system == SystemOperation::slice_view)
         slice_owner_call("new", {out, args[0], args[1], args[2]});
       else
-        runtime("lang_slice_sub_v1", builder.getVoidTy(),
-                {out, source_address, args[1], args[2]});
+        slice_owner_call("sub", {out, source_address, args[1], args[2]});
       return builder.CreateLoad(lower_type(i.type), out);
     }
     case SystemOperation::slice_len:
@@ -2346,8 +2345,7 @@ class Emitter {
         if (!(i.bits & 2))
           end = runtime("lang_slice_length_v1", builder.getInt64Ty(), {source_address});
         auto *out = storage(lower_type(i.type));
-        runtime("lang_slice_sub_v1", builder.getVoidTy(),
-                {out, source_address, start, end});
+        slice_owner_call("sub", {out, source_address, start, end});
         v = builder.CreateLoad(lower_type(i.type), out);
       } else {
         v = runtime("lang_vec_slice_v1", builder.getPtrTy(), {args[0], start, end});

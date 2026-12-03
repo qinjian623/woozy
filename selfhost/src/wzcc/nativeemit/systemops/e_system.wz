@@ -2699,7 +2699,7 @@ func e_main_system_call(operation u32, instruction nativeir.Instruction,
         if operation == 197 {
             emitvalues.c_slice_owner_call("new", actual, inout state);
         } else {
-            emitcore.runtime("lang_slice_sub_v1", "void", actual, inout state);
+            emitvalues.c_slice_owner_call("sub", actual, inout state);
         }
         let loaded = emitvalues.e_load(layout, out, inout state);
         emitcore.end_lifetime(out, inout state);

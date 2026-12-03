@@ -567,7 +567,7 @@ func c_emit_vec_slice(instruction nativeir.Instruction, args Vec[emitcore.Value]
             }
             let layout = emitcore.lower_type(instruction.type_id, inout state);
             let out = emitcore.storage(layout, inout state);
-            let ignored = emitcore.runtime("lang_slice_sub_v1", "void",
+            emitvalues.c_slice_owner_call("sub",
                 [out, source_address, start, end], inout state);
             return emitvalues.c_load(layout, out, inout state);
         }
