@@ -392,22 +392,22 @@ func wz_normalize_single_scalar(value string, compat bool) string {
 }
 
 
-// For one Hangul syllable the Jamo are all three-byte UTF-8 scalars with
-// combining class zero. Emit those bytes directly without a rune buffer.
-func wz_normalize_jamo_bytes(out Vec[u8], offset usize, rune u32) {
-    out[offset] = u8(0xe0 | (rune >> 12));
-    out[offset + 1] = u8(0x80 | ((rune >> 6) & 0x3f));
-    out[offset + 2] = u8(0x80 | (rune & 0x3f));
-}
-
+// One Hangul syllable decomposes to three-byte Jamo with combining class
+// zero.  The generated tables hold the 399 distinct leading+vowel UTF-8 pairs
+// and the 27 nonzero tails, so the scalar fast path never builds a rune or
+// byte buffer and never revalidates UTF-8.  The table literal is static, so
+// compact_byte_slice returns a borrowed immutable view instead of copying.
+// A syllable with a tail concatenates two such views once; the concat
+// allocates the exact nine bytes and copies them.
 func wz_normalize_single_hangul(rune u32) string {
     let index = rune - 0xac00;
+    let prefix = usize((index / 588) * 21 + (index % 588) / 28) * 6;
+    let head = text.compact_byte_slice(WZ_NORMALIZE_HANGUL_PREFIXES,
+                                       prefix,prefix + 6);
     let tail = index % 28;
-    var length usize = 6;
-    if tail != 0 { length = 9; }
-    let bytes = vec.make[u8](length,0);
-    wz_normalize_jamo_bytes(bytes,0,0x1100 + index / 588);
-    wz_normalize_jamo_bytes(bytes,3,0x1161 + (index % 588) / 28);
-    if tail != 0 { wz_normalize_jamo_bytes(bytes,6,0x11a7 + tail); }
-    return wz_normalize_string_from_bytes(bytes);
+    if tail == 0 { return head; }
+    let tail_offset = usize(tail - 1) * 3;
+    let end = text.compact_byte_slice(WZ_NORMALIZE_HANGUL_TAILS,
+                                      tail_offset,tail_offset + 3);
+    return head + end;
 }
