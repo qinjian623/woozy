@@ -56,6 +56,10 @@ void lang_trait_box_release_v1(void *) noexcept;
 void *lang_trait_box_clone_v1(void *) noexcept;
 void *lang_trait_box_target_v1(void *) noexcept;
 void lang_vec_set_v1(LangVec *, uint64_t, const void *) noexcept;
+// Private copies between initialized Vec[u8] storage and a live C buffer.
+// The caller owns the foreign buffer and knows its capacity.
+void lang_vec_copy_from_foreign_bytes_v1(LangVec *, const void *, uint64_t) noexcept;
+void lang_vec_copy_to_foreign_bytes_v1(void *, LangVec *, uint64_t, uint64_t) noexcept;
 bool lang_vec_try_move_trivial_v1(LangVec *, uint64_t destination,
                                   uint64_t source, uint64_t count) noexcept;
 // Private std/vec.extend fast path. Returns false for element kinds or states

@@ -120,7 +120,9 @@ enum class SystemOperation : uint16_t {
   text_find_ascii_markers = 272,
   text_from_packed_ascii = 273,
   vec_keep_copy_effects = 274,
-  vec_try_swap_take = 275
+  vec_try_swap_take = 275,
+  tls_copy_into_vec = 276,
+  tls_copy_from_vec = 277
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -511,9 +513,16 @@ inline constexpr std::array<SystemOperationSpec, 3> box_system_operations{{
   {SystemOperation::box_cell_get, "__woozy_box_cell_get", "A", {"std/box.Box[A]"}, 1, "std/box", 1},
   {SystemOperation::box_cell_set, "__woozy_box_cell_set", "Unit", {"std/box.Box[A]", "A"}, 2, "std/box", 1},
 }};
+// std/tls owns both buffers and validates the C allocation before copying.
+inline constexpr std::array<SystemOperationSpec, 2> tls_system_operations{{
+  {SystemOperation::tls_copy_into_vec, "__woozy_tls_copy_into_vec",
+   "Unit", {"Vec[u8]", "PtrMut[u8]", "usize"}, 3, "std/tls"},
+  {SystemOperation::tls_copy_from_vec, "__woozy_tls_copy_from_vec",
+   "Unit", {"PtrMut[u8]", "Vec[u8]", "usize", "usize"}, 4, "std/tls"},
+}};
 inline constexpr auto all_system_operations = [] {
   std::array<SystemOperationSpec, system_operations.size() +
-      concurrency_system_operations.size() + value_system_operations.size() + os_system_operations.size() + network_system_operations.size() + process_system_operations.size() + ffi_system_operations.size() + slice_system_operations.size() + weak_system_operations.size() + async_system_operations.size() + io_system_operations.size() + box_system_operations.size() + text_transfer_system_operations.size()> all{};
+      concurrency_system_operations.size() + value_system_operations.size() + os_system_operations.size() + network_system_operations.size() + process_system_operations.size() + ffi_system_operations.size() + slice_system_operations.size() + weak_system_operations.size() + async_system_operations.size() + io_system_operations.size() + box_system_operations.size() + text_transfer_system_operations.size() + tls_system_operations.size()> all{};
   std::size_t index = 0;
   for (const auto &spec : system_operations) all[index++] = spec;
   for (const auto &spec : concurrency_system_operations) all[index++] = spec;
@@ -528,6 +537,7 @@ inline constexpr auto all_system_operations = [] {
   for (const auto &spec : io_system_operations) all[index++] = spec;
   for (const auto &spec : box_system_operations) all[index++] = spec;
   for (const auto &spec : text_transfer_system_operations) all[index++] = spec;
+  for (const auto &spec : tls_system_operations) all[index++] = spec;
   return all;
 }();
 inline const SystemOperationSpec *system_operation_spec(SystemOperation operation) {

@@ -758,6 +758,40 @@ extern "C" void lang_vec_set_v1(LangVec *v, uint64_t i, const void *value) noexc
   }
   if (v->drop) v->drop(staged_old.data());
 }
+// These transfers do not resize the Vec, end an iteration, or modify GC
+// edges. The foreign pointer is valid for count bytes by the caller's ABI.
+static void *checked_vec_byte_range(LangVec *vec, uint64_t start,
+                                    uint64_t count) noexcept {
+  if (!vec || vec->stride != 1 || has_owner_ops(vec))
+    vec_panic(10);
+  if (start > vec->length || count > vec->length - start)
+    vec_panic(4);
+  // An empty range does not read initialized storage or a C pointer.
+  if (count == 0) return nullptr;
+  if (start > vec->initialized || count > vec->initialized - start)
+    vec_panic(4);
+  if (!vec->data) vec_panic(10);
+  return element(vec, start);
+}
+
+extern "C" void lang_vec_copy_from_foreign_bytes_v1(
+    LangVec *vec, const void *source, uint64_t count) noexcept {
+  auto *destination = checked_vec_byte_range(vec, 0, count);
+  if (count != 0) {
+    if (!source) vec_panic(10);
+    copy_bytes(destination, source, count);
+  }
+}
+
+extern "C" void lang_vec_copy_to_foreign_bytes_v1(
+    void *destination, LangVec *vec, uint64_t start, uint64_t count) noexcept {
+  const auto *source = checked_vec_byte_range(vec, start, count);
+  if (count != 0) {
+    if (!destination) vec_panic(10);
+    copy_bytes(destination, source, count);
+  }
+}
+
 extern "C" bool lang_vec_try_move_trivial_v1(
     LangVec *v, uint64_t destination, uint64_t source, uint64_t count) noexcept {
   const uint64_t limit = v->initialized < v->length ? v->initialized : v->length;

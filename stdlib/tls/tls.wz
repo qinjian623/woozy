@@ -321,11 +321,7 @@ pub func read(stream Stream, data Vec[u8], capacity usize) Transfer throws Error
         throw Error.Internal(info:internal_info());
     }
     if produced != 0 {
-        unsafe {
-            for var index usize = 0; index < usize(produced); index += 1 {
-                data[index] = pointer[index];
-            }
-        }
+        unsafe { __woozy_tls_copy_into_vec(data,pointer,usize(produced)); }
     }
     return Transfer(status:status(result),count:usize(produced));
 }
@@ -337,11 +333,7 @@ pub func write(stream Stream, data Vec[u8], offset usize, length usize) Transfer
     let storage = native.wts_bytes_new(u64(length));
     if native.wts_bytes_failed(storage) != 0 { throw Error.Internal(info:internal_info()); }
     let pointer = native.wts_bytes_data_mut(storage);
-    unsafe {
-        for var index usize = 0; index < length; index += 1 {
-            pointer[index] = data[offset + index];
-        }
-    }
+    unsafe { __woozy_tls_copy_from_vec(pointer,data,offset,length); }
     native.wts_bytes_set_length(storage,u64(length));
     let count = native.wts_count_new();
     if native.wts_count_is_null(count) != 0 { throw Error.Internal(info:internal_info()); }
@@ -431,11 +423,7 @@ pub func transport_read_token(current u64, data Vec[u8], capacity usize) usize t
         if result == STATUS_OK {
             let produced = native.wts_count_value(count);
             if produced > u64(capacity) { throw os.Error.System(9,0); }
-            unsafe {
-                for var index usize = 0; index < usize(produced); index += 1 {
-                    data[index] = pointer[index];
-                }
-            }
+            unsafe { __woozy_tls_copy_into_vec(data,pointer,usize(produced)); }
             return usize(produced);
         }
         if result == STATUS_EOF { return 0; }
@@ -463,11 +451,7 @@ pub func transport_write_token(current u64, data Vec[u8], offset usize, length u
     let storage = native.wts_bytes_new(u64(length));
     if native.wts_bytes_failed(storage) != 0 { throw os.Error.System(12,0); }
     let pointer = native.wts_bytes_data_mut(storage);
-    unsafe {
-        for var index usize = 0; index < length; index += 1 {
-            pointer[index] = data[offset + index];
-        }
-    }
+    unsafe { __woozy_tls_copy_from_vec(pointer,data,offset,length); }
     native.wts_bytes_set_length(storage,u64(length));
     let count = native.wts_count_new();
     if native.wts_count_is_null(count) != 0 { throw os.Error.System(12,0); }

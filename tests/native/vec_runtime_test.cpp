@@ -159,6 +159,45 @@ static void test_trivial_range_move() {
   drops.clear();
 }
 
+static void test_foreign_byte_ranges() {
+  constexpr uint64_t length = 259;
+  const uint8_t initial = 0x5a;
+  auto *vec = lang_vec_new_v1(length, 1, nullptr, nullptr);
+  for (uint64_t index = 0; index < length; ++index)
+    lang_vec_init_v1(vec, &initial);
+  uint8_t incoming[length], outgoing[length];
+  for (uint64_t index = 0; index < length; ++index)
+    incoming[index] = static_cast<uint8_t>(37 * index + 11);
+
+  const auto allocations_before = allocation;
+  const auto capacity = vec->capacity;
+  lang_vec_begin_v1(vec);
+  // An empty foreign buffer may have a null pointer.
+  lang_vec_copy_from_foreign_bytes_v1(vec, nullptr, 0);
+  lang_vec_copy_to_foreign_bytes_v1(nullptr, vec, length, 0);
+  // Copy an unaligned prefix crossing multiple blocks, then read a slice.
+  const uint64_t bytes = length - 8;
+  lang_vec_copy_from_foreign_bytes_v1(vec, incoming + 1, bytes);
+  lang_vec_copy_to_foreign_bytes_v1(outgoing + 1, vec, 3, length - 3);
+  if (std::memcmp(outgoing + 1, incoming + 4, bytes - 3) != 0)
+    std::abort();
+  for (uint64_t index = bytes - 2; index < length - 2; ++index)
+    if (outgoing[index] != initial)
+      std::abort();
+  if (allocation != allocations_before || vec->length != length ||
+      vec->initialized != length || vec->capacity != capacity)
+    std::abort();
+  lang_vec_end_v1(vec);
+  lang_vec_release_v1(vec);
+
+  auto *partial = lang_vec_new_v1(length, 1, nullptr, nullptr);
+  lang_vec_init_v1(partial, &initial);
+  lang_vec_copy_to_foreign_bytes_v1(nullptr, partial, length, 0);
+  if (partial->length != length || partial->initialized != 1)
+    std::abort();
+  lang_vec_release_v1(partial);
+}
+
 static void test_rotate_right_one() {
   // Trivial elements stay on the existing try_move_trivial path.
   auto *trivial = lang_vec_new_v1(4, sizeof(int), nullptr, nullptr);
@@ -844,6 +883,7 @@ int main(int argc, char **argv) {
   if (single) return single;
   test_release_observer_retains_last_owner();
   test_trivial_range_move();
+  test_foreign_byte_ranges();
   test_rotate_right_one();
   test_rotate_left_one();
   test_trivial_extend();

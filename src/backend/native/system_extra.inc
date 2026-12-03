@@ -70,6 +70,14 @@
                  ? builder.CreateICmpEQ(magnitude, infinity)
                  : builder.CreateICmpULT(magnitude, infinity);
     }
+    if (operation == SystemOperation::tls_copy_into_vec ||
+        operation == SystemOperation::tls_copy_from_vec) {
+      const char *name = operation == SystemOperation::tls_copy_into_vec
+                             ? "lang_vec_copy_from_foreign_bytes_v1"
+                             : "lang_vec_copy_to_foreign_bytes_v1";
+      runtime(name, builder.getVoidTy(), args);
+      return llvm::Constant::getNullValue(lower_type(i.type));
+    }
     if (operation == SystemOperation::io_vec_append_bytes) {
       // The operands are already passed as Vec descriptors. Runtime byte-range
       // validation, alias staging and length publication stay in shared core.

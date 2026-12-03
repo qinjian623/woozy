@@ -731,6 +731,13 @@ func e_extra_system_call(instruction nativeir.Instruction,
     switch instruction.system {
         case option.Option.None: throw emitcore.invalid("system operation missing");
         case option.Option.Some(operation): {
+            if operation == 276 || operation == 277 {
+                var name = "lang_vec_copy_from_foreign_bytes_v1";
+                if operation == 277 { name = "lang_vec_copy_to_foreign_bytes_v1"; }
+                emitcore.runtime(name, "void", args, inout state);
+                return option.Option[emitcore.Value].Some(
+                    e_async_zero(instruction, inout state));
+            }
             if operation == 227 {
                 // Operands are already Vec descriptors; the shared core runtime
                 // owns byte-range validation, alias staging and publication.
@@ -3098,7 +3105,8 @@ pub func system_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
                     case option.Option.None: {}
                 }
             }
-            if (operation >= 138 && operation <= 192) || operation == 227 {
+            if (operation >= 138 && operation <= 192) || operation == 227 ||
+                operation == 276 || operation == 277 {
                 switch e_extra_system_call(instruction, args, inout state) {
                     case option.Option.Some(value): return value;
                     case option.Option.None: {}

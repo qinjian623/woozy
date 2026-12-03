@@ -958,7 +958,7 @@ void run_system_phase() {
     if ((operation >= 213 && operation <= 226) ||
         (operation >= 258 && operation <= 262) ||
         (operation >= 266 && operation <= 267) ||
-        (operation >= 270 && operation <= 275)) {
+        (operation >= 270 && operation <= 277)) {
       emit("registry op." + num(operation) + " owner=" +
            std::string(spec.owner) + " arity=" + num(spec.type_arity));
     }
