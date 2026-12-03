@@ -26,6 +26,40 @@ func write_octets(data Vec[u8], start usize, out Vec[u8], first usize) usize {
     return position;
 }
 
+struct PackedOctets {
+    bits u64;
+    length u64;
+}
+
+func pack_octet(octet u8) PackedOctets {
+    let value = u64(octet);
+    if value < 10 { return PackedOctets(bits: value + 48,length: 1); }
+    let tens = value / 10;
+    let last = (tens % 10 + 48) | ((value % 10 + 48) << 8);
+    if value < 100 { return PackedOctets(bits: last,length: 2); }
+    return PackedOctets(bits: (value / 100 + 48) | (last << 8),length: 3);
+}
+
+func pack_two_octets(first u8, second u8) PackedOctets {
+    let left = pack_octet(first);
+    let right = pack_octet(second);
+    let dot = left.length * 8;
+    let bits = left.bits | (u64(46) << dot) | (right.bits << (dot + 8));
+    return PackedOctets(bits: bits,length: left.length + 1 + right.length);
+}
+
+func format_ipv4(data Vec[u8]) string {
+    let first = pack_two_octets(data[0],data[1]);
+    let last = pack_two_octets(data[2],data[3]);
+    // Two octets occupy 3–7 bytes. The central dot and the second pair fit
+    // in one word, and the final text occupies at most 15 bytes.
+    let tail = u64(46) | (last.bits << 8);
+    let shift = first.length * 8;
+    let low = first.bits | (tail << shift);
+    let high = tail >> (64 - shift);
+    return __woozy_text_from_packed_ascii(low,high,0,(first.length + 1 + last.length) << 56);
+}
+
 func address_group(data Vec[u8], index usize) u32 {
     let first = index*2;
     return (u32(data[first]) << 8) | u32(data[first+1]);
@@ -95,16 +129,14 @@ pub func inet_ntop(address Address) string throws os.Error {
 
     let data = address.data;
     let size = vec.len(data);
-    var capacity usize = 39; // Eight hexadecimal groups and seven colons.
     if family == AF_INET {
         if size != 4 { throw os.Error.System(22,0); }
-        capacity = 15; // Four decimal octets and three dots.
-    } else if size != 16 { throw os.Error.System(22,0); }
+        return format_ipv4(data);
+    }
+    if size != 16 { throw os.Error.System(22,0); }
 
-    let out = vec.make[u8](capacity,0);
-    var length usize = 0;
-    if family == AF_INET { length = write_octets(data,0,out,0); }
-    else { length = write_ipv6(data,out); }
+    let out = vec.make[u8](39,0); // Eight hexadecimal groups and seven colons.
+    let length = write_ipv6(data,out);
     try { return text.from_bytes_range(out,0,length); }
     catch error text.Error { throw os.Error.System(22,0); }
 }

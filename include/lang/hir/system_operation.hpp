@@ -555,6 +555,8 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
       logical_path == "std/deque") return true;
   if (spec.operation == SystemOperation::text_append_utf8_range &&
       logical_path == "std/fmt") return true;
+  if (spec.operation == SystemOperation::text_from_packed_ascii &&
+      logical_path == "std/net") return true;
   if (logical_path == "std/csv" &&
       (spec.operation == SystemOperation::io_vec_append_bytes ||
        spec.operation == SystemOperation::text_classify_ascii ||

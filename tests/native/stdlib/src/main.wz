@@ -250,6 +250,7 @@ func networking() bool throws os.Error {
     let broadcast = net.ip("255.0.1.255",443);
     if broadcast.family != net.AF_INET || broadcast.port != 443 ||
        net.inet_ntop(broadcast) != "255.0.1.255" { return false; }
+    if net.inet_ntop(net.ip("100.255.9.10",0)) != "100.255.9.10" { return false; }
     for malformed in ["1.2.03.4", "1.2.3.256", "1.2.3.4.", "１.2.3.4"] {
         var rejected = false;
         try { let parsed = net.ip(malformed,0); }
