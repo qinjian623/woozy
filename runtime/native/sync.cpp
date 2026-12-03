@@ -228,27 +228,26 @@ inline void futex_wake(uint32_t *address) noexcept {
 #endif
 }
 
-inline void cpu_relax() noexcept {
-#if defined(__APPLE__)
-  darwin::cpu_pause();
-#else
-  __asm__ volatile("pause" ::: "memory");
-#endif
-}
-
-// A notifier keeps this lock through wake so the waiter's stack stays alive.
-struct SpinLock {
+// Notifiers still hold the queue lock through wake so the waiter's stack
+// stays alive. Contention sleeps on the lock word, without changing the
+// caller's GC state. Queue owners do not poll, call user code or wait.
+struct QueueLock {
   uint32_t value;
 };
 
-inline void spin_acquire(SpinLock &lock) noexcept {
-  while (__atomic_exchange_n(&lock.value, 1u, __ATOMIC_ACQUIRE) != 0)
-    while (__atomic_load_n(&lock.value, __ATOMIC_RELAXED) != 0)
-      cpu_relax();
+inline void queue_acquire(QueueLock &lock) noexcept {
+  uint32_t free = kMutexFree;
+  if (__atomic_compare_exchange_n(&lock.value, &free, kMutexHeld, false,
+                                  __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  while (__atomic_exchange_n(&lock.value, kMutexContended, __ATOMIC_ACQUIRE) !=
+         kMutexFree)
+    futex_wait(&lock.value, kMutexContended);
 }
 
-inline void spin_release(SpinLock &lock) noexcept {
-  __atomic_store_n(&lock.value, 0u, __ATOMIC_RELEASE);
+inline void queue_release(QueueLock &lock) noexcept {
+  if (__atomic_exchange_n(&lock.value, kMutexFree, __ATOMIC_RELEASE) == kMutexContended)
+    futex_wake(&lock.value);
 }
 
 struct MutexState {
@@ -266,7 +265,7 @@ struct Waiter {
 };
 
 struct CondvarState {
-  SpinLock queue_lock;
+  QueueLock queue_lock;
   Waiter *head;
   Waiter *tail;
   // Registered waiters that have not yet returned to their caller. Notifiers
@@ -341,10 +340,10 @@ void mutex_destroy(LangHandle *handle) noexcept {
 
 void condvar_destroy(LangHandle *handle) noexcept {
   auto *object = reinterpret_cast<CondvarObject *>(handle);
-  spin_acquire(object->state.queue_lock);
+  queue_acquire(object->state.queue_lock);
   const bool busy =
       object->state.head != nullptr || object->state.waiters != 0;
-  spin_release(object->state.queue_lock);
+  queue_release(object->state.queue_lock);
   if (busy)
     misuse_panic();
   lang_free_v1(handle);
@@ -446,7 +445,7 @@ bool condvar_wait(LangHandle *condvar_handle, LangHandle *mutex_handle,
 
   // Register before releasing the external mutex. A notifier that observes the
   // predicate change after the unlock must therefore find this waiter.
-  spin_acquire(condvar->state.queue_lock);
+  queue_acquire(condvar->state.queue_lock);
   waiter.next = nullptr;
   if (condvar->state.tail)
     condvar->state.tail->next = &waiter;
@@ -454,7 +453,7 @@ bool condvar_wait(LangHandle *condvar_handle, LangHandle *mutex_handle,
     condvar->state.head = &waiter;
   condvar->state.tail = &waiter;
   ++condvar->state.waiters;
-  spin_release(condvar->state.queue_lock);
+  queue_release(condvar->state.queue_lock);
 
   // The contract always releases the external mutex before sleeping, even for
   // a zero timeout, and reacquires it before returning on every path.
@@ -505,7 +504,7 @@ bool condvar_wait(LangHandle *condvar_handle, LangHandle *mutex_handle,
   // returning, so the notifier never writes through a dead stack pointer.
   // The signalled word is read under the same lock, which makes the final
   // notification-versus-timeout decision race-free.
-  spin_acquire(condvar->state.queue_lock);
+  queue_acquire(condvar->state.queue_lock);
   Waiter **link = &condvar->state.head;
   Waiter *previous = nullptr;
   while (*link && *link != &waiter) {
@@ -521,7 +520,7 @@ bool condvar_wait(LangHandle *condvar_handle, LangHandle *mutex_handle,
     --condvar->state.waiters;
   const bool notified =
       __atomic_load_n(&waiter.signalled, __ATOMIC_ACQUIRE) != 0;
-  spin_release(condvar->state.queue_lock);
+  queue_release(condvar->state.queue_lock);
 
   // The contract is that wait returns with the external mutex held, including
   // timeout and error cleanup paths.
@@ -542,7 +541,7 @@ bool lang_condvar_wait_for_v1(LangHandle *condvar_handle,
 
 void lang_condvar_notify_one_v1(LangHandle *handle) noexcept {
   auto *condvar = require<CondvarObject>(handle, LangHandleKind::condvar);
-  spin_acquire(condvar->state.queue_lock);
+  queue_acquire(condvar->state.queue_lock);
 
   Waiter *previous = nullptr;
   Waiter *waiter = condvar->state.head;
@@ -568,12 +567,12 @@ void lang_condvar_notify_one_v1(LangHandle *handle) noexcept {
     futex_wake(&waiter->signalled);
   }
 
-  spin_release(condvar->state.queue_lock);
+  queue_release(condvar->state.queue_lock);
 }
 
 void lang_condvar_notify_all_v1(LangHandle *handle) noexcept {
   auto *condvar = require<CondvarObject>(handle, LangHandleKind::condvar);
-  spin_acquire(condvar->state.queue_lock);
+  queue_acquire(condvar->state.queue_lock);
 
   Waiter *waiter = condvar->state.head;
   condvar->state.head = nullptr;
@@ -588,7 +587,7 @@ void lang_condvar_notify_all_v1(LangHandle *handle) noexcept {
     waiter = next;
   }
 
-  spin_release(condvar->state.queue_lock);
+  queue_release(condvar->state.queue_lock);
 }
 
 LangHandle *lang_atomic_i64_new_v1(int64_t initial) noexcept {
