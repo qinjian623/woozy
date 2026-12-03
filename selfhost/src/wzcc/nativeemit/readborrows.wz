@@ -1601,6 +1601,23 @@ func fixed_cell_read_anchor(body ir.Function, index ReadIndex, receiver usize,
     return none;
 }
 
+func fixed_cell_site_shape(body ir.Function) bool {
+    for var block usize = 0; block < vec.len(body.blocks); block += 1 {
+        let row = body.blocks[block].instructions;
+        for var at usize = 0; at + 1 < vec.len(row); at += 1 {
+            let read = row[at];
+            if !read_op(read.op, ir.Op.VecRead) || option.is_none(read.result) ||
+               vec.len(read.inputs) != 2 { continue; }
+            let store = row[at + 1];
+            if !read_op(store.op, ir.Op.Store) ||
+               !getter_input(store, read_id(read.result)) { continue; }
+            if !read_owner(body.slots[store.slot], hir.OwnerKind.Temporary) { continue; }
+            return true;
+        }
+    }
+    return false;
+}
+
 func fixed_cell_read_candidates(body ir.Function, index ReadIndex,
                                 getters map.Map[usize, usize],
                                 state inout emitcore.Emitter)
@@ -1706,12 +1723,11 @@ func identify_immediate_fixed_cell_reads(body ir.Function, state inout emitcore.
        vec.len(state.frame.borrowed_text_patterns) != 0 { return; }
     let getters = fixed_cell_getters(inout state);
     if map.len(getters) == 0 { return; }
+    if !fixed_cell_site_shape(body) { return; }
 
     let index = ReadIndex(defs: map.new[usize, ReadPosition](),
         uses: map.new[usize, usize](), bindings: map.new[usize, ReadBinding](),
         anchored: map.new[usize, bool](), marks: [], snapshot_slots: []);
-    let accesses = vec.make[usize](vec.len(body.slots), 0);
-    let destroys = vec.make[usize](vec.len(body.slots), 0);
     for var block usize = 0; block < vec.len(body.blocks); block += 1 {
         let row = body.blocks[block];
         for var at usize = 0; at < vec.len(row.instructions); at += 1 {
@@ -1723,6 +1739,17 @@ func identify_immediate_fixed_cell_reads(body ir.Function, state inout emitcore.
                 }
                 case option.Option.None: {}
             }
+        }
+    }
+
+    let sites = fixed_cell_read_candidates(body, index, getters, inout state);
+    if vec.len(sites) == 0 { return; }
+    let accesses = vec.make[usize](vec.len(body.slots), 0);
+    let destroys = vec.make[usize](vec.len(body.slots), 0);
+    for var block usize = 0; block < vec.len(body.blocks); block += 1 {
+        let row = body.blocks[block];
+        for var at usize = 0; at < vec.len(row.instructions); at += 1 {
+            let instruction = row.instructions[at];
             for value in instruction.inputs { read_use(index, value); }
             if projected_slot_access(instruction.op) { accesses[instruction.slot] += 1; }
             if read_op(instruction.op, ir.Op.Destroy) {
@@ -1731,9 +1758,6 @@ func identify_immediate_fixed_cell_reads(body ir.Function, state inout emitcore.
         }
         for value in row.terminator.inputs { read_use(index, value); }
     }
-
-    let sites = fixed_cell_read_candidates(body, index, getters, inout state);
-    if vec.len(sites) == 0 { return; }
     for site in sites {
         if read_id(map.get(index.uses, site.value)) != 3 ||
            accesses[site.temporary] != 2 || destroys[site.temporary] != 1 {
