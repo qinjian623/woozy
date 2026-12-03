@@ -410,6 +410,30 @@ extern "C" int32_t lang_text_compare_v1(const LangText *a,
 }
 extern "C" bool lang_text_bytes_equal_v1(const uint8_t *a, const uint8_t *b,
                                          uint64_t bytes) noexcept {
+  // A block holds four native-width vectors. The fixed-size copies permit
+  // unaligned ranges, and reads happen only within a complete block.
+  using Bytes16 = uint64_t __attribute__((vector_size(16)));
+  constexpr auto block_bytes = 4 * sizeof(Bytes16);
+  if (bytes >= block_bytes) {
+    // Preserve the cheap first-word rejection before pulling in a full block.
+    uint64_t first_left, first_right;
+    __builtin_memcpy(&first_left, a, sizeof first_left);
+    __builtin_memcpy(&first_right, b, sizeof first_right);
+    if (first_left != first_right) return false;
+    do {
+      Bytes16 different{};
+      for (uint64_t offset = 0; offset < block_bytes; offset += sizeof(Bytes16)) {
+        Bytes16 left, right;
+        __builtin_memcpy(&left, a + offset, sizeof left);
+        __builtin_memcpy(&right, b + offset, sizeof right);
+        different |= left ^ right;
+      }
+      if ((different[0] | different[1]) != 0) return false;
+      a += block_bytes;
+      b += block_bytes;
+      bytes -= block_bytes;
+    } while (bytes >= block_bytes);
+  }
   while (bytes >= sizeof(uint64_t)) {
     uint64_t left, right;
     __builtin_memcpy(&left, a, sizeof left);

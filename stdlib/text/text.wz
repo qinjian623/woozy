@@ -647,14 +647,37 @@ pub func find_last(value string, needle string) option.Option[usize] {
     return option.Option[usize].None;
 }
 
+// An ASCII count needs neither a UTF-8 cursor nor the end of each match.
+func count_ascii_matches(value string, length usize, table Vec[SearchStep],
+    pattern_length usize) usize {
+    var matched usize = 0;
+    var total usize = 0;
+    for var index usize = 0; index < length; index += 1 {
+        matched = match_rune(table,matched,value[index]);
+        if matched == pattern_length {
+            total += 1;
+            matched = 0;
+        }
+    }
+    return total;
+}
+
 pub func count(value string, needle string) usize {
     let length = len(value);
     let needle_length = len(needle);
     if needle_length == 0 { return length+1; }
-    if needle_length > length || exceeds_utf8_budget(value,length,needle,needle_length) { return 0; }
+    if needle_length >= length {
+        // At equal scalar lengths, any match must occupy the entire string.
+        if needle_length == length && value == needle { return 1; }
+        return 0;
+    }
+    if exceeds_utf8_budget(value,length,needle,needle_length) { return 0; }
     // A single scalar has no prefix or overlap state to maintain.
     if needle_length == 1 { return __woozy_text_count_rune(value,needle[0]); }
     let table = match_table(needle,false);
+    if byte_len(value) == length {
+        return count_ascii_matches(value,length,table,needle_length);
+    }
     var cursor = SearchCursor(offset:0,index:0);
     return scan_matches(value,table,inout cursor,~usize(0),0);
 }
