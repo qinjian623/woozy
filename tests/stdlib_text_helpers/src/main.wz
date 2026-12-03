@@ -164,6 +164,13 @@ func check_split_whitespace() i32 {
     source = "replaced";
     if !same_strings(owned, ["中😀","中😀","中😀"]) { return 1013; }
 
+    var wrapped = "中" + text.repeat(" \tfirst\0\u{b}last",2) + "😀";
+    var ascii_view = wrapped[1:text.len(wrapped)-1];
+    let ascii_fields = text.split_whitespace(ascii_view);
+    ascii_view = "";
+    wrapped = "replaced";
+    if !same_strings(ascii_fields, ["first\0","last","first\0","last"]) { return 1014; }
+
     let fields = text.split_whitespace(text.repeat("a ",10000));
     if vec.len(fields) != 10000 { return 1011; }
     if fields[0] != "a" || fields[9999] != "a" { return 1012; }

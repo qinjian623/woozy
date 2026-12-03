@@ -298,30 +298,49 @@ pub func contains(value string, needle string) bool {
 pub func split(value string, separator string) Vec[string] {
     return split_n(value,separator,~usize(0));
 }
+
+func split_ascii_whitespace(out Vec[string], value string, length usize) {
+    var start usize = 0;
+    for var index usize = 0; index < length; index += 1 {
+        let rune = value[index];
+        if rune == 32 || (rune >= 9 && rune <= 13) {
+            if start < index {
+                vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(index)));
+            }
+            start = index + 1;
+        }
+    }
+    if start < length {
+        vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(length)));
+    }
+}
+
 // split_whitespace splits on Unicode White_Space exactly as is_space defines
 // it. Empty fields are discarded, so an empty or all-whitespace input returns
 // an empty Vec. Embedded NUL is ordinary non-whitespace text.
 pub func split_whitespace(value string) Vec[string] {
     let out = vec.empty[string]();
-    let end = __woozy_text_cursor_at(value,len(value));
+    let length = len(value);
+    if length == 0 { return out; }
+    if byte_len(value) == length {
+        split_ascii_whitespace(out,value,length);
+        return out;
+    }
+    let end = __woozy_text_cursor_at(value,length);
     var offset u64 = 0;
     var start u64 = 0;
-    var in_field = false;
     for offset < end {
         let read = __woozy_text_cursor_read(value,offset);
         let next = offset + (read & CURSOR_STEP_MASK);
         if is_space(u32(read >> 32)) {
-            if in_field {
+            if start < offset {
                 vec.push(out,__woozy_text_cursor_slice(value,start,offset));
-                in_field = false;
             }
-        } else if !in_field {
-            start = offset;
-            in_field = true;
+            start = next;
         }
         offset = next;
     }
-    if in_field { vec.push(out,__woozy_text_cursor_slice(value,start,end)); }
+    if start < end { vec.push(out,__woozy_text_cursor_slice(value,start,end)); }
     return out;
 }
 pub func join(values Vec[string], separator string) string {
