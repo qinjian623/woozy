@@ -1,0 +1,56 @@
+package app;
+
+import "std/box" as box;
+import "std/option" as option;
+import "std/os" as os;
+import "std/weak" as weak;
+
+struct Fixture {
+    cells Vec[box.Box[i32]];
+    watched Weak[box.Box[i32]];
+}
+
+func setup() Fixture {
+    let cell = box.new[i32](47);
+    return Fixture(cells: [cell], watched: weak.downgrade(cell));
+}
+
+func replace_and_check(cells Vec[box.Box[i32]], watched Weak[box.Box[i32]]) bool {
+    cells[0] = box.new[i32](19);
+    switch weak.upgrade(watched) {
+        case option.Option.Some(cell): return box.get(cell) == 47;
+        case option.Option.None: return false;
+    }
+}
+
+func check_read(value i32, alive bool) bool {
+    return value == 47 && alive;
+}
+
+func replace_and_value(cells Vec[box.Box[i32]], watched Weak[box.Box[i32]]) i32 {
+    if !replace_and_check(cells, watched) { os.exit(5); }
+    return 53;
+}
+
+func main() i32 {
+    let direct = [box.new[i32](7)];
+    let old = box.get(direct[0]);
+    box.set(direct[0], old + 11);
+    if box.get(direct[0]) != 18 { return 1; }
+
+    let reading = setup();
+    let read_cells = reading.cells;
+    let read_alias = read_cells;
+    // Later arguments can replace the element while its temporary is live.
+    if !check_read(box.get(read_cells[0]), replace_and_check(read_alias, reading.watched)) {
+        return 2;
+    }
+
+    let writing = setup();
+    let write_cells = writing.cells;
+    let write_alias = write_cells;
+    box.set(write_cells[0], replace_and_value(write_alias, writing.watched));
+    if option.is_some(weak.upgrade(writing.watched)) { return 3; }
+    if box.get(write_cells[0]) != 19 { return 4; }
+    return 0;
+}

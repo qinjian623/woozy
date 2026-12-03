@@ -26,10 +26,10 @@ TARGET_FLAGS = (
     "-fno-fast-math", "-ffp-contract=off", "-fno-lto",
 )
 SHARED = ("core", "cleanup", "dropcount", "compact-values", "managed-fallback",
-          "recursive-gc")
+          "recursive-gc", "short-borrow")
 NATIVE_ONLY = ("mutex",)
 OBSERVED = ("core", "cleanup", "dropcount", "compact-values", "managed-fallback",
-            "recursive-gc")
+            "recursive-gc", "short-borrow")
 NEGATIVE = {
     "private-field": "E_PRIVATE_ACCESS",
     "private-constructor": "E_PRIVATE_ACCESS",

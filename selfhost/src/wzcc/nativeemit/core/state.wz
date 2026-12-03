@@ -274,6 +274,7 @@ pub struct FunctionFrame {
     pub borrowed_index_temporaries option.Option[map.Map[usize, usize]];
     pub index_receiver_runtime_required option.Option[Value];
     pub borrowed_getter_calls option.Option[map.Map[usize, VecGetterProjection]];
+    pub immediate_fixed_cell_reads Vec[bool];
     pub getter_temporary_owned option.Option[map.Map[usize, Value]];
     pub transferred_pushes option.Option[map.Map[usize, usize]];
     pub blocks Vec[BlockRef];
@@ -303,6 +304,7 @@ pub struct Emitter {
     pub frame FunctionFrame;
     pub vec_read_borrows Vec[option.Option[VecReadBorrowPlan]];
     pub vec_getter_projections option.Option[map.Map[usize, VecGetterProjection]];
+    pub fixed_cell_getters option.Option[map.Map[usize, usize]];
     pub b BState;
     pub c CState;
     pub d DState;
@@ -326,6 +328,7 @@ pub func empty_frame() FunctionFrame {
         borrowed_index_temporaries: option.Option[map.Map[usize, usize]].None,
         index_receiver_runtime_required: option.Option[Value].None,
         borrowed_getter_calls: option.Option[map.Map[usize, VecGetterProjection]].None,
+        immediate_fixed_cell_reads: [],
         getter_temporary_owned: option.Option[map.Map[usize, Value]].None,
         transferred_pushes: option.Option[map.Map[usize, usize]].None,
         blocks: [],
@@ -354,6 +357,7 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
         cursor: Cursor(function_index: option.Option[usize].None, block_index: option.Option[usize].None),
         frame: empty_frame(), vec_read_borrows: [],
         vec_getter_projections: option.Option[map.Map[usize, VecGetterProjection]].None,
+        fixed_cell_getters: option.Option[map.Map[usize, usize]].None,
         b: BState(layouts: [], enum_payload_slots: option.Option[map.Map[usize, Vec[usize]]].None,
             source_functions: [], vec_header_tag: option.Option[string].None,
             vec_data_tag: option.Option[string].None),

@@ -1320,3 +1320,431 @@ func identify_borrowed_getter_calls(body ir.Function, state inout emitcore.Emitt
     state.frame.borrowed_getter_calls = option.Option[map.Map[usize, emitcore.VecGetterProjection]].Some(plans);
     state.frame.getter_temporary_owned = option.Option[map.Map[usize, emitcore.Value]].Some(map.new[usize, emitcore.Value]());
 }
+
+// ---- private compact Box temporary borrow --------------------------------
+//
+// A VecRead of Box[T] may keep its element temporary borrowed across one
+// verified wrapper call when the wrapper is exactly the private compact
+// BoxCell get or set. The original temporary Destroy remains the only drop
+// site; the borrowed arm clears its active flag.
+
+const FIXED_CELL_GET u32 = 264;
+const FIXED_CELL_SET u32 = 265;
+
+func fixed_cell_marker(op ir.Op) bool {
+    switch op {
+        case ir.Op.OwnershipBegin: return true;
+        case ir.Op.OwnershipEnd: return true;
+        case ir.Op.EndBorrow: return true;
+        default: return false;
+    }
+}
+
+func fixed_cell_wrapper_marker(op ir.Op) bool {
+    if fixed_cell_marker(op) { return true; }
+    switch op {
+        case ir.Op.BeginBorrow: return true;
+        default: return false;
+    }
+}
+
+func fixed_cell_index_integer(type_id usize, state emitcore.Emitter)
+    bool throws emitcore.Error {
+    switch emitcore.type_of(state, type_id).kind {
+        case model.TypeKind.SignedInt: return true;
+        case model.TypeKind.UnsignedInt: return true;
+        case model.TypeKind.Isize: return true;
+        case model.TypeKind.Usize: return true;
+        default: return false;
+    }
+}
+
+// Recognize a verified noncapturing wrapper whose only real operation is one
+// direct compact BoxCell get or set on its ordinary Box parameter.
+func fixed_cell_accessor(body ir.Function, state inout emitcore.Emitter)
+    option.Option[usize] throws emitcore.Error {
+    let none = option.Option[usize].None;
+    if body.is_async || vec.len(body.handlers) != 0 || vec.len(body.blocks) != 1 {
+        return none;
+    }
+    let sig = emitcore.type_of(state, body.signature);
+    if !emitcore.b_kind_is(sig.kind, model.TypeKind.Function) ||
+       option.is_some(sig.throws_type) { return none; }
+    let arity = vec.len(sig.parameters);
+    if (arity != 1 && arity != 2) || vec.len(body.slots) != arity { return none; }
+    switch emitcore.find_hir_function(state, body.symbol) {
+        case option.Option.Some(function): {
+            if vec.len(function.captures) != 0 { return none; }
+        }
+        case option.Option.None: return none;
+    }
+    for var index usize = 0; index < arity; index += 1 {
+        let slot = body.slots[index];
+        if option.unwrap_or(slot.parameter, u32(1)) != u32(index) ||
+           slot.is_inout || slot.owning_parameter { return none; }
+        switch sig.parameters[index].mode {
+            case model.ParamMode.Ordinary: {}
+            default: return none;
+        }
+    }
+    let receiver = sig.parameters[0].type_id;
+    let box = emitcore.type_of(state, receiver);
+    if !emitcore.b_kind_is(box.kind, model.TypeKind.NominalStruct) ||
+       vec.len(box.type_args) != 1 { return none; }
+    let element = box.type_args[0];
+    if !emitvalues.compact_box_element(element, inout state) { return none; }
+    if arity == 1 {
+        if sig.result != element { return none; }
+    } else {
+        if sig.parameters[1].type_id != element { return none; }
+        if !emitcore.b_kind_is(emitcore.type_of(state, sig.result).kind,
+                               model.TypeKind.Unit) { return none; }
+    }
+    let fields = emitcore.aggregate_fields(receiver, option.Option[usize].None,
+        inout state);
+    if vec.len(fields) != 1 { return none; }
+    let cell = emitcore.type_of(state, fields[0].type_id);
+    if !emitcore.b_kind_is(cell.kind, model.TypeKind.BoxCell) ||
+       vec.len(cell.type_args) != 1 || cell.type_args[0] != element {
+        return none;
+    }
+    let block = body.blocks[0];
+    if vec.len(block.parameters) != 0 { return none; }
+    switch block.terminator.kind {
+        case ir.Exit.Return: {}
+        default: return none;
+    }
+    var operation = FIXED_CELL_GET;
+    if arity == 2 { operation = FIXED_CELL_SET; }
+    let formals = map.new[usize, usize]();
+    let canonical_units = map.new[usize, bool]();
+    var system_result = option.Option[usize].None;
+    var found = false;
+    for instruction in block.instructions {
+        if fixed_cell_wrapper_marker(instruction.op) { continue; }
+        switch instruction.op {
+            case ir.Op.Load: {
+                switch instruction.result {
+                    case option.Option.Some(id): {
+                        if instruction.slot >= arity { return none; }
+                        map.insert(formals, id, instruction.slot);
+                    }
+                    case option.Option.None: return none;
+                }
+            }
+            case ir.Op.Borrow: {
+                switch instruction.result {
+                    case option.Option.Some(id): {
+                        if vec.len(instruction.inputs) != 1 { return none; }
+                        switch map.get(formals, instruction.inputs[0]) {
+                            case option.Option.Some(formal): map.insert(formals, id, formal);
+                            case option.Option.None: return none;
+                        }
+                    }
+                    case option.Option.None: return none;
+                }
+            }
+            case ir.Op.Constant: {
+                if !emitcore.b_kind_is(emitcore.type_of(state, instruction.type_id).kind,
+                                       model.TypeKind.Unit) { return none; }
+                switch instruction.result {
+                    case option.Option.Some(id): map.insert(canonical_units, id, true);
+                    case option.Option.None: {}
+                }
+            }
+            case ir.Op.SystemCall: {
+                if found { return none; }
+                switch instruction.system {
+                    case option.Option.Some(op): {
+                        if op != operation { return none; }
+                    }
+                    case option.Option.None: return none;
+                }
+                if vec.len(instruction.inputs) != arity { return none; }
+                for var index usize = 0; index < arity; index += 1 {
+                    switch map.get(formals, instruction.inputs[index]) {
+                        case option.Option.Some(formal): {
+                            if formal != index { return none; }
+                        }
+                        case option.Option.None: return none;
+                    }
+                }
+                switch instruction.result {
+                    case option.Option.Some(id): {
+                        system_result = option.Option[usize].Some(id);
+                        if emitcore.b_kind_is(emitcore.type_of(state,
+                                instruction.type_id).kind, model.TypeKind.Unit) {
+                            map.insert(canonical_units, id, true);
+                        }
+                    }
+                    case option.Option.None: return none;
+                }
+                found = true;
+            }
+            default: return none;
+        }
+    }
+    if !found || vec.len(block.terminator.inputs) != 1 { return none; }
+    let returned = block.terminator.inputs[0];
+    if arity == 1 {
+        switch system_result {
+            case option.Option.Some(result): {
+                if returned != result { return none; }
+            }
+            case option.Option.None: return none;
+        }
+    } else if !map.contains(canonical_units, returned) {
+        return none;
+    }
+    return option.Option[usize].Some(receiver);
+}
+
+func fixed_cell_getters(state inout emitcore.Emitter) map.Map[usize, usize]
+    throws emitcore.Error {
+    switch state.fixed_cell_getters {
+        case option.Option.Some(getters): return getters;
+        case option.Option.None: {}
+    }
+    let noncapturing = map.new[usize, bool]();
+    for function in state.input.hir.functions {
+        if vec.len(function.captures) == 0 {
+            map.insert(noncapturing, function.symbol, true);
+        }
+    }
+    let getters = map.new[usize, usize]();
+    for function in state.input.functions {
+        if !map.contains(noncapturing, function.symbol) { continue; }
+        switch fixed_cell_accessor(function, inout state) {
+            case option.Option.Some(receiver): map.insert(getters, function.symbol, receiver);
+            case option.Option.None: {}
+        }
+    }
+    state.fixed_cell_getters = option.Option[map.Map[usize, usize]].Some(getters);
+    return getters;
+}
+
+struct ImmediateFixedCellRead {
+    value usize;
+    temporary usize;
+    block usize;
+    call usize;
+}
+
+func fixed_cell_read_conflict(value usize, slot usize, state emitcore.Emitter) bool {
+    if read_plan_marks(state.frame.projected_vec_reads, value) ||
+       read_plan_marks(state.frame.projected_vec_temporaries, slot) ||
+       read_plan_marks(state.frame.borrowed_pattern_slots, slot) { return true; }
+    switch state.frame.borrowed_vec_read {
+        case option.Option.Some(plan): {
+            return read_plan_marks(plan.reads, value) ||
+                read_plan_marks(plan.slots, slot);
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func fixed_cell_consumer_argument(call ir.Instruction, getters map.Map[usize, usize],
+                                  state emitcore.Emitter)
+    option.Option[usize] throws emitcore.Error {
+    let none = option.Option[usize].None;
+    if !read_op(call.op, ir.Op.Call) || option.is_none(call.origin) ||
+       vec.len(call.inputs) < 2 { return none; }
+    let origin = b_call_origin(state, call.origin, call.source);
+    switch origin.kind {
+        case hir.CalleeKind.Direct: {
+            switch origin.direct_symbol {
+                case option.Option.Some(symbol): return map.get(getters, symbol);
+                case option.Option.None: return none;
+            }
+        }
+        default: return none;
+    }
+}
+
+func fixed_cell_definition_before(index ReadIndex, value usize, before ReadPosition)
+    option.Option[ReadPosition] {
+    switch map.get(index.defs, value) {
+        case option.Option.Some(point): {
+            if point.block == before.block && point.instruction < before.instruction {
+                return option.Option[ReadPosition].Some(point);
+            }
+        }
+        case option.Option.None: {}
+    }
+    return option.Option[ReadPosition].None;
+}
+
+func fixed_cell_read_anchor(body ir.Function, index ReadIndex, receiver usize,
+                            before ReadPosition, state emitcore.Emitter)
+    option.Option[usize] throws emitcore.Error {
+    let none = option.Option[usize].None;
+    switch fixed_cell_definition_before(index, receiver, before) {
+        case option.Option.Some(point): {
+            let borrow = body.blocks[point.block].instructions[point.instruction];
+            if !read_op(borrow.op, ir.Op.Borrow) || vec.len(borrow.inputs) != 1 ||
+               !read_is_vec(borrow.type_id, state) { return none; }
+            switch fixed_cell_definition_before(index, borrow.inputs[0], point) {
+                case option.Option.Some(origin): {
+                    let load = body.blocks[origin.block].instructions[origin.instruction];
+                    if !read_op(load.op, ir.Op.Load) { return none; }
+                    let slot = body.slots[load.slot];
+                    if option.is_none(slot.parameter) && !slot.is_inout &&
+                       !slot.owning_parameter && read_owner(slot, hir.OwnerKind.Binding) {
+                        return option.Option[usize].Some(load.slot);
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    return none;
+}
+
+func fixed_cell_read_candidates(body ir.Function, index ReadIndex,
+                                getters map.Map[usize, usize],
+                                state inout emitcore.Emitter)
+    Vec[ImmediateFixedCellRead] throws emitcore.Error {
+    let sites = vec.empty[ImmediateFixedCellRead]();
+    for var block usize = 0; block < vec.len(body.blocks); block += 1 {
+        let row = body.blocks[block].instructions;
+        for var at usize = 0; at + 1 < vec.len(row); at += 1 {
+            let read = row[at];
+            if !read_op(read.op, ir.Op.VecRead) || option.is_none(read.result) ||
+               vec.len(read.inputs) != 2 { continue; }
+            let value = read_id(read.result);
+            let store = row[at + 1];
+            if !read_op(store.op, ir.Op.Store) || !getter_input(store, value) { continue; }
+            if !read_owner(body.slots[store.slot], hir.OwnerKind.Temporary) { continue; }
+            switch fixed_cell_read_anchor(body, index, read.inputs[0],
+                                          ReadPosition(block: block, instruction: at), state) {
+                case option.Option.Some(anchor): {
+                    if fixed_cell_read_conflict(value, anchor, state) ||
+                       fixed_cell_read_conflict(value, store.slot, state) { continue; }
+                }
+                case option.Option.None: continue;
+            }
+
+            var borrowed = false;
+            var called = false;
+            var call_at usize = 0;
+            var next = at + 2;
+            for next < vec.len(row) {
+                let effect = row[next];
+                var proceed = false;
+                if read_op(effect.op, ir.Op.BeginBorrow) {
+                    if !borrowed && effect.slot == store.slot &&
+                       vec.len(effect.inputs) == 1 && effect.inputs[0] == value {
+                        borrowed = true;
+                        proceed = true;
+                    }
+                } else if fixed_cell_marker(effect.op) {
+                    proceed = true;
+                } else {
+                    switch effect.op {
+                        case ir.Op.Load: {
+                            if fixed_cell_index_integer(effect.type_id, state) &&
+                               !body.slots[effect.slot].is_inout { proceed = true; }
+                        }
+                        case ir.Op.Constant: {
+                            if fixed_cell_index_integer(effect.type_id, state) {
+                                proceed = true;
+                            }
+                        }
+                        case ir.Op.Binary: {
+                            if fixed_cell_index_integer(effect.type_id, state) {
+                                switch effect.binary {
+                                    case hir.BinaryOp.Add: proceed = true;
+                                    case hir.BinaryOp.Subtract: proceed = true;
+                                    case hir.BinaryOp.Multiply: proceed = true;
+                                    default: {}
+                                }
+                            }
+                        }
+                        case ir.Op.Store: {
+                            let slot = body.slots[effect.slot];
+                            if fixed_cell_index_integer(slot.type_id, state) &&
+                               !slot.is_inout { proceed = true; }
+                        }
+                        case ir.Op.Call: {
+                            if !called && borrowed && option.is_some(effect.origin) &&
+                               vec.len(effect.inputs) >= 2 && effect.inputs[1] == value {
+                                switch fixed_cell_consumer_argument(effect, getters,
+                                                                    state) {
+                                    case option.Option.Some(argument): {
+                                        if argument == read.type_id {
+                                            called = true;
+                                            call_at = next;
+                                            proceed = true;
+                                        }
+                                    }
+                                    case option.Option.None: {}
+                                }
+                            }
+                        }
+                        case ir.Op.Destroy: {
+                            if borrowed && called && effect.slot == store.slot {
+                                vec.push(sites, ImmediateFixedCellRead(value: value,
+                                    temporary: store.slot, block: block, call: call_at));
+                            }
+                        }
+                        default: {}
+                    }
+                }
+                if !proceed { break; }
+                next += 1;
+            }
+        }
+    }
+    return sites;
+}
+
+func identify_immediate_fixed_cell_reads(body ir.Function, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    if !state.d.closed_gc_world || !state.c.single_thread_vec_refs || body.is_async ||
+       vec.len(body.handlers) != 0 ||
+       vec.len(state.frame.borrowed_text_patterns) != 0 { return; }
+    let getters = fixed_cell_getters(inout state);
+    if map.len(getters) == 0 { return; }
+
+    let index = ReadIndex(defs: map.new[usize, ReadPosition](),
+        uses: map.new[usize, usize](), bindings: map.new[usize, ReadBinding](),
+        anchored: map.new[usize, bool](), marks: [], snapshot_slots: []);
+    let accesses = vec.make[usize](vec.len(body.slots), 0);
+    let destroys = vec.make[usize](vec.len(body.slots), 0);
+    for var block usize = 0; block < vec.len(body.blocks); block += 1 {
+        let row = body.blocks[block];
+        for var at usize = 0; at < vec.len(row.instructions); at += 1 {
+            let instruction = row.instructions[at];
+            switch instruction.result {
+                case option.Option.Some(id): {
+                    map.insert(index.defs, id, ReadPosition(block: block,
+                        instruction: at));
+                }
+                case option.Option.None: {}
+            }
+            for value in instruction.inputs { read_use(index, value); }
+            if projected_slot_access(instruction.op) { accesses[instruction.slot] += 1; }
+            if read_op(instruction.op, ir.Op.Destroy) {
+                destroys[instruction.slot] += 1;
+            }
+        }
+        for value in row.terminator.inputs { read_use(index, value); }
+    }
+
+    let sites = fixed_cell_read_candidates(body, index, getters, inout state);
+    if vec.len(sites) == 0 { return; }
+    for site in sites {
+        if read_id(map.get(index.uses, site.value)) != 3 ||
+           accesses[site.temporary] != 2 || destroys[site.temporary] != 1 {
+            continue;
+        }
+        read_mark(state.frame.immediate_fixed_cell_reads, site.value);
+    }
+    if vec.len(state.frame.immediate_fixed_cell_reads) != 0 &&
+       option.is_none(state.frame.getter_temporary_owned) {
+        state.frame.getter_temporary_owned =
+            option.Option[map.Map[usize, emitcore.Value]].Some(
+                map.new[usize, emitcore.Value]());
+    }
+}

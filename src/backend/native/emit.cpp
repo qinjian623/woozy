@@ -1950,6 +1950,7 @@ class Emitter {
 #include "borrowed_vec_pattern.inc"
 #include "borrowed_vec_reads.inc"
 #include "borrowed_index_receiver.inc"
+#include "borrowed_box_access.inc"
 #include "owned_vec_push.inc"
 
   void instruction(const ir::Instruction &i) {
@@ -2193,6 +2194,8 @@ class Emitter {
         auto *address = slice_element(receiver_type, args[0], index);
         auto *loaded = builder.CreateLoad(lower_type(element_type), address);
         v = owning(element_type) ? copy_value(i.type, loaded) : loaded;
+      } else if (borrowed_box_elements.contains(*i.result)) {
+        v = emit_borrowed_box_element(i, args[0], element_type, index);
       } else if (projected_vec_reads.contains(*i.result)) {
         v = checked_vec_load(args[0], element_type, index);
       } else if (borrowed_vec_reads && borrowed_vec_reads->reads.contains(*i.result)) {
@@ -2660,6 +2663,7 @@ class Emitter {
     identify_transferred_vec_pushes(f);
     identify_borrowed_getter_calls(f);
     identify_borrowed_index_receivers(f);
+    identify_borrowed_box_elements(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];

@@ -256,6 +256,77 @@ func c_slice_element(receiver usize, slice emitcore.Value, index emitcore.Value,
     return emitcore.runtime("lang_slice_at_v1", "ptr", [address, index], inout state);
 }
 
+// Keep the checked Vec read in both arms. Only the legacy arm owns and
+// retains the Box temporary, so the ordinary slot cleanup consults the
+// getter_temporary_owned flag for the read result.
+func c_fixed_cell_borrowed_read(id usize, receiver emitcore.Value, element usize,
+                                index emitcore.Value, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let loaded = c_checked_vec_load(receiver, element, index, inout state);
+    let fields = emitcore.aggregate_fields(element, option.Option[usize].None,
+        inout state);
+    if vec.len(fields) != 1 {
+        throw emitcore.invalid("borrowed Box element is not canonical");
+    }
+    let cell_name = emitcore.lower_type(fields[0].type_id, inout state);
+    let owner = emitvalues.c_extract(cell_name, loaded, 0, inout state);
+
+    // Mirror gc_free_vec_begin: the whole-program GC condition and the local
+    // Vec/Box capability condition must both hold. The Vec marker plus the
+    // absent observer is vec_rc_requires_runtime; the Box marker is separate.
+    state.d.gc_free_vec_move = true;
+    let gc_free = emitvalues.c_load("i1", emitcore.Value(type_name: "ptr",
+        reference: emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE)), inout state);
+    let runtime_required = emitvalues.vec_rc_requires_runtime(inout state);
+    let inline_vec = emitvalues.c_binop("xor", "i1", runtime_required.reference,
+        "true", inout state);
+    let marker = emitvalues.c_owner_marker(true, inout state);
+    let marked = emitvalues.c_icmp("ne", "ptr", marker.reference, "null", inout state);
+    let nonnull = emitvalues.c_icmp("ne", "ptr", owner.reference, "null", inout state);
+    var allowed = emitvalues.c_binop("and", "i1", gc_free.reference,
+        inline_vec.reference, inout state);
+    allowed = emitvalues.c_binop("and", "i1", allowed.reference, marked.reference,
+        inout state);
+    allowed = emitvalues.c_binop("and", "i1", allowed.reference, nonnull.reference,
+        inout state);
+
+    let fn_index = emitcore.current_function(state);
+    let fast = emitcore.new_block(fn_index, "box.element.fast", inout state);
+    let fallback = emitcore.new_block(fn_index, "box.element.runtime", inout state);
+    let ready = emitcore.new_block(fn_index, "box.element.borrowed", inout state);
+    let done = emitcore.new_block(fn_index, "box.element.done", inout state);
+    emitvalues.c_cond_branch(allowed, fast, fallback, inout state);
+
+    emitcore.position(fast, inout state);
+    let refs = emitvalues.c_load("i64", owner, inout state);
+    let adjusted = emitvalues.c_binop("sub", "i64", refs.reference, "1", inout state);
+    let invalid = emitvalues.c_icmp("uge", "i64", adjusted.reference,
+        "18446744073709551614", inout state);
+    emitvalues.c_cond_branch(invalid, fallback, ready, inout state);
+
+    emitcore.position(ready, inout state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(fallback, inout state);
+    let ignored = emitvalues.copy_value(element, loaded, inout state);
+    let copied = emitcore.here(state);
+    emitvalues.c_branch(done, inout state);
+
+    emitcore.position(done, inout state);
+    let owned = emitvalues.c_phi_begin("i1", inout state);
+    emitvalues.c_phi_set(owned, [
+        emitvalues.CPhiIncoming(value: emitvalues.c_false(), block: ready),
+        emitvalues.CPhiIncoming(value: emitcore.Value(type_name: "i1", reference: "true"),
+            block: copied),
+    ], inout state);
+    switch state.frame.getter_temporary_owned {
+        case option.Option.Some(values): map.insert(values, id, owned.value);
+        case option.Option.None:
+            throw emitcore.invalid("fixed-cell read has no temporary ownership table");
+    }
+    return loaded;
+}
+
 func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
                      state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let index_type = emitcore.value_type(state, instruction.inputs[1]);
@@ -284,6 +355,15 @@ func c_emit_vec_read(instruction nativeir.Instruction, args Vec[emitcore.Value],
             return loaded;
         }
         default: {}
+    }
+    switch instruction.result {
+        case option.Option.Some(id): {
+            if read_plan_marks(state.frame.immediate_fixed_cell_reads, id) {
+                return c_fixed_cell_borrowed_read(id, args[0], element_type, index,
+                    inout state);
+            }
+        }
+        case option.Option.None: {}
     }
     switch instruction.result {
         case option.Option.Some(id): {

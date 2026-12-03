@@ -466,6 +466,8 @@ func emit_function(native_index usize, comparisons option.Option[map.Map[usize, 
         }
     }
     identify_borrowed_getter_calls(function, inout state);
+    // A text-pattern restore may insert a retain between otherwise passive IR instructions.
+    if vec.len(text_restores) == 0 { identify_immediate_fixed_cell_reads(function, inout state); }
     identify_borrowed_index_receivers(function, inout state);
     if state.options.debug_info { emitdebug.debug_function(function, source, inout state); }
     let sig = emitcore.type_of(state, function.signature);
