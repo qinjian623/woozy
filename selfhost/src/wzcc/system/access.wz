@@ -18,6 +18,8 @@ pub func allows_module(operation u32, owner string, logical_path string) bool {
     if operation == 229 && logical_path == "std/deque" { return true; }
     if operation == 281 && logical_path == "std/set" { return true; }
     if (operation == 256 || operation == 274) && logical_path == "std/map" { return true; }
+    // std/net uses the same observer and runtime check before handling localhost.
+    if operation == 274 && logical_path == "std/net" { return true; }
     if operation == 248 && logical_path == "std/fmt" { return true; }
     if operation == 273 && (logical_path == "std/net" || logical_path == "std/strconv") { return true; }
     if logical_path == "std/csv" &&

@@ -38,6 +38,31 @@ func dns_domain(plan DnsResolverPlan, index usize) DnsName {
     return DnsName(start:usize(plan.d3_start),length:usize(plan.d3_len));
 }
 
+func dns_is_localhost(hostname string) bool {
+    const local_name string = "localhost";
+    let length = text.byte_len(local_name);
+    let bytes = text.byte_len(hostname);
+    if bytes != length && (bytes != length + 1 || text.byte_at(hostname,length) != 46) {
+        return false;
+    }
+    for var i usize = 0; i < length; i += 1 {
+        if dns_lower(text.byte_at(hostname,i)) != text.byte_at(local_name,i) { return false; }
+    }
+    return true;
+}
+
+func dns_localhost_v6(port u16) Address {
+    return Address(family:AF_INET6,port:port,flags:0,scope:0,reserved:0,
+                   data:[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]);
+}
+
+func dns_localhost_addresses(port u16, family i32) Vec[Address] {
+    const loopback_v4 u64 = 0x7f000001;
+    if family == AF_INET { return [ipv4_address(loopback_v4,port)]; }
+    if family == AF_INET6 { return [dns_localhost_v6(port)]; }
+    return [ipv4_address(loopback_v4,port),dns_localhost_v6(port)];
+}
+
 struct DnsIo {
     query Vec[u8];
     entropy Vec[u8];

@@ -192,6 +192,12 @@ pub func getaddrinfo(hostname string, port u16, family i32) Vec[Address] throws 
             } catch error os.Error {}
         }
     }
+    // Keep the existing resolver path when allocation and ARC effects are
+    // observable or the backend cannot prove it uses the closed Native runtime.
+    if (family == AF_INET || family == AF_INET6 || family == AF_UNSPEC) &&
+       dns_is_localhost(hostname) && !__woozy_vec_keep_copy_effects[Address]() {
+        return dns_localhost_addresses(port,family);
+    }
     let plan = os.check(__woozy_net_prepare_resolver(hostname,port,family));
     if plan.attempts == 0 { return plan.addresses; }
     return dns_lookup(plan,port,family);

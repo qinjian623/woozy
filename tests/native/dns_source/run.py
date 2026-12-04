@@ -194,8 +194,15 @@ def main():
         (out / "build.json").write_text(compiler.stdout)
         assert json.loads(compiler.stdout)["status"] == "ok"
         # The normal link uses the actual system resolver and its localhost path.
-        baseline = checked(out / "program", "localhost", "5353", "0")
-        assert baseline.stdout == "127.0.0.1\n::1\n" and not baseline.stderr
+        for host, family, expected in (
+            ("localhost", 0, "127.0.0.1\n::1\n"),
+            ("LOCALhost.", 2, "127.0.0.1\n"),
+            ("LocalHost.", 10, "::1\n"),
+            ("localhost", 999, "error 97\n"),
+            ("localhost..", 0, "error 22\n"),
+        ):
+            result = checked(out / "program", host, "5353", str(family))
+            assert result.stdout == expected and not result.stderr, (host, family, result)
         # This alternate link replaces only the OS-supplied nameserver plan.
         linked = out / "loopback"
         checked(args.clang, "-nostdlib", "-static", "--ld-path=" + str(args.lld),

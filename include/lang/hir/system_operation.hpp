@@ -589,6 +589,9 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
   if (logical_path == "std/map" &&
       (spec.operation == SystemOperation::vec_new_reserved ||
        spec.operation == SystemOperation::vec_keep_copy_effects)) return true;
+  // std/net uses the same observer and runtime check before handling localhost.
+  if (spec.operation == SystemOperation::vec_keep_copy_effects &&
+      logical_path == "std/net") return true;
   if (spec.operation == SystemOperation::text_append_utf8_range &&
       logical_path == "std/fmt") return true;
   if (spec.operation == SystemOperation::text_from_packed_ascii &&
