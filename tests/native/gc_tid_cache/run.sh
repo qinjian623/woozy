@@ -207,6 +207,10 @@ if build "hosted object gc_world" "$COMPILER" "${HOSTED[@]}" \
       "$BUILD_DIR/hosted_seccomp" registered-unregister
     run "hosted critical after unregister needs kernel tid" 101 'gc-world:gettid-failed:0' \
       "$BUILD_DIR/hosted_seccomp" unregistered-critical
+    run "hosted registered safe uses cached tid" 0 REGISTERED_SAFE_OK \
+      "$BUILD_DIR/hosted_seccomp" registered-safe
+    run "hosted safe after unregister needs kernel tid" 101 'gc-world:gettid-failed:0' \
+      "$BUILD_DIR/hosted_seccomp" unregistered-safe
   fi
 fi
 

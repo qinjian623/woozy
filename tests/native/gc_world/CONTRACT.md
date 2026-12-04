@@ -479,10 +479,11 @@ an unknown tid returns false and is left unregistered. A gettid failure is still
 the same terminal `gettid-failed` Panic as the other entry points.
 
 Linux freestanding code can use the TID cached in its own thread record.
-Linux Hosted critical entry and exit can reuse the TID recorded by a successful
-registration on the same thread. Removing the registration clears this cache.
-The fork child hook replaces it with the child's TID. Hosted registration,
-unregistration, and other GC world operations still obtain the kernel TID.
+Linux Hosted critical and safe regions can reuse the TID recorded by a
+successful registration on the same thread when entering or leaving a region.
+Removing the registration clears this cache. The fork child hook replaces it
+with the child's TID. Hosted registration, unregistration, and other GC world
+operations query the kernel when they need the TID.
 
 When a kernel TID lookup fails or returns a nonpositive value, the runtime calls
 `gc_panic_with_tid("gettid-failed", 0)`. That helper writes the record and calls

@@ -30,6 +30,10 @@ int check_owned_thread() noexcept {
   lang_gc_world_enter_critical_v1();
   lang_gc_world_leave_critical_v1();
   lang_gc_world_leave_critical_v1();
+  lang_gc_world_enter_safe_v1();
+  lang_gc_world_enter_safe_v1();
+  lang_gc_world_leave_safe_v1();
+  lang_gc_world_leave_safe_v1();
   if (fs_word_8() != dtv || fs_word_16() != self)
     return 12;
   if (!lang_gc_world_unregister_v1())

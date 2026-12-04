@@ -97,12 +97,28 @@ int registered_critical_mode(bool try_unregister) {
   return 0;
 }
 
-int unregistered_critical_mode() {
+int registered_safe_mode() {
+  if (!lang_gc_world_register_v1())
+    return 85;
+  if (!deny_gettid())
+    return 80;
+  lang_gc_world_enter_safe_v1();
+  lang_gc_world_enter_safe_v1();
+  lang_gc_world_leave_safe_v1();
+  lang_gc_world_leave_safe_v1();
+  std::puts("REGISTERED_SAFE_OK");
+  return 0;
+}
+
+int unregistered_region_mode(bool safe) {
   if (!lang_gc_world_register_v1() || !lang_gc_world_unregister_v1())
     return 85;
   if (!deny_gettid())
     return 80;
-  lang_gc_world_enter_critical_v1();
+  if (safe)
+    lang_gc_world_enter_safe_v1();
+  else
+    lang_gc_world_enter_critical_v1();
   return 84;
 }
 
@@ -163,7 +179,11 @@ int main(int argc, char **argv) {
   if (std::strcmp(argv[1], "registered-unregister") == 0)
     return registered_critical_mode(true);
   if (std::strcmp(argv[1], "unregistered-critical") == 0)
-    return unregistered_critical_mode();
+    return unregistered_region_mode(false);
+  if (std::strcmp(argv[1], "registered-safe") == 0)
+    return registered_safe_mode();
+  if (std::strcmp(argv[1], "unregistered-safe") == 0)
+    return unregistered_region_mode(true);
   if (std::strcmp(argv[1], "wake") == 0)
     return wake_mode();
   return 82;
