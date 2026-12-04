@@ -357,6 +357,14 @@ func check_replace() bool throws regex.Error {
 }
 
 func check_literal_operations() bool throws regex.Error {
+    let ascii = regex.compile("aa");
+    let slice = "Zaaaaa\0aaQ"[1:9];
+    if regex.replace_n(ascii, slice, "猫\0", 0) != slice ||
+       regex.replace_n(ascii, slice, "猫\0", 2) != "猫\0猫\0a\0aa" ||
+       regex.replace_n(ascii, slice, "", 8) != "a\0" ||
+       regex.replace_n(ascii, "a\0ase", "X", 3) != "a\0ase" {
+        return false;
+    }
     let literal = regex.compile("中😀");
     let grouped = regex.compile("(中😀)");
     let content = "_中😀中😀a中😀_";

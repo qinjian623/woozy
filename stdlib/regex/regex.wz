@@ -1239,16 +1239,49 @@ func replace_runes(input inout RuneInput, runner Runner, scratch Scratch, value 
     return text.join_cursor_ranges(value,ranges,replacement);
 }
 
+// On an ASCII subject, scalar indices are byte offsets. Starting later
+// literal searches does not require walking the subject from its beginning.
+func replace_ascii_literal_bounded(value string, needle string, replacement string,
+    maximum usize) string {
+    let first = text.find(value,needle);
+    switch first {
+        case option.Option.None: return value;
+        case option.Option.Some(position): {
+            let width = text.len(needle);
+            let ranges = vec.empty[u64]();
+            var found = position;
+            var start usize = 0;
+            var done = false;
+            for var index usize = 0; !done && index < maximum; index += 1 {
+                vec.push(ranges,u64(start));
+                vec.push(ranges,u64(found));
+                start = found + width;
+                if index + 1 == maximum { break; }
+                switch text.find_from(value,needle,start) {
+                    case option.Option.Some(next): found = next;
+                    case option.Option.None: done = true;
+                }
+            }
+            vec.push(ranges,u64(start));
+            vec.push(ranges,u64(text.byte_len(value)));
+            return text.join_cursor_ranges(value,ranges,replacement);
+        }
+    }
+}
+
 func replace_core(compiled Pattern, value string, replacement string,
     bounded bool, limit usize) string {
     if bounded && limit == 0 {
         return value;
     }
-    if !bounded {
-        switch compiled.literal {
-            case option.Option.Some(literal): return text.replace(value, literal, replacement);
-            case option.Option.None: {}
+    switch compiled.literal {
+        case option.Option.Some(literal): {
+            if !bounded { return text.replace(value, literal, replacement); }
+            if text.len(literal) != 0 && text.byte_len(value) == text.len(value) {
+                return replace_ascii_literal_bounded(value,literal,replacement,limit);
+            }
         }
+        case option.Option.None: {}
     }
     let positions = compiled.nfa.positions;
     if (positions & POSITION_CONSUMING) == 0 {
