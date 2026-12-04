@@ -1315,7 +1315,7 @@ bool starts_with(const char *text, const char *prefix) noexcept {
 
 LANG_NATIVE_NO_STACK_PROTECTOR
 void parse_resolv_buffer(char *buffer, uint64_t length, bool truncated,
-                         ResolverConfig *config) noexcept {
+                         ResolverConfig *config, bool servers_only = false) noexcept {
   char *cursor = buffer;
   char *end = buffer + length;
   while (cursor < end) {
@@ -1361,8 +1361,8 @@ void parse_resolv_buffer(char *buffer, uint64_t length, bool truncated,
           config->server_count += 1;
         }
       }
-    } else if (same_text(keyword, "search") ||
-               same_text(keyword, "domain")) {
+    } else if (!servers_only && (same_text(keyword, "search") ||
+                                same_text(keyword, "domain"))) {
       config->search_count = 0;
       for (;;) {
         char *domain = next_token(&state, line_end);
@@ -1379,7 +1379,7 @@ void parse_resolv_buffer(char *buffer, uint64_t length, bool truncated,
         }
         if (same_text(keyword, "domain")) break;
       }
-    } else if (same_text(keyword, "options")) {
+    } else if (!servers_only && same_text(keyword, "options")) {
       for (;;) {
         char *option = next_token(&state, line_end);
         if (option == nullptr) break;
@@ -1477,10 +1477,13 @@ struct LookupPending {
 #endif
 };
 
+enum class LookupPreparation { expanded, domains, raw_config };
+
 LANG_NATIVE_NO_STACK_PROTECTOR
-int64_t prepare_lookup(const LangText *hostname, uint16_t port,
-                       int32_t family, LangVec **out,
-                       LookupPending *pending, bool expand = true) noexcept {
+int64_t prepare_lookup(
+    const LangText *hostname, uint16_t port, int32_t family, LangVec **out,
+    LookupPending *pending,
+    LookupPreparation preparation = LookupPreparation::expanded) noexcept {
   if (out == nullptr) return kErrFault;
   if (family != 0 && family != kAfInet && family != kAfInet6)
     return kErrAfNoSupport;
@@ -1523,7 +1526,7 @@ int64_t prepare_lookup(const LangText *hostname, uint16_t port,
 
 #if defined(__APPLE__)
   (void)pending;
-  (void)expand;
+  (void)preparation;
   // Preserve absolute names when handing search policy to the system resolver.
   if (absolute) {
     name[name_length] = '.';
@@ -1536,9 +1539,11 @@ int64_t prepare_lookup(const LangText *hostname, uint16_t port,
   if (result < 0) return result;
   if (candidates.count != 0) return build_result(candidates, port, out);
 
-  result = parse_resolv(&pending->config);
-  if (result < 0) return result;
-  if (!expand) {
+  if (preparation != LookupPreparation::raw_config) {
+    result = parse_resolv(&pending->config);
+    if (result < 0) return result;
+  }
+  if (preparation != LookupPreparation::expanded) {
     copy_string(pending->hostname, name, name_length);
     pending->absolute = absolute;
     return 1;
@@ -1687,6 +1692,7 @@ int64_t lang_net_prepare_resolver_v1(const LangText *hostname, uint16_t port,
   static_assert(sizeof(LangDnsResolverPlan) == 88);
   static_assert(offsetof(LangDnsResolverPlan, absolute) == 36);
   static_assert(offsetof(LangDnsResolverPlan, legacy) == 37);
+  static_assert(offsetof(LangDnsResolverPlan, raw_config) == 38);
   static_assert(offsetof(LangDnsResolverPlan, host_len) == 40);
   static_assert(offsetof(LangDnsResolverPlan, scratch) == 80);
   if (!out) return kErrFault;
@@ -1707,7 +1713,8 @@ int64_t lang_net_prepare_resolver_v1(const LangText *hostname, uint16_t port,
   }
   LookupPending pending;
   LangVec *addresses = nullptr;
-  const auto status = prepare_lookup(hostname, port, family, &addresses, &pending, false);
+  const auto status = prepare_lookup(hostname, port, family, &addresses,
+                                     &pending, LookupPreparation::domains);
   if (status < 0) return status;
   LangDnsResolverPlan plan{};
   if (status == 0) {
@@ -1774,12 +1781,75 @@ int64_t lang_net_prepare_resolver_v1(const LangText *hostname, uint16_t port,
 #endif
 }
 
-int64_t lang_net_dns_buffer_v1(LangVec **out) noexcept {
+LANG_NATIVE_NO_STACK_PROTECTOR
+int64_t lang_net_prepare_resolver_v2(const LangText *hostname, uint16_t port,
+                                    int32_t family, LangDnsResolverPlan *out) noexcept {
+#if defined(__linux__)
   if (!out) return kErrFault;
-  auto *buffer = lang_vec_try_empty_bytes_v1(kMaxDnsMessage);
+  if (lang_vec_observe_v1 == nullptr) {
+    LangVec *addresses = nullptr;
+    LookupPending pending;
+    const auto prepared = prepare_lookup(hostname, port, family, &addresses,
+                                         &pending, LookupPreparation::raw_config);
+    if (prepared < 0) return prepared;
+    LangDnsResolverPlan plan{};
+    if (prepared == 0) {
+      plan.addresses = addresses;
+      plan.data = lang_vec_new_v1(0, 1, nullptr, nullptr);
+      plan.servers = lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop);
+    } else {
+      static constexpr char resolv_path[] = "/etc/resolv.conf";
+      char config[kResolvBufferBytes];
+      uint64_t length = 0;
+      const auto read = read_file(resolv_path, sizeof(resolv_path) - 1, config,
+                                  sizeof(config), &length);
+      if (read < 0) return read;
+      // The old path rejected a file without a nameserver before allocating
+      // a plan. Keep numeric server parsing here so that error ordering
+      // survives the transfer of search and options parsing to Woozy.
+      char server_scan[kResolvBufferBytes];
+      for (uint64_t i = 0; i <= length; ++i) server_scan[i] = config[i];
+      ResolverConfig servers{};
+      parse_resolv_buffer(server_scan, length, length == sizeof(config) - 1,
+                          &servers, true);
+      if (servers.server_count == 0) return kErrInval;
+      const auto host_len = text_length(pending.hostname);
+      auto *data = lang_vec_try_empty_bytes_v1(host_len + length);
+      if (!data) return kErrNoMem;
+      auto *bytes = static_cast<char *>(data->data);
+      for (uint64_t i = 0; i < host_len; ++i) bytes[i] = pending.hostname[i];
+      for (uint64_t i = 0; i < length; ++i) bytes[host_len + i] = config[i];
+      data->length = data->initialized = host_len + length;
+      plan.addresses = lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop);
+      plan.data = data;
+      plan.servers = lang_vec_new_v1(servers.server_count, sizeof(LangNetAddress),
+                                     address_copy, address_drop);
+      for (uint64_t i = 0; i < servers.server_count; ++i) {
+        const auto server = nameserver(servers, i);
+        lang_vec_init_v1(plan.servers, &server);
+      }
+      plan.host_len = static_cast<uint32_t>(host_len);
+      plan.absolute = pending.absolute;
+      plan.raw_config = true;
+    }
+    *out = plan;
+    return 0;
+  }
+#endif
+  return lang_net_prepare_resolver_v1(hostname, port, family, out);
+}
+
+int64_t lang_net_dns_plan_buffer_v1(uint64_t capacity, LangVec **out) noexcept {
+  if (!out) return kErrFault;
+  if (capacity > kMaxDnsMessage) return kErrInval;
+  auto *buffer = lang_vec_try_empty_bytes_v1(capacity);
   if (!buffer) return kErrNoMem;
   *out = buffer;
   return 0;
+}
+
+int64_t lang_net_dns_buffer_v1(LangVec **out) noexcept {
+  return lang_net_dns_plan_buffer_v1(kMaxDnsMessage, out);
 }
 
 int64_t lang_net_dns_transfer_v1(const LangNetAddress *server, const LangVec *query,

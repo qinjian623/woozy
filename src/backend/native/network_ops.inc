@@ -26,11 +26,13 @@
     case SystemOperation::net_inet_ntop: name = "lang_net_format_address_v1"; output = true; break;
     case SystemOperation::net_lookup: name = "lang_net_lookup_v1"; output = true; break;
     case SystemOperation::net_prepare_resolver:
-      name = "lang_net_prepare_resolver_v1"; output = true; break;
+      name = "lang_net_prepare_resolver_v2"; output = true; break;
     case SystemOperation::net_prepare_lookup:
       name = "lang_net_prepare_lookup_v1"; output = true; break;
     case SystemOperation::net_dns_buffer:
       name = "lang_net_dns_buffer_v1"; output = true; break;
+    case SystemOperation::net_dns_plan_buffer:
+      name = "lang_net_dns_plan_buffer_v1"; output = true; break;
     case SystemOperation::net_dns_transfer:
       name = "lang_net_dns_transfer_v1"; break;
     default: return nullptr;

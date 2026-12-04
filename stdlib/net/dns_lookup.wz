@@ -17,7 +17,7 @@ pub struct DnsLookupPlan {
 
 pub struct DnsResolverPlan {
     addresses Vec[Address]; data Vec[u8]; servers Vec[Address];
-    attempts u32; timeout_ms i32; ndots u32; absolute bool; legacy bool;
+    attempts u32; timeout_ms i32; ndots u32; absolute bool; legacy bool; raw_config bool;
     host_len u32;
     search_count u32;
     d0_start u32;

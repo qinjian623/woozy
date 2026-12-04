@@ -1,0 +1,248 @@
+package net;
+
+import "std/os" as os;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const DNS_RESOLV_LIMIT usize = 8191;
+const DNS_RESOLV_DOMAINS usize = 4;
+const DNS_BAD_OPTION u32 = 0xffffffff;
+
+struct DnsResolvConfig {
+    domains DnsConfigDomains;
+    timeout u32;
+    attempts u32;
+    ndots u32;
+}
+
+struct DnsConfigDomains {
+    count usize;
+    first DnsName;
+    second DnsName;
+    third DnsName;
+    fourth DnsName;
+}
+
+func dns_config_domains() DnsConfigDomains {
+    let empty = DnsName(start:0,length:0);
+    return DnsConfigDomains(count:0,first:empty,second:empty,third:empty,fourth:empty);
+}
+
+func dns_config_domain_at(domains DnsConfigDomains, index usize) DnsName {
+    switch index {
+        case 0: return domains.first;
+        case 1: return domains.second;
+        case 2: return domains.third;
+        default: return domains.fourth;
+    }
+}
+
+func dns_config_put_domain(domains inout DnsConfigDomains, domain DnsName) {
+    switch domains.count {
+        case 0: domains.first = domain;
+        case 1: domains.second = domain;
+        case 2: domains.third = domain;
+        case 3: domains.fourth = domain;
+        default: return;
+    }
+    domains.count += 1;
+}
+
+func dns_config_space(byte u8) bool {
+    return byte == 0 || byte == 9 || byte == 13 || byte == 32;
+}
+
+func dns_config_token(source Vec[u8], end usize, cursor inout usize) DnsName {
+    for cursor < end && dns_config_space(source[cursor]) {
+        cursor += 1;
+    }
+    let start = cursor;
+    for cursor < end && !dns_config_space(source[cursor]) {
+        cursor += 1;
+    }
+    return DnsName(start:start,length:cursor-start);
+}
+
+func dns_config_prefix(source Vec[u8], token DnsName, prefix string) bool {
+    let width = text.byte_len(prefix);
+    if token.length < width { return false; }
+    for var i usize = 0; i < width; i += 1 {
+        if source[token.start+i] != text.byte_at(prefix,i) { return false; }
+    }
+    return true;
+}
+
+func dns_config_word(source Vec[u8], token DnsName, word string) bool {
+    return token.length == text.byte_len(word) && dns_config_prefix(source,token,word);
+}
+
+// Resolver limits are checked as each digit arrives, before updating options.
+func dns_config_number(source Vec[u8], token DnsName, skip usize,
+                       min u32, max u32) u32 {
+    if token.length <= skip { return DNS_BAD_OPTION; }
+    var value u32 = 0;
+    for var i = token.start+skip; i < token.start+token.length; i += 1 {
+        let byte = source[i];
+        if byte < 48 || byte > 57 { return DNS_BAD_OPTION; }
+        value = 10*value+u32(byte-48);
+        if value > max { return DNS_BAD_OPTION; }
+    }
+    if value < min { return DNS_BAD_OPTION; }
+    return value;
+}
+
+func dns_config_domain(source Vec[u8], token DnsName) DnsName {
+    let invalid = DnsName(start:0,length:0);
+    if token.length == 0 { return invalid; }
+    var width = token.length;
+    if source[token.start+width-1] == 46 { width -= 1; }
+    if width == 0 || width > DNS_MAX_NAME { return invalid; }
+    var label usize = 0;
+    for var i usize = 0; i < width; i += 1 {
+        let byte = source[token.start+i];
+        if byte == 46 {
+            if label == 0 { return invalid; }
+            label = 0;
+        } else {
+            if !dns_name_char(byte) { return invalid; }
+            label += 1;
+            if label > 63 { return invalid; }
+        }
+    }
+    if label == 0 { return invalid; }
+    return DnsName(start:token.start,length:width);
+}
+
+func dns_config_options(source Vec[u8], first usize, finish usize,
+                        config inout DnsResolvConfig) {
+    var cursor = first;
+    for cursor < finish {
+        let word = dns_config_token(source,finish,inout cursor);
+        if dns_config_prefix(source,word,"timeout:") {
+            let value = dns_config_number(source,word,8,1,30);
+            if value != DNS_BAD_OPTION { config.timeout = value; }
+        } else if dns_config_prefix(source,word,"attempts:") {
+            let value = dns_config_number(source,word,9,1,5);
+            if value != DNS_BAD_OPTION { config.attempts = value; }
+        } else if dns_config_prefix(source,word,"ndots:") {
+            let value = dns_config_number(source,word,6,0,15);
+            if value != DNS_BAD_OPTION { config.ndots = value; }
+        }
+    }
+}
+
+func dns_config_line(source Vec[u8], first usize, finish usize,
+                     config inout DnsResolvConfig) {
+    // Match resolver tokenization: an embedded NUL ends the comment scan
+    // but remains a token separator for the rest of the line.
+    var end = first;
+    for end < finish && source[end] != 0 && source[end] != 35 { end += 1; }
+    if end == finish || source[end] == 0 { end = finish; }
+    var cursor = first;
+    let keyword = dns_config_token(source,end,inout cursor);
+    let single = dns_config_word(source,keyword,"domain");
+    if single || dns_config_word(source,keyword,"search") {
+        var domains = dns_config_domains();
+        for cursor < end && domains.count < DNS_RESOLV_DOMAINS {
+            let token = dns_config_token(source,end,inout cursor);
+            let domain = dns_config_domain(source,token);
+            if domain.length != 0 { dns_config_put_domain(inout domains,domain); }
+            if single { break; }
+        }
+        config.domains = domains;
+        return;
+    }
+    if dns_config_word(source,keyword,"options") {
+        dns_config_options(source,cursor,end,inout config);
+    }
+}
+
+func dns_parse_resolv(source Vec[u8], first usize) DnsResolvConfig {
+    var config = DnsResolvConfig(domains:dns_config_domains(),
+                                timeout:5,attempts:2,ndots:1);
+    let size = vec.len(source)-first;
+    var end = vec.len(source);
+    if size >= DNS_RESOLV_LIMIT { end = first+DNS_RESOLV_LIMIT; }
+    var start = first;
+    for start < end {
+        var newline = start;
+        for newline < end && source[newline] != 10 { newline += 1; }
+        // The native reader treats a full buffer as potentially truncated,
+        // even when the actual file ends exactly at the byte limit.
+        if newline == end && size >= DNS_RESOLV_LIMIT { break; }
+        dns_config_line(source,start,newline,inout config);
+        start = newline+1;
+    }
+    return config;
+}
+
+func dns_config_same_domain(source Vec[u8], left DnsName, right DnsName) bool {
+    if left.length != right.length { return false; }
+    for var i usize = 0; i < left.length; i += 1 {
+        if dns_lower(source[left.start+i]) != dns_lower(source[right.start+i]) { return false; }
+    }
+    return true;
+}
+
+func dns_config_select_domains(source Vec[u8], config DnsConfigDomains, host_len usize)
+    DnsConfigDomains {
+    var domains = dns_config_domains();
+    for var i usize = 0; i < config.count; i += 1 {
+        let domain = dns_config_domain_at(config,i);
+        if host_len+1+domain.length > DNS_MAX_NAME { continue; }
+        var seen = false;
+        for var prior usize = 0; prior < domains.count; prior += 1 {
+            if dns_config_same_domain(source,dns_config_domain_at(domains,prior),domain) {
+                seen = true;
+                break;
+            }
+        }
+        if !seen { dns_config_put_domain(inout domains,domain); }
+    }
+    return domains;
+}
+
+func dns_config_span(plan inout DnsResolverPlan, index usize, start u32, length u32) {
+    switch index {
+        case 0: { plan.d0_start = start; plan.d0_len = length; }
+        case 1: { plan.d1_start = start; plan.d1_len = length; }
+        case 2: { plan.d2_start = start; plan.d2_len = length; }
+        case 3: { plan.d3_start = start; plan.d3_len = length; }
+        default: {}
+    }
+}
+
+func dns_configure_plan(plan inout DnsResolverPlan) throws os.Error {
+    let host_len = usize(plan.host_len);
+    let file = plan.data;
+    let config = dns_parse_resolv(file,host_len);
+    var domains = dns_config_domains();
+    if !plan.absolute { domains = dns_config_select_domains(file,config.domains,host_len); }
+    let scratch = host_len+1;
+    var size = scratch;
+    for var i usize = 0; i < domains.count; i += 1 {
+        size += dns_config_domain_at(domains,i).length;
+    }
+    // Parsing only records spans. Report allocation failure through os.Error,
+    // then fill the exact checked buffer and release the file before I/O.
+    let query = os.check(__woozy_net_dns_plan_buffer(size));
+    vec.resize(query,size,0);
+    for var i usize = 0; i < host_len; i += 1 { query[i] = file[i]; }
+    query[host_len] = 46;
+    var offset = scratch;
+    for var i usize = 0; i < domains.count; i += 1 {
+        let domain = dns_config_domain_at(domains,i);
+        dns_config_span(inout plan,i,u32(offset),u32(domain.length));
+        for var j usize = 0; j < domain.length; j += 1 {
+            query[offset+j] = dns_lower(file[domain.start+j]);
+        }
+        offset += domain.length;
+    }
+    plan.data = query;
+    plan.attempts = config.attempts;
+    plan.timeout_ms = i32(config.timeout)*1000;
+    plan.ndots = config.ndots;
+    plan.scratch = u32(scratch);
+    plan.search_count = u32(domains.count);
+    plan.raw_config = false;
+}

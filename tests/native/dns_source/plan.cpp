@@ -16,9 +16,9 @@ void address_drop(void *value) {
 }
 }
 
-extern "C" int64_t __real_lang_net_prepare_resolver_v1(const LangText *, uint16_t, int32_t, LangDnsResolverPlan *) noexcept;
-extern "C" int64_t __wrap_lang_net_prepare_resolver_v1(const LangText *name, uint16_t port, int32_t family, LangDnsResolverPlan *out) noexcept {
-  if (eq(name,"localhost") || family==999) return __real_lang_net_prepare_resolver_v1(name,port,family,out);
+extern "C" int64_t __real_lang_net_prepare_resolver_v2(const LangText *, uint16_t, int32_t, LangDnsResolverPlan *) noexcept;
+extern "C" int64_t __wrap_lang_net_prepare_resolver_v2(const LangText *name, uint16_t port, int32_t family, LangDnsResolverPlan *out) noexcept {
+  if (eq(name,"localhost") || family==999) return __real_lang_net_prepare_resolver_v2(name,port,family,out);
   const bool search=eq(name,"search.test");
   const bool failover=eq(name,"failover.test");
   auto *data=lang_vec_new_v1(4,1,nullptr,nullptr);

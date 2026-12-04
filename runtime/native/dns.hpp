@@ -19,9 +19,10 @@
 // hostnames are ASCII/punycode and the resolver uses `bytes` exclusively.
 // LangText.owner is borrowed and not retained.
 
-// The compiler-private std/net record has this exact field order. A zero
-// attempt count means the host resolver or local handling already completed;
-// otherwise read the NUL-separated normalized queries and ordered servers.
+// The compiler-private std/net record has this exact field order.
+// For a raw v2 plan, data holds the normalized hostname followed by
+// configuration bytes and servers already holds the numeric nameservers.
+// Otherwise a zero attempt count means the lookup already completed.
 // Private plan: data contains hostname followed by normalized search domains;
 // domain ranges index data after hostname and a dot.  Wz moves each domain
 // forward to immediately after that dot before issuing its query.
@@ -34,6 +35,7 @@ struct LangDnsResolverPlan {
   uint32_t ndots;
   bool absolute;
   bool legacy;
+  bool raw_config;
   uint32_t host_len;
   uint32_t search_count;
   uint32_t d0_start, d0_len, d1_start, d1_len;
@@ -90,9 +92,20 @@ int64_t lang_net_lookup_v1(const LangText *hostname, uint16_t port,
 // Successful output owns its three vectors. Output is unchanged on failure.
 int64_t lang_net_prepare_lookup_v1(const LangText *, uint16_t, int32_t,
                                   LangDnsLookupPlan *) noexcept;
+// v1 returns a prepared plan. v2 can return raw Linux resolver bytes after
+// the normalized hostname in data; raw_config marks that layout. On other
+// paths v2 returns a prepared plan with raw_config false. On failure neither
+// entry writes the output record.
+int64_t lang_net_prepare_resolver_v1(const LangText *, uint16_t, int32_t,
+                                    LangDnsResolverPlan *) noexcept;
+int64_t lang_net_prepare_resolver_v2(const LangText *, uint16_t, int32_t,
+                                    LangDnsResolverPlan *) noexcept;
+
 // Return an empty reusable byte buffer or -ENOMEM. No packet bytes are
 // published until transfer returns their initialized length.
 int64_t lang_net_dns_buffer_v1(LangVec **) noexcept;
+// Allocate a bounded query-name buffer without panicking on allocation failure.
+int64_t lang_net_dns_plan_buffer_v1(uint64_t capacity, LangVec **) noexcept;
 // Transfer one packet. 0 is UDP and 1 is TCP, under a single absolute
 // monotonic deadline. The response starts empty on each attempt.
 int64_t lang_net_dns_transfer_v1(const LangNetAddress *, const LangVec *,

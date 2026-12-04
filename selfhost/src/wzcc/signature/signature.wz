@@ -138,6 +138,7 @@ func standard_fields(base string) Vec[FieldSpec] {
         field(fields, "ndots", "u32");
         field(fields, "absolute", "bool");
         field(fields, "legacy", "bool");
+        field(fields, "raw_config", "bool");
         field(fields, "host_len", "u32");
         field(fields, "search_count", "u32");
         field(fields, "d0_start", "u32");

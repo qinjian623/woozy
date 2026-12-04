@@ -204,6 +204,7 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 103, name: "__woozy_net_inet_pton", result: "Result[std/net.Address,i32]", parameters: ["i32", "string"], owner: "std/net", type_arity: 0),
         OperationSpec(operation: 104, name: "__woozy_net_inet_ntop", result: "Result[string,i32]", parameters: ["std/net.Address"], owner: "std/net", type_arity: 0),
         OperationSpec(operation: 105, name: "__woozy_net_lookup", result: "Result[Vec[std/net.Address],i32]", parameters: ["string", "u16", "i32"], owner: "std/net", type_arity: 0),
+        OperationSpec(operation: 283, name: "__woozy_net_dns_plan_buffer", result: "Result[Vec[u8],i32]", parameters: ["usize"], owner: "std/net", type_arity: 0),
         OperationSpec(operation: 282, name: "__woozy_net_prepare_resolver", result: "Result[std/net.DnsResolverPlan,i32]", parameters: ["string", "u16", "i32"], owner: "std/net", type_arity: 0),
         OperationSpec(operation: 260, name: "__woozy_net_prepare_lookup", result: "Result[std/net.DnsLookupPlan,i32]", parameters: ["string", "u16", "i32"], owner: "std/net", type_arity: 0),
         OperationSpec(operation: 261, name: "__woozy_net_dns_buffer", result: "Result[Vec[u8],i32]", parameters: [], owner: "std/net", type_arity: 0),

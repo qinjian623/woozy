@@ -172,6 +172,32 @@ def exercise(binary):
     return len(cases)
 
 
+def exercise_resolver_files(binary, observed):
+    queries = {
+        "search.test": ["search.test.absent"] * 2 + ["search.test.found"] * 2 + ["search.test"] * 2,
+        "search.test.": ["search.test"] * 2,
+    }
+    cases = {
+        "local.test": ("192.0.2.42\n", "pl11"),
+        "missing.test": ("error 2\n", "pe10"),
+        "open-error.test": ("error 13\n", "pe10"),
+        "read-error.test": ("error 5\n", "pe11"),
+        "close-error.test": ("error 5\n", "pe11"),
+        "memory.test": ("error 12\n", "pe11"),
+    }
+    for name in ("empty.test", "limit.test", "empty-memory.test"):
+        cases[name] = ("error 22\n", "pe11")
+    for name in queries:
+        cases[name] = ("error 2\n", "pl11" if observed else "pr11")
+    if not observed:
+        cases["query-memory.test"] = ("error 12\n", "pr11")
+    for name, (expected, state) in cases.items():
+        run = checked(binary, name, "443", "2")
+        assert run.stdout == expected, (name, observed, run)
+        assert run.stderr.splitlines() == [state] + queries.get(name, []), (name, observed, run)
+    return len(cases)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True)
@@ -186,6 +212,21 @@ def main():
     checked(args.clang, "-std=c++20", "-ffreestanding", "-fno-stack-protector",
             "-fno-rtti", "-fno-exceptions", "-I" + str(test.parents[2] / "runtime/native"),
             "-c", test / "plan.cpp", "-o", plan_obj)
+    file_variants = []
+    build_flags = ["-std=c++20", "-ffreestanding", "-fno-stack-protector",
+                   "-fno-rtti", "-fno-exceptions", "-I" + str(test.parents[2] / "runtime/native")]
+    for observed in (False, True):
+        label = "observer" if observed else "plain"
+        fixture_obj = args.out / f"resolver-{label}.o"
+        definitions = ["-DSTRONG_OBSERVER"] if observed else []
+        checked(args.clang, *build_flags, *definitions, "-c", test / "resolv_files.cpp", "-o", fixture_obj)
+        file_variants.append((observed, label, fixture_obj))
+    resolver_wraps = [
+        "-Wl,--wrap=lang_net_prepare_resolver_v2", "-Wl,--wrap=lang_os_open_v1",
+        "-Wl,--wrap=lang_os_read_v1", "-Wl,--wrap=lang_os_close_v1",
+        "-Wl,--wrap=lang_vec_try_empty_bytes_v1", "-Wl,--wrap=lang_free_v1",
+        "-Wl,--wrap=lang_net_dns_transfer_v1",
+    ]
     for opt in (0, 2):
         out = args.out / f"O{opt}"
         compiler = checked(args.cli, "build", "--project", test / "fixture/lang.toml",
@@ -206,9 +247,15 @@ def main():
         # This alternate link replaces only the OS-supplied nameserver plan.
         linked = out / "loopback"
         checked(args.clang, "-nostdlib", "-static", "--ld-path=" + str(args.lld),
-                "-Wl,--wrap=lang_net_prepare_resolver_v1", out / "program.o", plan_obj,
+                "-Wl,--wrap=lang_net_prepare_resolver_v2", out / "program.o", plan_obj,
                 args.runtime, "-o", linked)
         print(f"Native O{opt}: {exercise(linked)} local DNS cases passed", flush=True)
+        for observed, label, fixture_obj in file_variants:
+            linked = out / f"resolver-{label}"
+            checked(args.clang, "-nostdlib", "-static", "--ld-path=" + str(args.lld),
+                    *resolver_wraps, out / "program.o", fixture_obj, args.runtime, "-o", linked)
+            count = exercise_resolver_files(linked, observed)
+            print(f"Native O{opt}, {label}: {count} resolver file cases passed", flush=True)
 
 
 if __name__ == "__main__":

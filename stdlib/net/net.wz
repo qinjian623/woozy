@@ -198,7 +198,8 @@ pub func getaddrinfo(hostname string, port u16, family i32) Vec[Address] throws 
        dns_is_localhost(hostname) && !__woozy_vec_keep_copy_effects[Address]() {
         return dns_localhost_addresses(port,family);
     }
-    let plan = os.check(__woozy_net_prepare_resolver(hostname,port,family));
+    var plan = os.check(__woozy_net_prepare_resolver(hostname,port,family));
+    if plan.raw_config { dns_configure_plan(inout plan); }
     if plan.attempts == 0 { return plan.addresses; }
     return dns_lookup(plan,port,family);
 }
