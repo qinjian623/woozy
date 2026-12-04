@@ -1,7 +1,5 @@
-// Hosted fallback check: gc_world.cpp has no start.cpp in the hosted archive,
-// so its private tid-cache hooks stay unresolved/empty. Registration must use
-// the raw gettid path and must not write the C library's FS words (glibc keeps
-// its DTV and self pointer at FS:0x8 and FS:0x10 on x86_64).
+// Hosted registration and critical sections must preserve the C library's
+// FS words (glibc keeps its DTV and self pointer at FS:0x8 and FS:0x10 on x86_64).
 
 #include "gc_world.hpp"
 
@@ -28,6 +26,10 @@ int check_owned_thread() noexcept {
   const uintptr_t self = fs_word_16();
   if (!lang_gc_world_register_v1())
     return 11;
+  lang_gc_world_enter_critical_v1();
+  lang_gc_world_enter_critical_v1();
+  lang_gc_world_leave_critical_v1();
+  lang_gc_world_leave_critical_v1();
   if (fs_word_8() != dtv || fs_word_16() != self)
     return 12;
   if (!lang_gc_world_unregister_v1())

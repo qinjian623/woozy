@@ -79,6 +79,33 @@ int gettid_mode() {
   return 84;
 }
 
+int registered_critical_mode(bool try_unregister) {
+  if (!lang_gc_world_register_v1())
+    return 85;
+  if (!deny_gettid())
+    return 80;
+  lang_gc_world_enter_critical_v1();
+  lang_gc_world_enter_critical_v1();
+  lang_gc_world_leave_critical_v1();
+  lang_gc_world_leave_critical_v1();
+  std::puts("REGISTERED_CRITICAL_OK");
+  std::fflush(stdout);
+  if (try_unregister) {
+    (void)lang_gc_world_unregister_v1();
+    return 84;
+  }
+  return 0;
+}
+
+int unregistered_critical_mode() {
+  if (!lang_gc_world_register_v1() || !lang_gc_world_unregister_v1())
+    return 85;
+  if (!deny_gettid())
+    return 80;
+  lang_gc_world_enter_critical_v1();
+  return 84;
+}
+
 int wake_mode() {
   if (!lang_gc_world_register_v1())
     return 85;
@@ -131,6 +158,12 @@ int main(int argc, char **argv) {
     return fast_path_mode();
   if (std::strcmp(argv[1], "gettid") == 0)
     return gettid_mode();
+  if (std::strcmp(argv[1], "registered-critical") == 0)
+    return registered_critical_mode(false);
+  if (std::strcmp(argv[1], "registered-unregister") == 0)
+    return registered_critical_mode(true);
+  if (std::strcmp(argv[1], "unregistered-critical") == 0)
+    return unregistered_critical_mode();
   if (std::strcmp(argv[1], "wake") == 0)
     return wake_mode();
   return 82;

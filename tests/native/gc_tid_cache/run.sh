@@ -3,8 +3,8 @@
 #
 # Core: a real -nostdlib/-static ELF linked with start.cpp, thread.cpp and the
 # GC runtime checks main/Native TCBs and fork-child cache refresh.
-# Hosted: links gc_world.cpp without start.cpp and checks that the libc FS
-# words are not modified by the raw-getttid fallback.
+# Hosted: checks that the TID cache leaves libc thread fields intact and
+# that operations requiring a kernel TID lookup still report its failure.
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -186,6 +186,7 @@ if [ "$CORE_OBJECTS_OK" = "1" ]; then
 fi
 
 if build "hosted object gc_world" "$COMPILER" "${HOSTED[@]}" \
+    -DLANG_GC_HOSTED_TLS \
     -c "$ROOT/runtime/native/gc_world.cpp" -o "$BUILD_DIR/hosted_gc_world.o" &&
    build "hosted object alloc" "$COMPILER" "${HOSTED[@]}" \
     -c "$ROOT/runtime/native/alloc.cpp" -o "$BUILD_DIR/hosted_alloc.o" &&
@@ -194,8 +195,19 @@ if build "hosted object gc_world" "$COMPILER" "${HOSTED[@]}" \
     "$BUILD_DIR/hosted_alloc.o" -o "$BUILD_DIR/hosted_tls"; then
   check_hosted_weak_hooks "$BUILD_DIR/hosted_gc_world.o" \
     "$BUILD_DIR/hosted_nm_undefined.txt"
-  run "hosted TLS fallback execution" 0 GC_TID_CACHE_HOSTED_OK \
+  run "hosted TLS execution" 0 GC_TID_CACHE_HOSTED_OK \
     "$BUILD_DIR/hosted_tls"
+  if build "hosted seccomp test binary" "$COMPILER" "${HOSTED[@]}" \
+      "$ROOT/tests/native/gc_world/gc_world_seccomp_test.cpp" \
+      "$BUILD_DIR/hosted_gc_world.o" "$BUILD_DIR/hosted_alloc.o" \
+      -o "$BUILD_DIR/hosted_seccomp"; then
+    run "hosted registered critical uses cached tid" 0 REGISTERED_CRITICAL_OK \
+      "$BUILD_DIR/hosted_seccomp" registered-critical
+    run "hosted unregister needs kernel tid" 101 'gc-world:gettid-failed:0' \
+      "$BUILD_DIR/hosted_seccomp" registered-unregister
+    run "hosted critical after unregister needs kernel tid" 101 'gc-world:gettid-failed:0' \
+      "$BUILD_DIR/hosted_seccomp" unregistered-critical
+  fi
 fi
 
 echo

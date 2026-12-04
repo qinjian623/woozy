@@ -61,6 +61,7 @@ add_library(lang_hosted_public OBJECT
   ${LANG_NATIVE_ROOT}/runtime/hosted/ffi_process.cpp
   ${LANG_MATH_C_SOURCES})
 target_compile_features(lang_hosted_public PRIVATE cxx_std_20)
+target_compile_definitions(lang_hosted_public PRIVATE LANG_GC_HOSTED_TLS)
 target_compile_options(lang_hosted_public PRIVATE
   -fPIC -ffreestanding -fno-builtin -fno-exceptions -fno-rtti
   -fno-sanitize=all -fno-builtin-memcpy -fno-builtin-memset

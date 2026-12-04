@@ -196,6 +196,26 @@ ThreadId current_tid() noexcept {
   return static_cast<ThreadId>(tid);
 }
 
+#if defined(__linux__) && defined(LANG_GC_HOSTED_TLS)
+constinit thread_local ThreadId registered_critical_tid = 0;
+#endif
+
+void set_critical_tid([[maybe_unused]] ThreadId tid) noexcept {
+#if defined(__linux__) && defined(LANG_GC_HOSTED_TLS)
+  __atomic_store_n(&registered_critical_tid, tid, __ATOMIC_RELAXED);
+#endif
+}
+
+ThreadId critical_caller_tid() noexcept {
+#if defined(__linux__) && defined(LANG_GC_HOSTED_TLS)
+  // A registration already establishes the calling thread's kernel ID.
+  const ThreadId tid =
+      __atomic_load_n(&registered_critical_tid, __ATOMIC_RELAXED);
+  if (tid != 0) return tid;
+#endif
+  return current_tid();
+}
+
 bool request_active_locked() noexcept {
   return (__atomic_load_n(&lang_gc_world_request_word_v1,
                           __ATOMIC_ACQUIRE) &
@@ -500,6 +520,7 @@ extern "C" bool lang_gc_world_register_v1(void) noexcept {
     fresh->next = g_nodes;
     g_nodes = fresh;
     registry_unlock();
+    set_critical_tid(tid);
 
     if (park) {
       notify_waiters();
@@ -561,6 +582,7 @@ extern "C" bool lang_gc_world_unregister_v1(void) noexcept {
     notify = request_active_locked();
   }
   registry_unlock();
+  if (removed) set_critical_tid(0);
 
   if (notify)
     notify_waiters();
@@ -864,7 +886,7 @@ extern "C" void lang_gc_world_leave_fork_stable_v1(void) noexcept {
 }
 
 extern "C" void lang_gc_world_enter_critical_v1(void) noexcept {
-  const ThreadId tid = current_tid();
+  const ThreadId tid = critical_caller_tid();
   // The registry owns the node throughout the lookup and depth update. Entry
   // never uses the node after unlocking.
   registry_lock();
@@ -894,7 +916,7 @@ extern "C" void lang_gc_world_enter_critical_v1(void) noexcept {
 }
 
 extern "C" void lang_gc_world_leave_critical_v1(void) noexcept {
-  const ThreadId tid = current_tid();
+  const ThreadId tid = critical_caller_tid();
   // The depth decrement and the ACTIVE/PARKED decision happen under the same
   // registry lock that finds the node. Only a PARKED leave uses the node after
   // unlocking, so only that path needs a reference across notify/wait.
@@ -1176,6 +1198,7 @@ extern "C" void lang_gc_world_callback_leave_v1(
     node->state = kStateActive;
   }
   registry_unlock();
+  if (removed) set_critical_tid(0);
 
   if (notify)
     notify_waiters();
@@ -1436,6 +1459,8 @@ extern "C" void lang_gc_world_fork_child_v1(void) noexcept {
   __atomic_store_n(&g_lock_next, 0u, __ATOMIC_RELAXED);
   __atomic_store_n(&g_lock_serving, 0u, __ATOMIC_RELAXED);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+  set_critical_tid(child_tid);
 
   // Freed only after the registry lock is gone. The allocator fork-child hook
   // must already have reset the allocator's own lock.

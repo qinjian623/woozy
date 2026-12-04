@@ -478,12 +478,16 @@ Unexpected futex/clock failures are terminal Panic rather than a silent spin.
 an unknown tid returns false and is left unregistered. A gettid failure is still
 the same terminal `gettid-failed` Panic as the other entry points.
 
-`current_tid` uses a raw gettid syscall. If it fails or returns a nonpositive
-value, it calls `gc_panic_with_tid("gettid-failed", 0)`. That helper writes the
-record and calls `exit_group` without using gettid, so a seccomp-denied gettid
-produces an ordinary Panic record with tid 0 instead of SIGILL. The general
-`gc_panic` helper also treats a failed diagnostic gettid as tid 0 and never
-recurses through the API path.
+Linux freestanding code can use the TID cached in its own thread record.
+Linux Hosted critical entry and exit can reuse the TID recorded by a successful
+registration on the same thread. Removing the registration clears this cache.
+The fork child hook replaces it with the child's TID. Hosted registration,
+unregistration, and other GC world operations still obtain the kernel TID.
+
+When a kernel TID lookup fails or returns a nonpositive value, the runtime calls
+`gc_panic_with_tid("gettid-failed", 0)`. That helper writes the record and calls
+`exit_group` without looking up the TID again. The general `gc_panic` helper also
+reports tid 0 if its diagnostic lookup fails.
 
 ## 10. Explicitly not implemented by this task
 
