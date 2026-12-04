@@ -292,6 +292,12 @@ ERROR_CASES = [
     ("chunk-overflow", "LengthOverflow", "default",
      b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
      b"10000000000000000\r\nabc"),
+    ("chunk-extension-before-overflow", "InvalidChunkExtension", "default",
+     b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+     b"10000000000000000;=x\r\nabc"),
+    ("chunk-extension-stays-in-line", "InvalidChunkExtension", "default",
+     b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+     b'1;quoted="abc\r\n"\r\n0\r\n\r\n'),
     ("chunk-truncated", "UnexpectedEof", "default",
      b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc"),
     ("chunk-forbidden-trailer", "ForbiddenTrailer", "default",

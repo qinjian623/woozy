@@ -999,16 +999,16 @@ func hex_value(byte u8) u8 {
     return byte - 87;
 }
 
-func scan_token(bytes Vec[u8], cursor inout usize) bool {
+func scan_token(bytes Vec[u8], cursor inout usize, end usize) bool {
     let start = cursor;
-    for cursor < vec.len(bytes) && is_token_byte(bytes[cursor]) { cursor += 1; }
+    for cursor < end && is_token_byte(bytes[cursor]) { cursor += 1; }
     return cursor > start;
 }
 
-func scan_quoted(bytes Vec[u8], cursor inout usize) bool {
-    if cursor >= vec.len(bytes) || bytes[cursor] != 34 { return false; }
+func scan_quoted(bytes Vec[u8], cursor inout usize, end usize) bool {
+    if cursor >= end || bytes[cursor] != 34 { return false; }
     cursor += 1;
-    for cursor < vec.len(bytes) {
+    for cursor < end {
         let byte = bytes[cursor];
         if byte == 34 {
             cursor += 1;
@@ -1016,7 +1016,7 @@ func scan_quoted(bytes Vec[u8], cursor inout usize) bool {
         }
         if byte == 92 {
             cursor += 1;
-            if cursor >= vec.len(bytes) { return false; }
+            if cursor >= end { return false; }
             let escaped = bytes[cursor];
             if escaped != 9 && (escaped < 32 || escaped == 127) { return false; }
             cursor += 1;
@@ -1031,52 +1031,66 @@ func scan_quoted(bytes Vec[u8], cursor inout usize) bool {
     return false;
 }
 
-func valid_chunk_extensions(bytes Vec[u8]) bool {
-    var cursor usize = 0;
-    for cursor < vec.len(bytes) {
-        for cursor < vec.len(bytes) && is_ows(bytes[cursor]) { cursor += 1; }
-        if cursor >= vec.len(bytes) { return true; }
+func valid_chunk_extensions(bytes Vec[u8], begin usize, end usize) bool {
+    var cursor = begin;
+    for cursor < end {
+        for cursor < end && is_ows(bytes[cursor]) { cursor += 1; }
+        if cursor >= end { return true; }
         if bytes[cursor] != 59 { return false; }
         cursor += 1;
-        for cursor < vec.len(bytes) && is_ows(bytes[cursor]) { cursor += 1; }
-        if !scan_token(bytes,inout cursor) { return false; }
-        for cursor < vec.len(bytes) && is_ows(bytes[cursor]) { cursor += 1; }
-        if cursor < vec.len(bytes) && bytes[cursor] == 61 {
+        for cursor < end && is_ows(bytes[cursor]) { cursor += 1; }
+        if !scan_token(bytes,inout cursor,end) { return false; }
+        for cursor < end && is_ows(bytes[cursor]) { cursor += 1; }
+        if cursor < end && bytes[cursor] == 61 {
             cursor += 1;
-            for cursor < vec.len(bytes) && is_ows(bytes[cursor]) { cursor += 1; }
-            if cursor >= vec.len(bytes) { return false; }
+            for cursor < end && is_ows(bytes[cursor]) { cursor += 1; }
+            if cursor >= end { return false; }
             if bytes[cursor] == 34 {
-                if !scan_quoted(bytes,inout cursor) { return false; }
+                if !scan_quoted(bytes,inout cursor,end) { return false; }
             } else {
-                if !scan_token(bytes,inout cursor) { return false; }
+                if !scan_token(bytes,inout cursor,end) { return false; }
             }
-            for cursor < vec.len(bytes) && is_ows(bytes[cursor]) { cursor += 1; }
-            if cursor < vec.len(bytes) && bytes[cursor] != 59 { return false; }
+            for cursor < end && is_ows(bytes[cursor]) { cursor += 1; }
+            if cursor < end && bytes[cursor] != 59 { return false; }
         }
     }
     return true;
 }
 
-func parse_chunk_size(line Vec[u8], maximum u64) usize throws Error {
-    let semicolon = find_byte_from(line,59,0);
-    var size_end = vec.len(line);
-    var have_extensions = false;
-    if semicolon.found {
-        size_end = semicolon.index;
-        have_extensions = true;
+func parse_chunk_size(data Vec[u8], start usize, end usize, maximum u64) usize throws Error {
+    // Plain hexadecimal sizes need one pass over the input.
+    var number u64 = 0;
+    var index = start;
+    for index < end {
+        let byte = data[index];
+        if !is_hex_digit(byte) || number > U64_MAX / 16 { break; }
+        number = number * 16 + u64(hex_value(byte));
+        index += 1;
     }
-    for size_end > 0 && is_ows(line[size_end-1]) { size_end -= 1; }
-    if size_end == 0 { throw Error.InvalidChunkSize; }
-    if have_extensions && !valid_chunk_extensions(line[semicolon.index:]) {
+    if index != end || start == end {
+        // Validate extensions before interpreting the size, including when
+        // the size is malformed or out of range.
+        return parse_chunk_size_extended(data,start,end,maximum);
+    }
+    if number > maximum { throw Error.BodyTooLarge; }
+    return usize(number);
+}
+
+func parse_chunk_size_extended(data Vec[u8], start usize, end usize, maximum u64)
+        usize throws Error {
+    let semicolon = find_byte_in(data,59,start,end);
+    var size_end = semicolon;
+    for size_end > start && is_ows(data[size_end-1]) { size_end -= 1; }
+    if size_end == start { throw Error.InvalidChunkSize; }
+    if semicolon != end && !valid_chunk_extensions(data,semicolon,end) {
         throw Error.InvalidChunkExtension;
     }
     var number u64 = 0;
-    for var index usize = 0; index < size_end; index += 1 {
-        let byte = line[index];
+    for var index = start; index < size_end; index += 1 {
+        let byte = data[index];
         if !is_hex_digit(byte) { throw Error.InvalidChunkSize; }
-        let digit = u64(hex_value(byte));
-        if number > (U64_MAX - digit) / 16 { throw Error.LengthOverflow; }
-        number = number * 16 + digit;
+        if number > U64_MAX / 16 { throw Error.LengthOverflow; }
+        number = number * 16 + u64(hex_value(byte));
     }
     if number > maximum { throw Error.BodyTooLarge; }
     return usize(number);
@@ -1116,7 +1130,7 @@ func chunk_step(
             }
             if line.index - cursor > MAX_CHUNK_LINE_BYTES { throw Error.ChunkLineTooLong; }
             let maximum = u64(limits.body_bytes - vec.len(body));
-            let size = parse_chunk_size(data[cursor:line.index],maximum);
+            let size = parse_chunk_size(data,cursor,line.index,maximum);
             cursor = line.index + 2;
             if size == 0 {
                 phase = CHUNK_TRAILERS;
@@ -1710,7 +1724,7 @@ func read_chunk_part(reader Reader, max_bytes usize) BodyPart throws Error {
             let decoded = usize(state_get(reader,RS_DECODED));
             if decoded > reader.limits.body_bytes { throw Error.BodyTooLarge; }
             let maximum = u64(reader.limits.body_bytes - decoded);
-            let size = parse_chunk_size(reader.buffer[cursor:line.index],maximum);
+            let size = parse_chunk_size(reader.buffer,cursor,line.index,maximum);
             cursor = line.index + 2;
             if size == 0 {
                 // Drop all decoded body wire bytes and the zero-size line. The

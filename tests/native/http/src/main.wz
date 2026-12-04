@@ -360,6 +360,42 @@ func codec_chunked() bool throws http.Error {
     return true;
 }
 
+func codec_chunk_size_range() bool throws http.Error {
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Input: yes\r\n\r\n";
+    let size_line = "000000000000000000a \t; foo=bar; quoted=\"x; y\"\r\n";
+    let input = text.bytes(head+size_line+"abcdefghij\r\n0\r\nX-Trailer: done\r\n\r\n");
+    let result = http.parse_response_limited(input,"GET",http.limits(256,10,8));
+    for var index usize = 0; index < vec.len(input); index += 1 { input[index] = 0; }
+    if !check("chunk response independent of input",
+        result.version == "HTTP/1.1" &&
+        bytes_text(result.reason,"OK") &&
+        bytes_text(result.body,"abcdefghij") &&
+        header_is(result.headers,"x-input","yes") &&
+        header_is(result.trailers,"x-trailer","done")) { return false; }
+
+    let suffix = "\r\n1234567890\r\n0\r\n\r\n";
+    let plain = http.parse_response(text.bytes(head+"000000000000000000A"+suffix),"GET");
+    if !check("plain chunk size with leading zeroes",bytes_text(plain.body,"1234567890")) {
+        return false;
+    }
+    if !response_error(text.bytes(head+"10000000000000000;ok=yes"+suffix),
+        "GET","LengthOverflow") { return false; }
+    if !response_error(text.bytes(head+"10000000000000000;=x"+suffix),
+        "GET","InvalidChunkExtension") { return false; }
+    if !response_error(text.bytes(head+"FFFFFFFFFFFFFFFF"+suffix),
+        "GET","BodyTooLarge") { return false; }
+    if !response_error(text.bytes(head+"Fm;=x"+suffix),
+        "GET","InvalidChunkExtension") { return false; }
+    if !response_error(text.bytes(head+"Fm;ok=yes"+suffix),
+        "GET","InvalidChunkSize") { return false; }
+    if !response_error(text.bytes(head+";=x"+suffix),"GET","InvalidChunkSize") {
+        return false;
+    }
+    if !response_error(text.bytes(head+"1;quoted=\"abc\r\n\"\r\n0\r\n\r\n"),
+        "GET","InvalidChunkExtension") { return false; }
+    return true;
+}
+
 func codec_response() bool throws http.Error {
     let response_data = with_body(
         "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n",
@@ -1052,6 +1088,7 @@ func selftest() i32 throws http.Error {
     if !codec_parser_spans() { return 9; }
     if !codec_request() { return 1; }
     if !codec_chunked() { return 2; }
+    if !codec_chunk_size_range() { return 10; }
     if !codec_response() { return 3; }
     if !codec_strict() { return 4; }
     if !codec_host() { return 5; }
