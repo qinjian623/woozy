@@ -1001,6 +1001,30 @@ func check_zero_width_operations() bool throws regex.Error {
            regex.replace_n(all_positions, value, "-", 3) == "-😀-\0-a";
 }
 
+func check_bounded_consuming_checkpoint() bool throws regex.Error {
+    let value = "é\0中é😀";
+    // The greedy alternative reads past the first match while looking for z.
+    // The next search must resume immediately after é, including empty matches.
+    let ends = regex.compile("[é]|é.*z|$");
+    if !same_strings(regex.split_n(ends, value, 2), ["", "\0中é😀"]) ||
+       !same_strings(regex.split_n(ends, value, 3), ["", "\0中", "😀"]) ||
+       !same_strings(regex.split_n(ends, value, 4), ["", "\0中", "😀", ""]) {
+        return false;
+    }
+    if regex.replace_n(ends, value, "X", 1) != "X\0中é😀" ||
+       regex.replace_n(ends, value, "X", 2) != "X\0中X😀" ||
+       regex.replace_n(ends, value, "X", 3) != "X\0中X😀X" {
+        return false;
+    }
+
+    let gaps = regex.compile("[é]|é.*z|x*");
+    return same_strings(regex.split_n(gaps, value, 3), ["", "", "\0中é😀"]) &&
+           same_strings(regex.split_n(gaps, value, 5), ["", "", "\0", "中", "😀"]) &&
+           regex.replace_n(gaps, value, "X", 3) == "XX\0X中é😀" &&
+           regex.replace_n(gaps, value, "X", 4) == "XX\0X中X😀" &&
+           regex.replace_n(gaps, value, "X", 7) == "XX\0X中XX😀X";
+}
+
 func main() i32 throws regex.Error {
     if !check_find_from() { return 1; }
     if !check_split() { return 2; }
@@ -1018,5 +1042,6 @@ func main() i32 throws regex.Error {
     if !check_capture_round_trip() { return 14; }
     if !check_runner_scratch_reuse() { return 15; }
     if !check_zero_width_operations() { return 16; }
+    if !check_bounded_consuming_checkpoint() { return 17; }
     return 0;
 }

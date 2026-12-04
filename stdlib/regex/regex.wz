@@ -165,6 +165,25 @@ impl MatchInput for CursorInput {
     }
 }
 
+// On a non-overscanned match the cursor at the next unread code point
+// is also the match-end byte offset. No NFA change is needed for field
+// offsets; the bounded callers handle overscan after the ordinary search.
+struct BoundedInput {
+    cursor CursorInput;
+    next usize;
+    ascii bool;
+}
+
+impl MatchInput for BoundedInput {
+    func read(input inout Self, position usize) u32 {
+        input.next = position + 1;
+        if input.ascii {
+            return u32(text.byte_at(input.cursor.subject,position));
+        }
+        return CursorInput.read(inout input.cursor,position);
+    }
+}
+
 // Scratch holds the three frontiers used by one ordinary search.  A fresh
 // Scratch is cheap for a single find; multi-match callers keep one across all
 // searches instead of allocating these Vecs again for every match.
@@ -989,36 +1008,80 @@ func split_zero_width(value string, positions u8, maximum usize) Vec[string] {
     return move out;
 }
 
-func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[string] {
-    if bounded && limit == 0 {
-        return vec.empty[string]();
-    }
-    if bounded && limit == 1 {
-        return [value];
-    }
-    var maximum = ~usize(0);
-    if bounded { maximum = limit; }
-    switch compiled.literal {
-        case option.Option.Some(literal): {
-            if text.len(literal) != 0 {
-                return text.split_n_compact(value, literal, maximum);
+struct CursorMatch {
+    start u64;
+    end u64;
+}
+
+struct RuneProgress {
+    search usize;
+    decoded usize;
+    offset u64;
+}
+
+struct BoundedSearch {
+    input BoundedInput;
+    needs_runes bool;
+    count usize;
+    progress RuneProgress;
+}
+
+func make_bounded_search(value string) BoundedSearch {
+    let count = text.len(value);
+    return BoundedSearch(
+        input:BoundedInput(
+            cursor:CursorInput(subject:value,offset:0),
+            next:0,ascii:text.byte_len(value)==count),
+        needs_runes:false,count:count,
+        progress:RuneProgress(search:0,decoded:0,offset:0));
+}
+
+func next_cursor_match(runner Runner, scratch Scratch, value string,
+    state inout BoundedSearch) option.Option[CursorMatch] {
+    if state.progress.search == NO_STATE { return option.Option[CursorMatch].None; }
+    let matched = search_runner_with_scratch(runner,inout state.input,state.progress.search,state.count,scratch);
+    switch matched {
+        case option.Option.None: return option.Option[CursorMatch].None;
+        case option.Option.Some(found): {
+            let overscanned = state.input.next != found.end;
+            var start = u64(found.start);
+            var end = u64(found.end);
+            if !state.input.ascii {
+                start = state.progress.offset;
+                advance_split_cursor(value,found.start-state.progress.decoded,inout start);
+                if overscanned {
+                    end = start;
+                    advance_split_cursor(value,found.end-found.start,inout end);
+                } else {
+                    end = state.input.cursor.offset;
+                }
             }
+            // A later search that needs a previously read rune continues
+            // with the ordinary array-based loop, building the array once.
+            state.needs_runes = overscanned;
+            state.progress = RuneProgress(search:found.end,decoded:found.end,offset:end);
+            if found.start == found.end {
+                if found.end == state.count {
+                    state.progress.search = NO_STATE;
+                } else {
+                    state.progress.search += 1;
+                    if !state.needs_runes {
+                        let skipped = BoundedInput.read(inout state.input,found.end);
+                    }
+                }
+            }
+            return option.Option[CursorMatch].Some(CursorMatch(start:start,end:end));
         }
-        case option.Option.None: {}
     }
-    let positions = compiled.nfa.positions;
-    if (positions & POSITION_CONSUMING) == 0 {
-        return split_zero_width(value, positions, maximum);
-    }
-    let out = vec.empty[string]();
-    var input = RuneInput(runes:text.runes(value));
-    let runner = make_runner(compiled.nfa);
-    let scratch = make_scratch();
+}
+
+func split_runes(input inout RuneInput, runner Runner, scratch Scratch, value string,
+    out Vec[string], progress RuneProgress, bounded bool, limit usize) {
     let count = vec.len(input.runes);
-    var cursor u64 = 0;
-    var decoded usize = 0;
-    var piece_start u64 = 0;
-    var search usize = 0;
+    var cursor = progress.offset;
+    var decoded = progress.decoded;
+    var piece_start = progress.offset;
+    var search = progress.search;
     var done = false;
     for !done {
         if bounded && vec.len(out) + 1 >= limit {
@@ -1046,6 +1109,58 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
         }
     }
     vec.push(out, text.compact_cursor_slice(value,piece_start,text.cursor_end(value)));
+}
+
+func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[string] {
+    if bounded && limit == 0 {
+        return vec.empty[string]();
+    }
+    if bounded && limit == 1 {
+        return [value];
+    }
+    var maximum = ~usize(0);
+    if bounded { maximum = limit; }
+    switch compiled.literal {
+        case option.Option.Some(literal): {
+            if text.len(literal) != 0 {
+                return text.split_n_compact(value, literal, maximum);
+            }
+        }
+        case option.Option.None: {}
+    }
+    let positions = compiled.nfa.positions;
+    if (positions & POSITION_CONSUMING) == 0 {
+        return split_zero_width(value, positions, maximum);
+    }
+    let out = vec.empty[string]();
+    if !bounded {
+        var input = RuneInput(runes:text.runes(value));
+        let runner = make_runner(compiled.nfa);
+        let scratch = make_scratch();
+        split_runes(inout input,runner,scratch,value,out,
+            RuneProgress(search:0,decoded:0,offset:0),false,limit);
+        return move out;
+    }
+    let runner = make_runner(compiled.nfa);
+    let scratch = make_scratch();
+    var state = make_bounded_search(value);
+    var piece_start u64 = 0;
+    var done = false;
+    for !done && !state.needs_runes && vec.len(out) + 1 < limit {
+        switch next_cursor_match(runner,scratch,value,inout state) {
+            case option.Option.Some(found): {
+                vec.push(out,text.compact_cursor_slice(value,piece_start,found.start));
+                piece_start = found.end;
+            }
+            case option.Option.None: done = true;
+        }
+    }
+    if !done && vec.len(out) + 1 < limit && state.progress.search != NO_STATE {
+        var input = RuneInput(runes:text.runes(value));
+        split_runes(inout input,runner,scratch,value,out,state.progress,true,limit);
+    } else {
+        vec.push(out,text.compact_cursor_slice(value,piece_start,text.cursor_end(value)));
+    }
     return move out;
 }
 
@@ -1081,33 +1196,15 @@ func replace_zero_width(value string, positions u8, replacement string,
     return text.join_cursor_ranges(value, ranges, replacement);
 }
 
-func replace_core(compiled Pattern, value string, replacement string,
-    bounded bool, limit usize) string {
-    if bounded && limit == 0 {
-        return value;
-    }
-    if !bounded {
-        switch compiled.literal {
-            case option.Option.Some(literal): return text.replace(value, literal, replacement);
-            case option.Option.None: {}
-        }
-    }
-    let positions = compiled.nfa.positions;
-    if (positions & POSITION_CONSUMING) == 0 {
-        var maximum = ~usize(0);
-        if bounded { maximum = limit; }
-        return replace_zero_width(value, positions, replacement, maximum);
-    }
-    var input = RuneInput(runes:text.runes(value));
-    let runner = make_runner(compiled.nfa);
-    let scratch = make_scratch();
+func replace_runes(input inout RuneInput, runner Runner, scratch Scratch, value string,
+    ranges Vec[u64], progress RuneProgress, replaced_start usize,
+    replacement string, bounded bool, limit usize) string {
     let count = vec.len(input.runes);
-    let ranges = vec.empty[u64]();
-    var cursor u64 = 0;
-    var decoded usize = 0;
-    var piece_start u64 = 0;
-    var search usize = 0;
-    var replaced usize = 0;
+    var cursor = progress.offset;
+    var decoded = progress.decoded;
+    var piece_start = progress.offset;
+    var search = progress.search;
+    var replaced = replaced_start;
     var done = false;
     for !done {
         if bounded && replaced >= limit {
@@ -1135,6 +1232,59 @@ func replace_core(compiled Pattern, value string, replacement string,
                 case option.Option.None: done = true;
             }
         }
+    }
+    if replaced == 0 { return value; }
+    vec.push(ranges,piece_start);
+    vec.push(ranges,text.cursor_end(value));
+    return text.join_cursor_ranges(value,ranges,replacement);
+}
+
+func replace_core(compiled Pattern, value string, replacement string,
+    bounded bool, limit usize) string {
+    if bounded && limit == 0 {
+        return value;
+    }
+    if !bounded {
+        switch compiled.literal {
+            case option.Option.Some(literal): return text.replace(value, literal, replacement);
+            case option.Option.None: {}
+        }
+    }
+    let positions = compiled.nfa.positions;
+    if (positions & POSITION_CONSUMING) == 0 {
+        var maximum = ~usize(0);
+        if bounded { maximum = limit; }
+        return replace_zero_width(value, positions, replacement, maximum);
+    }
+    if !bounded {
+        var input = RuneInput(runes:text.runes(value));
+        let runner = make_runner(compiled.nfa);
+        let scratch = make_scratch();
+        let ranges = vec.empty[u64]();
+        return replace_runes(inout input,runner,scratch,value,ranges,
+            RuneProgress(search:0,decoded:0,offset:0),0,replacement,false,limit);
+    }
+    let runner = make_runner(compiled.nfa);
+    let scratch = make_scratch();
+    let ranges = vec.empty[u64]();
+    var state = make_bounded_search(value);
+    var piece_start u64 = 0;
+    var done = false;
+    var replaced usize = 0;
+    for !done && !state.needs_runes && replaced < limit {
+        switch next_cursor_match(runner,scratch,value,inout state) {
+            case option.Option.Some(found): {
+                vec.push(ranges,piece_start);
+                vec.push(ranges,found.start);
+                piece_start = found.end;
+                replaced += 1;
+            }
+            case option.Option.None: done = true;
+        }
+    }
+    if !done && replaced < limit && state.progress.search != NO_STATE {
+        var input = RuneInput(runes:text.runes(value));
+        return replace_runes(inout input,runner,scratch,value,ranges,state.progress,replaced,replacement,true,limit);
     }
     if replaced == 0 { return value; }
     vec.push(ranges,piece_start);
