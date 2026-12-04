@@ -237,6 +237,39 @@ func literal_offsets() bool throws regex.Error {
     }
 }
 
+func zero_width_search() bool throws regex.Error {
+    let value = "😀\0a\n";
+    let ends = regex.compile("(^|$)");
+    let empty = regex.find_all(ends, "");
+    if vec.len(empty) != 1 || empty[0].start != 0 || empty[0].end != 0 { return false; }
+    let boundaries = regex.find_all(ends, value);
+    if vec.len(boundaries) != 2 || boundaries[0].start != 0 || boundaries[0].end != 0 ||
+       boundaries[1].start != 4 || boundaries[1].end != 4 { return false; }
+
+    let both = regex.compile("($^)");
+    if vec.len(regex.find_all(both, value)) != 0 { return false; }
+    let empty_both = regex.find_all(both, "");
+    if vec.len(empty_both) != 1 || empty_both[0].start != 0 || empty_both[0].end != 0 {
+        return false;
+    }
+
+    // The empty group can loop without advancing. Each Unicode position
+    // still yields exactly one match, including the position after LF.
+    let everywhere = regex.find_all(regex.compile("(())*|^$"), value);
+    if vec.len(everywhere) != 5 { return false; }
+    for var position usize = 0; position < 5; position += 1 {
+        if everywhere[position].start != position || everywhere[position].end != position {
+            return false;
+        }
+    }
+
+    // A consuming branch wins over an empty alternative at the same start.
+    let mixed = regex.find_all(regex.compile("()|😀+"), "😀😀x");
+    return vec.len(mixed) == 3 && mixed[0].start == 0 && mixed[0].end == 2 &&
+           mixed[1].start == 2 && mixed[1].end == 2 &&
+           mixed[2].start == 3 && mixed[2].end == 3;
+}
+
 func main() i32 throws regex.Error {
     if !literals_and_dot() { return 1; }
     if !anchors() { return 2; }
@@ -251,5 +284,6 @@ func main() i32 throws regex.Error {
     if !public_api() { return 11; }
     if !repeated_search() { return 12; }
     if !literal_offsets() { return 13; }
+    if !zero_width_search() { return 14; }
     return 0;
 }

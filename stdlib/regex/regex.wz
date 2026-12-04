@@ -98,6 +98,7 @@ struct Nfa {
     start usize;
     groups usize;
     captures_available bool;
+    zero_width_only bool;
 }
 
 pub struct Pattern {
@@ -546,6 +547,14 @@ func as_literal(pattern string, runes Vec[u32], states Vec[Inst], start usize)
     return option.Option[string].None;
 }
 
+func zero_width_only(states Vec[Inst]) bool {
+    let count = vec.len(states);
+    for var index usize = 0; index < count; index += 1 {
+        if states[index].kind <= KIND_NEG_CLASS { return false; }
+    }
+    return true;
+}
+
 func compile_pattern(pattern string, capture bool) Pattern throws Error {
     if text.byte_len(pattern) > MAX_PATTERN_BYTES {
         throw Error.PatternTooLarge(0);
@@ -567,9 +576,11 @@ func compile_pattern(pattern string, capture bool) Pattern throws Error {
     let offset = s.cursor;
     let match_state = emit(c.states, KIND_MATCH, NO_STATE, NO_STATE, 0, 0, 0, offset);
     patch(c.states, root, match_state);
+    let literal = as_literal(pattern,runes,c.states,root.start);
+    let only_zero_width = option.is_none(literal) && zero_width_only(c.states);
     let nfa = Nfa(states:c.states, ranges:c.ranges, start:root.start,
-        groups:s.groups, captures_available:capture);
-    return Pattern(nfa:nfa,literal:as_literal(pattern,runes,c.states,root.start));
+        groups:s.groups, captures_available:capture, zero_width_only:only_zero_width);
+    return Pattern(nfa:nfa,literal:literal);
 }
 
 // compile prefers a capture-capable Pattern so find_captures works on ordinary
@@ -816,6 +827,45 @@ pub func is_match(compiled Pattern, value string) bool {
     return runner.starts[match_state] != NO_STATE;
 }
 
+// In an epsilon-only NFA, all decisions depend on whether this position
+// is the start or end of the original input. Find one reachable result for
+// each distinct position class; ordinary matching discards capture tags.
+func zero_matches_at(runner Runner, stack Vec[usize], match_state usize,
+    position usize, count usize) bool {
+    reset_runner(runner);
+    add_thread(runner,stack,runner.compiled.start,position,position,count);
+    return runner.starts[match_state] != NO_STATE;
+}
+
+func all_zero_width(compiled Nfa, count usize) Vec[Match] {
+    let runner = make_runner(compiled);
+    let stack = vec.empty[usize]();
+    let match_state = vec.len(compiled.states)-1;
+    let first = zero_matches_at(runner,stack,match_state,0,count);
+    if count == 0 {
+        if first { return [Match(start:0,end:0)]; }
+        return vec.empty[Match]();
+    }
+    let last = zero_matches_at(runner,stack,match_state,count,count);
+    if count > 1 && zero_matches_at(runner,stack,match_state,1,count) {
+        let out = vec.empty[Match]();
+        var wanted = count - 1;
+        if first { wanted += 1; }
+        if last { wanted += 1; }
+        vec.reserve(out,wanted);
+        if first { vec.push(out,Match(start:0,end:0)); }
+        for var index usize = 1; index < count; index += 1 {
+            vec.push(out,Match(start:index,end:index));
+        }
+        if last { vec.push(out,Match(start:count,end:count)); }
+        return out;
+    }
+    if first && last { return [Match(start:0,end:0),Match(start:count,end:count)]; }
+    if first { return [Match(start:0,end:0)]; }
+    if last { return [Match(start:count,end:count)]; }
+    return vec.empty[Match]();
+}
+
 // find_all returns non-overlapping matches in order.  It uses the same
 // zero-width advance rule as split and replace: after an empty match at p the
 // next search begins at p+1, while a non-empty match continues at its end.
@@ -836,7 +886,11 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
                 return out;
             }
         }
-        case option.Option.None: {}
+        case option.Option.None: {
+            if compiled.nfa.zero_width_only {
+                return all_zero_width(compiled.nfa,text.len(value));
+            }
+        }
     }
     let out = vec.empty[Match]();
     var input = RuneInput(runes:text.runes(value));
