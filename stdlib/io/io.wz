@@ -210,4 +210,21 @@ pub func write(output Writer, data Vec[u8]) throws os.Error {
         offset += count;
     }
 }
-pub func write_text(output Writer, value string) throws os.Error { write(output,text.bytes(value)); }
+pub func write_text(output Writer, value string) throws os.Error {
+    let length = text.byte_len(value);
+    if length == 0 { return; }
+    if length == 1 { write_byte(output,text.byte_at(value,0)); return; }
+    for var offset usize = 0; offset < length; {
+        var space = WRITE_BUFFER_SIZE - vec.len(output.pending);
+        if space == 0 {
+            flush(output);
+            space = WRITE_BUFFER_SIZE;
+        }
+        var count = length - offset;
+        if count > space { count = space; }
+        let end = offset + count;
+        // A UTF-8 scalar may straddle two writes.
+        text.append_byte_range(output.pending,value,offset,end);
+        offset = end;
+    }
+}

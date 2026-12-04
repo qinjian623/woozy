@@ -351,6 +351,18 @@ func main() i32 throws os.Error {
     os.close(pair.write_end);
     if io.read_text(pair.read_end) != "pipe\n" { return 16; }
     os.close(pair.read_end);
+    let text_file = os.open(name,os.O_WRONLY|os.O_TRUNC,0);
+    let text_output = io.writer(text_file);
+    let alias = text_output;
+    let prefix = text.repeat("A",4095);
+    io.write_text(text_output,prefix);
+    io.write_text(alias,"");
+    if os.fstat(text_file).size != 0 { return 18; }
+    io.write_text(alias,"😀\0B");
+    if os.fstat(text_file).size != 4096 { return 19; }
+    io.flush(text_output);
+    os.close(text_file);
+    if fs.read_text(name) != prefix+"😀\0B" { return 20; }
     let clock = os.clock_gettime(os.CLOCK_MONOTONIC);
     var remaining = os.Timespec(seconds:0,nanoseconds:0);
     os.nanosleep(os.Timespec(seconds:0,nanoseconds:1000),inout remaining);
