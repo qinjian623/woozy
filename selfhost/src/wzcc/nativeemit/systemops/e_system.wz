@@ -984,6 +984,9 @@ func e_builtin_drop_known(type_id usize, active Vec[usize], depth u32,
         case model.TypeKind.CondvarHandle: return true;
         case model.TypeKind.AtomicI64Handle: return true;
         case model.TypeKind.IpcHandle: return true;
+        case model.TypeKind.BoxCell:
+            return vec.len(value.type_args) == 1 &&
+                emitvalues.compact_box_element(value.type_args[0], inout state);
         case model.TypeKind.NominalStruct: {
             vec.push(active, type_id);
             let fields = emitcore.aggregate_fields(type_id, option.Option[usize].None,
