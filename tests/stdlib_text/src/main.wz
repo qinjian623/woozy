@@ -556,6 +556,12 @@ func check_split_replace_boundaries() i32 {
     }
     if text.replace("éêéXéê\0éê", "éê", "中") != "中éX中\0中" { return 1120; }
 
+    // A failed adjacent check must resume at an overlapping UTF-8 prefix.
+    if text.replace("éêéêééê", "éê", "𐄂") != "𐄂𐄂é𐄂" { return 1150; }
+    if text.replace("x\0中\0\0中\0y", "\0中\0", "") != "xy" { return 1151; }
+    let adjacent_view = ("前🌱🌿🌱🌿🌱后")[1:6];
+    if text.replace(adjacent_view, "🌱🌿", "α") != "αα🌱" { return 1152; }
+
     // Fast no-op paths must preserve interior spaces and NUL unchanged.
     let no_trim = "中 文\0";
     if text.trim(no_trim) != no_trim { return 1141; }
@@ -1292,6 +1298,9 @@ func check_find_replace_paths() i32 {
     // Consume the empty builder after deleting every multi-byte match.
     if text.replace("ab\0ab\0","ab\0","") != "" { return 1521; }
     if text.replace("abababab","abab","") != "" { return 1522; }
+    // The failed probe after adjacent Unicode matches must resume at that byte.
+    if text.replace("前éèéèééè\0é","éè","Ω") != "前ΩΩéΩ\0é" { return 1530; }
+    if text.replace("😀😀😀😀😀站😀😀","😀😀","") != "😀站" { return 1531; }
     if text.replace("ababab","abab","X") != "Xab" { return 1505; }
     if text.replace("ab😀ab中ab","ab","🌱") != "🌱😀🌱中🌱" { return 1506; }
     let only_first_rune = text.repeat("a中",30);

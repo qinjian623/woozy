@@ -679,6 +679,14 @@ func replace_multi(value string, old string, replacement string) string {
             switch out {
                 case option.Option.Some(buffer): {
                     replace_multi_append(buffer,value,replacement,start,index-width,inserted_size);
+                    // Each successful comparison consumes a whole new match.
+                    // An unsuccessful probe resumes KMP at the same byte.
+                    for width <= end-index && __woozy_text_match_at(value,index,old) {
+                        if inserted_size != 0 {
+                            __woozy_text_append_utf8_range(buffer,replacement,0,inserted_size);
+                        }
+                        index += width;
+                    }
                 }
                 case option.Option.None: {}
             }
