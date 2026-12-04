@@ -124,6 +124,16 @@ func main() i32 throws json.Error {
     if parse_error(before_control + "\t\"") !=
        "syntax:" + strconv.format_u64(u64(text.len(before_control))) { return 113; }
 
+    // Reusing the decoder must leave earlier strings and object keys intact.
+    let reused = json.parse(`{"row\u0009":["a\n",{"nested\t":"\uD83D\uDE00"}],"row\t":["b\r","\u0000","最後"]}`);
+    if json.serialize(reused) != `{"row\t":["b\r","\u0000","最後"]}` { return 114; }
+    let overlapping = json.parse(`["a\n",{"k\u0009":"hé\u0000"},["\uD83D\uDE00","B\r"],"C\t"]`);
+    if json.serialize(overlapping) != `["a\n",{"k\t":"hé\u0000"},["😀","B\r"],"C\t"]` { return 115; }
+    if parse_error(`["a\n","b\u00ZZ"]`) != "syntax:13" { return 116; }
+
+    let large_first = `["` + text.repeat("hé", 1024) + `\n","b\t","c\r"]`;
+    if json.serialize(json.parse(large_first)) != large_first { return 117; }
+
     // Raw control characters are rejected inside strings.
     if parse_error("\"a" + "\n" + "b\"") != "syntax:2" { return 24; }
 

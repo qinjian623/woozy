@@ -123,7 +123,22 @@ func parse_hex4(source string, cursor inout usize) u32 throws Error {
     return value;
 }
 
-func parse_string(source string, cursor inout usize) string throws Error {
+// The finished string owns a copy, so the next token can reuse these bytes.
+func decoder_buffer(scratch inout option.Option[Vec[u8]]) Vec[u8] {
+    switch scratch {
+        case option.Option.Some(bytes): {
+            vec.clear(bytes);
+            return move bytes;
+        }
+        case option.Option.None: {
+            let bytes = vec.empty[u8]();
+            scratch = option.Option[Vec[u8]].Some(bytes);
+            return move bytes;
+        }
+    }
+}
+
+func parse_string(source string, cursor inout usize, scratch inout option.Option[Vec[u8]]) string throws Error {
     let start = cursor + 1;
     let length = text.byte_len(source);
     for var position = start; position < length; position += 1 {
@@ -137,14 +152,14 @@ func parse_string(source string, cursor inout usize) string throws Error {
         }
         if byte == 92 {
             cursor = position;
-            return parse_escaped_string(source, inout cursor, start);
+            return parse_escaped_string(source, inout cursor, start, inout scratch);
         }
     }
     throw Error.Syntax(length);
 }
 
-func parse_escaped_string(source string, cursor inout usize, start usize) string throws Error {
-    let out = vec.empty[u8]();
+func parse_escaped_string(source string, cursor inout usize, start usize, scratch inout option.Option[Vec[u8]]) string throws Error {
+    let out = decoder_buffer(inout scratch);
     if cursor != start {
         text.append_byte_range(out, source, start, cursor);
     }
@@ -156,7 +171,13 @@ func parse_escaped_string(source string, cursor inout usize, start usize) string
         let rune = u32(text.byte_at(source, cursor));
         if rune == 34 {
             cursor += 1;
-            return decode_utf8(out, cursor);
+            let value = decode_utf8(out, cursor);
+            // No remaining token can need more decoded bytes than the
+            // remaining source. Release an oversized buffer early.
+            if vec.capacity(out) > length - cursor {
+                scratch = option.Option[Vec[u8]].None;
+            }
+            return value;
         }
         if rune < 0x20 {
             throw Error.Syntax(cursor);
@@ -281,7 +302,7 @@ func match_keyword_tail(source string, cursor inout usize, length usize,
     return true;
 }
 
-func parse_array(source string, cursor inout usize, depth usize) Value throws Error {
+func parse_array(source string, cursor inout usize, depth usize, scratch inout option.Option[Vec[u8]]) Value throws Error {
     cursor += 1;
     let items = vec.empty[Value]();
     skip_whitespace(source, inout cursor);
@@ -293,7 +314,7 @@ func parse_array(source string, cursor inout usize, depth usize) Value throws Er
         return Value.Array(items);
     }
     for true {
-        let item = parse_value(source, inout cursor, depth + 1);
+        let item = parse_value(source, inout cursor, depth + 1, inout scratch);
         vec.push(items, item);
         skip_whitespace(source, inout cursor);
         if cursor >= text.byte_len(source) {
@@ -396,7 +417,7 @@ func index_find_or_insert(table inout Vec[IndexSlot], members Vec[Member], count
     return INDEX_EMPTY;
 }
 
-func parse_object(source string, cursor inout usize, depth usize) Value throws Error {
+func parse_object(source string, cursor inout usize, depth usize, scratch inout option.Option[Vec[u8]]) Value throws Error {
     cursor += 1;
     let members = vec.empty[Member]();
     skip_whitespace(source, inout cursor);
@@ -415,14 +436,14 @@ func parse_object(source string, cursor inout usize, depth usize) Value throws E
         if cursor >= text.byte_len(source) || text.byte_at(source, cursor) != 34 {
             throw Error.Syntax(cursor);
         }
-        let name = parse_string(source, inout cursor);
+        let name = parse_string(source, inout cursor, inout scratch);
         skip_whitespace(source, inout cursor);
         if cursor >= text.byte_len(source) || text.byte_at(source, cursor) != 58 {
             throw Error.Syntax(cursor);
         }
         cursor += 1;
         skip_whitespace(source, inout cursor);
-        let member_value = parse_value(source, inout cursor, depth + 1);
+        let member_value = parse_value(source, inout cursor, depth + 1, inout scratch);
         if parsed_members == OBJECT_INDEX_MEMBER_THRESHOLD {
             var table = vec.make[IndexSlot](32, empty_slot());
             var count usize = 0;
@@ -478,7 +499,7 @@ func parse_object(source string, cursor inout usize, depth usize) Value throws E
     throw Error.Syntax(cursor);
 }
 
-func parse_value(source string, cursor inout usize, depth usize) Value throws Error {
+func parse_value(source string, cursor inout usize, depth usize, scratch inout option.Option[Vec[u8]]) Value throws Error {
     if cursor >= text.byte_len(source) {
         throw Error.Syntax(cursor);
     }
@@ -488,12 +509,12 @@ func parse_value(source string, cursor inout usize, depth usize) Value throws Er
             throw Error.DepthLimit;
         }
         if rune == 91 {
-            return parse_array(source, inout cursor, depth);
+            return parse_array(source, inout cursor, depth, inout scratch);
         }
-        return parse_object(source, inout cursor, depth);
+        return parse_object(source, inout cursor, depth, inout scratch);
     }
     if rune == 34 {
-        return Value.String(parse_string(source, inout cursor));
+        return Value.String(parse_string(source, inout cursor, inout scratch));
     }
     if rune == 45 || is_digit(rune) {
         let start = cursor;
@@ -520,9 +541,10 @@ func parse_value(source string, cursor inout usize, depth usize) Value throws Er
 
 pub func parse(source string) Value throws Error {
     var cursor usize = 0;
+    var scratch = option.Option[Vec[u8]].None;
     try {
         skip_whitespace(source, inout cursor);
-        let value = parse_value(source, inout cursor, 0);
+        let value = parse_value(source, inout cursor, 0, inout scratch);
         skip_whitespace(source, inout cursor);
         if cursor != text.byte_len(source) {
             throw Error.Syntax(cursor);
