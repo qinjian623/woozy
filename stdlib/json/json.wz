@@ -136,15 +136,18 @@ func parse_string(source string, cursor inout usize) string throws Error {
             throw Error.Syntax(position);
         }
         if byte == 92 {
-            let prefix = text.bytes(text.compact_byte_slice(source,start,position));
             cursor = position;
-            return parse_escaped_string(source, inout cursor, prefix);
+            return parse_escaped_string(source, inout cursor, start);
         }
     }
     throw Error.Syntax(length);
 }
 
-func parse_escaped_string(source string, cursor inout usize, out Vec[u8]) string throws Error {
+func parse_escaped_string(source string, cursor inout usize, start usize) string throws Error {
+    let out = vec.empty[u8]();
+    if cursor != start {
+        text.append_byte_range(out, source, start, cursor);
+    }
     let length = text.byte_len(source);
     for true {
         if cursor >= length {

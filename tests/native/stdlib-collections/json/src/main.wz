@@ -112,6 +112,18 @@ func main() i32 throws json.Error {
     }
     if json.serialize(escaped) != `"\"\\/\b\f\n\r\t\u0000\u001f"` { return 23; }
 
+    // A late escape follows a non-ASCII prefix. The parser must keep its
+    // decoded bytes and continue reporting offsets in source code points.
+    let long_prefix = text.repeat("hé😀", 64);
+    let late = json.parse("\"" + long_prefix + `\n終"`);
+    switch late {
+        case json.Value.String(decoded): if decoded != long_prefix + "\n終" { return 111; }
+        case _: return 112;
+    }
+    let before_control = "\"" + long_prefix + `\n終`;
+    if parse_error(before_control + "\t\"") !=
+       "syntax:" + strconv.format_u64(u64(text.len(before_control))) { return 113; }
+
     // Raw control characters are rejected inside strings.
     if parse_error("\"a" + "\n" + "b\"") != "syntax:2" { return 24; }
 
