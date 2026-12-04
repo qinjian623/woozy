@@ -1508,6 +1508,52 @@ func e_vec_move_finish(done emitcore.BlockRef, typed_value emitcore.Value,
     return result.value;
 }
 
+func e_slice_length_runtime(value emitcore.Value, receiver_type usize,
+    state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let address = emitvalues.value_address(receiver_type, value, inout state);
+    return emitcore.runtime("lang_slice_length_v1", "i64", [address], inout state);
+}
+
+func e_slice_length(value emitcore.Value, receiver_type usize,
+    state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    if !state.c.single_thread_vec_refs {
+        return e_slice_length_runtime(value, receiver_type, inout state);
+    }
+    let eligible = e_gc_free_vec_local_allowed(inout state);
+    let blocks = e_vec_move_begin(eligible, false, inout state);
+    let owner = emitvalues.e_extract(value, 0, "ptr", inout state);
+    let start = emitvalues.e_extract(value, 1, "i64", inout state);
+    let length = emitvalues.e_extract(value, 2, "i64", inout state);
+    let blank = emitvalues.c_icmp("eq", "ptr", owner.reference, "null", inout state);
+    let bits = emitvalues.c_binop("or", "i64", start.reference, length.reference, inout state);
+    let nonzero = emitvalues.c_icmp("ne", "i64", bits.reference, "0", inout state);
+    let invalid_blank = emitvalues.c_binop("and", "i1", blank.reference,
+        nonzero.reference, inout state);
+    let span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    emitcore.guard(invalid_blank, 10, span, inout state);
+    let function_index = emitcore.current_function(state);
+    let check_range = emitcore.new_block(function_index, "slice.len.range", inout state);
+    let validated = emitcore.new_block(function_index, "slice.len.validated", inout state);
+    emitvalues.c_cond_branch(blank, validated, check_range, inout state);
+    emitcore.position(check_range, inout state);
+    let max_start = emitvalues.c_binop("xor", "i64", length.reference, "-1", inout state);
+    let wraps = emitvalues.c_icmp("ugt", "i64", start.reference, max_start.reference, inout state);
+    emitcore.guard(wraps, 9, span, inout state);
+    let end = emitvalues.c_binop("add", "i64", start.reference, length.reference, inout state);
+    let owner_length = emitcore.vec_field(owner, 1, "i64", inout state);
+    let invalid_end = emitvalues.c_icmp("ugt", "i64", end.reference,
+        owner_length.reference, inout state);
+    emitcore.guard(invalid_end, 9, span, inout state);
+    emitvalues.c_branch(validated, inout state);
+
+    emitcore.position(validated, inout state);
+    let fast_end = emitcore.here(state);
+    emitvalues.c_branch(blocks.done, inout state);
+    emitcore.position(blocks.fallback, inout state);
+    let fallback = e_slice_length_runtime(value, receiver_type, inout state);
+    return e_vec_move_finish(blocks.done, length, fast_end, fallback, inout state);
+}
+
 func e_vec_empty_reserved_exact_fallback(minimum emitcore.Value, element usize,
                                          stride emitcore.Value, owns_elements bool,
                                          state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
@@ -2938,10 +2984,7 @@ func e_main_system_call(operation u32, instruction nativeir.Instruction,
     }
     if operation == 198 {
         let receiver_type = emitcore.value_type(state, instruction.inputs[0]);
-        let address = emitvalues.value_address(receiver_type, args[0], inout state);
-        var actual Vec[emitcore.Value] = [];
-        vec.push(actual, address);
-        return emitcore.runtime("lang_slice_length_v1", "i64", actual, inout state);
+        return e_slice_length(args[0], receiver_type, inout state);
     }
     if operation == 200 {
         let owner = emitvalues.e_extract(args[0], 0, "ptr", inout state);

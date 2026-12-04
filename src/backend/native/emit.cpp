@@ -1349,6 +1349,57 @@ class Emitter {
       return false;
     return direct_vec_element(receiver.type_args[0], closed_gc_world);
   }
+  llvm::Value *checked_slice_length(llvm::Value *slice, TypeId slice_type) {
+    auto *i64 = builder.getInt64Ty();
+    auto fallback = [&] {
+      return runtime("lang_slice_length_v1", i64,
+                     {value_address(slice_type, slice)});
+    };
+    if (!single_thread_vec_refs) return fallback();
+
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto block = [&](llvm::StringRef name) {
+      return llvm::BasicBlock::Create(context, name, function);
+    };
+    auto *inspect = block("slice.length.inspect");
+    auto *blank = block("slice.length.blank");
+    auto *owned = block("slice.length.owned");
+    auto *slow = block("slice.length.runtime");
+    auto *done = block("slice.length.done");
+    builder.CreateCondBr(vec_rc_requires_runtime(), slow, inspect);
+    builder.SetInsertPoint(inspect);
+    auto *owner = builder.CreateExtractValue(slice, {0});
+    auto *start = builder.CreateExtractValue(slice, {1});
+    auto *length = builder.CreateExtractValue(slice, {2});
+    builder.CreateCondBr(builder.CreateIsNull(owner), blank, owned);
+
+    // The runtime panics without a source location, even on invalid ABI input.
+    const SourceSpan no_source{SourceSnapshotId{0}, 0, 0};
+    builder.SetInsertPoint(blank);
+    guard(builder.CreateICmpNE(builder.CreateOr(start, length),
+                               builder.getInt64(0)),
+          10, no_source);
+    auto *checked_blank = builder.GetInsertBlock();
+    builder.CreateBr(done);
+
+    builder.SetInsertPoint(owned);
+    auto *end = builder.CreateAdd(start, length);
+    guard(builder.CreateICmpULT(end, start), 9, no_source);
+    guard(builder.CreateICmpUGT(end, vec_field(owner, 1, i64)), 9, no_source);
+    auto *checked_owned = builder.GetInsertBlock();
+    builder.CreateBr(done);
+
+    builder.SetInsertPoint(slow);
+    auto *slow_length = fallback();
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    auto *result = builder.CreatePHI(i64, 3);
+    result->addIncoming(length, checked_blank);
+    result->addIncoming(length, checked_owned);
+    result->addIncoming(slow_length, slow);
+    return result;
+  }
+
   llvm::Value *system_call(const ir::Instruction &i,
                            llvm::ArrayRef<llvm::Value *> args) {
     using hir::SystemOperation;
@@ -1398,8 +1449,7 @@ class Emitter {
       return builder.CreateLoad(lower_type(i.type), out);
     }
     case SystemOperation::slice_len:
-      return runtime("lang_slice_length_v1", builder.getInt64Ty(),
-                     {value_address(type(i.signature).parameters[0].type, args[0])});
+      return checked_slice_length(args[0], type(i.signature).parameters[0].type);
     case SystemOperation::slice_to_vec: {
       auto *owner = builder.CreateExtractValue(args[0], {0});
       auto *start = builder.CreateExtractValue(args[0], {1});
