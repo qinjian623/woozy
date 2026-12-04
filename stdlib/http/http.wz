@@ -1097,15 +1097,20 @@ func parse_chunk_size_extended(data Vec[u8], start usize, end usize, maximum u64
 }
 
 func forbidden_trailer(name string) bool {
-    return name_equal(name,"Content-Length") ||
-        name_equal(name,"Transfer-Encoding") ||
-        name_equal(name,"Host") ||
-        name_equal(name,"Connection") ||
-        name_equal(name,"Trailer") ||
-        name_equal(name,"TE") ||
-        name_equal(name,"Upgrade") ||
-        name_equal(name,"Keep-Alive") ||
-        name_equal(name,"Proxy-Connection");
+    if text.byte_len(name) == 0 { return false; }
+    // A forbidden name must begin with the same ASCII byte after case folding.
+    switch ascii_fold(text.byte_at(name,0)) {
+        case 99:
+            return name_equal(name,"Content-Length") || name_equal(name,"Connection");
+        case 104: return name_equal(name,"Host");
+        case 107: return name_equal(name,"Keep-Alive");
+        case 112: return name_equal(name,"Proxy-Connection");
+        case 116:
+            return name_equal(name,"Transfer-Encoding") || name_equal(name,"Trailer") ||
+                name_equal(name,"TE");
+        case 117: return name_equal(name,"Upgrade");
+        default: return false;
+    }
 }
 
 // Returns 0 when more input is required, and 1 when the terminating trailer

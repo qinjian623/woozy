@@ -396,6 +396,23 @@ func codec_chunk_size_range() bool throws http.Error {
     return true;
 }
 
+func codec_trailer_classification() bool throws http.Error {
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+    for name in ["cOnTeNt-LeNgTh","tRaNsFeR-eNcOdInG","hOsT","cOnNeCtIoN","tRaIlEr",
+        "tE","uPgRaDe","kEeP-aLiVe","pRoXy-cOnNeCtIoN"] {
+        if !response_error(text.bytes(head+name+": yes\r\n\r\n"),"GET","ForbiddenTrailer") {
+            return false;
+        }
+    }
+    for name in ["X-Other","Hostile","Connection-Key","Keep","TS","tRaNsfeR","P","upgrade2"] {
+        let response = http.parse_response(text.bytes(head+name+": yes\r\n\r\n"),"GET");
+        if !check("similar trailer names remain accepted",
+            vec.len(response.trailers) == 1 && response.trailers[0].name == name &&
+            bytes_text(response.trailers[0].value,"yes")) { return false; }
+    }
+    return true;
+}
+
 func codec_response() bool throws http.Error {
     let response_data = with_body(
         "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n",
@@ -1089,6 +1106,7 @@ func selftest() i32 throws http.Error {
     if !codec_request() { return 1; }
     if !codec_chunked() { return 2; }
     if !codec_chunk_size_range() { return 10; }
+    if !codec_trailer_classification() { return 11; }
     if !codec_response() { return 3; }
     if !codec_strict() { return 4; }
     if !codec_host() { return 5; }
