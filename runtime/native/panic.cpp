@@ -855,43 +855,58 @@ namespace {
 // Each guarded chunk restores the carried element to the vacated slot, so
 // the collector sees the same initialized slots and exact owner multiplicities
 // at every critical exit. A failed carry allocation leaves all bytes unchanged.
-bool move_range_one_bounded(LangVec *v, uint64_t first, uint64_t last,
-                            bool toward_end) noexcept {
+template<uint64_t FixedStride = 0>
+void move_range_one_chunks(LangVec *v, uint64_t first, uint64_t last,
+                           bool toward_end, unsigned char *carry) noexcept {
+  const uint64_t stride = FixedStride ? FixedStride : v->stride;
+  const auto at = [v, stride](uint64_t index) {
+    return static_cast<unsigned char *>(v->data) + index * stride;
+  };
   constexpr uint64_t kRotationChunkBytes = 4096;
-  uint64_t chunk = kRotationChunkBytes / v->stride;
+  uint64_t chunk = kRotationChunkBytes / stride;
   if (!chunk) chunk = 1;
-  StageBuffer carry;
-  if (!carry.reserve(v->stride)) return false;
   if (toward_end) {
-    copy_bytes(carry.data(), element(v, last), v->stride);
+    copy_bytes(carry, at(last), stride);
     uint64_t hole = last;
     while (hole > first) {
       uint64_t count = hole - first;
       if (count > chunk) count = chunk;
       const uint64_t start = hole - count;
-      const uint64_t bytes = checked_payload_bytes(count, v->stride);
+      const uint64_t bytes = checked_payload_bytes(count, stride);
       {
         lang::native::gc_program::CriticalGuard guard;
-        copy_bytes(element(v, start + 1), element(v, start), bytes);
-        copy_bytes(element(v, start), carry.data(), v->stride);
+        copy_bytes(at(start + 1), at(start), bytes);
+        copy_bytes(at(start), carry, stride);
       }
       hole = start;
     }
-    return true;
+    return;
   }
-  copy_bytes(carry.data(), element(v, first), v->stride);
+  copy_bytes(carry, at(first), stride);
   uint64_t hole = first;
   while (hole < last) {
     uint64_t count = last - hole;
     if (count > chunk) count = chunk;
-    const uint64_t bytes = checked_payload_bytes(count, v->stride);
+    const uint64_t bytes = checked_payload_bytes(count, stride);
     {
       lang::native::gc_program::CriticalGuard guard;
-      copy_bytes(element(v, hole), element(v, hole + 1), bytes);
-      copy_bytes(element(v, hole + count), carry.data(), v->stride);
+      copy_bytes(at(hole), at(hole + 1), bytes);
+      copy_bytes(at(hole + count), carry, stride);
     }
     hole += count;
   }
+}
+
+bool move_range_one_bounded(LangVec *v, uint64_t first, uint64_t last,
+                            bool toward_end) noexcept {
+  if (v->stride == sizeof(uint64_t)) {
+    unsigned char carry[sizeof(uint64_t)];
+    move_range_one_chunks<sizeof(uint64_t)>(v, first, last, toward_end, carry);
+    return true;
+  }
+  StageBuffer carry;
+  if (!carry.reserve(v->stride)) return false;
+  move_range_one_chunks(v, first, last, toward_end, carry.data());
   return true;
 }
 } // namespace
