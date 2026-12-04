@@ -563,6 +563,26 @@ func check_split_replace_boundaries() i32 {
     if text.replace(adjacent_view, "🌱🌿", "α") != "αα🌱" { return 1152; }
 
     if text.replace("aaxxaa", "aa", "Z") != "ZxxZ" { return 1153; }
+    // Skip long multi-byte gaps and preserve both a failed candidate and a
+    // suffix whose leading byte starts too late to complete the pattern.
+    let separated_pattern = text.repeat("ééô", 10);
+    let separated_gap = text.repeat("前\0😀", 31);
+    let separated_source = "〈Ω" + separated_pattern + separated_gap +
+        "é" + separated_pattern + "\0" + separated_pattern + "😀éé〉";
+    let separated_view = separated_source[1:text.len(separated_source)-1];
+    let separated_expected = "Ωλλ" + separated_gap + "éλλ\0λλ😀éé";
+    let separated_result = text.replace(separated_view,separated_pattern,"λλ");
+    if separated_result != separated_expected ||
+       text.len(separated_result) != text.len(separated_expected) ||
+       text.byte_len(separated_result) != text.byte_len(separated_expected) { return 1158; }
+    if text.replace(separated_view,separated_pattern,"") != "Ω" + separated_gap +
+       "é\0😀éé" { return 1159; }
+    // The first UTF-8 byte can also belong to a different scalar.
+    let shared_utf8_lead = text.repeat("ê", 17);
+    let shared_lead_run = shared_utf8_lead + text.repeat(separated_pattern, 2) + "é";
+    if text.replace(shared_lead_run,separated_pattern,"λ") != shared_utf8_lead+"λλé" {
+        return 1160;
+    }
     let repeated_view = ("𐄂前🌱🌿🌱🌿🌱🌿é后")[1:9];
     if text.replace(repeated_view, "🌱🌿", "λ") != "前λλλé" { return 1154; }
     let expansion = text.repeat("世界", 12);
