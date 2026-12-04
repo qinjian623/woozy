@@ -1349,6 +1349,55 @@ class Emitter {
       return false;
     return direct_vec_element(receiver.type_args[0], closed_gc_world);
   }
+  void retain_and_pin_slice(llvm::Value *owner, SourceSpan no_source) {
+    auto *i64 = builder.getInt64Ty();
+    auto increment = [&](unsigned field, uint32_t cause) {
+      auto *address = builder.CreateStructGEP(vec_type, owner, field);
+      auto *count = builder.CreateLoad(i64, address);
+      vec_memory(count, true);
+      guard(builder.CreateICmpEQ(count, builder.getInt64(UINT64_MAX)),
+            cause, no_source);
+      vec_memory(builder.CreateStore(builder.CreateAdd(count, builder.getInt64(1)),
+                                     address), true);
+    };
+    increment(0, 7);
+    increment(4, 8);
+  }
+
+  llvm::Value *checked_slice_view(llvm::Value *owner, TypeId slice_type,
+                                  llvm::Value *start, llvm::Value *end) {
+    auto *layout = lower_type(slice_type);
+    auto fallback = [&] {
+      auto *out = storage(layout);
+      slice_owner_call("new", {out, owner, start, end});
+      return builder.CreateLoad(layout, out);
+    };
+    auto *ptr = builder.getPtrTy();
+    auto *i64 = builder.getInt64Ty();
+    auto *signature = llvm::FunctionType::get(builder.getVoidTy(),
+                                             {ptr, ptr, i64, i64}, false);
+    auto symbol = module.getOrInsertFunction("lang_slice_new_single_thread_v1",
+                                            signature);
+    auto *hook = llvm::cast<llvm::Function>(symbol.getCallee());
+    hook->setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
+    auto *eligible = builder.CreateAnd(gc_free_vec_local_allowed(),
+                                       builder.CreateIsNotNull(hook));
+    const SourceSpan no_source{SourceSnapshotId{0}, 0, 0};
+    auto fast = [&]() -> llvm::Value * {
+      guard(builder.CreateIsNull(owner), 10, no_source);
+      guard(builder.CreateICmpUGT(start, end), 9, no_source);
+      // start <= end proves the runtime's reconstructed end cannot wrap.
+      guard(builder.CreateICmpUGT(end, vec_field(owner, 1, i64)), 9, no_source);
+      guard(builder.CreateICmpUGT(end, vec_field(owner, 2, i64)), 4, no_source);
+      retain_and_pin_slice(owner, no_source);
+      llvm::Value *result = llvm::PoisonValue::get(layout);
+      result = builder.CreateInsertValue(result, owner, {0});
+      result = builder.CreateInsertValue(result, start, {1});
+      return builder.CreateInsertValue(result, builder.CreateSub(end, start), {2});
+    };
+    return emit_gc_free_vec_move(fast, fallback, eligible, false);
+  }
+
   llvm::Value *checked_slice_sub(llvm::Value *parent, TypeId slice_type,
                                  llvm::Value *start, llvm::Value *end) {
     auto *layout = lower_type(slice_type);
@@ -1397,17 +1446,7 @@ class Emitter {
 
       // The destination is a fresh result. The runtime's in-place replacement
       // release is not needed, but saturation and counter order stay the same.
-      auto increment = [&](unsigned field, uint32_t cause) {
-        auto *address = builder.CreateStructGEP(vec_type, owner, field);
-        auto *count = builder.CreateLoad(i64, address);
-        vec_memory(count, true);
-        guard(builder.CreateICmpEQ(count, builder.getInt64(UINT64_MAX)),
-              cause, no_source);
-        vec_memory(builder.CreateStore(builder.CreateAdd(count, builder.getInt64(1)),
-                                       address), true);
-      };
-      increment(0, 7);
-      increment(4, 8);
+      retain_and_pin_slice(owner, no_source);
       llvm::Value *result = llvm::PoisonValue::get(layout);
       result = builder.CreateInsertValue(result, owner, {0});
       result = builder.CreateInsertValue(result, builder.CreateAdd(base, start), {1});
@@ -1501,6 +1540,8 @@ class Emitter {
       return builder.CreateExtractValue(args[index], {1});
     };
     auto *i64 = builder.getInt64Ty();
+    if (*i.system == SystemOperation::slice_view && single_thread_vec_refs)
+      return checked_slice_view(args[0], i.type, args[1], args[2]);
     switch (*i.system) {
     case SystemOperation::ffi_buffer:
     case SystemOperation::ffi_buffer_mut: {

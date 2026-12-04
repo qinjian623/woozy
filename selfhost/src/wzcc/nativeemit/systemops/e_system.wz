@@ -1565,7 +1565,7 @@ func e_slice_sub_runtime(value emitcore.Value, start emitcore.Value, end emitcor
     return result;
 }
 
-func e_slice_sub_increment(owner emitcore.Value, field usize, cause u32,
+func e_slice_increment(owner emitcore.Value, field usize, cause u32,
     span model.Span, state inout emitcore.Emitter) throws emitcore.Error {
     let address = emitvalues.c_gep(emitcore.VEC_TYPE, owner, field, inout state);
     let memory = emitcore.vec_memory(true, inout state);
@@ -1576,6 +1576,44 @@ func e_slice_sub_increment(owner emitcore.Value, field usize, cause u32,
     let next = emitvalues.c_binop("add", "i64", count.reference, "1", inout state);
     emitcore.append("store " + emitcore.typed(next) + ", ptr " + address.reference +
         ", align 8" + memory, inout state);
+}
+
+func e_slice_view(owner emitcore.Value, start emitcore.Value, end emitcore.Value,
+    layout string, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let hook = emitcore.declare_weak_function("lang_slice_new_single_thread_v1",
+        emitcore.Signature(result: "void", parameters: ["ptr", "ptr", "i64", "i64"]), inout state);
+    let has_hook = emitvalues.c_icmp("ne", "ptr", hook.reference, "null", inout state);
+    let allowed = e_gc_free_vec_local_allowed(inout state);
+    let eligible = emitvalues.c_binop("and", "i1", has_hook.reference, allowed.reference, inout state);
+    let blocks = e_vec_move_begin(eligible, false, inout state);
+    let span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    let missing_owner = emitvalues.c_icmp("eq", "ptr", owner.reference, "null", inout state);
+    emitcore.guard(missing_owner, 10, span, inout state);
+    let reversed = emitvalues.c_icmp("ugt", "i64", start.reference, end.reference, inout state);
+    emitcore.guard(reversed, 9, span, inout state);
+    // The ordered endpoints prove that start + (end - start) cannot wrap.
+    let owner_length = emitcore.vec_field(owner, 1, "i64", inout state);
+    let bad_range = emitvalues.c_icmp("ugt", "i64", end.reference, owner_length.reference, inout state);
+    emitcore.guard(bad_range, 9, span, inout state);
+    let initialized = emitcore.vec_field(owner, 2, "i64", inout state);
+    let bad_init = emitvalues.c_icmp("ugt", "i64", end.reference, initialized.reference, inout state);
+    emitcore.guard(bad_init, 4, span, inout state);
+    e_slice_increment(owner, 0, 7, span, inout state);
+    e_slice_increment(owner, 4, 8, span, inout state);
+    let length = emitvalues.c_binop("sub", "i64", end.reference, start.reference, inout state);
+    let with_owner = emitvalues.e_insert_value(layout, emitvalues.e_zero(layout), owner, "0", inout state);
+    let with_start = emitvalues.e_insert_value(layout, with_owner, start, "1", inout state);
+    let fast = emitvalues.e_insert_value(layout, with_start, length, "2", inout state);
+    let fast_end = emitcore.here(state);
+    emitvalues.c_branch(blocks.done, inout state);
+
+    emitcore.position(blocks.fallback, inout state);
+    let out = emitcore.storage(layout, inout state);
+    emitcore.start_lifetime(out, inout state);
+    emitvalues.c_slice_owner_call("new", [out, owner, start, end], inout state);
+    let fallback = emitvalues.e_load(layout, out, inout state);
+    emitcore.end_lifetime(out, inout state);
+    return e_vec_move_finish(blocks.done, fast, fast_end, fallback, inout state);
 }
 
 func e_slice_sub(value emitcore.Value, start emitcore.Value, end emitcore.Value,
@@ -1626,8 +1664,8 @@ func e_slice_sub(value emitcore.Value, start emitcore.Value, end emitcore.Value,
     // The result has fresh SSA storage. Match the runtime retain before pin,
     // including the increment still visible when the second check panics.
     emitcore.position(acquire, inout state);
-    e_slice_sub_increment(owner, 0, 7, span, inout state);
-    e_slice_sub_increment(owner, 4, 8, span, inout state);
+    e_slice_increment(owner, 0, 7, span, inout state);
+    e_slice_increment(owner, 4, 8, span, inout state);
     emitvalues.c_branch(result, inout state);
 
     emitcore.position(result, inout state);
@@ -3047,6 +3085,10 @@ func e_main_system_call(operation u32, instruction nativeir.Instruction,
     if operation == 195 || operation == 196 {
         let length = emitvalues.e_extract(args[0], 1, "i64", inout state);
         return length;
+    }
+    if operation == 197 && state.c.single_thread_vec_refs {
+        let layout = emitcore.lower_type(instruction.type_id, inout state);
+        return e_slice_view(args[0], args[1], args[2], layout, inout state);
     }
     if operation == 199 && state.c.single_thread_vec_refs {
         let layout = emitcore.lower_type(instruction.type_id, inout state);
