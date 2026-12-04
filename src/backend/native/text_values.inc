@@ -1371,16 +1371,55 @@
         auto *publish = llvm::BasicBlock::Create(context, "vec.erase.publish", function);
         builder.CreateCondBr(builder.CreateICmpULT(index, last), move, publish);
         builder.SetInsertPoint(move);
+      const auto slot_bytes = stride(t);
+      // Move complete blocks with four baseline x86-64 vector registers.
+      // Load each overlapping source block before writing its destination,
+      // then handle the remaining slots as values.
+      constexpr uint64_t block_bytes = 64;
+      llvm::Value *first_tail = index;
+      auto *tail = move;
+      if (slot_bytes < block_bytes && block_bytes % slot_bytes == 0) {
+        const auto lanes = block_bytes / slot_bytes;
+        auto *unit = builder.getInt64(lanes);
+        auto *count = builder.CreateSub(last, index);
+        auto *full_end = builder.CreateSub(last, builder.CreateURem(count, unit));
+        auto *wide = llvm::BasicBlock::Create(context, "vec.erase.wide", function);
+        auto *tail_check = llvm::BasicBlock::Create(context, "vec.erase.tail_check", function);
+        tail = llvm::BasicBlock::Create(context, "vec.erase.tail", function);
+        builder.CreateCondBr(builder.CreateICmpULT(index, full_end), wide, tail_check);
+
+        builder.SetInsertPoint(wide);
         auto *position = builder.CreatePHI(builder.getInt64Ty(), 2);
-        position->addIncoming(index, entry);
+        position->addIncoming(index, move);
+        auto *next = builder.CreateAdd(position, unit);
+        auto *to = builder.CreateGEP(layout, data, position);
+        auto *from = builder.CreateGEP(layout, to, builder.getInt64(1));
+        auto *block = llvm::FixedVectorType::get(builder.getInt8Ty(), block_bytes);
+        auto *payload = builder.CreateAlignedLoad(block, from, llvm::Align(1));
+        vec_memory(payload, false);
+        vec_memory(builder.CreateAlignedStore(payload, to, llvm::Align(1)), false);
+        position->addIncoming(next, wide);
+        builder.CreateCondBr(builder.CreateICmpULT(next, full_end), wide, tail_check);
+
+        builder.SetInsertPoint(tail_check);
+        auto *remaining = builder.CreatePHI(builder.getInt64Ty(), 2);
+        remaining->addIncoming(index, move);
+        remaining->addIncoming(next, wide);
+        first_tail = remaining;
+        builder.CreateCondBr(builder.CreateICmpULT(first_tail, last), tail, publish);
+        entry = tail_check;
+      }
+      builder.SetInsertPoint(tail);
+      auto *position = builder.CreatePHI(builder.getInt64Ty(), 2);
+        position->addIncoming(first_tail, entry);
         auto *next = builder.CreateAdd(position, builder.getInt64(1));
         auto *from = builder.CreateGEP(layout, data, next);
         auto *to = builder.CreateGEP(layout, data, position);
         auto *replacement = builder.CreateLoad(layout, from);
         vec_memory(replacement, false);
         vec_memory(builder.CreateStore(replacement, to), false);
-        position->addIncoming(next, move);
-        builder.CreateCondBr(builder.CreateICmpULT(next, last), move, publish);
+        position->addIncoming(next, tail);
+        builder.CreateCondBr(builder.CreateICmpULT(next, last), tail, publish);
         builder.SetInsertPoint(publish);
         vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 2)), true);
         vec_memory(builder.CreateStore(last, builder.CreateStructGEP(vec_type, vec, 1)), true);

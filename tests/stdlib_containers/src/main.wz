@@ -979,6 +979,20 @@ func test_vec_api() i32 {
     if vec.len(ordered_owners) != 2 || box.get(ordered_owners[0]) != 92 ||
         box.get(ordered_owners[1]) != 82 { return 521; }
 
+    let ordered_bytes = vec.empty[u8]();
+    for var offset usize = 0; offset < 145; offset += 1 {
+        vec.push(ordered_bytes, u8(offset));
+    }
+    let bytes_alias = ordered_bytes;
+    if vec.remove_at(ordered_bytes, 5) != 5 || vec.len(bytes_alias) != 144 {
+        return 522;
+    }
+    for var offset usize = 0; offset < vec.len(bytes_alias); offset += 1 {
+        var expected = offset;
+        if offset >= 5 { expected += 1; }
+        if bytes_alias[offset] != u8(expected) { return 523; }
+    }
+
     let shared_tail = vec.empty[box.Box[i32]]();
     var tail_link = weak.empty[box.Box[i32]]();
     {

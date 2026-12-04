@@ -1323,13 +1323,62 @@ func e_vec_erase_trivial(value emitcore.Value, index emitcore.Value, element usi
     let selected = emitcore.result("ptr", prefix + index.reference, inout state);
     let removed = emitvalues.c_load_tagged(layout, selected, inout state);
 
-    let entry = emitcore.here(state);
     let fn = emitcore.current_function(state);
     let shift = emitcore.new_block(fn, "vec.erase.move", inout state);
+    let wide = emitcore.new_block(fn, "vec.erase.wide", inout state);
+    let tail_check = emitcore.new_block(fn, "vec.erase.tail_check", inout state);
+    let tail = emitcore.new_block(fn, "vec.erase.tail", inout state);
     let publish = emitcore.new_block(fn, "vec.erase.publish", inout state);
     let has_suffix = emitvalues.c_icmp("ult", "i64", index.reference, last.reference, inout state);
     emitvalues.c_cond_branch(has_suffix, shift, publish, inout state);
+
+    // Four baseline x86-64 vector registers move each complete block before
+    // the shift reaches its typed remainder. LLVM folds the layout constants.
     emitcore.position(shift, inout state);
+    let block_bytes = "64";
+    let block_type = "<64 x i8>";
+    let lane_count = emitvalues.c_binop("udiv", "i64", block_bytes, stride.reference, inout state);
+    let unaligned_bytes = emitvalues.c_binop("urem", "i64", block_bytes, stride.reference, inout state);
+    let multiple_lanes = emitvalues.c_icmp("ugt", "i64", lane_count.reference, "1", inout state);
+    let whole_slots = emitvalues.c_icmp("eq", "i64", unaligned_bytes.reference, "0", inout state);
+    let use_blocks = emitvalues.c_binop("and", "i1", multiple_lanes.reference, whole_slots.reference, inout state);
+    let step = emitcore.result("i64", "select " + emitcore.typed(use_blocks) +
+        ", " + emitcore.typed(lane_count) + ", i64 1", inout state);
+    let count = emitvalues.c_binop("sub", "i64", last.reference, index.reference, inout state);
+    let remainder = emitvalues.c_binop("urem", "i64", count.reference, step.reference, inout state);
+    let full_end = emitvalues.c_binop("sub", "i64", last.reference, remainder.reference, inout state);
+    let have_group = emitvalues.c_icmp("ult", "i64", index.reference, full_end.reference, inout state);
+    let use_wide = emitvalues.c_binop("and", "i1", use_blocks.reference, have_group.reference, inout state);
+    emitvalues.c_cond_branch(use_wide, wide, tail_check, inout state);
+
+    emitcore.position(wide, inout state);
+    let pos = emitvalues.c_phi_begin("i64", inout state);
+    let to = emitcore.result("ptr", prefix + pos.value.reference, inout state);
+    let from = emitcore.result("ptr", "getelementptr " + layout + ", ptr " + to.reference +
+        ", i64 1", inout state);
+    let memory = emitcore.vec_memory(false, inout state);
+    let group = emitcore.result(block_type, "load " + block_type + ", ptr " + from.reference +
+        ", align 1" + memory, inout state);
+    emitcore.append("store " + emitcore.typed(group) + ", ptr " + to.reference + ", align 1" +
+        memory, inout state);
+    let after = emitvalues.c_binop("add", "i64", pos.value.reference, step.reference, inout state);
+    emitvalues.c_phi_set(pos, [
+        emitvalues.CPhiIncoming(value: index, block: shift),
+        emitvalues.CPhiIncoming(value: after, block: wide),
+    ], inout state);
+    let have_more = emitvalues.c_icmp("ult", "i64", after.reference, full_end.reference, inout state);
+    emitvalues.c_cond_branch(have_more, wide, tail_check, inout state);
+
+    emitcore.position(tail_check, inout state);
+    let first_tail = emitvalues.c_phi_begin("i64", inout state);
+    emitvalues.c_phi_set(first_tail, [
+        emitvalues.CPhiIncoming(value: index, block: shift),
+        emitvalues.CPhiIncoming(value: after, block: wide),
+    ], inout state);
+    let have_tail = emitvalues.c_icmp("ult", "i64", first_tail.value.reference, last.reference, inout state);
+    emitvalues.c_cond_branch(have_tail, tail, publish, inout state);
+
+    emitcore.position(tail, inout state);
     let position = emitvalues.c_phi_begin("i64", inout state);
     let next = emitvalues.c_binop("add", "i64", position.value.reference, "1", inout state);
     let from_slot = emitcore.result("ptr", prefix + next.reference, inout state);
@@ -1337,11 +1386,11 @@ func e_vec_erase_trivial(value emitcore.Value, index emitcore.Value, element usi
     let replacement = emitvalues.c_load_tagged(layout, from_slot, inout state);
     emitvalues.c_store_tagged(replacement, to_slot, inout state);
     emitvalues.c_phi_set(position, [
-        emitvalues.CPhiIncoming(value: index, block: entry),
-        emitvalues.CPhiIncoming(value: next, block: shift),
+        emitvalues.CPhiIncoming(value: first_tail.value, block: tail_check),
+        emitvalues.CPhiIncoming(value: next, block: tail),
     ], inout state);
     let more = emitvalues.c_icmp("ult", "i64", next.reference, last.reference, inout state);
-    emitvalues.c_cond_branch(more, shift, publish, inout state);
+    emitvalues.c_cond_branch(more, tail, publish, inout state);
 
     emitcore.position(publish, inout state);
     let initialized_field = emitvalues.c_gep(emitcore.VEC_TYPE, value, 2, inout state);
