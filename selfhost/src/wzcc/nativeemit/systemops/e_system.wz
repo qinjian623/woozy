@@ -2269,6 +2269,16 @@ func e_value_system_call(instruction nativeir.Instruction,
                 emitcore.end_lifetime(out, inout state);
                 return option.Option[emitcore.Value].Some(joined);
             }
+            if operation == 281 {
+                let copy = emitcore.vec_field(args[0], 6, "ptr", inout state);
+                let drop = emitcore.vec_field(args[0], 7, "ptr", inout state);
+                let observer = emitvalues.c_vec_observer_declaration(inout state);
+                let no_copy = emitvalues.c_icmp("eq", "ptr", copy.reference, "null", inout state);
+                let no_drop = emitvalues.c_icmp("eq", "ptr", drop.reference, "null", inout state);
+                let no_observer = emitvalues.c_icmp("eq", "ptr", observer.reference, "null", inout state);
+                let no_owners = emitvalues.c_binop("and", "i1", no_copy.reference, no_drop.reference, inout state);
+                return option.Option[emitcore.Value].Some(emitvalues.c_binop("and", "i1", no_owners.reference, no_observer.reference, inout state));
+            }
             if operation == 229 {
                 let moved = emitcore.runtime("lang_vec_try_move_trivial_v1", "i1", args, inout state);
                 return option.Option[emitcore.Value].Some(moved);

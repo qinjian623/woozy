@@ -1274,6 +1274,12 @@
       builder.SetInsertPoint(done);
       break;
     }
+    case SystemOperation::vec_can_discard_trivial: {
+      auto *copy = vec_field(args[0], 6, builder.getPtrTy());
+      auto *drop = vec_field(args[0], 7, builder.getPtrTy());
+      auto *no_owners = builder.CreateAnd(builder.CreateIsNull(copy), builder.CreateIsNull(drop));
+      return builder.CreateAnd(no_owners, builder.CreateIsNull(vec_observer()));
+    }
     case SystemOperation::vec_try_move_trivial:
       return runtime("lang_vec_try_move_trivial_v1", builder.getInt1Ty(),
                      {args[0], args[1], args[2], args[3]});

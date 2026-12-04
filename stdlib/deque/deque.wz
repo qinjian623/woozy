@@ -296,10 +296,10 @@ pub func clear[T](values Deque[T]) {
     let ring = state.capacity;
     var i = state.head;
     var remaining = state.length;
-    // A successful zero-length move proves the slots have no copy or drop
-    // operations. Dead slots are overwritten before they are reused.
+    // An observer can reenter a reader holding an older cursor snapshot.
+    // Leave dead slots only when no owner or observer can inspect them.
     if remaining != 0 &&
-       __woozy_vec_try_move_trivial[option.Option[T]](slots, 0, 0, 0) {
+       __woozy_vec_can_discard_trivial[option.Option[T]](slots) {
         remaining = 0;
     }
     // Clear one contiguous segment at a time, starting with the head.

@@ -125,7 +125,8 @@ enum class SystemOperation : uint16_t {
   tls_copy_from_vec = 277,
   http_try_append_prefix = 278,
   http_try_append_range = 279,
-  text_find_byte_before = 280
+  text_find_byte_before = 280,
+  vec_can_discard_trivial = 281
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -242,7 +243,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 95> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 96> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -285,6 +286,7 @@ inline constexpr std::array<SystemOperationSpec, 95> value_system_operations{{
   {SystemOperation::vec_resize, "__woozy_vec_resize", "Unit", {"Vec[A]", "usize", "A"}, 3, "std/vec", 1},
   {SystemOperation::vec_clear, "__woozy_vec_clear", "Unit", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_try_move_trivial, "__woozy_vec_try_move_trivial", "bool", {"Vec[A]", "usize", "usize", "usize"}, 4, "std/vec", 1},
+  {SystemOperation::vec_can_discard_trivial, "__woozy_vec_can_discard_trivial", "bool", {"Vec[A]"}, 1, "std/deque", 1},
   {SystemOperation::vec_pin_begin, "__woozy_vec_pin_begin", "Unit", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_pin_end, "__woozy_vec_pin_end", "Unit", {"Vec[A]"}, 1, "std/vec", 1},
   {SystemOperation::vec_extend_trivial, "__woozy_vec_extend_trivial", "bool", {"Vec[A]", "Vec[A]"}, 2, "std/vec", 1},
