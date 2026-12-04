@@ -21,6 +21,7 @@ struct ReadVecOps {
     text_byte_at u32;
     text_match_at u32;
     text_find_byte_in_string u32;
+    text_find_byte_before u32;
     text_cursor_at u32;
     text_cursor_read u32;
     text_bytes u32;
@@ -323,7 +324,7 @@ func read_safe_instruction(body ir.Function, index ReadIndex, draft ReadDraft,
                     if id == ops.text_len || id == ops.text_byte_len ||
                        id == ops.text_byte_at || id == ops.text_cursor_at || id == ops.text_cursor_read ||
                        id == ops.text_bytes || id == ops.text_classify_ascii || id == ops.text_match_at ||
-                       id == ops.text_find_byte_in_string {
+                       id == ops.text_find_byte_in_string || id == ops.text_find_byte_before {
                         return true;
                     }
                     // These fixed signatures write a Vec[u8] and only read the string.
@@ -903,7 +904,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter) ReadPlans throws emitco
     let string_reads = StringReadProof(arguments: arguments, callees: callees);
     var ops = ReadVecOps(length: 0, push: 0, pop: 0, map_swap_take: 0, type_query: 0,
         text_len: 0, text_byte_len: 0, text_byte_at: 0, text_cursor_at: 0, text_cursor_read: 0, text_bytes: 0,
-        text_match_at: 0, text_find_byte_in_string: 0,
+        text_match_at: 0, text_find_byte_in_string: 0, text_find_byte_before: 0,
         text_classify_ascii: 0, text_append_utf8_range: 0, text_append_doubled_ascii: 0,
         text_append_unmarked_ascii: 0);
     for spec in system.operations() {
@@ -917,6 +918,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter) ReadPlans throws emitco
         if spec.name == "__woozy_text_byte_at" { ops.text_byte_at = spec.operation; }
         if spec.name == "__woozy_text_match_at" { ops.text_match_at = spec.operation; }
         if spec.name == "__woozy_text_find_byte_in_string" { ops.text_find_byte_in_string = spec.operation; }
+        if spec.name == "__woozy_text_find_byte_before" { ops.text_find_byte_before = spec.operation; }
         if spec.name == "__woozy_text_cursor_at" { ops.text_cursor_at = spec.operation; }
         if spec.name == "__woozy_text_cursor_read" { ops.text_cursor_read = spec.operation; }
         if spec.name == "__woozy_text_bytes" { ops.text_bytes = spec.operation; }
@@ -933,7 +935,7 @@ func vec_read_borrow_plans(state inout emitcore.Emitter) ReadPlans throws emitco
        ops.type_query == 0 || ops.text_len == 0 || ops.text_byte_len == 0 ||
        ops.text_byte_at == 0 || ops.text_cursor_at == 0 || ops.text_cursor_read == 0 || ops.text_bytes == 0 ||
        ops.text_classify_ascii == 0 || ops.text_match_at == 0 || ops.text_find_byte_in_string == 0 ||
-       ops.text_append_utf8_range == 0 ||
+       ops.text_find_byte_before == 0 || ops.text_append_utf8_range == 0 ||
        ops.text_append_doubled_ascii == 0 || ops.text_append_unmarked_ascii == 0 {
         return ReadPlans(vec_reads: [], string_reads: string_reads);
     }

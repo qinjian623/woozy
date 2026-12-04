@@ -54,6 +54,9 @@ uint64_t lang_text_find_byte_v1(const LangVec *bytes, uint64_t start,
 // start returns the byte length without reading any byte.
 uint64_t lang_text_find_byte_in_string_v1(const uint8_t *data, uint64_t bytes,
                                          uint64_t start, uint8_t needle) noexcept;
+// Return the last matching byte in [0, end), or bytes on a miss or invalid end.
+uint64_t lang_text_find_byte_before_v1(const uint8_t *data, uint64_t bytes,
+                                      uint64_t end, uint8_t needle) noexcept;
 uint64_t lang_text_count_rune_v1(const LangText *text, uint32_t rune) noexcept;
 // Return the first matching code-point index at or after start, or text length.
 uint64_t lang_text_find_ascii_markers_v1(const uint8_t *data, uint64_t bytes,

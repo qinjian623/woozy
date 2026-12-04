@@ -840,6 +840,47 @@ pub func ascii_upper(value string) string {
     return ascii_shift(value,97,122,65);
 }
 
+// Count code points from the nearer end of a checked UTF-8 byte boundary.
+func point_at_byte(value string, length usize, bytes usize, offset usize) usize {
+    if bytes == length || offset == 0 { return offset; }
+    if offset == bytes { return length; }
+    if offset <= bytes-offset { return len(__woozy_text_cursor_slice(value,0,u64(offset))); }
+    return length-len(__woozy_text_cursor_slice(value,u64(offset),u64(bytes)));
+}
+
+enum ReverseByteSearch {
+    Found(index usize);
+    Missing;
+    Dense(before usize, last_failure usize);
+}
+
+// Scan candidates in descending byte order. Comparing a candidate spends
+// its new bytes and a bounded overlap allowance, so dense inputs still
+// reach the linear scalar matcher.
+func reverse_byte_search(value string, needle string, width usize,
+                         before usize, anchor_at usize) ReverseByteSearch {
+    let bytes = byte_len(value);
+    let anchor = byte_at(needle,anchor_at);
+    var end = before+anchor_at;
+    var compared_start = bytes;
+    var overlap_budget = width;
+    for true {
+        let found = __woozy_text_find_byte_before(value,end,anchor);
+        if found == bytes || found < anchor_at { return ReverseByteSearch.Missing; }
+        let start = found-anchor_at;
+        if start+width > compared_start {
+            let overlap = start+width-compared_start;
+            if overlap > overlap_budget { return ReverseByteSearch.Dense(start+1,compared_start); }
+            overlap_budget -= overlap;
+        }
+        if width == 1 || __woozy_text_match_at(value,start,needle) {
+            return ReverseByteSearch.Found(start);
+        }
+        compared_start = start;
+        end = found;
+    }
+}
+
 pub func find_last(value string, needle string) option.Option[usize] {
     let length = len(value);
     let needle_length = len(needle);
@@ -847,9 +888,56 @@ pub func find_last(value string, needle string) option.Option[usize] {
     if needle_length > length || exceeds_utf8_budget(value,length,needle,needle_length) {
         return option.Option[usize].None;
     }
-    var offset = __woozy_text_cursor_at(value,length);
-    var index = length;
-    var needle_cursor = __woozy_text_cursor_at(needle,needle_length);
+    let bytes = byte_len(value);
+    let width = byte_len(needle);
+    var anchor_at = width-1;
+    let last_byte = __woozy_text_find_byte_before(value,bytes,byte_at(needle,anchor_at));
+    if last_byte == bytes || last_byte < anchor_at { return option.Option[usize].None; }
+    let first = last_byte-anchor_at;
+    if width == 1 || __woozy_text_match_at(value,first,needle) {
+        if last_byte == bytes-1 { return option.Option[usize].Some(length-needle_length); }
+        return option.Option[usize].Some(point_at_byte(value,length,bytes,first));
+    }
+    if first == 0 { return option.Option[usize].None; }
+    var before = first;
+    var last_failure = first;
+    // If a trailing continuation byte is common, try the other bytes of
+    // that scalar. Each pass keeps the suffix already ruled out.
+    for true {
+        switch reverse_byte_search(value,needle,width,before,anchor_at) {
+            case ReverseByteSearch.Found(start): {
+                if start == bytes-width { return option.Option[usize].Some(length-needle_length); }
+                return option.Option[usize].Some(point_at_byte(value,length,bytes,start));
+            }
+            case ReverseByteSearch.Missing: return option.Option[usize].None;
+            case ReverseByteSearch.Dense(candidate_end, failed): {
+                before = candidate_end;
+                last_failure = failed;
+            }
+        }
+        if anchor_at == 0 || (byte_at(needle,anchor_at) & u8(0xc0)) != u8(0x80) { break; }
+        anchor_at -= 1;
+    }
+    // The last rejected candidate differs at a byte other than the anchor.
+    var mismatch usize = 0;
+    for byte_at(value,last_failure+mismatch) == byte_at(needle,mismatch) {
+        mismatch += 1;
+    }
+    switch reverse_byte_search(value,needle,width,before,mismatch) {
+        case ReverseByteSearch.Found(start):
+            return option.Option[usize].Some(point_at_byte(value,length,bytes,start));
+        case ReverseByteSearch.Missing: return option.Option[usize].None;
+        case ReverseByteSearch.Dense(candidate_end, _): before = candidate_end;
+    }
+    // Start the scalar matcher just past the furthest possible end, rounded
+    // up to a UTF-8 boundary. Any later start lacked a required byte.
+    var bound = before-1+width;
+    for bound < bytes && (byte_at(value,bound) & u8(0xc0)) == u8(0x80) {
+        bound += 1;
+    }
+    var offset = u64(bound);
+    var index = point_at_byte(value,length,bytes,bound);
+    var needle_cursor = u64(width);
     var wanted = __woozy_text_cursor_read_back(needle,needle_cursor);
     var matched usize = 0;
     // Read the pattern directly until a partial match needs a fallback.

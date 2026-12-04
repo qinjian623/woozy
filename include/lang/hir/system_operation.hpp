@@ -124,7 +124,8 @@ enum class SystemOperation : uint16_t {
   tls_copy_into_vec = 276,
   tls_copy_from_vec = 277,
   http_try_append_prefix = 278,
-  http_try_append_range = 279
+  http_try_append_range = 279,
+  text_find_byte_before = 280
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -241,7 +242,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 94> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 95> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -251,6 +252,7 @@ inline constexpr std::array<SystemOperationSpec, 94> value_system_operations{{
   {SystemOperation::text_byte_at, "__woozy_text_byte_at", "u8", {"string", "usize"}, 2, "std/hash"},
   {SystemOperation::text_match_at, "__woozy_text_match_at", "bool", {"string", "usize", "string"}, 3, "std/text"},
   {SystemOperation::text_find_byte_in_string, "__woozy_text_find_byte_in_string", "usize", {"string", "usize", "u8"}, 3, "std/text"},
+  {SystemOperation::text_find_byte_before, "__woozy_text_find_byte_before", "usize", {"string", "usize", "u8"}, 3, "std/text"},
   {SystemOperation::text_find_ascii_markers, "__woozy_text_find_ascii_markers", "usize", {"string", "usize", "usize", "u32"}, 4, "std/text"},
   {SystemOperation::text_from_bytes, "__woozy_text_from_bytes", "Result[string,i32]", {"Vec[u8]"}, 1, "std/text"},
   {SystemOperation::text_from_rune, "__woozy_text_from_rune", "Result[string,i32]", {"u32"}, 1, "std/text"},

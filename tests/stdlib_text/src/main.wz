@@ -694,6 +694,12 @@ func check_find_last() i32 {
     if !none_u(text.find_last("中😀", "😀中")) { return 212; }
     if !some_u(text.find_last("😀😀", "😀😀"), 0) { return 213; }
     if !some_u(text.find_last("x中y中z", "中"), 3) { return 214; }
+    let padded = text.repeat("中😀",100);
+    if !some_u(text.find_last("é🚀"+padded+"é😀", "é🚀"),0) ||
+       !none_u(text.find_last(padded, "é🚀")) ||
+       !some_u(text.find_last("abcQ"+padded+"Q"+padded,"abcQ"),0) {
+        return 217;
+    }
     let values = ["aé中😀aé中😀z", "aabaabaa", "aaaaa", "中\0中\0中", ""];
     let needles = ["aé中😀", "😀z", "aabaa", "aaa", "\0中", "中\0中", "中x", ""];
     for value in values {

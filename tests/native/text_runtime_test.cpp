@@ -166,6 +166,40 @@ void search_guard_page() {
   }
   need(munmap(pages, page * 2) == 0, "could not release search guard");
 }
+void reverse_byte_guard_page() {
+  const long page = sysconf(_SC_PAGESIZE);
+  need(page >= 144, "invalid page size");
+  auto *pages = static_cast<uint8_t *>(mmap(nullptr, page * 3,
+      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  need(pages != MAP_FAILED, "could not map reverse search guard");
+  need(mprotect(pages, page, PROT_NONE) == 0 &&
+       mprotect(pages + 2 * page, page, PROT_NONE) == 0,
+       "could not guard reverse search");
+  constexpr uint8_t codes[] = {0, 'a', 0x80, 0xc2};
+  for (uint64_t size = 1; size <= 144; ++size) {
+    for (auto *data : {pages + page, pages + 2 * page - size}) {
+      for (uint64_t i = 0; i < size; ++i)
+        data[i] = codes[(i + i / 7) % 4];
+      for (uint64_t end = 0; end <= size; ++end) {
+        for (const auto needle : codes) {
+          uint64_t expected = size;
+          for (uint64_t i = end; i != 0; --i) {
+            if (data[i - 1] == needle) { expected = i - 1; break; }
+          }
+          need(lang_text_find_byte_before_v1(data, size, end, needle) == expected,
+               "guard-page reverse byte search differs");
+        }
+        need(lang_text_find_byte_before_v1(data, size, end, 'q') == size,
+             "guard-page reverse byte search found an absent byte");
+      }
+      need(lang_text_find_byte_before_v1(data, size, size + 1, 'a') == size,
+           "out-of-range reverse byte search differs");
+    }
+  }
+  need(lang_text_find_byte_before_v1(nullptr, 0, 0, 0) == 0,
+       "empty reverse byte search differs");
+  need(munmap(pages, page * 3) == 0, "could not release reverse search guard");
+}
 void append_unmarked_ascii() {
   constexpr uint32_t markers = 0x0d0a2c22;
   constexpr uint64_t unset = ~uint64_t{0};
@@ -704,7 +738,7 @@ void concurrency() {
 }
 } // namespace
 int main() {
-  try { values(); invalid(); range_conversion(); search_guard_page();
+  try { values(); invalid(); range_conversion(); search_guard_page(); reverse_byte_guard_page();
   find_byte_range(); append_range();
   append_doubled_ascii(); join_ranges(); ownership(); failures(); take_bytes(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}

@@ -605,6 +605,52 @@ extern "C" uint64_t lang_text_find_byte_in_string_v1(
   if (start >= bytes) return bytes;
   return find_byte(data, start, bytes, needle);
 }
+extern "C" uint64_t lang_text_find_byte_before_v1(
+    const uint8_t *data, uint64_t bytes, uint64_t end, uint8_t needle) noexcept {
+  if (end > bytes) return bytes;
+  const MatchLane repeated = MatchLane{} + needle;
+  constexpr auto lane = sizeof(MatchLane);
+  auto last = [](uint64_t mask) {
+    // first_match counts from the start of a lane in memory order.
+    return 7U - first_match(__builtin_bswap64(mask));
+  };
+  auto position_in_lane = [&](MatchLane matches) -> uint64_t {
+    const auto mask = byte_mask(matches);
+    if (mask.second) return 8 + last(mask.second);
+    if (mask.first) return last(mask.first);
+    return lane;
+  };
+  if (end >= lane) {
+    end -= lane;
+    const auto position = position_in_lane(matching_byte(data + end, repeated));
+    if (position != lane) return end + position;
+  }
+  constexpr auto group_size = 4 * lane;
+  while (end >= group_size) {
+    end -= group_size;
+    const auto a = matching_byte(data + end, repeated);
+    const auto b = matching_byte(data + end + lane, repeated);
+    const auto c = matching_byte(data + end + 2 * lane, repeated);
+    const auto d = matching_byte(data + end + 3 * lane, repeated);
+    const auto mask = byte_mask((a | b) | (c | d));
+    if (mask.first || mask.second) {
+      const MatchLane lanes[] = {a, b, c, d};
+      for (uint64_t i = 4; i != 0; --i) {
+        const auto position = position_in_lane(lanes[i - 1]);
+        if (position != lane) return end + (i - 1) * lane + position;
+      }
+    }
+  }
+  while (end >= lane) {
+    end -= lane;
+    const auto position = position_in_lane(matching_byte(data + end, repeated));
+    if (position != lane) return end + position;
+  }
+  while (end != 0) {
+    if (data[--end] == needle) return end;
+  }
+  return bytes;
+}
 namespace {
 template <bool TwoMarkers>
 uint64_t find_ascii_markers(const uint8_t *data, uint64_t first, uint64_t end,
