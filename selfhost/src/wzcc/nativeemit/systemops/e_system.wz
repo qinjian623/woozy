@@ -1554,6 +1554,96 @@ func e_slice_length(value emitcore.Value, receiver_type usize,
     return e_vec_move_finish(blocks.done, length, fast_end, fallback, inout state);
 }
 
+func e_slice_sub_runtime(value emitcore.Value, start emitcore.Value, end emitcore.Value,
+    receiver_type usize, layout string, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let out = emitcore.storage(layout, inout state);
+    emitcore.start_lifetime(out, inout state);
+    let source = emitvalues.value_address(receiver_type, value, inout state);
+    emitvalues.c_slice_owner_call("sub", [out, source, start, end], inout state);
+    let result = emitvalues.e_load(layout, out, inout state);
+    emitcore.end_lifetime(out, inout state);
+    return result;
+}
+
+func e_slice_sub_increment(owner emitcore.Value, field usize, cause u32,
+    span model.Span, state inout emitcore.Emitter) throws emitcore.Error {
+    let address = emitvalues.c_gep(emitcore.VEC_TYPE, owner, field, inout state);
+    let memory = emitcore.vec_memory(true, inout state);
+    let count = emitcore.result("i64", "load i64, ptr " + address.reference + ", align 8" + memory,
+        inout state);
+    let saturated = emitvalues.c_icmp("eq", "i64", count.reference, "-1", inout state);
+    emitcore.guard(saturated, cause, span, inout state);
+    let next = emitvalues.c_binop("add", "i64", count.reference, "1", inout state);
+    emitcore.append("store " + emitcore.typed(next) + ", ptr " + address.reference +
+        ", align 8" + memory, inout state);
+}
+
+func e_slice_sub(value emitcore.Value, start emitcore.Value, end emitcore.Value,
+    receiver_type usize, layout string, state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let hook = emitcore.declare_weak_function("lang_slice_sub_single_thread_v1",
+        emitcore.Signature(result: "void", parameters: ["ptr", "ptr", "i64", "i64"]), inout state);
+    let has_hook = emitvalues.c_icmp("ne", "ptr", hook.reference, "null", inout state);
+    let allowed = e_gc_free_vec_local_allowed(inout state);
+    let eligible = emitvalues.c_binop("and", "i1", has_hook.reference, allowed.reference, inout state);
+    let blocks = e_vec_move_begin(eligible, false, inout state);
+    let span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    let owner = emitvalues.e_extract(value, 0, "ptr", inout state);
+    let base_start = emitvalues.e_extract(value, 1, "i64", inout state);
+    let base_length = emitvalues.e_extract(value, 2, "i64", inout state);
+    let blank = emitvalues.c_icmp("eq", "ptr", owner.reference, "null", inout state);
+    let bits = emitvalues.c_binop("or", "i64", base_start.reference, base_length.reference, inout state);
+    let malformed = emitvalues.c_icmp("ne", "i64", bits.reference, "0", inout state);
+    let invalid_blank = emitvalues.c_binop("and", "i1", blank.reference, malformed.reference, inout state);
+    emitcore.guard(invalid_blank, 10, span, inout state);
+
+    let function_index = emitcore.current_function(state);
+    let parent = emitcore.new_block(function_index, "slice.sub.parent", inout state);
+    let child = emitcore.new_block(function_index, "slice.sub.child", inout state);
+    let acquire = emitcore.new_block(function_index, "slice.sub.acquire", inout state);
+    let result = emitcore.new_block(function_index, "slice.sub.result", inout state);
+    emitvalues.c_cond_branch(blank, child, parent, inout state);
+
+    emitcore.position(parent, inout state);
+    let last_start = emitvalues.c_binop("xor", "i64", base_length.reference, "-1", inout state);
+    let wraps = emitvalues.c_icmp("ugt", "i64", base_start.reference, last_start.reference, inout state);
+    emitcore.guard(wraps, 9, span, inout state);
+    let base_end = emitvalues.c_binop("add", "i64", base_start.reference, base_length.reference, inout state);
+    let owner_length = emitcore.vec_field(owner, 1, "i64", inout state);
+    let bad_range = emitvalues.c_icmp("ugt", "i64", base_end.reference, owner_length.reference, inout state);
+    emitcore.guard(bad_range, 9, span, inout state);
+    let initialized = emitcore.vec_field(owner, 2, "i64", inout state);
+    let bad_init = emitvalues.c_icmp("ugt", "i64", base_end.reference, initialized.reference, inout state);
+    emitcore.guard(bad_init, 4, span, inout state);
+    emitvalues.c_branch(child, inout state);
+
+    emitcore.position(child, inout state);
+    let reversed = emitvalues.c_icmp("ugt", "i64", start.reference, end.reference, inout state);
+    let past_end = emitvalues.c_icmp("ugt", "i64", end.reference, base_length.reference, inout state);
+    let bad_child = emitvalues.c_binop("or", "i1", reversed.reference, past_end.reference, inout state);
+    emitcore.guard(bad_child, 9, span, inout state);
+    emitvalues.c_cond_branch(blank, result, acquire, inout state);
+
+    // The result has fresh SSA storage. Match the runtime retain before pin,
+    // including the increment still visible when the second check panics.
+    emitcore.position(acquire, inout state);
+    e_slice_sub_increment(owner, 0, 7, span, inout state);
+    e_slice_sub_increment(owner, 4, 8, span, inout state);
+    emitvalues.c_branch(result, inout state);
+
+    emitcore.position(result, inout state);
+    let absolute_start = emitvalues.c_binop("add", "i64", base_start.reference, start.reference, inout state);
+    let length = emitvalues.c_binop("sub", "i64", end.reference, start.reference, inout state);
+    let with_owner = emitvalues.e_insert_value(layout, emitvalues.e_zero(layout), owner, "0", inout state);
+    let with_start = emitvalues.e_insert_value(layout, with_owner, absolute_start, "1", inout state);
+    let fast = emitvalues.e_insert_value(layout, with_start, length, "2", inout state);
+    let fast_end = emitcore.here(state);
+    emitvalues.c_branch(blocks.done, inout state);
+
+    emitcore.position(blocks.fallback, inout state);
+    let fallback = e_slice_sub_runtime(value, start, end, receiver_type, layout, inout state);
+    return e_vec_move_finish(blocks.done, fast, fast_end, fallback, inout state);
+}
+
 func e_vec_empty_reserved_exact_fallback(minimum emitcore.Value, element usize,
                                          stride emitcore.Value, owns_elements bool,
                                          state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
@@ -2957,6 +3047,11 @@ func e_main_system_call(operation u32, instruction nativeir.Instruction,
     if operation == 195 || operation == 196 {
         let length = emitvalues.e_extract(args[0], 1, "i64", inout state);
         return length;
+    }
+    if operation == 199 && state.c.single_thread_vec_refs {
+        let layout = emitcore.lower_type(instruction.type_id, inout state);
+        let receiver_type = emitcore.value_type(state, instruction.inputs[0]);
+        return e_slice_sub(args[0], args[1], args[2], receiver_type, layout, inout state);
     }
     if operation == 197 || operation == 199 {
         let layout = emitcore.lower_type(instruction.type_id, inout state);

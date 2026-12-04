@@ -1349,6 +1349,80 @@ class Emitter {
       return false;
     return direct_vec_element(receiver.type_args[0], closed_gc_world);
   }
+  llvm::Value *checked_slice_sub(llvm::Value *parent, TypeId slice_type,
+                                 llvm::Value *start, llvm::Value *end) {
+    auto *layout = lower_type(slice_type);
+    auto fallback = [&] {
+      auto *out = storage(layout);
+      slice_owner_call("sub", {out, value_address(slice_type, parent), start, end});
+      return builder.CreateLoad(layout, out);
+    };
+    auto *ptr = builder.getPtrTy();
+    auto *i64 = builder.getInt64Ty();
+    auto *signature = llvm::FunctionType::get(builder.getVoidTy(),
+                                             {ptr, ptr, i64, i64}, false);
+    auto symbol = module.getOrInsertFunction("lang_slice_sub_single_thread_v1",
+                                            signature);
+    auto *hook = llvm::cast<llvm::Function>(symbol.getCallee());
+    hook->setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
+    auto *zero = builder.getInt64(0);
+    const SourceSpan no_source{SourceSnapshotId{0}, 0, 0};
+    auto *eligible = builder.CreateAnd(gc_free_vec_local_allowed(),
+                                       builder.CreateIsNotNull(hook));
+    auto fast = [&]() -> llvm::Value * {
+      auto *owner = builder.CreateExtractValue(parent, {0});
+      auto *base = builder.CreateExtractValue(parent, {1});
+      auto *length = builder.CreateExtractValue(parent, {2});
+      auto *function = builder.GetInsertBlock()->getParent();
+      auto *blank = llvm::BasicBlock::Create(context, "slice.sub.blank", function);
+      auto *owned = llvm::BasicBlock::Create(context, "slice.sub.owned", function);
+      auto *done = llvm::BasicBlock::Create(context, "slice.sub.done", function);
+      builder.CreateCondBr(builder.CreateIsNull(owner), blank, owned);
+
+      builder.SetInsertPoint(blank);
+      guard(builder.CreateICmpNE(builder.CreateOr(base, length), zero),
+            10, no_source);
+      guard(builder.CreateOr(builder.CreateICmpUGT(start, end),
+                             builder.CreateICmpUGT(end, length)), 9, no_source);
+      auto *blank_end = builder.GetInsertBlock();
+      builder.CreateBr(done);
+
+      builder.SetInsertPoint(owned);
+      auto *parent_end = builder.CreateAdd(base, length);
+      guard(builder.CreateICmpULT(parent_end, base), 9, no_source);
+      guard(builder.CreateICmpUGT(parent_end, vec_field(owner, 1, i64)), 9, no_source);
+      guard(builder.CreateICmpUGT(parent_end, vec_field(owner, 2, i64)), 4, no_source);
+      guard(builder.CreateOr(builder.CreateICmpUGT(start, end),
+                             builder.CreateICmpUGT(end, length)), 9, no_source);
+
+      // The destination is a fresh result. The runtime's in-place replacement
+      // release is not needed, but saturation and counter order stay the same.
+      auto increment = [&](unsigned field, uint32_t cause) {
+        auto *address = builder.CreateStructGEP(vec_type, owner, field);
+        auto *count = builder.CreateLoad(i64, address);
+        vec_memory(count, true);
+        guard(builder.CreateICmpEQ(count, builder.getInt64(UINT64_MAX)),
+              cause, no_source);
+        vec_memory(builder.CreateStore(builder.CreateAdd(count, builder.getInt64(1)),
+                                       address), true);
+      };
+      increment(0, 7);
+      increment(4, 8);
+      llvm::Value *result = llvm::PoisonValue::get(layout);
+      result = builder.CreateInsertValue(result, owner, {0});
+      result = builder.CreateInsertValue(result, builder.CreateAdd(base, start), {1});
+      result = builder.CreateInsertValue(result, builder.CreateSub(end, start), {2});
+      auto *owned_end = builder.GetInsertBlock();
+      builder.CreateBr(done);
+      builder.SetInsertPoint(done);
+      auto *combined = builder.CreatePHI(layout, 2);
+      combined->addIncoming(llvm::Constant::getNullValue(layout), blank_end);
+      combined->addIncoming(result, owned_end);
+      return combined;
+    };
+    return emit_gc_free_vec_move(fast, fallback, eligible, false);
+  }
+
   llvm::Value *checked_slice_length(llvm::Value *slice, TypeId slice_type) {
     auto *i64 = builder.getInt64Ty();
     auto fallback = [&] {
@@ -1437,8 +1511,11 @@ class Emitter {
     case SystemOperation::ffi_buffer_len:
     case SystemOperation::ffi_buffer_len_mut:
       return builder.CreateExtractValue(args[0], {1});
-    case SystemOperation::slice_view:
-    case SystemOperation::slice_sub: {
+    case SystemOperation::slice_sub:
+      if (single_thread_vec_refs)
+        return checked_slice_sub(args[0], i.type, args[1], args[2]);
+      [[fallthrough]];
+    case SystemOperation::slice_view: {
       auto *out = storage(lower_type(i.type));
       auto *source_address =
           value_address(type(i.signature).parameters[0].type, args[0]);
