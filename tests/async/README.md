@@ -4,13 +4,16 @@
 
 ## Legacy helper mode (default)
 
-The original mode is unchanged: `woozyc build` for the 19 positive and 6 reject
+The default mode runs `woozyc build` for the 19 positive and 6 reject
 manifests, then the native helper emits a separate object for each of the 12
-observed subsets at O0/O2. The helper source is linked with
+observed subsets at O0/O2. The helper object is linked with
 `tests/async/async_observer.cpp`, the nine `--wrap` symbols, and the matching
 runtime. `--observe auto` still skips observed cases when a prerequisite is
 missing; `--observe on` fails instead. `tests/async/CMakeLists.txt` keeps using
-this mode.
+this mode. The O2 CLI objects already built for `repeat-await` and
+`owned-error-repeat` are also linked with the same observer and checked
+against the same exact counts. This covers standalone-only lowering without
+rebuilding either source.
 
 ## Public-object mode
 

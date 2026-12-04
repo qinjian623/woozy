@@ -115,12 +115,16 @@ pub func define_global(name string, body string, state inout Emitter) Value thro
     return Value(type_name: "ptr", reference: global_reference(name));
 }
 pub func declare_function(name string, signature Signature, state inout Emitter) Value throws Error {
-    return declare_function_impl(name, signature, false, inout state);
+    return declare_function_impl(name, signature, false, false, inout state);
 }
 pub func declare_weak_function(name string, signature Signature, state inout Emitter) Value throws Error {
-    return declare_function_impl(name, signature, true, inout state);
+    return declare_function_impl(name, signature, true, false, inout state);
 }
-func declare_function_impl(name string, signature Signature, external_weak bool,
+pub func declare_hidden_weak_function(name string, signature Signature, state inout Emitter)
+    Value throws Error {
+    return declare_function_impl(name, signature, true, true, inout state);
+}
+func declare_function_impl(name string, signature Signature, external_weak bool, hidden bool,
                            state inout Emitter) Value throws Error {
     global_name_available(state, name);
     for item in state.functions {
@@ -131,14 +135,15 @@ func declare_function_impl(name string, signature Signature, external_weak bool,
     }
     for item in state.declarations {
         if item.name == name {
-            if item.external_weak != external_weak || !same_signature(item.signature, signature) {
+            if item.external_weak != external_weak || item.hidden != hidden ||
+               !same_signature(item.signature, signature) {
                 throw invalid("conflicting LLVM declaration: " + name);
             }
             return Value(type_name: "ptr", reference: global_reference(name));
         }
     }
     vec.push(state.declarations, Declaration(name: name, signature: copy_signature(signature),
-        external_weak: external_weak));
+        external_weak: external_weak, hidden: hidden));
     return Value(type_name: "ptr", reference: global_reference(name));
 }
 pub func define_metadata(key string, body string, state inout Emitter) string throws Error {
@@ -297,6 +302,7 @@ pub func sections(state Emitter) Vec[string] throws Error {
         }
         var linkage = "";
         if item.external_weak { linkage = "extern_weak "; }
+        if item.hidden { linkage += "hidden "; }
         vec.push(out, "declare " + linkage + result_type + " " + global_reference(item.name) +
             "(" + text.join(item.signature.parameters, ", ") + ")\n");
     }

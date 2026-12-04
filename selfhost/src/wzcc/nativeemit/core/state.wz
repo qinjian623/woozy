@@ -38,7 +38,12 @@ pub struct Settings {
 pub struct Value { pub type_name string; pub reference string; }
 pub struct Signature { pub result string; pub parameters Vec[string]; }
 pub struct NamedText { pub name string; pub text string; }
-pub struct Declaration { pub name string; pub signature Signature; pub external_weak bool; }
+pub struct Declaration {
+    pub name string;
+    pub signature Signature;
+    pub external_weak bool;
+    pub hidden bool;
+}
 pub struct MetadataText { pub key string; pub body string; }
 
 pub struct BlockText {
@@ -321,6 +326,7 @@ pub struct Emitter {
     pub e EState;
     pub gc_entry_symbol option.Option[usize];
     pub package_selection option.Option[usize];
+    pub immutable_await_bindings option.Option[map.Map[usize, bool]];
     pub emit_worker_instances bool;
     pub identities option.Option[interface.Keys];
     pub source_order Vec[usize];
@@ -393,5 +399,6 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
             closure_owns_c_resource: false, trait_box_owns_c_resource: false),
         e: EState(c_records: [], callback_bridges: [], registration_dispatchers: [],
             used_callables: [], used_resources: [], used_callbacks: [], adapter_source: ""),
-        gc_entry_symbol: option.Option[usize].None, package_selection: option.Option[usize].None, emit_worker_instances: false, identities: option.Option[interface.Keys].None, source_order: source_order);
+        gc_entry_symbol: option.Option[usize].None, package_selection: option.Option[usize].None,
+        immutable_await_bindings: option.Option[map.Map[usize, bool]].None, emit_worker_instances: false, identities: option.Option[interface.Keys].None, source_order: source_order);
 }

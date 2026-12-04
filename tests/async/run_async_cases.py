@@ -295,6 +295,27 @@ def observer_paths(args, cli):
     )
 
 
+# These CLI O2 objects are standalone builds and exercise closed-program
+# lowering. The historical helper-built observer objects exercise a different
+# compilation mode and remain checked separately.
+STANDALONE_OBSERVED = ("repeat-await", "owned-error-repeat")
+
+
+def link_and_check_observed(case, object_path, observer_object, runtime,
+                            clang, ld, env, link_timeout, run_timeout, log_dir,
+                            title):
+    program_path = log_dir / "program"
+    link_command = [
+        clang, "--target=x86_64-unknown-linux-gnu", "-nostdlib", "-static",
+        f"--ld-path={ld}", object_path, observer_object, runtime,
+    ]
+    link_command.extend(f"-Wl,--wrap={symbol}" for symbol in WRAPS)
+    link_command.extend(["-o", program_path])
+    run_checked(link_command, env, link_timeout, log_dir, "link", f"{title} link")
+    status, stdout, stderr = run_program(program_path, env, run_timeout, log_dir, title)
+    return check_observed(title, status, stdout, stderr, case, log_dir)
+
+
 def build_observed_cases(args, cli, root, out_base, env, catalog, build_timeout,
                          link_timeout, run_timeout):
     cases = catalog.get("observed", [])
@@ -347,7 +368,6 @@ def build_observed_cases(args, cli, root, out_base, env, catalog, build_timeout,
             log_dir = out_base / f"{name}_observe_O{opt}"
             object_path = log_dir / "program.o"
             llvm_path = log_dir / "program.ll"
-            program_path = log_dir / "program"
             run_checked(
                 [
                     helper,
@@ -366,42 +386,32 @@ def build_observed_cases(args, cli, root, out_base, env, catalog, build_timeout,
                 "build",
                 f"observed case '{name}' O{opt} build",
             )
-            link_command = [
-                clang,
-                "--target=x86_64-unknown-linux-gnu",
-                "-nostdlib",
-                "-static",
-                f"--ld-path={ld}",
-                object_path,
-                observer_object,
-                runtime,
-            ]
-            link_command.extend(f"-Wl,--wrap={symbol}" for symbol in WRAPS)
-            link_command.extend(["-o", program_path])
-            run_checked(
-                link_command,
-                env,
-                link_timeout,
-                log_dir,
-                "link",
-                f"observed case '{name}' O{opt} link",
-            )
-            status, stdout, stderr = run_program(
-                program_path,
-                env,
-                run_timeout,
-                log_dir,
-                f"observed case '{name}' O{opt}",
-            )
-            counts = check_observed(
-                f"observed case '{name}' O{opt}", status, stdout, stderr, case, log_dir
-            )
+            counts = link_and_check_observed(
+                case, object_path, observer_object, runtime, clang, ld,
+                env, link_timeout, run_timeout, log_dir,
+                f"observed case '{name}' O{opt}")
             print(
                 f"  [PASS] observed (O{opt}): {name} "
                 f"future={counts['future_new']}/{counts['future_free']} "
                 f"frame={counts['frame_new']}/{counts['frame_free']}"
             )
             passed += 1
+    # Reuse the CLI objects already built and run by build_regular_cases.
+    # Do not rebuild the source with the helper: that would omit the
+    # standalone optimisation conditions this supplemental check exercises.
+    by_name = {case["name"]: case for case in cases}
+    for name in STANDALONE_OBSERVED:
+        case = by_name[name]
+        object_path = out_base / f"{name}_O2" / "build" / "program.o"
+        log_dir = out_base / f"{name}_standalone_observe_O2"
+        counts = link_and_check_observed(
+            case, object_path, observer_object, runtime, clang, ld,
+            env, link_timeout, run_timeout, log_dir,
+            f"standalone observed case '{name}' O2")
+        print(f"  [PASS] standalone observed (O2): {name} "
+              f"future={counts['future_new']}/{counts['future_free']} "
+              f"frame={counts['frame_new']}/{counts['frame_free']}")
+        passed += 1
     return passed, True
 
 
@@ -1906,7 +1916,7 @@ def main():
     expected = (
         len(catalog.get("positive", [])) * 2
         + len(catalog.get("reject", []))
-        + (len(catalog.get("observed", [])) * 2 if observed_ran else 0)
+        + (len(catalog.get("observed", [])) * 2 + len(STANDALONE_OBSERVED) if observed_ran else 0)
     )
     print(f"\nALL {passed}/{expected} ASYNC CASES PASSED!")
     return 0

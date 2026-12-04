@@ -2090,6 +2090,16 @@ void *lang_async_frame_alloc_v1(uint64_t size) noexcept {
 
 void lang_async_frame_free_v1(void *memory) noexcept { lang_free_v1(memory); }
 
+#if defined(__linux__) && defined(__x86_64__)
+// The compiler compares the wrapping-sensitive function addresses with these
+// private ELF aliases. A missing alias or either wrapped function preserves
+// the original retain and release, including their order.
+void lang_async_task_retain_direct_v1(void *) noexcept
+    __attribute__((alias("lang_async_task_retain_v1"), visibility("hidden")));
+void lang_async_task_release_direct_v1(void *) noexcept
+    __attribute__((alias("lang_async_task_release_v1"), visibility("hidden")));
+#endif
+
 } // extern "C"
 
 #endif // Linux x86_64 or macOS arm64

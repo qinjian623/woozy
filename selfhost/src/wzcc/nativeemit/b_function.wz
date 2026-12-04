@@ -461,6 +461,7 @@ func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option
     if native_index < vec.len(state.vec_read_borrows) {
         state.frame.borrowed_vec_read = state.vec_read_borrows[native_index];
     }
+    let guarded_awaits = direct_awaits(function, state);
     var text_restores Vec[patternborrow.Restore] = [];
     if state.d.closed_gc_world {
         switch push_wrappers {
@@ -645,8 +646,17 @@ func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option
                 if point.block == block_index { vec.push(block_restores, point); }
             }
         }
+        var guarded_await = false;
+        switch guarded_awaits {
+            case option.Option.Some(blocks): guarded_await = map.contains(blocks, block_index);
+            case option.Option.None: {}
+        }
         var ordinal usize = 0;
         for instruction in instructions {
+            if guarded_await && ordinal + 2 == vec.len(instructions) {
+                emit_direct_await(instruction, instructions[ordinal + 1], inout state);
+                break;
+            }
             if vec.len(block_restores) != 0 { b_restore_text_at(block_restores, ordinal, inout state); }
             var checked_address = false;
             switch instruction.op {

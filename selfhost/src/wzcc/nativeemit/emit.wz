@@ -63,6 +63,12 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
             break;
         }
     }
+    if has_async && settings.standalone_executable && option.is_none(package_id) &&
+       settings.optimization == 2 && !settings.debug_info && !project.hosted &&
+       settings.triple == "x86_64-unknown-linux-gnu" {
+        state.immutable_await_bindings = option.Option[map.Map[usize, bool]].Some(
+            await_immutable_bindings(input.hir));
+    }
     state.d.closed_gc_world = settings.standalone_executable && option.is_none(package_id) &&
         vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
         settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&

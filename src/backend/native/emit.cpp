@@ -79,6 +79,8 @@ class Emitter {
   std::map<TypeId, std::vector<unsigned>> enum_payload_slots;
   bool merge_equal_enum_payloads = false;
   bool optimize_constant_switches = false;
+  bool optimize_direct_await = false;
+  std::set<SymbolId> immutable_await_bindings;
   llvm::LLVMContext context;
   llvm::Module module{"lang.native.scalars", context};
   // Keep guards and dangerous operations in their actual blocks at O0, even
@@ -1953,6 +1955,7 @@ class Emitter {
 #include "borrowed_slice_receiver.inc"
 #include "borrowed_box_access.inc"
 #include "owned_vec_push.inc"
+#include "direct_await.inc"
 
   void instruction(const ir::Instruction &i) {
     if (auto restore = restore_text_patterns_before.find(&i);
@@ -2741,6 +2744,7 @@ class Emitter {
     for (size_t b = 0; b < f.blocks.size(); ++b)
       blocks.push_back(
           llvm::BasicBlock::Create(context, "b" + std::to_string(b), fn));
+    const auto guarded_awaits = find_direct_awaits(f);
     const auto [poll_headers, loop_exits] = gc_loop_safepoints(f);
     const bool gc_entry = gc_entry_symbol && *gc_entry_symbol == f.symbol;
     llvm::Value *coro_token = nullptr, *coro_handle = nullptr,
@@ -3084,7 +3088,14 @@ class Emitter {
       if (b == 0 || poll_headers.contains(b)) gc_poll();
       if (gc_entry && loop_exits.contains(b)) gc_collect_loop_exit();
       previous_instruction = nullptr;
-      for (const auto &i : f.blocks[b].instructions) {
+      const auto &instructions = f.blocks[b].instructions;
+      const auto guarded_await = guarded_awaits.contains(b);
+      for (size_t j = 0; j < instructions.size(); ++j) {
+        const auto &i = instructions[j];
+        if (guarded_await && j + 2 == instructions.size()) {
+          emit_direct_await(i, instructions[j + 1]);
+          break;
+        }
         if (debug) builder.SetCurrentDebugLocation(debug->location(i.source));
         if (debug && (i.op == ir::Op::load || i.op == ir::Op::address))
           debug->read(i.slot.value, slots[i.slot.value], builder.GetInsertBlock(), i.source);
@@ -3383,6 +3394,16 @@ public:
         layout_project.c_bindings.empty() && layout_project.c_libraries.empty() &&
         std::none_of(input.functions.begin(), input.functions.end(),
                      [](const auto &function) { return function.async; });
+    optimize_direct_await = options.optimization == 2 && !options.debug_info &&
+        options.standalone_executable && !package && !layout_project.hosted &&
+        options.triple == "x86_64-unknown-linux-gnu" &&
+        std::any_of(input.functions.begin(), input.functions.end(),
+                    [](const auto &function) { return function.async; });
+    if (optimize_direct_await)
+      for (const auto &node : input.hir.module().nodes)
+        if (const auto *binding = std::get_if<hir::Binding>(&node.data);
+            binding && !binding->writable)
+          immutable_await_bindings.insert(binding->symbol);
     // Only concrete CFG functions and their used types reach LLVM. The shared
     // context also contains legal, non-executable generic declarations.
     if (std::getenv("WZ_DUMP_NATIVEIR") != nullptr)

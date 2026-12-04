@@ -1,0 +1,200 @@
+package nativeemit;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/nativeir" as nativeir;
+import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/values" as emitvalues;
+import "std/map" as map;
+import "std/option" as option;
+import "std/vec" as vec;
+
+func await_immutable_bindings(module hir.HirModule) map.Map[usize, bool] {
+    let bindings = map.new[usize, bool]();
+    for node in module.nodes {
+        switch node.data {
+            case hir.NodeData.Binding(binding): {
+                if !binding.writable { map.insert(bindings, binding.symbol, true); }
+            }
+            default: {}
+        }
+    }
+    return bindings;
+}
+
+func await_source_owner(slot nativeir.Slot, bindings map.Map[usize, bool]) bool {
+    if slot.is_inout { return false; }
+    switch slot.binding {
+        case option.Option.Some(binding): {
+            if option.is_none(slot.parameter) && !map.contains(bindings, binding) {
+                return false;
+            }
+            switch slot.owner {
+                case option.Option.Some(owner): {
+                    switch owner.kind {
+                        case hir.OwnerKind.Binding: return owner.identity == u64(binding);
+                        default: return false;
+                    }
+                }
+                case option.Option.None: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func await_candidate(block nativeir.BasicBlock, function nativeir.Function,
+                     module hir.HirModule, bindings map.Map[usize, bool])
+    option.Option[usize] {
+    let none = option.Option[usize].None;
+    let term = block.terminator;
+    switch term.kind { case nativeir.Exit.Await: {} default: return none; }
+    let count = vec.len(block.instructions);
+    if count < 3 || vec.len(term.inputs) != 1 { return none; }
+    let load = block.instructions[count - 3];
+    let copy = block.instructions[count - 2];
+    let store = block.instructions[count - 1];
+    switch load.op { case nativeir.Op.Load: {} default: return none; }
+    switch copy.op { case nativeir.Op.Copy: {} default: return none; }
+    switch store.op { case nativeir.Op.Store: {} default: return none; }
+    if vec.len(copy.inputs) != 1 || vec.len(store.inputs) != 1 ||
+       !b_option_equal(load.result, copy.inputs[0]) ||
+       !b_option_equal(copy.result, store.inputs[0]) ||
+       term.inputs[0] != store.inputs[0] { return none; }
+    let await_origin = option.unwrap_or(term.origin, vec.len(module.nodes));
+    if await_origin >= vec.len(module.nodes) { return none; }
+    let await_node = module.nodes[await_origin];
+    if vec.len(await_node.children) != 1 ||
+       !b_option_equal(copy.origin, await_node.children[0]) { return none; }
+    if !await_source_owner(function.slots[load.slot], bindings) { return none; }
+    let storage = function.slots[store.slot];
+    if storage.is_inout || option.is_some(storage.parameter) ||
+       option.is_some(storage.binding) { return none; }
+    switch storage.owner {
+        case option.Option.Some(owner): {
+            switch owner.kind {
+                case hir.OwnerKind.Temporary: {
+                    if owner.identity == u64(await_node.children[0]) {
+                        return option.Option[usize].Some(store.slot);
+                    }
+                }
+                default: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    return none;
+}
+
+struct AwaitStorage { block usize; copied usize; stores usize; read bool; }
+
+func await_slot_read(op nativeir.Op) bool {
+    switch op {
+        case nativeir.Op.Load: return true;
+        case nativeir.Op.Address: return true;
+        case nativeir.Op.Move: return true;
+        case nativeir.Op.Take: return true;
+        case nativeir.Op.BeginBorrow: return true;
+        case nativeir.Op.IterationBegin: return true;
+        case nativeir.Op.IterationEnd: return true;
+        case nativeir.Op.IterationTest: return true;
+        case nativeir.Op.IterationRead: return true;
+        case nativeir.Op.IterationNext: return true;
+        default: return false;
+    }
+}
+
+func await_count(input usize, uses map.Map[usize, usize]) {
+    switch map.get(uses, input) {
+        case option.Option.Some(count): map.insert(uses, input, count + 1);
+        case option.Option.None: {}
+    }
+}
+
+func direct_awaits(function nativeir.Function, state emitcore.Emitter)
+    option.Option[map.Map[usize, bool]] {
+    let none = option.Option[map.Map[usize, bool]].None;
+    if !function.is_async { return none; }
+    switch state.immutable_await_bindings {
+        case option.Option.Some(bindings): {
+            let candidates = map.new[usize, AwaitStorage]();
+            let uses = map.new[usize, usize]();
+            let slots = vec.empty[usize]();
+            for var index usize = 0; index < vec.len(function.blocks); index += 1 {
+                let block = function.blocks[index];
+                switch await_candidate(block, function, state.input.hir, bindings) {
+                    case option.Option.Some(slot): {
+                        let copied = block.terminator.inputs[0];
+                        if !map.contains(candidates, slot) { vec.push(slots, slot); }
+                        map.insert(candidates, slot, AwaitStorage(
+                            block: index, copied: copied, stores: 0, read: false));
+                        map.insert(uses, copied, usize(0));
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            if vec.len(slots) == 0 { return none; }
+            for block in function.blocks {
+                for input in block.terminator.inputs { await_count(input, uses); }
+                for instruction in block.instructions {
+                    for input in instruction.inputs { await_count(input, uses); }
+                    switch map.get(candidates, instruction.slot) {
+                        case option.Option.Some(storage): {
+                            var update = storage;
+                            switch instruction.op {
+                                case nativeir.Op.Store: update.stores += 1;
+                                default: {
+                                    if !await_slot_read(instruction.op) { continue; }
+                                    update.read = true;
+                                }
+                            }
+                            map.insert(candidates, instruction.slot, update);
+                        }
+                        case option.Option.None: {}
+                    }
+                }
+            }
+            let result = map.new[usize, bool]();
+            for slot in slots {
+                switch map.get(candidates, slot) {
+                    case option.Option.Some(storage): {
+                        if storage.stores == 1 && !storage.read &&
+                           option.unwrap_or(map.get(uses, storage.copied), usize(0)) == 2 {
+                            map.insert(result, storage.block, true);
+                        }
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            return option.Option[map.Map[usize, bool]].Some(result);
+        }
+        case option.Option.None: return none;
+    }
+}
+
+func task_arc_is_wrapped(name string, direct_name string,
+                         state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
+    let signature = emitcore.Signature(result: "void", parameters: ["ptr"]);
+    let function = emitcore.declare_function(name, signature, inout state);
+    let direct = emitcore.declare_hidden_weak_function(direct_name, signature, inout state);
+    return emitvalues.c_icmp("ne", "ptr", function.reference, direct.reference, inout state);
+}
+
+func emit_direct_await(copy nativeir.Instruction, store nativeir.Instruction,
+                       state inout emitcore.Emitter) throws emitcore.Error {
+    let keep = task_arc_is_wrapped("lang_async_task_retain_v1",
+        "lang_async_task_retain_direct_v1", inout state);
+    let drop = task_arc_is_wrapped("lang_async_task_release_v1",
+        "lang_async_task_release_direct_v1", inout state);
+    let wrapped = emitvalues.c_binop("or", "i1", keep.reference, drop.reference, inout state);
+    let function = emitcore.current_function(state);
+    let own = emitcore.new_block(function, "task.await.own", inout state);
+    let done = emitcore.new_block(function, "task.await.done", inout state);
+    emitvalues.c_cond_branch(wrapped, own, done, inout state);
+    emitcore.position(own, inout state);
+    emit_instruction(copy, inout state);
+    emit_instruction(store, inout state);
+    emitvalues.c_branch(done, inout state);
+    // Copy returns the original SSA pointer. The inactive temp is ignored by
+    // the existing frame trace and the ready, error and cancellation cleanups.
+    emitcore.position(done, inout state);
+}
