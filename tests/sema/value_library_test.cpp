@@ -88,6 +88,7 @@ func main() i32 throws text.Error {
     let full = joined[:];
     for rune in identity[string](part) { let point u32 = rune; }
     let values = vec.empty[string]();
+    let cloned = vec.fixture_try_clone_reserved(values);
     vec.reserve[string](values, 4);
     vec.push[string](values, part);
     let length = vec.len[string](values);
@@ -168,6 +169,15 @@ pub func fixture_find_byte(value Vec[u8], start usize, needle u8) usize {
     return __woozy_text_find_byte(value, start, needle);
 }
 )wz");
+  // Operation 249 is owned by std/vec but its production users are heap and
+  // HTTP. Exercise the owner's grant explicitly instead of relying on imports
+  // from unrelated modules to happen to instantiate it.
+  fixture.write("stdlib/vec/value_library_fixture.wz", R"wz(package vec;
+import "std/option" as option;
+pub func fixture_try_clone_reserved[T](values Vec[T]) option.Option[Vec[T]] {
+    return __woozy_vec_try_clone_reserved_trivial[T](values);
+}
+)wz");
   auto checked=fixture.check(program,stdlib);
   need(checked.success(),"value library check failed\n"+diagnostics(checked));
   auto good=*checked.value;
@@ -239,6 +249,8 @@ pub func fixture_find_byte(value Vec[u8], start usize, needle u8) usize {
   deny(root/"stdlib","package app; func consume(value move string) string { return value; } func main() i32 { var s=\"a\"; s+=consume(move s); return 0; }","E_CALL_ARGUMENT");
   deny(root/"stdlib","package app; struct Box { value string; } func main() i32 { var b=Box(value:\"a\"); b.value+=\"b\"; return 0; }","E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib","package app; func main() i32 { let n=__woozy_text_len(\"a\"); return 0; }","E_CAPABILITY_UNAVAILABLE");
+  deny(root/"stdlib", "package app; func main() i32 { let values Vec[i32] = [1]; let clone = __woozy_vec_try_clone_reserved_trivial[i32](values); return 0; }",
+       "E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib", "package app; func main() i32 { let bytes Vec[u8] = [10]; let n = __woozy_text_find_byte(bytes,0,10); return 0; }",
        "E_CAPABILITY_UNAVAILABLE");
   deny(root/"stdlib", "package app; func main() i32 { let byte = __woozy_text_byte_at(\"é\",1); return 0; }",
