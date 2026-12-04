@@ -759,6 +759,21 @@ func search_runner_with_scratch[T MatchInput](runner Runner, input inout T,
     return option.Option[Match].Some(Match(start:best_start, end:best_end));
 }
 
+func zero_width_position(positions u8, count usize, from usize) usize {
+    if from > count { return NO_STATE; }
+    if count == 0 {
+        if (positions & POSITION_EMPTY) != 0 { return 0; }
+        return NO_STATE;
+    }
+    if from == 0 && (positions & POSITION_START) != 0 { return 0; }
+    if count > 1 && from < count && (positions & POSITION_INTERIOR) != 0 {
+        if from == 0 { return 1; }
+        return from;
+    }
+    if (positions & POSITION_END) != 0 { return count; }
+    return NO_STATE;
+}
+
 pub func find(compiled Pattern, value string) option.Option[Match] {
     return find_from(compiled, value, 0);
 }
@@ -781,6 +796,12 @@ pub func find_from(compiled Pattern, value string, from usize) option.Option[Mat
     }
     let count = text.len(value);
     if from > count { return option.Option[Match].None; }
+    let positions = compiled.nfa.positions;
+    if (positions & POSITION_CONSUMING) == 0 {
+        let position = zero_width_position(positions, count, from);
+        if position == NO_STATE { return option.Option[Match].None; }
+        return option.Option[Match].Some(Match(start:position, end:position));
+    }
     let runner = make_runner(compiled.nfa);
     if from == count {
         add_thread(runner, vec.empty[usize](), compiled.nfa.start, count, count, count);
@@ -803,6 +824,9 @@ pub func is_match(compiled Pattern, value string) bool {
     }
     let count = text.len(value);
     let nfa = compiled.nfa;
+    if (nfa.positions & POSITION_CONSUMING) == 0 {
+        return zero_width_position(nfa.positions, count, 0) != NO_STATE;
+    }
     let runner = make_runner(nfa);
     let stack = vec.empty[usize]();
     let seeds = vec.empty[usize]();
@@ -926,6 +950,44 @@ func advance_split_cursor(value string, count usize, cursor inout u64) {
     }
 }
 
+struct ZeroWidthCursor {
+    search usize;
+    decoded usize;
+    offset u64;
+}
+
+// Only the end anchor can skip a long span. Use the stored end byte offset
+// there so a boundary-only pattern does not decode the subject.
+func next_zero_width_cursor(value string, positions u8, count usize,
+    cursor inout ZeroWidthCursor) bool {
+    let position = zero_width_position(positions, count, cursor.search);
+    if position == NO_STATE { return false; }
+    if position == count {
+        cursor.offset = text.cursor_end(value);
+        cursor.search = NO_STATE;
+    } else {
+        advance_split_cursor(value, position - cursor.decoded, inout cursor.offset);
+        cursor.search = position + 1;
+    }
+    cursor.decoded = position;
+    return true;
+}
+
+func split_zero_width(value string, positions u8, maximum usize) Vec[string] {
+    let out = vec.empty[string]();
+    let count = text.len(value);
+    var cursor = ZeroWidthCursor(search:0, decoded:0, offset:0);
+    var piece_start u64 = 0;
+    for var split usize = 0;
+        split < maximum - 1 && next_zero_width_cursor(value, positions, count, inout cursor);
+        split += 1 {
+        vec.push(out, text.compact_cursor_slice(value, piece_start, cursor.offset));
+        piece_start = cursor.offset;
+    }
+    vec.push(out, text.compact_cursor_slice(value, piece_start, text.cursor_end(value)));
+    return move out;
+}
+
 func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[string] {
     if bounded && limit == 0 {
         return vec.empty[string]();
@@ -933,15 +995,19 @@ func split_core(compiled Pattern, value string, bounded bool, limit usize) Vec[s
     if bounded && limit == 1 {
         return [value];
     }
+    var maximum = ~usize(0);
+    if bounded { maximum = limit; }
     switch compiled.literal {
         case option.Option.Some(literal): {
             if text.len(literal) != 0 {
-                var maximum = ~usize(0);
-                if bounded { maximum = limit; }
                 return text.split_n_compact(value, literal, maximum);
             }
         }
         case option.Option.None: {}
+    }
+    let positions = compiled.nfa.positions;
+    if (positions & POSITION_CONSUMING) == 0 {
+        return split_zero_width(value, positions, maximum);
     }
     let out = vec.empty[string]();
     var input = RuneInput(runes:text.runes(value));
@@ -995,6 +1061,25 @@ pub func split_n(compiled Pattern, value string, limit usize) Vec[string] {
 // leaving value unchanged.  Zero-width matches follow the same advance rule as
 // split: after a match at position p the next search begins at p+1, while the
 // character at p is still copied before the next replacement.
+func replace_zero_width(value string, positions u8, replacement string,
+    maximum usize) string {
+    let count = text.len(value);
+    var cursor = ZeroWidthCursor(search:0, decoded:0, offset:0);
+    var piece_start u64 = 0;
+    let ranges = vec.empty[u64]();
+    for var index usize = 0;
+        index < maximum && next_zero_width_cursor(value, positions, count, inout cursor);
+        index += 1 {
+        vec.push(ranges, piece_start);
+        vec.push(ranges, cursor.offset);
+        piece_start = cursor.offset;
+    }
+    if vec.is_empty(ranges) { return value; }
+    vec.push(ranges, piece_start);
+    vec.push(ranges, text.cursor_end(value));
+    return text.join_cursor_ranges(value, ranges, replacement);
+}
+
 func replace_core(compiled Pattern, value string, replacement string,
     bounded bool, limit usize) string {
     if bounded && limit == 0 {
@@ -1005,6 +1090,12 @@ func replace_core(compiled Pattern, value string, replacement string,
             case option.Option.Some(literal): return text.replace(value, literal, replacement);
             case option.Option.None: {}
         }
+    }
+    let positions = compiled.nfa.positions;
+    if (positions & POSITION_CONSUMING) == 0 {
+        var maximum = ~usize(0);
+        if bounded { maximum = limit; }
+        return replace_zero_width(value, positions, replacement, maximum);
     }
     var input = RuneInput(runes:text.runes(value));
     let runner = make_runner(compiled.nfa);

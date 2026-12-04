@@ -980,6 +980,27 @@ func check_runner_scratch_reuse() bool throws regex.Error {
     return true;
 }
 
+func check_zero_width_operations() bool throws regex.Error {
+    let value = "😀\0a";
+    let ends = regex.compile("(^|$)");
+    if !some_span(regex.find_from(ends, value, 1), 3, 3) ||
+       !none_span(regex.find_from(ends, value, 4)) { return false; }
+    if !same_strings(regex.split_n(ends, value, 2), ["", value]) ||
+       !same_strings(regex.split(ends, value), ["", value, ""]) { return false; }
+    if regex.replace_n(ends, value, "中", 1) != "中😀\0a" ||
+       regex.replace_all(ends, value, "中") != "中😀\0a中" { return false; }
+
+    let empty_only = regex.compile("^$");
+    if regex.is_match(empty_only, value) || !regex.is_match(empty_only, "") { return false; }
+    if !same_strings(regex.split(empty_only, value), [value]) ||
+       regex.replace_all(empty_only, value, "-") != value { return false; }
+
+    let all_positions = regex.compile("($)?");
+    return !none_span(regex.find_from(all_positions, value, 2)) &&
+           same_strings(regex.split_n(all_positions, value, 3), ["", "😀", "\0a"]) &&
+           regex.replace_n(all_positions, value, "-", 3) == "-😀-\0-a";
+}
+
 func main() i32 throws regex.Error {
     if !check_find_from() { return 1; }
     if !check_split() { return 2; }
@@ -996,5 +1017,6 @@ func main() i32 throws regex.Error {
     if !check_capture_early_stop() { return 13; }
     if !check_capture_round_trip() { return 14; }
     if !check_runner_scratch_reuse() { return 15; }
+    if !check_zero_width_operations() { return 16; }
     return 0;
 }
