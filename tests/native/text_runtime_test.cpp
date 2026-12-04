@@ -608,6 +608,55 @@ void append_doubled_ascii() {
   drop(result);
   lang_vec_release_v1(output);
 }
+void append_doubled_ascii_guard_pages() {
+  const long page = sysconf(_SC_PAGESIZE);
+  need(page >= 4096, "invalid page size");
+  auto *pages = static_cast<uint8_t *>(mmap(nullptr, page * 4,
+      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  need(pages != MAP_FAILED, "could not map append guards");
+  need(mprotect(pages + page, page, PROT_NONE) == 0 &&
+       mprotect(pages + page * 3, page, PROT_NONE) == 0,
+       "could not protect append guards");
+
+  for (uint64_t length = 1; length <= 65; ++length) {
+    auto *data = pages + page - length;
+    for (uint32_t marker = 0; marker < 128; ++marker) {
+      const uint64_t first = (marker + length / 2) % length;
+      for (uint64_t i = 0; i < length; ++i)
+        data[i] = (i + marker) % 5 == 0 ? marker : marker ^ 1;
+      uint64_t scalars = length;
+      // Test a UTF-8 continuation byte whose low seven bits equal the marker.
+      // Keep the marker position outside the two-byte scalar.
+      if (marker < 64 && length >= 4 && first < length - 2) {
+        data[length - 2] = 0xc2;
+        data[length - 1] = 0x80 | marker;
+        --scalars;
+      }
+      data[first] = marker;
+
+      std::vector<uint8_t> expected = {'X', 'Y'};
+      for (uint64_t i = 0; i < length; ++i) {
+        expected.push_back(data[i]);
+        if (i >= first && data[i] == marker) expected.push_back(data[i]);
+      }
+      LangText source{data, length, scalars, nullptr};
+      auto *destination = pages + page * 3 - expected.size();
+      destination[0] = 'X';
+      destination[1] = 'Y';
+      LangVec output{};
+      output.data = destination;
+      output.length = output.initialized = 2;
+      output.capacity = expected.size();
+      output.stride = 1;
+      lang_text_append_doubled_ascii_v1(&output, &source, first, marker);
+      need(output.length == expected.size() && output.initialized == output.length,
+           "guarded append did not publish the full output");
+      for (size_t i = 0; i < expected.size(); ++i)
+        need(destination[i] == expected[i], "guarded append produced different bytes");
+    }
+  }
+  need(munmap(pages, page * 4) == 0, "could not unmap append guards");
+}
 void join_ranges() {
   auto source = text({mixed, mixed + sizeof(mixed)});
   auto separator = text({0xc3, 0xb8});
@@ -740,7 +789,8 @@ void concurrency() {
 int main() {
   try { values(); invalid(); range_conversion(); search_guard_page(); reverse_byte_guard_page();
   find_byte_range(); append_range();
-  append_doubled_ascii(); join_ranges(); ownership(); failures(); take_bytes(); concurrency(); }
+  append_doubled_ascii(); append_doubled_ascii_guard_pages();
+  join_ranges(); ownership(); failures(); take_bytes(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }

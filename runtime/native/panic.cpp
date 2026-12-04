@@ -1300,8 +1300,25 @@ extern "C" void lang_text_append_doubled_ascii_v1(
   const auto *data = text->data;
   if (data[first] != needle) vec_panic(9);
 
+  const auto marker = static_cast<uint8_t>(needle);
+  constexpr uint64_t byte_ones = 0x0101010101010101ull;
+  constexpr uint64_t low_bits = 0x7f7f7f7f7f7f7f7full;
+  constexpr uint64_t high_bits = 0x8080808080808080ull;
+  const uint64_t pattern = byte_ones * marker;
+  // Each byte of the sum is at most 254, so it cannot carry into its
+  // neighbor. The high bit is set exactly for bytes equal to the marker.
+  const auto matches = [&](uint64_t word) {
+    const uint64_t differing = word ^ pattern;
+    return ~(((differing & low_bits) + low_bits) | differing) & high_bits;
+  };
   uint64_t extra = 1;
-  for (uint64_t i = first + 1; i < bytes; ++i) extra += data[i] == needle;
+  uint64_t i = first + 1;
+  for (; bytes - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+    uint64_t word;
+    __builtin_memcpy(&word, data + i, sizeof(word));
+    extra += ((matches(word) >> 7) * byte_ones) >> 56;
+  }
+  for (; i < bytes; ++i) extra += data[i] == marker;
   if (extra > kMaxU64 - previous - bytes) vec_panic(6);
   const uint64_t length = previous + bytes + extra;
   if (length > destination->capacity) grow_storage(destination, length);
@@ -1309,10 +1326,25 @@ extern "C" void lang_text_append_doubled_ascii_v1(
   auto *write = static_cast<uint8_t *>(element(destination, previous));
   copy_bytes(write, data, first);
   write += first;
-  for (uint64_t i = first; i < bytes; ++i) {
+  i = first;
+  for (; bytes - i >= sizeof(uint64_t); i += sizeof(uint64_t)) {
+    uint64_t word;
+    __builtin_memcpy(&word, data + i, sizeof(word));
+    if (!matches(word)) {
+      __builtin_memcpy(write, &word, sizeof(word));
+      write += sizeof(word);
+    } else {
+      for (uint64_t offset = 0; offset < sizeof(word); ++offset) {
+        const uint8_t byte = data[i + offset];
+        *write++ = byte;
+        if (byte == marker) *write++ = byte;
+      }
+    }
+  }
+  for (; i < bytes; ++i) {
     const uint8_t byte = data[i];
     *write++ = byte;
-    if (byte == needle) *write++ = byte;
+    if (byte == marker) *write++ = byte;
   }
   destination->initialized = length;
   destination->length = length;
