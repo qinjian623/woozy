@@ -15,6 +15,29 @@ pub struct DnsLookupPlan {
     timeout_ms i32;
 }
 
+pub struct DnsResolverPlan {
+    addresses Vec[Address]; data Vec[u8]; servers Vec[Address];
+    attempts u32; timeout_ms i32; ndots u32; absolute bool; legacy bool;
+    host_len u32;
+    search_count u32;
+    d0_start u32;
+    d0_len u32;
+    d1_start u32;
+    d1_len u32;
+    d2_start u32;
+    d2_len u32;
+    d3_start u32;
+    d3_len u32;
+    scratch u32;
+}
+
+func dns_domain(plan DnsResolverPlan, index usize) DnsName {
+    if index == 0 { return DnsName(start:usize(plan.d0_start),length:usize(plan.d0_len)); }
+    if index == 1 { return DnsName(start:usize(plan.d1_start),length:usize(plan.d1_len)); }
+    if index == 2 { return DnsName(start:usize(plan.d2_start),length:usize(plan.d2_len)); }
+    return DnsName(start:usize(plan.d3_start),length:usize(plan.d3_len));
+}
+
 struct DnsIo {
     query Vec[u8];
     entropy Vec[u8];
@@ -217,10 +240,10 @@ func dns_query_families(name string, family i32, server Address, timeout_ms i32,
     }
 }
 
-func dns_lookup(plan DnsLookupPlan, port u16, family i32) Vec[Address] throws os.Error {
+func dns_lookup_legacy(plan DnsResolverPlan, port u16, family i32) Vec[Address] throws os.Error {
     var io = DnsIo(query:vec.empty[u8](),entropy:vec.make[u8](2,0),
                    response:option.Option[Vec[u8]].None,workspace:option.Option[DnsWorkspace].None);
-    let names = plan.names;
+    let names = plan.data;
     var offset usize = 0;
     var last_error i32 = 2;
     for offset < vec.len(names) {
@@ -240,6 +263,66 @@ func dns_lookup(plan DnsLookupPlan, port u16, family i32) Vec[Address] throws os
                     if last_error == 2 { break; }
                 }
             }
+        }
+    }
+    return os.check(result.Result[Vec[Address],i32].Err(last_error));
+}
+
+func dns_one_candidate(plan DnsResolverPlan, name string, port u16, family i32,
+                       io inout DnsIo, last_error inout i32) option.Option[Vec[Address]] {
+    for var attempt u32 = 0; attempt < plan.attempts; attempt += 1 {
+        for server in plan.servers {
+            try { return option.Option[Vec[Address]].Some(dns_query_families(name,family,server,plan.timeout_ms,port,inout io)); }
+            catch issue os.Error {
+                last_error = dns_error_code(issue);
+                if last_error == 2 { break; }
+            }
+        }
+    }
+    return option.Option[Vec[Address]].None;
+}
+func dns_query_range(plan DnsResolverPlan, start usize, length usize, port u16, family i32,
+                     io inout DnsIo, last_error inout i32) option.Option[Vec[Address]] throws os.Error {
+    var name = "";
+    try { name = text.from_bytes_range(plan.data,start,start+length); }
+    catch issue text.Error { throw os.Error.System(22,0); }
+    return dns_one_candidate(plan,name,port,family,inout io,inout last_error);
+}
+func dns_lookup(plan DnsResolverPlan, port u16, family i32) Vec[Address] throws os.Error {
+    if plan.legacy { return dns_lookup_legacy(plan,port,family); }
+    var io = DnsIo(query:vec.empty[u8](),entropy:vec.make[u8](2,0),
+                   response:option.Option[Vec[u8]].None,workspace:option.Option[DnsWorkspace].None);
+    let data = plan.data;
+    let host_len = usize(plan.host_len);
+    var dots u32 = 0;
+    for var i usize=0; i<host_len; i+=1 { if data[i] == 46 { dots+=1; } }
+    let first = plan.absolute || dots >= plan.ndots;
+    var last_error i32 = 2;
+    if first {
+        switch dns_query_range(plan,0,host_len,port,family,inout io,inout last_error) {
+            case option.Option.Some(value): return value;
+            case option.Option.None: {}
+        }
+    }
+    if !plan.absolute {
+        for var i usize=0; i<usize(plan.search_count); i+=1 {
+            let domain = dns_domain(plan,i);
+            if host_len+1+domain.length <= DNS_MAX_NAME {
+                let destination = usize(plan.scratch);
+                // Destination never follows the source, so forward copy keeps
+                // the remaining domain ranges intact even when they overlap.
+                for var j usize=0;j<domain.length;j+=1 { data[destination+j]=data[domain.start+j]; }
+                switch dns_query_range(plan,0,host_len+1+domain.length,port,family,inout io,inout last_error) {
+                    case option.Option.Some(value): return value;
+                    case option.Option.None: {}
+                }
+            }
+        }
+    }
+    if !first {
+        switch dns_query_range(plan,0,host_len,port,family,inout io,inout last_error) {
+            case option.Option.Some(value): return value;
+            case option.Option.None: {}
         }
     }
     return os.check(result.Result[Vec[Address],i32].Err(last_error));

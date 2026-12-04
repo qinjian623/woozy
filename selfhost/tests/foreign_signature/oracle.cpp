@@ -641,6 +641,9 @@ TypeId fixture_field_type(TypeContext &context, const std::string &name,
   if (name == "string") return fixture_leaf(context, TypeKind::String, 0);
   if (name == "bool") return fixture_leaf(context, TypeKind::Bool, 0);
   if (name == "Unit") return fixture_leaf(context, TypeKind::Unit, 0);
+  if (name == "Vec[string]") {
+    return fixture_vec(context, fixture_leaf(context, TypeKind::String, 0));
+  }
   if (name == "Vec[u8]") {
     TypeId element = fixture_leaf(context, TypeKind::UnsignedInt, 8);
     return fixture_vec(context, element);
@@ -727,6 +730,7 @@ HirModule build_std_module(TypeContext &context) {
   fixture_symbol(symbols, "WaitStatus", SymbolKind::type, 5, true);
   fixture_symbol(symbols, "Info", SymbolKind::type, 6, true);
   fixture_symbol(symbols, "DnsLookupPlan", SymbolKind::type, 3, true);
+  fixture_symbol(symbols, "DnsResolverPlan", SymbolKind::type, 3, true);
   TypeId a_type = fixture_type_parameter(context, result_a);
   TypeId b_type = fixture_type_parameter(context, result_b);
   TypeId option_a_type = fixture_type_parameter(context, option_a);
@@ -791,6 +795,9 @@ HirModule build_std_module(TypeContext &context) {
               {"number", "code", "pid", "uid", "status", "reserved", "value"},
               {"i32", "i32", "i32", "u32", "i32", "u32", "i64"});
 
+  push_struct(context, symbols, nominals, "DnsResolverPlan", 3,
+              {"addresses", "data", "servers", "attempts", "timeout_ms", "ndots", "absolute", "legacy", "host_len", "search_count", "d0_start", "d0_len", "d1_start", "d1_len", "d2_start", "d2_len", "d3_start", "d3_len", "scratch"},
+              {"Vec[std/net.Address]", "Vec[u8]", "Vec[std/net.Address]", "u32", "i32", "u32", "bool", "bool", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32"});
   push_struct(context, symbols, nominals, "DnsLookupPlan", 3,
               {"addresses", "names", "servers", "attempts", "timeout_ms"},
               {"Vec[std/net.Address]", "Vec[u8]", "Vec[std/net.Address]",
@@ -958,7 +965,7 @@ void run_system_phase() {
     if ((operation >= 213 && operation <= 226) ||
         (operation >= 258 && operation <= 262) ||
         (operation >= 266 && operation <= 267) ||
-        (operation >= 270 && operation <= 281)) {
+        (operation >= 270 && operation <= 282)) {
       emit("registry op." + num(operation) + " owner=" +
            std::string(spec.owner) + " arity=" + num(spec.type_arity));
     }

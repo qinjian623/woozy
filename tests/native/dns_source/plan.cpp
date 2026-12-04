@@ -16,36 +16,30 @@ void address_drop(void *value) {
 }
 }
 
-extern "C" int64_t __real_lang_net_prepare_lookup_v1(
-    const LangText *, uint16_t, int32_t, LangDnsLookupPlan *) noexcept;
-
-extern "C" int64_t __wrap_lang_net_prepare_lookup_v1(
-    const LangText *name, uint16_t port, int32_t family,
-    LangDnsLookupPlan *out) noexcept {
-  if (eq(name, "localhost") || family == 999)
-    return __real_lang_net_prepare_lookup_v1(name, port, family, out);
-  const bool search = eq(name, "search.test");
-  const bool failover = eq(name, "failover.test");
-  const char candidates[] = "absent.search.test\0found.search.test";
-  const auto count = search ? sizeof candidates : name->bytes + 1;
-  auto *names = lang_vec_new_v1(count, 1, nullptr, nullptr);
-  for (uint64_t i = 0; i < count; ++i) {
-    const uint8_t byte = search ? static_cast<uint8_t>(candidates[i])
-        : (i == name->bytes ? 0 : name->data[i]);
-    lang_vec_init_v1(names, &byte);
-  }
-  auto *data = lang_vec_new_v1(4, 1, nullptr, nullptr);
-  const uint8_t loopback[] = {127,0,0,1};
-  for (uint8_t byte : loopback) lang_vec_init_v1(data, &byte);
-  LangNetAddress server{2, port, 0, 0, 0, data};
-  auto *servers = lang_vec_new_v1(search || failover ? 2 : 1,
-      sizeof(LangNetAddress), address_copy, address_drop);
-  lang_vec_init_v1(servers, &server);
-  if (search || failover) {
-    address_copy(&server);
-    lang_vec_init_v1(servers, &server);
-  }
-  *out = {lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop),
-          names, servers, search ? 2u : 1u, 250};
-  return 0;
+extern "C" int64_t __real_lang_net_prepare_resolver_v1(const LangText *, uint16_t, int32_t, LangDnsResolverPlan *) noexcept;
+extern "C" int64_t __wrap_lang_net_prepare_resolver_v1(const LangText *name, uint16_t port, int32_t family, LangDnsResolverPlan *out) noexcept {
+  if (eq(name,"localhost") || family==999) return __real_lang_net_prepare_resolver_v1(name,port,family,out);
+  const bool search=eq(name,"search.test");
+  const bool failover=eq(name,"failover.test");
+  auto *data=lang_vec_new_v1(4,1,nullptr,nullptr);
+  const uint8_t loopback[]={127,0,0,1};for(uint8_t byte:loopback)lang_vec_init_v1(data,&byte);
+  LangNetAddress server{2,port,0,0,0,data};
+  auto *servers=lang_vec_new_v1(search||failover?2:1,sizeof(LangNetAddress),address_copy,address_drop);
+  lang_vec_init_v1(servers,&server);
+  if(search||failover){address_copy(&server);lang_vec_init_v1(servers,&server);}
+  const uint64_t raw=name->bytes+1+(search?11:0), size=raw+253;
+  auto *contents=lang_vec_new_v1(size,1,nullptr,nullptr);
+  auto *bytes=static_cast<uint8_t *>(contents->data);
+  for(uint64_t i=0;i<name->bytes;i++) bytes[i]=name->data[i];
+  bytes[name->bytes]='.';
+  const char domains[]="absentfound";
+  if(search) for(uint64_t i=0;i<11;i++)bytes[name->bytes+1+i]=static_cast<uint8_t>(domains[i]);
+  for(uint64_t i=raw;i<size;i++)bytes[i]=0;
+  contents->initialized=size;
+  LangDnsResolverPlan plan{};
+  plan.addresses=lang_vec_new_v1(0,sizeof(LangNetAddress),address_copy,address_drop);
+  plan.data=contents;plan.servers=servers;plan.attempts=search?2:1;plan.timeout_ms=250;
+  plan.ndots=search?15:0;plan.host_len=name->bytes;plan.search_count=search?2:0;
+  plan.d0_start=name->bytes+1;plan.d0_len=6;plan.d1_start=name->bytes+7;plan.d1_len=5;plan.scratch=name->bytes+1;
+  *out=plan;return 0;
 }

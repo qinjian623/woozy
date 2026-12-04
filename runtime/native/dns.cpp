@@ -1472,13 +1472,15 @@ struct LookupPending {
   ResolverConfig config;
   char names[kMaxSearchDomains + 1][kMaxNameBuffer];
   uint64_t name_count;
+  char hostname[kMaxNameBuffer];
+  bool absolute;
 #endif
 };
 
 LANG_NATIVE_NO_STACK_PROTECTOR
 int64_t prepare_lookup(const LangText *hostname, uint16_t port,
                        int32_t family, LangVec **out,
-                       LookupPending *pending) noexcept {
+                       LookupPending *pending, bool expand = true) noexcept {
   if (out == nullptr) return kErrFault;
   if (family != 0 && family != kAfInet && family != kAfInet6)
     return kErrAfNoSupport;
@@ -1521,6 +1523,7 @@ int64_t prepare_lookup(const LangText *hostname, uint16_t port,
 
 #if defined(__APPLE__)
   (void)pending;
+  (void)expand;
   // Preserve absolute names when handing search policy to the system resolver.
   if (absolute) {
     name[name_length] = '.';
@@ -1535,6 +1538,11 @@ int64_t prepare_lookup(const LangText *hostname, uint16_t port,
 
   result = parse_resolv(&pending->config);
   if (result < 0) return result;
+  if (!expand) {
+    copy_string(pending->hostname, name, name_length);
+    pending->absolute = absolute;
+    return 1;
+  }
   build_search_candidates(name, absolute, pending->config, pending->names,
                           &pending->name_count);
   return pending->name_count == 0 ? kErrInval : 1;
@@ -1664,6 +1672,102 @@ int64_t lang_net_prepare_lookup_v1(const LangText *hostname, uint16_t port,
   addresses = lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop);
   *out = {addresses, names, servers, config.attempts,
           static_cast<int32_t>(config.timeout_seconds) * 1000};
+  return 0;
+#else
+  return kErrNoSys;
+#endif
+}
+
+
+// Match the existing Vec observer selection used by the runtime itself.
+extern "C" void lang_vec_observe_v1(uint32_t, const void *, uint64_t) __attribute__((weak));
+LANG_NATIVE_NO_STACK_PROTECTOR
+int64_t lang_net_prepare_resolver_v1(const LangText *hostname, uint16_t port,
+                                     int32_t family, LangDnsResolverPlan *out) noexcept {
+  static_assert(sizeof(LangDnsResolverPlan) == 88);
+  static_assert(offsetof(LangDnsResolverPlan, absolute) == 36);
+  static_assert(offsetof(LangDnsResolverPlan, legacy) == 37);
+  static_assert(offsetof(LangDnsResolverPlan, host_len) == 40);
+  static_assert(offsetof(LangDnsResolverPlan, scratch) == 80);
+  if (!out) return kErrFault;
+#if defined(__APPLE__)
+  const bool legacy = true;
+#else
+  const bool legacy = lang_vec_observe_v1 != nullptr;
+#endif
+  if (legacy) {
+    LangDnsLookupPlan old{};
+    const int64_t rc = lang_net_prepare_lookup_v1(hostname,port,family,&old);
+    if (rc < 0) return rc;
+    LangDnsResolverPlan result{};
+    result.addresses=old.addresses; result.data=old.names; result.servers=old.servers;
+    result.attempts=old.attempts; result.timeout_ms=old.timeout_ms; result.legacy=true;
+    *out=result;
+    return 0;
+  }
+  LookupPending pending;
+  LangVec *addresses = nullptr;
+  const auto status = prepare_lookup(hostname, port, family, &addresses, &pending, false);
+  if (status < 0) return status;
+  LangDnsResolverPlan plan{};
+  if (status == 0) {
+    plan.addresses = addresses;
+    plan.data = lang_vec_new_v1(0, 1, nullptr, nullptr);
+    plan.servers = lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop);
+    *out = plan;
+    return 0;
+  }
+#if defined(__linux__)
+  const auto &config = pending.config;
+  const uint64_t host_len = text_length(pending.hostname);
+  uint64_t selected[4]{};
+  uint64_t selected_count = 0;
+  uint64_t old_bytes = host_len + 1;
+  if (!pending.absolute) {
+    for (uint64_t i = 0; i < config.search_count; ++i) {
+      const uint64_t length = text_length(config.search[i]);
+      const uint64_t candidate = host_len + 1 + length;
+      if (candidate > kMaxHostnameBytes) continue;
+      bool duplicate = false;
+      for (uint64_t j = 0; j < selected_count; ++j) {
+        if (same_text(config.search[i], config.search[selected[j]])) { duplicate = true; break; }
+      }
+      if (duplicate) continue;
+      selected[selected_count++] = i;
+      old_bytes += candidate + 1;
+    }
+  }
+  // Preserve the exact allocation made by the old names plan.  Raw domains
+  // follow hostname + '.', and each is moved forward into that gap by Wz.
+  auto *data = lang_vec_try_empty_bytes_v1(old_bytes);
+  if (!data) return kErrNoMem;
+  auto *dst = static_cast<uint8_t *>(data->data);
+  for (uint64_t i = 0; i < host_len; ++i) dst[i] = static_cast<uint8_t>(pending.hostname[i]);
+  dst[host_len] = '.';
+  uint32_t starts[4]{}, lengths[4]{};
+  uint64_t offset = host_len + 1;
+  for (uint64_t i = 0; i < selected_count; ++i) {
+    const char *domain = config.search[selected[i]];
+    starts[i] = static_cast<uint32_t>(offset);
+    lengths[i] = static_cast<uint32_t>(text_length(domain));
+    for (uint64_t j = 0; j < lengths[i]; ++j) dst[offset++] = static_cast<uint8_t>(domain[j]);
+  }
+  for (uint64_t i = offset; i < old_bytes; ++i) dst[i] = 0;
+  data->length = data->initialized = old_bytes;
+  auto *servers = lang_vec_new_v1(config.server_count, sizeof(LangNetAddress), address_copy, address_drop);
+  for (uint64_t i = 0; i < config.server_count; ++i) {
+    const auto address = nameserver(config, i);
+    lang_vec_init_v1(servers, &address);
+  }
+  addresses = lang_vec_new_v1(0, sizeof(LangNetAddress), address_copy, address_drop);
+  plan.addresses = addresses; plan.data = data; plan.servers = servers;
+  plan.attempts = config.attempts; plan.timeout_ms = static_cast<int32_t>(config.timeout_seconds) * 1000;
+  plan.ndots = config.ndots; plan.absolute = pending.absolute;
+  plan.host_len = static_cast<uint32_t>(host_len); plan.search_count = static_cast<uint32_t>(selected_count);
+  plan.d0_start=starts[0]; plan.d0_len=lengths[0]; plan.d1_start=starts[1]; plan.d1_len=lengths[1];
+  plan.d2_start=starts[2]; plan.d2_len=lengths[2]; plan.d3_start=starts[3]; plan.d3_len=lengths[3];
+  plan.scratch=static_cast<uint32_t>(host_len + 1);
+  *out=plan;
   return 0;
 #else
   return kErrNoSys;

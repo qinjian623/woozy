@@ -335,6 +335,7 @@ func e_network_runtime_name(operation u32) string {
         case 103: return "lang_net_inet_pton_v1";
         case 104: return "lang_net_format_address_v1";
         case 105: return "lang_net_lookup_v1";
+        case 282: return "lang_net_prepare_resolver_v1";
         case 260: return "lang_net_prepare_lookup_v1";
         case 261: return "lang_net_dns_buffer_v1";
         case 262: return "lang_net_dns_transfer_v1";
@@ -346,7 +347,7 @@ func e_network_output(operation u32) bool {
     return operation == 89 || operation == 93 || operation == 95 ||
         operation == 96 || operation == 98 || operation == 101 ||
         operation == 103 || operation == 104 || operation == 105 ||
-        operation == 260 || operation == 261;
+        operation == 260 || operation == 261 || operation == 282;
 }
 
 func e_network_actual(operation u32, signature model.Type, args Vec[emitcore.Value],
@@ -356,7 +357,7 @@ func e_network_actual(operation u32, signature model.Type, args Vec[emitcore.Val
         let parameter = signature.parameters[index].type_id;
         let parameter_type = emitcore.type_of(state, parameter);
         if emitcore.e_type_kind_is(parameter_type.kind, model.TypeKind.String) {
-            if operation == 105 || operation == 260 {
+            if operation == 105 || operation == 260 || operation == 282 {
                 let address = emitcore.element_storage(parameter, args[index], inout state);
                 vec.push(actual, address);
             } else {
@@ -3220,7 +3221,7 @@ pub func system_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
                     case option.Option.None: {}
                 }
             }
-            if operation == 85 || operation == 105 || (operation >= 260 && operation <= 262) {
+            if operation == 85 || operation == 105 || operation == 282 || (operation >= 260 && operation <= 262) {
                 switch e_network_system_call(instruction, args, inout state) {
                     case option.Option.Some(value): return value;
                     case option.Option.None: {}

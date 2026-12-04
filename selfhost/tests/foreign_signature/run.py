@@ -31,7 +31,7 @@ ORACLE_LIBS = ("liblang_hir.a", "liblang_modules.a", "liblang_frontend.a",
                "liblang_driver_process.a")
 # The operations added after the original 426 cases also get explicit
 # signature checks in the C++ and Wz registries. ID 230 was retired.
-EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266, 267) + tuple(range(270, 282))
+EXPECTED_OPERATION_IDS = tuple(range(230)) + tuple(range(231, 263)) + (266, 267) + tuple(range(270, 283))
 EXPECTED_OPERATIONS = len(EXPECTED_OPERATION_IDS)
 NEW_OPERATIONS = tuple(operation for operation in EXPECTED_OPERATION_IDS
                        if operation >= 213)
@@ -53,7 +53,7 @@ EXPECTED_OWNER_ARITY = {
     272: ("std/text", 0), 273: ("std/time", 0),
     274: ("std/vec", 1), 275: ("std/vec", 1),
     276: ("std/tls", 0), 277: ("std/tls", 0),
-    278: ("std/http", 0), 279: ("std/http", 0), 280: ("std/text", 0), 281: ("std/deque", 1),
+    278: ("std/http", 0), 279: ("std/http", 0), 280: ("std/text", 0), 281: ("std/deque", 1), 282: ("std/net", 0),
 }
 
 
@@ -554,6 +554,12 @@ def validate_registry_entries() -> None:
     expected_system[281] = (
         'OperationSpec(operation: 281, name: "__woozy_vec_can_discard_trivial", '
         'result: "bool", parameters: ["Vec[A]"], owner: "std/deque", type_arity: 1)')
+    expected_header[282] = (
+        '{SystemOperation::net_prepare_resolver, "__woozy_net_prepare_resolver", '
+        '"Result[std/net.DnsResolverPlan,i32]", {"string", "u16", "i32"}, 3, "std/net"},')
+    expected_system[282] = (
+        'OperationSpec(operation: 282, name: "__woozy_net_prepare_resolver", '
+        'result: "Result[std/net.DnsResolverPlan,i32]", parameters: ["string", "u16", "i32"], owner: "std/net", type_arity: 0)')
     header_lines = {line.strip().rstrip(",") for line in header.splitlines()}
     for operation, name in {
         258: "vec_empty_reserved_exact", 259: "text_byte_at",
@@ -564,7 +570,7 @@ def validate_registry_entries() -> None:
         275: "vec_try_swap_take",
         276: "tls_copy_into_vec", 277: "tls_copy_from_vec",
         278: "http_try_append_prefix", 279: "http_try_append_range",
-        280: "text_find_byte_before", 281: "vec_can_discard_trivial",
+        280: "text_find_byte_before", 281: "vec_can_discard_trivial", 282: "net_prepare_resolver",
     }.items():
         if f"{name} = {operation}" not in header_lines:
             fail(f"oracle: C++ enum ID for {name} changed")

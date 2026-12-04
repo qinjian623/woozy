@@ -100,7 +100,7 @@ class Server:
             records = [rr(5, dns_name("target.test" if name == "chain.test" else "again.test"))]
         elif name == "again.test":
             records = [rr(5, dns_name("cycle.test"))]
-        elif name == "absent.search.test" or (name == "errors.test" and kind == 1):
+        elif name == "search.test.absent" or (name == "errors.test" and kind == 1):
             flags |= 3
         elif name in ("errors.test", "failfam.test"):
             flags |= 2 if kind == 1 else 5
@@ -156,7 +156,7 @@ def exercise(binary):
         ("cycle.test", 2, "error 22\n", [("cycle.test", 1, "udp"), ("again.test", 1, "udp")]),
         ("errors.test", 0, "error 13\n", [("errors.test", 1, "udp"), ("errors.test", 28, "udp")]),
         ("failfam.test", 0, "error 5\n", [("failfam.test", 1, "udp"), ("failfam.test", 28, "udp")]),
-        ("search.test", 2, a, [("absent.search.test", 1, "udp")] * 2 + [("found.search.test", 1, "udp")]),
+        ("search.test", 2, a, [("search.test.absent", 1, "udp")] * 2 + [("search.test.found", 1, "udp")]),
         ("failover.test", 2, a, [("failover.test", 1, "udp")] * 2),
         ("timeout.test", 2, "error 110\n", [("timeout.test", 1, "udp")]),
         ("budget.test", 2, "error 110\n", [("budget.test", 1, "udp"), ("budget.test", 1, "tcp")]),
@@ -199,7 +199,7 @@ def main():
         # This alternate link replaces only the OS-supplied nameserver plan.
         linked = out / "loopback"
         checked(args.clang, "-nostdlib", "-static", "--ld-path=" + str(args.lld),
-                "-Wl,--wrap=lang_net_prepare_lookup_v1", out / "program.o", plan_obj,
+                "-Wl,--wrap=lang_net_prepare_resolver_v1", out / "program.o", plan_obj,
                 args.runtime, "-o", linked)
         print(f"Native O{opt}: {exercise(linked)} local DNS cases passed", flush=True)
 

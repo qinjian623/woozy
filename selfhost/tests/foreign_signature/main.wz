@@ -662,6 +662,10 @@ func fixture_field_type(context inout types.Context, name string,
     if name == "Unit" {
         return fixture_leaf(inout context, model.TypeKind.Unit, 0);
     }
+    if name == "Vec[string]" {
+        let element = fixture_leaf(inout context, model.TypeKind.String, 0);
+        return fixture_vec(inout context, element);
+    }
     if name == "Vec[u8]" {
         let element = fixture_leaf(inout context, model.TypeKind.UnsignedInt, 8);
         return fixture_vec(inout context, element);
@@ -751,6 +755,7 @@ func build_std_module(context inout types.Context) hir.HirModule {
     let waitstatus_symbol = fixture_symbol(symbols, "WaitStatus", model.SymbolKind.Type, 5, true);
     let info_symbol = fixture_symbol(symbols, "Info", model.SymbolKind.Type, 6, true);
     fixture_symbol(symbols, "DnsLookupPlan", model.SymbolKind.Type, 3, true);
+    fixture_symbol(symbols, "DnsResolverPlan", model.SymbolKind.Type, 3, true);
     let a_type = fixture_type_parameter(inout context, result_a);
     let b_type = fixture_type_parameter(inout context, result_b);
     let option_a_type = fixture_type_parameter(inout context, option_a);
@@ -825,6 +830,10 @@ func build_std_module(context inout types.Context) hir.HirModule {
     push_struct(inout context, symbols, nominals, "Info", 6, info_fields,
         ["number", "code", "pid", "uid", "status", "reserved", "value"],
         ["i32", "i32", "i32", "u32", "i32", "u32", "i64"]);
+    let dns_resolver_fields = vec.empty[hir.FieldDecl]();
+    push_struct(inout context, symbols, nominals, "DnsResolverPlan", 3,
+        dns_resolver_fields, ["addresses", "data", "servers", "attempts", "timeout_ms", "ndots", "absolute", "legacy", "host_len", "search_count", "d0_start", "d0_len", "d1_start", "d1_len", "d2_start", "d2_len", "d3_start", "d3_len", "scratch"],
+        ["Vec[std/net.Address]", "Vec[u8]", "Vec[std/net.Address]", "u32", "i32", "u32", "bool", "bool", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32", "u32"]);
     let dns_plan_fields = vec.empty[hir.FieldDecl]();
     push_struct(inout context, symbols, nominals, "DnsLookupPlan", 3,
         dns_plan_fields, ["addresses", "names", "servers", "attempts", "timeout_ms"],
@@ -1038,7 +1047,7 @@ func run_system_phase() throws os.Error {
         if (spec.operation >= 213 && spec.operation <= 226) ||
            (spec.operation >= 258 && spec.operation <= 262) ||
            (spec.operation >= 266 && spec.operation <= 267) ||
-           (spec.operation >= 270 && spec.operation <= 281) {
+           (spec.operation >= 270 && spec.operation <= 282) {
             emit("registry op." + num32(spec.operation) + " owner=" +
                 spec.owner + " arity=" + num32(spec.type_arity));
         }

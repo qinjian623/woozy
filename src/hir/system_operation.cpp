@@ -146,6 +146,26 @@ TypeId build_signature(TypeContext &types, const HirModule *module,
       else if (base == "std/net.Address") fields = {
           {"family", "i32"}, {"port", "u16"}, {"flags", "u16"},
           {"scope", "u32"}, {"reserved", "u32"}, {"data", "Vec[u8]"}};
+      else if (base == "std/net.DnsResolverPlan") fields = {
+          {"addresses", "Vec[std/net.Address]"},
+          {"data", "Vec[u8]"},
+          {"servers", "Vec[std/net.Address]"},
+          {"attempts", "u32"},
+          {"timeout_ms", "i32"},
+          {"ndots", "u32"},
+          {"absolute", "bool"},
+          {"legacy", "bool"},
+          {"host_len", "u32"},
+          {"search_count", "u32"},
+          {"d0_start", "u32"},
+          {"d0_len", "u32"},
+          {"d1_start", "u32"},
+          {"d1_len", "u32"},
+          {"d2_start", "u32"},
+          {"d2_len", "u32"},
+          {"d3_start", "u32"},
+          {"d3_len", "u32"},
+          {"scratch", "u32"}};
       else if (base == "std/net.DnsLookupPlan") fields = {
           {"addresses", "Vec[std/net.Address]"}, {"names", "Vec[u8]"},
           {"servers", "Vec[std/net.Address]"}, {"attempts", "u32"}, {"timeout_ms", "i32"}};

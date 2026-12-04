@@ -22,6 +22,25 @@
 // The compiler-private std/net record has this exact field order. A zero
 // attempt count means the host resolver or local handling already completed;
 // otherwise read the NUL-separated normalized queries and ordered servers.
+// Private plan: data contains hostname followed by normalized search domains;
+// domain ranges index data after hostname and a dot.  Wz moves each domain
+// forward to immediately after that dot before issuing its query.
+struct LangDnsResolverPlan {
+  LangVec *addresses;
+  LangVec *data;
+  LangVec *servers;
+  uint32_t attempts;
+  int32_t timeout_ms;
+  uint32_t ndots;
+  bool absolute;
+  bool legacy;
+  uint32_t host_len;
+  uint32_t search_count;
+  uint32_t d0_start, d0_len, d1_start, d1_len;
+  uint32_t d2_start, d2_len, d3_start, d3_len;
+  uint32_t scratch;
+};
+
 struct LangDnsLookupPlan {
   LangVec *addresses;
   LangVec *names;
