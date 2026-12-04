@@ -43,6 +43,13 @@ func ensure_bucket[K hash.Hash,V](buckets Vec[Vec[Entry[K,V]]], index usize) Vec
     }
     // A real bucket keeps its capacity after pop. An outer probe may still
     // hold it when a reentrant callback empties and then refills it.
+    // A small unobserved bucket can keep its first slots beside the Vec
+    // descriptor. Publish the empty bucket before the caller appends.
+    if !__woozy_vec_keep_copy_effects[Vec[Entry[K,V]]]() {
+        let fresh = __woozy_vec_new_reserved[Entry[K,V]](1);
+        buckets[index] = fresh;
+        return move fresh;
+    }
     let fresh = vec.empty[Entry[K,V]]();
     vec.reserve(fresh, 1);
     buckets[index] = fresh;
