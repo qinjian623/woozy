@@ -545,6 +545,24 @@ void failures() {
     LangText out;lang_text_from_bytes_v1(&out,&input);
   });
 }
+void whole_cursor_compact() {
+  constexpr uint64_t repeats = 768;
+  std::vector<uint8_t> padded{'x'};
+  for (uint64_t i = 0; i < repeats; ++i)
+    padded.insert(padded.end(), mixed, mixed + sizeof(mixed));
+  padded.push_back('y');
+  auto whole_source = text(padded);
+  LangText whole_view;
+  lang_text_slice_v1(&whole_view, &whole_source, 1, whole_source.length - 1);
+  need(whole_view.owner == whole_source.owner, "view did not retain its source");
+  lang_text_cursor_compact_v1(&whole_view, &whole_view, 0, whole_view.bytes);
+  need(whole_view.owner && whole_view.owner != whole_source.owner &&
+           whole_view.length == repeats * 7,
+       "whole non-ASCII view compact retained the source or changed the count");
+  drop(whole_source);
+  equal_bytes(whole_view, {padded.begin() + 1, padded.end() - 1});
+  drop(whole_view);
+}
 void find_byte_range() {
   std::vector<uint8_t> data(45, 0x80);
   data[16] = 0;
@@ -790,7 +808,7 @@ int main() {
   try { values(); invalid(); range_conversion(); search_guard_page(); reverse_byte_guard_page();
   find_byte_range(); append_range();
   append_doubled_ascii(); append_doubled_ascii_guard_pages();
-  join_ranges(); ownership(); failures(); take_bytes(); concurrency(); }
+  join_ranges(); ownership(); failures(); whole_cursor_compact(); take_bytes(); concurrency(); }
   catch(const std::exception &error) {std::cerr<<error.what()<<'\n';return 1;}
   std::cout<<"passed: UTF-8/codepoints, invalid encodings, checked ranges, slices, copies, aliases, ARC, Panic and concurrent readers\n";
 }

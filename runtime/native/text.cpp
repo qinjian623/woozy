@@ -249,6 +249,7 @@ uint64_t cursor_span_length(const LangText &text, uint64_t start,
                             uint64_t end) noexcept {
   if (start > end || !cursor_boundary(text, start) ||
       !cursor_boundary(text, end)) panic(9);
+  if (start == 0 && end == text.bytes) return text.length;
   uint64_t length = end - start;
   if (text.bytes != text.length) {
     // Count leading bytes in the already validated UTF-8 span.
