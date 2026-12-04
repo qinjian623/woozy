@@ -1656,7 +1656,7 @@ func e_vec_swap_take(value emitcore.Value, index emitcore.Value, element usize, 
 // Try the owning swap-take only for the pointer-sized built-in handle shapes.
 // Every rejected case leaves the Vec unchanged for the public fallback.
 func e_vec_try_swap_take(value emitcore.Value, index emitcore.Value, element usize,
-                         result_type usize, span model.Span,
+                         result_type usize, span model.Span, ordered bool,
                          state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let none = emitvalues.stdlib_variant(result_type, 0,
         option.Option[emitcore.Value].None, inout state);
@@ -1685,6 +1685,13 @@ func e_vec_try_swap_take(value emitcore.Value, index emitcore.Value, element usi
         let marked = emitvalues.c_icmp("ne", "ptr", marker.reference, "null", inout state);
         permitted = emitvalues.c_binop("and", "i1", permitted.reference, marked.reference, inout state);
     }
+    // Finalize this whole-program proof after all possible graph registrations.
+    if ordered {
+        state.d.gc_free_vec_move = true;
+        let enabled = emitcore.result("i1", "load i1, ptr " +
+            emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+        permitted = emitvalues.c_binop("and", "i1", permitted.reference, enabled.reference, inout state);
+    }
     let result = emitvalues.e_stdlib_option_begin(result_type, permitted, inout state);
     let fn = emitcore.current_function(state);
     let inspect = emitcore.new_block(fn, "vec.try_swap_take.inspect", inout state);
@@ -1693,7 +1700,9 @@ func e_vec_try_swap_take(value emitcore.Value, index emitcore.Value, element usi
     let length = emitcore.vec_field(value, 1, "i64", inout state);
     let initialized = emitcore.vec_field(value, 2, "i64", inout state);
     let last = emitvalues.c_binop("sub", "i64", length.reference, "1", inout state);
-    let valid_index = emitvalues.c_icmp("ult", "i64", index.reference, last.reference, inout state);
+    var index_limit = "ult";
+    if ordered { index_limit = "ule"; }
+    let valid_index = emitvalues.c_icmp(index_limit, "i64", index.reference, last.reference, inout state);
     let nonzero = emitvalues.c_icmp("ne", "i64", length.reference, "0", inout state);
     let full = emitvalues.c_icmp("eq", "i64", initialized.reference, length.reference, inout state);
     let pins = e_vec_iterations_acquire(value, inout state);
@@ -1718,40 +1727,59 @@ func e_vec_try_swap_take(value emitcore.Value, index emitcore.Value, element usi
 
     emitcore.position(inspect, inout state);
     let first_slot = emitcore.result("ptr", "getelementptr ptr, ptr " + data.reference + ", i64 " + index.reference, inout state);
-    let last_slot = emitcore.result("ptr", "getelementptr ptr, ptr " + data.reference + ", i64 " + last.reference, inout state);
     let first = emitvalues.c_load_tagged("ptr", first_slot, inout state);
-    let tail = emitvalues.c_load_tagged("ptr", last_slot, inout state);
-    let first_ok = emitvalues.c_icmp("ne", "ptr", first.reference, "null", inout state);
-    let tail_ok = emitvalues.c_icmp("ne", "ptr", tail.reference, "null", inout state);
-    let both = emitvalues.c_binop("and", "i1", first_ok.reference, tail_ok.reference, inout state);
-    emitvalues.c_cond_branch(both, refs, result.fallback_block, inout state);
+    var nonnull = emitvalues.c_icmp("ne", "ptr", first.reference, "null", inout state);
+    var tail = emitvalues.e_null();
+    if !ordered {
+        let last_slot = emitcore.result("ptr", "getelementptr ptr, ptr " + data.reference +
+            ", i64 " + last.reference, inout state);
+        tail = emitvalues.c_load_tagged("ptr", last_slot, inout state);
+        let tail_ok = emitvalues.c_icmp("ne", "ptr", tail.reference, "null", inout state);
+        nonnull = emitvalues.c_binop("and", "i1", nonnull.reference, tail_ok.reference, inout state);
+    }
+    emitvalues.c_cond_branch(nonnull, refs, result.fallback_block, inout state);
 
     emitcore.position(refs, inout state);
-    let first_count = emitvalues.c_load("i64", first, inout state);
-    let tail_count = emitvalues.c_load("i64", tail, inout state);
-    let first_minus = emitvalues.c_binop("sub", "i64", first_count.reference, "1", inout state);
-    let tail_minus = emitvalues.c_binop("sub", "i64", tail_count.reference, "1", inout state);
-    // The two handles may alias and the fallback may temporarily create more
-    // owners; reserve the same 16 counts of headroom as the seed emitter.
+    // Reserve room for the original temporary retains before changing the Vec.
     const MAX_REFS u64 = 18446744073709551615;
     const TRANSIENT_OWNERS u64 = 16;
     let safe_limit = strconv.format_u64(MAX_REFS - TRANSIENT_OWNERS);
-    let first_safe = emitvalues.c_icmp("ult", "i64", first_minus.reference, safe_limit, inout state);
-    let tail_safe = emitvalues.c_icmp("ult", "i64", tail_minus.reference, safe_limit, inout state);
-    let safe = emitvalues.c_binop("and", "i1", first_safe.reference, tail_safe.reference, inout state);
+    let first_count = emitvalues.c_load("i64", first, inout state);
+    let first_minus = emitvalues.c_binop("sub", "i64", first_count.reference, "1", inout state);
+    var safe = emitvalues.c_icmp("ult", "i64", first_minus.reference, safe_limit, inout state);
+    if !ordered {
+        let tail_count = emitvalues.c_load("i64", tail, inout state);
+        let tail_minus = emitvalues.c_binop("sub", "i64", tail_count.reference, "1", inout state);
+        let tail_safe = emitvalues.c_icmp("ult", "i64", tail_minus.reference, safe_limit, inout state);
+        safe = emitvalues.c_binop("and", "i1", safe.reference, tail_safe.reference, inout state);
+    }
     emitvalues.c_cond_branch(safe, move_block, result.fallback_block, inout state);
     emitcore.position(move_block, inout state);
-    // All descriptor, pin and owner checks already succeeded. No call or
-    // safepoint runs before the inline slot write and prefix publication.
-    let blocks = e_vec_move_begin(emitvalues.e_true(), true, inout state);
     let element_layout = emitcore.lower_type(element, inout state);
-    emitvalues.c_store_tagged(tail, first_slot, inout state);
-    e_vec_publish_shortened_prefix(value, last, inout state);
     var typed = first;
     if owner_type != element {
         let empty = emitcore.Value(type_name: element_layout, reference: "undef");
         typed = emitvalues.e_insert_value(element_layout, empty, first, "0", inout state);
     }
+    if ordered {
+        let shift_block = emitcore.new_block(fn, "vec.erase.move", inout state);
+        let publish = emitcore.new_block(fn, "vec.erase.publish", inout state);
+        let has_suffix = emitvalues.c_icmp("ult", "i64", index.reference, last.reference, inout state);
+        emitvalues.c_cond_branch(has_suffix, shift_block, publish, inout state);
+        emitcore.position(shift_block, inout state);
+        let after = emitcore.result("ptr", "getelementptr ptr, ptr " + first_slot.reference +
+            ", i64 1", inout state);
+        let count = emitvalues.c_binop("sub", "i64", last.reference, index.reference, inout state);
+        let length = emitvalues.c_binop("mul", "i64", count.reference, "8", inout state);
+        emitvalues.c_memmove(first_slot, after, length, inout state);
+        emitvalues.c_branch(publish, inout state);
+        emitcore.position(publish, inout state);
+        e_vec_publish_shortened_prefix(value, last, inout state);
+        return emitvalues.e_stdlib_finish(result, typed, inout state);
+    }
+    let blocks = e_vec_move_begin(emitvalues.e_true(), true, inout state);
+    emitvalues.c_store_tagged(tail, first_slot, inout state);
+    e_vec_publish_shortened_prefix(value, last, inout state);
     let typed_end = emitcore.here(state);
     emitvalues.c_branch(blocks.done, inout state);
     emitcore.position(blocks.fallback, inout state);
@@ -1966,7 +1994,7 @@ func e_value_system_call(instruction nativeir.Instruction,
             if operation == 275 {
                 let vec_type = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
                 return option.Option[emitcore.Value].Some(e_vec_try_swap_take(args[0], args[1],
-                    vec_type.type_args[0], instruction.type_id, instruction.source, inout state));
+                    vec_type.type_args[0], instruction.type_id, instruction.source, false, inout state));
             }
             if operation == 274 {
                 return option.Option[emitcore.Value].Some(e_vec_keep_copy_effects(instruction, inout state));
@@ -2305,6 +2333,10 @@ func e_value_system_call(instruction nativeir.Instruction,
             }
             if operation == 267 {
                 let receiver = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
+                if emitvalues.owning(receiver.type_args[0], inout state) {
+                    return option.Option[emitcore.Value].Some(e_vec_try_swap_take(args[0], args[1],
+                        receiver.type_args[0], instruction.type_id, instruction.source, true, inout state));
+                }
                 return option.Option[emitcore.Value].Some(e_vec_erase_trivial(
                     args[0], args[1], receiver.type_args[0], instruction.type_id, inout state));
             }

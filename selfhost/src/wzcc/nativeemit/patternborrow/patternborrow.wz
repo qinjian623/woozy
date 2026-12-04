@@ -804,7 +804,8 @@ func prove(body ir.Function, module hir.HirModule, index Index, candidate Candid
                     }
                 } else if single_thread && !loaded_subject &&
                           compact_owner(module, copied.type_id) &&
-                          guarded_option_transfer(body, module, index, candidate, i, pos, test, 275) {
+                          (guarded_option_transfer(body, module, index, candidate, i, pos, test, 275) ||
+                           guarded_option_transfer(body, module, index, candidate, i, pos, test, 267)) {
                     mark(output.copies, id);
                     mark_transfer(inout output.transfers, candidate.binding, i.slot);
                 } else if single_thread && !loaded_subject &&

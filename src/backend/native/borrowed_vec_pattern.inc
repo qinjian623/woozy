@@ -580,8 +580,11 @@
             // Vec projection masquerading as an owning enum.
             plan_text_comparison(candidate);
           }
-        } else if (!loaded_subject && guarded_option_transfer(
-                       candidate, i, load, hir::SystemOperation::vec_try_swap_take)) {
+        } else if (!loaded_subject &&
+                   (guarded_option_transfer(candidate, i, load,
+                                            hir::SystemOperation::vec_try_swap_take) ||
+                    guarded_option_transfer(candidate, i, load,
+                                            hir::SystemOperation::vec_try_erase_trivial))) {
           borrowed_pattern_copies.insert(*candidate.copy->result);
           transferred_pattern_subjects.emplace(candidate.binding, i.slot);
         } else if (!loaded_subject && guarded_option_transfer(

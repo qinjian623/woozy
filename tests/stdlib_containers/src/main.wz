@@ -971,6 +971,14 @@ func test_vec_api() i32 {
     if vec.len(ordered_boxes) != 2 || box.get(ordered_boxes[0]) != 9 ||
         box.get(ordered_boxes[1]) != 8 || box.get(cell) != 71 { return 520; }
 
+    let ordered_owners = [other, cell, other, cell];
+    let taken_first = vec.remove_at(ordered_owners, 0);
+    let taken_last = vec.remove_at(ordered_owners, vec.len(ordered_owners) - 1);
+    box.set(taken_first, 82);
+    box.set(taken_last, 92);
+    if vec.len(ordered_owners) != 2 || box.get(ordered_owners[0]) != 92 ||
+        box.get(ordered_owners[1]) != 82 { return 521; }
+
     let shared_tail = vec.empty[box.Box[i32]]();
     var tail_link = weak.empty[box.Box[i32]]();
     {

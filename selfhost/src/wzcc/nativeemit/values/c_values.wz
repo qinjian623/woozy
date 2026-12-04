@@ -224,6 +224,17 @@ pub func c_memcpy(destination emitcore.Value, source emitcore.Value, length emit
         suffix, inout state);
 }
 
+pub func c_memmove(destination emitcore.Value, source emitcore.Value, length emitcore.Value,
+                  state inout emitcore.Emitter) throws emitcore.Error {
+    let signature = emitcore.Signature(result: "void",
+        parameters: ["ptr", "ptr", "i64", "i1"]);
+    let declaration = emitcore.declare_function("llvm.memmove.p0.p0.i64", signature,
+        inout state);
+    emitcore.append("call void " + declaration.reference + "(ptr align 8 " +
+        destination.reference + ", ptr align 8 " + source.reference + ", " +
+        emitcore.typed(length) + ", i1 false)", inout state);
+}
+
 pub func c_phi_begin(type_name string, state inout emitcore.Emitter) CPendingPhi throws emitcore.Error {
     let slot = emitcore.reserve_prefix(inout state);
     let value = emitcore.fresh_value(type_name, inout state);

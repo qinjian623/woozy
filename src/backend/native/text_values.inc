@@ -450,7 +450,8 @@
   }
 
   llvm::Value *try_vec_swap_take(llvm::Value *vec, llvm::Value *index,
-                                TypeId element, TypeId result_type, SourceSpan span) {
+                                TypeId element, TypeId result_type, SourceSpan span,
+                                bool ordered = false) {
     if (!single_thread_vec_refs || type_owns_c_resource(element, true))
       return stdlib_variant(result_type, 0, nullptr);
     const auto compact = vec_swap_take_compact_owner(element);
@@ -476,6 +477,9 @@
     auto *done = llvm::BasicBlock::Create(context, "vec.try_swap.done", function);
     auto *allowed = builder.CreateAnd(builder.CreateIsNotNull(vec),
                                       builder.CreateNot(vec_rc_requires_runtime()));
+    // An ordered shift keeps no intermediate graph at a safepoint.
+    // Only the finalized whole-program proof permits this implementation.
+    if (ordered) allowed = builder.CreateAnd(allowed, gc_free_vec_allowed());
     if (*compact)
       allowed = builder.CreateAnd(allowed,
           builder.CreateIsNotNull(single_thread_owner_marker(true)));
@@ -490,8 +494,9 @@
     iterations->setAlignment(llvm::Align(8));
     vec_memory(iterations, true);
     auto *last = builder.CreateSub(length, builder.getInt64(1));
-    auto *valid = builder.CreateAnd(builder.CreateICmpULT(index, length),
-                                  builder.CreateICmpNE(index, last));
+    llvm::Value *valid = builder.CreateICmpULT(index, length);
+    if (!ordered)
+      valid = builder.CreateAnd(valid, builder.CreateICmpNE(index, last));
     valid = builder.CreateAnd(valid, builder.CreateICmpEQ(initialized, length));
     valid = builder.CreateAnd(valid, builder.CreateICmpEQ(iterations, builder.getInt64(0)));
     auto *slot_size = vec_field(vec, 3, builder.getInt64Ty());
@@ -507,24 +512,23 @@
     builder.SetInsertPoint(owners);
     auto *selected = builder.CreateGEP(layout, data, index);
     auto *moved = builder.CreateLoad(layout, selected);
-    auto *replacement = builder.CreateLoad(layout, builder.CreateGEP(layout, data, last));
     vec_memory(moved, false);
-    vec_memory(replacement, false);
-    llvm::Value *moved_owner = moved;
-    llvm::Value *replacement_owner = replacement;
-    if (structure) {
-      moved_owner = builder.CreateExtractValue(moved, {0});
-      replacement_owner = builder.CreateExtractValue(replacement, {0});
+    auto *moved_owner = structure ? builder.CreateExtractValue(moved, {0}) : moved;
+    llvm::LoadInst *replacement = nullptr;
+    llvm::Value *replacement_owner = nullptr;
+    auto *nonnull = builder.CreateIsNotNull(moved_owner);
+    if (!ordered) {
+      replacement = builder.CreateLoad(layout, builder.CreateGEP(layout, data, last));
+      vec_memory(replacement, false);
+      replacement_owner = structure ? builder.CreateExtractValue(replacement, {0}) : replacement;
+      nonnull = builder.CreateAnd(nonnull, builder.CreateIsNotNull(replacement_owner));
     }
-    builder.CreateCondBr(builder.CreateAnd(builder.CreateIsNotNull(moved_owner),
-                                         builder.CreateIsNotNull(replacement_owner)),
-                         counts, decline);
+    builder.CreateCondBr(nonnull, counts, decline);
 
     builder.SetInsertPoint(counts);
-    // Bound peak additional owners even when the two slots alias. Each slot
-    // has only one owner field. Leave room for the original pop, extraction,
-    // selected read, assignment and return, plus the new Option extraction.
-    // Checking first lets the original path retain and Panic in its old order.
+    // Preserve the original fallback's saturation behavior, including when
+    // the two slots share an owner. For ordered erase only the removed owner
+    // gains transient references in rotate/pop_last.
     constexpr uint64_t transient_owners = 16;
     auto room = [&](llvm::Value *owner) {
       auto *address = builder.CreateStructGEP(*compact ? handle_type : vec_type, owner, 0);
@@ -534,16 +538,33 @@
       return builder.CreateICmpULT(builder.CreateSub(refs, builder.getInt64(1)),
                                     builder.getInt64(UINT64_MAX - transient_owners));
     };
-    auto *selected_ok = room(moved_owner);
-    auto *last_ok = room(replacement_owner);
-    builder.CreateCondBr(builder.CreateAnd(selected_ok, last_ok), swap, decline);
+    auto *owner_ok = room(moved_owner);
+    if (replacement_owner)
+      owner_ok = builder.CreateAnd(owner_ok, room(replacement_owner));
+    builder.CreateCondBr(owner_ok, swap, decline);
 
     builder.SetInsertPoint(swap);
-    auto *taken = emit_gc_free_vec_move([&]() -> llvm::Value * {
-      vec_memory(builder.CreateStore(replacement, selected), false);
+    llvm::Value *taken = moved;
+    if (ordered) {
+      auto *shift = llvm::BasicBlock::Create(context, "vec.erase.move", function);
+      auto *publish = llvm::BasicBlock::Create(context, "vec.erase.publish", function);
+      builder.CreateCondBr(builder.CreateICmpULT(index, last), shift, publish);
+      builder.SetInsertPoint(shift);
+      auto *after = builder.CreateGEP(layout, selected, builder.getInt64(1));
+      auto *count = builder.CreateSub(last, index);
+      auto *length = builder.CreateMul(count, builder.getInt64(bytes));
+      builder.CreateMemMove(selected, llvm::MaybeAlign(bytes), after,
+                            llvm::MaybeAlign(bytes), length);
+      builder.CreateBr(publish);
+      builder.SetInsertPoint(publish);
       publish_vec_swap_take(vec, last);
-      return moved;
-    }, [&] { return runtime_vec_swap_take(vec, index, layout, span); });
+    } else {
+      taken = emit_gc_free_vec_move([&]() -> llvm::Value * {
+        vec_memory(builder.CreateStore(replacement, selected), false);
+        publish_vec_swap_take(vec, last);
+        return moved;
+      }, [&] { return runtime_vec_swap_take(vec, index, layout, span); });
+    }
     auto *some = stdlib_variant(result_type, 1, taken);
     auto *success = builder.GetInsertBlock();
     builder.CreateBr(done);
@@ -1299,6 +1320,8 @@
     }
     case SystemOperation::vec_try_erase_trivial: {
       const auto t = element();
+      if (owning(t))
+        return try_vec_swap_take(args[0], args[1], t, i.type, i.source, true);
       if (!closed_gc_world || !direct_vec_element(t) || has_strong_edge(t) ||
           type_owns_c_resource(t))
         return stdlib_variant(i.type, 0, nullptr);

@@ -74,11 +74,19 @@ pub func remove_at[T](values Vec[T], index usize) T {
     // pure source fallback below still runs.
     let final_index = length - 1;
     if index == final_index {
+        if !__woozy_vec_keep_copy_effects[T]() {
+            let ordered_last = __woozy_vec_try_erase_trivial[T](values, index);
+            switch move ordered_last {
+                case option.Option.Some(value): return move value;
+                case option.Option.None: {}
+            }
+        }
         let last = pop_last(values);
         return last;
     }
-    switch __woozy_vec_try_erase_trivial[T](values, index) {
-        case option.Option.Some(value): return value;
+    let ordered = __woozy_vec_try_erase_trivial[T](values, index);
+    switch move ordered {
+        case option.Option.Some(value): return move value;
         case option.Option.None: {}
     }
     // When one element follows the removed slot, swapping in the tail
