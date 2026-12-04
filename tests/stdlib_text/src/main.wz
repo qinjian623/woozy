@@ -562,6 +562,21 @@ func check_split_replace_boundaries() i32 {
     let adjacent_view = ("前🌱🌿🌱🌿🌱后")[1:6];
     if text.replace(adjacent_view, "🌱🌿", "α") != "αα🌱" { return 1152; }
 
+    if text.replace("aaxxaa", "aa", "Z") != "ZxxZ" { return 1153; }
+    let repeated_view = ("𐄂前🌱🌿🌱🌿🌱🌿é后")[1:9];
+    if text.replace(repeated_view, "🌱🌿", "λ") != "前λλλé" { return 1154; }
+    let expansion = text.repeat("世界", 12);
+    let repeated = "前"+text.repeat("aa",128)+"Z";
+    if text.replace(repeated,"aa",expansion) != "前"+text.repeat(expansion,128)+"Z" {
+        return 1155;
+    }
+
+    let early_terminal = "c"+text.repeat("a",24);
+    if text.replace(early_terminal,"aaaaaac","!") != early_terminal { return 1156; }
+    if text.replace(early_terminal+"c","aaaaaac","!") != "c"+text.repeat("a",18)+"!" {
+        return 1157;
+    }
+
     // Fast no-op paths must preserve interior spaces and NUL unchanged.
     let no_trim = "中 文\0";
     if text.trim(no_trim) != no_trim { return 1141; }
