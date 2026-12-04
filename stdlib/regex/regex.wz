@@ -47,6 +47,15 @@ const KIND_MATCH u32 = 8;
 const KIND_TAG_START u32 = 9;
 const KIND_TAG_END u32 = 10;
 
+// A fragment can match an empty span in any of these position classes.
+// A consuming instruction anywhere in the fragment keeps it on the NFA path.
+const POSITION_EMPTY u8 = 1;
+const POSITION_START u8 = 2;
+const POSITION_INTERIOR u8 = 4;
+const POSITION_END u8 = 8;
+const POSITION_ALL u8 = POSITION_EMPTY | POSITION_START | POSITION_INTERIOR | POSITION_END;
+const POSITION_CONSUMING u8 = 16;
+
 pub enum Error {
     Syntax(offset usize);
     PatternTooLarge(offset usize);
@@ -98,7 +107,7 @@ struct Nfa {
     start usize;
     groups usize;
     captures_available bool;
-    zero_width_only bool;
+    positions u8;
 }
 
 pub struct Pattern {
@@ -116,6 +125,7 @@ struct Frag {
     first Patch;
     rest option.Option[Vec[Patch]];
     repeatable bool;
+    positions u8;
 }
 
 struct Compiler {
@@ -213,9 +223,9 @@ func add_range(ranges Vec[Range], low u32, high u32, offset usize) throws Error 
     vec.push(ranges, Range(low:low, high:high));
 }
 
-func single_fragment(start usize, state usize, alt bool, repeatable bool) Frag {
+func single_fragment(start usize, state usize, alt bool, repeatable bool, positions u8) Frag {
     return Frag(start:start, first:Patch(state:state, alt:alt),
-        rest:option.Option[Vec[Patch]].None, repeatable:repeatable);
+        rest:option.Option[Vec[Patch]].None, repeatable:repeatable, positions:positions);
 }
 
 func patch_one(states Vec[Inst], item Patch, target usize) {
@@ -244,12 +254,12 @@ func append_pending(fragment Frag, item Patch) Frag {
             vec.push(items, item);
             return Frag(start:fragment.start, first:fragment.first,
                 rest:option.Option[Vec[Patch]].Some(items),
-                repeatable:fragment.repeatable);
+                repeatable:fragment.repeatable, positions:fragment.positions);
         }
         case option.Option.None: {
             return Frag(start:fragment.start, first:fragment.first,
                 rest:option.Option[Vec[Patch]].Some([item]),
-                repeatable:fragment.repeatable);
+                repeatable:fragment.repeatable, positions:fragment.positions);
         }
     }
 }
@@ -268,7 +278,8 @@ func combine_pending(left Frag, right Frag, start usize) Frag {
                 case option.Option.None: {}
             }
             return Frag(start:start, first:left.first,
-                rest:option.Option[Vec[Patch]].Some(items), repeatable:true);
+                rest:option.Option[Vec[Patch]].Some(items), repeatable:true,
+                positions:left.positions | right.positions);
         }
         case option.Option.None: {
             let items = vec.empty[Patch]();
@@ -280,30 +291,33 @@ func combine_pending(left Frag, right Frag, start usize) Frag {
                 case option.Option.None: {}
             }
             return Frag(start:start, first:left.first,
-                rest:option.Option[Vec[Patch]].Some(items), repeatable:true);
+                rest:option.Option[Vec[Patch]].Some(items), repeatable:true,
+                positions:left.positions | right.positions);
         }
     }
 }
 
 func empty_fragment(states Vec[Inst], offset usize) Frag throws Error {
     let state = emit(states, KIND_JUMP, NO_STATE, NO_STATE, 0, 0, 0, offset);
-    return single_fragment(state, state, false, true);
+    return single_fragment(state, state, false, true, POSITION_ALL);
 }
 
 func char_fragment(states Vec[Inst], value u32, offset usize) Frag throws Error {
     let state = emit(states, KIND_CHAR, NO_STATE, NO_STATE, value, 0, 0, offset);
-    return single_fragment(state, state, false, true);
+    return single_fragment(state, state, false, true, POSITION_CONSUMING);
 }
 
-func simple_fragment(states Vec[Inst], kind u32, offset usize) Frag throws Error {
+func simple_fragment(states Vec[Inst], kind u32, offset usize, positions u8) Frag throws Error {
     let state = emit(states, kind, NO_STATE, NO_STATE, 0, 0, 0, offset);
-    return single_fragment(state, state, false, true);
+    return single_fragment(state, state, false, true, positions);
 }
 
 func concat_fragments(states Vec[Inst], left Frag, right Frag) Frag {
     patch(states, left, right.start);
+    let empty_positions = (left.positions & right.positions) & POSITION_ALL;
+    let consuming = (left.positions | right.positions) & POSITION_CONSUMING;
     return Frag(start:left.start, first:right.first, rest:right.rest,
-        repeatable:true);
+        repeatable:true, positions:empty_positions | consuming);
 }
 
 func escaped_rune(c Compiler, s inout ParserState) u32 throws Error {
@@ -405,7 +419,7 @@ func parse_atom(c Compiler, s inout ParserState, depth usize) Frag throws Error 
             }
             advance(inout s);
             return Frag(start:inner.start, first:inner.first, rest:inner.rest,
-                repeatable:true);
+                repeatable:true, positions:inner.positions);
         }
         if s.groups >= MAX_CAPTURE_GROUPS {
             throw Error.PatternTooLarge(offset);
@@ -423,28 +437,28 @@ func parse_atom(c Compiler, s inout ParserState, depth usize) Frag throws Error 
             u32(group * 2 + 1), 0, 0, offset);
         patch(c.states, inner, close);
         c.states[open].next = inner.start;
-        return single_fragment(open, close, false, true);
+        return single_fragment(open, close, false, true, inner.positions);
     }
     if rune == 91 {
         advance(inout s);
         let state = parse_class(c, inout s);
-        return single_fragment(state, state, false, true);
+        return single_fragment(state, state, false, true, POSITION_CONSUMING);
     }
     if rune == 46 {
         advance(inout s);
-        return simple_fragment(c.states, KIND_ANY, offset);
+        return simple_fragment(c.states, KIND_ANY, offset, POSITION_CONSUMING);
     }
     if rune == 94 {
         advance(inout s);
-        let result = simple_fragment(c.states, KIND_START, offset);
+        let result = simple_fragment(c.states, KIND_START, offset, POSITION_EMPTY | POSITION_START);
         return Frag(start:result.start, first:result.first, rest:result.rest,
-            repeatable:false);
+            repeatable:false, positions:result.positions);
     }
     if rune == 36 {
         advance(inout s);
-        let result = simple_fragment(c.states, KIND_END, offset);
+        let result = simple_fragment(c.states, KIND_END, offset, POSITION_EMPTY | POSITION_END);
         return Frag(start:result.start, first:result.first, rest:result.rest,
-            repeatable:false);
+            repeatable:false, positions:result.positions);
     }
     if rune == 92 {
         let value = escaped_rune(c, inout s);
@@ -484,17 +498,17 @@ func parse_repetition(c Compiler, s inout ParserState, depth usize) Frag throws 
     if rune == 42 {
         let split = emit(c.states, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
         patch(c.states, atom, split);
-        return single_fragment(split, split, true, true);
+        return single_fragment(split, split, true, true, atom.positions | POSITION_ALL);
     }
     if rune == 43 {
         let split = emit(c.states, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
         patch(c.states, atom, split);
-        return single_fragment(atom.start, split, true, true);
+        return single_fragment(atom.start, split, true, true, atom.positions);
     }
     let split = emit(c.states, KIND_SPLIT, atom.start, NO_STATE, 0, 0, 0, offset);
     let pending = append_pending(atom, Patch(state:split, alt:true));
     return Frag(start:split, first:pending.first, rest:pending.rest,
-        repeatable:true);
+        repeatable:true, positions:atom.positions | POSITION_ALL);
 }
 
 func parse_concat(c Compiler, s inout ParserState, depth usize) Frag throws Error {
@@ -547,14 +561,6 @@ func as_literal(pattern string, runes Vec[u32], states Vec[Inst], start usize)
     return option.Option[string].None;
 }
 
-func zero_width_only(states Vec[Inst]) bool {
-    let count = vec.len(states);
-    for var index usize = 0; index < count; index += 1 {
-        if states[index].kind <= KIND_NEG_CLASS { return false; }
-    }
-    return true;
-}
-
 func compile_pattern(pattern string, capture bool) Pattern throws Error {
     if text.byte_len(pattern) > MAX_PATTERN_BYTES {
         throw Error.PatternTooLarge(0);
@@ -577,9 +583,8 @@ func compile_pattern(pattern string, capture bool) Pattern throws Error {
     let match_state = emit(c.states, KIND_MATCH, NO_STATE, NO_STATE, 0, 0, 0, offset);
     patch(c.states, root, match_state);
     let literal = as_literal(pattern,runes,c.states,root.start);
-    let only_zero_width = option.is_none(literal) && zero_width_only(c.states);
     let nfa = Nfa(states:c.states, ranges:c.ranges, start:root.start,
-        groups:s.groups, captures_available:capture, zero_width_only:only_zero_width);
+        groups:s.groups, captures_available:capture, positions:root.positions);
     return Pattern(nfa:nfa,literal:literal);
 }
 
@@ -827,27 +832,15 @@ pub func is_match(compiled Pattern, value string) bool {
     return runner.starts[match_state] != NO_STATE;
 }
 
-// In an epsilon-only NFA, all decisions depend on whether this position
-// is the start or end of the original input. Find one reachable result for
-// each distinct position class; ordinary matching discards capture tags.
-func zero_matches_at(runner Runner, stack Vec[usize], match_state usize,
-    position usize, count usize) bool {
-    reset_runner(runner);
-    add_thread(runner,stack,runner.compiled.start,position,position,count);
-    return runner.starts[match_state] != NO_STATE;
-}
-
-func all_zero_width(compiled Nfa, count usize) Vec[Match] {
-    let runner = make_runner(compiled);
-    let stack = vec.empty[usize]();
-    let match_state = vec.len(compiled.states)-1;
-    let first = zero_matches_at(runner,stack,match_state,0,count);
+// Every interior position matches alike when the pattern consumes no input.
+func all_zero_width(positions u8, count usize) Vec[Match] {
     if count == 0 {
-        if first { return [Match(start:0,end:0)]; }
+        if (positions & POSITION_EMPTY) != 0 { return [Match(start:0,end:0)]; }
         return vec.empty[Match]();
     }
-    let last = zero_matches_at(runner,stack,match_state,count,count);
-    if count > 1 && zero_matches_at(runner,stack,match_state,1,count) {
+    let first = (positions & POSITION_START) != 0;
+    let last = (positions & POSITION_END) != 0;
+    if count > 1 && (positions & POSITION_INTERIOR) != 0 {
         let out = vec.empty[Match]();
         var wanted = count - 1;
         if first { wanted += 1; }
@@ -887,8 +880,8 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
             }
         }
         case option.Option.None: {
-            if compiled.nfa.zero_width_only {
-                return all_zero_width(compiled.nfa,text.len(value));
+            if (compiled.nfa.positions & POSITION_CONSUMING) == 0 {
+                return all_zero_width(compiled.nfa.positions,text.len(value));
             }
         }
     }

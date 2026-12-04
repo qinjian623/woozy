@@ -256,11 +256,25 @@ func zero_width_search() bool throws regex.Error {
     // The empty group can loop without advancing. Each Unicode position
     // still yields exactly one match, including the position after LF.
     let everywhere = regex.find_all(regex.compile("(())*|^$"), value);
-    if vec.len(everywhere) != 5 { return false; }
+    let optional = regex.find_all(regex.compile("($)?"), value);
+    if vec.len(everywhere) != 5 || vec.len(optional) != 5 { return false; }
     for var position usize = 0; position < 5; position += 1 {
-        if everywhere[position].start != position || everywhere[position].end != position {
+        if everywhere[position].start != position || everywhere[position].end != position ||
+           optional[position].start != position || optional[position].end != position {
             return false;
         }
+    }
+    let beginning = regex.find_all(regex.compile("(^)+"), value);
+    if vec.len(beginning) != 1 || beginning[0].start != 0 || beginning[0].end != 0 {
+        return false;
+    }
+
+    // Ordinary matching can retry without tags past the capture limit.
+    let tagless = regex.compile("^" + text.repeat("()", 40) + "$");
+    let tagless_empty = regex.find_all(tagless, "");
+    if vec.len(tagless_empty) != 1 || tagless_empty[0].start != 0 ||
+       tagless_empty[0].end != 0 || vec.len(regex.find_all(tagless, value)) != 0 {
+        return false;
     }
 
     // A consuming branch wins over an empty alternative at the same start.
