@@ -457,7 +457,7 @@ pub func split(value string, separator string) Vec[string] {
 func split_ascii_whitespace(out Vec[string], value string, length usize) {
     var start usize = 0;
     for var index usize = 0; index < length; index += 1 {
-        let rune = value[index];
+        let rune = byte_at(value,index);
         if rune == 32 || (rune >= 9 && rune <= 13) {
             if start < index {
                 vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(index)));
@@ -477,26 +477,46 @@ pub func split_whitespace(value string) Vec[string] {
     let out = vec.empty[string]();
     let length = len(value);
     if length == 0 { return out; }
-    if byte_len(value) == length {
+    let bytes = byte_len(value);
+    if bytes == length {
         split_ascii_whitespace(out,value,length);
         return out;
     }
-    let end = __woozy_text_cursor_at(value,length);
-    var offset u64 = 0;
-    var start u64 = 0;
+    split_utf8_whitespace(out,value,bytes);
+    return out;
+}
+
+func split_utf8_whitespace(out Vec[string], value string, end usize) {
+    var offset usize = 0;
+    var start usize = 0;
     for offset < end {
-        let read = __woozy_text_cursor_read(value,offset);
-        let next = offset + (read & CURSOR_STEP_MASK);
-        if is_space(u32(read >> 32)) {
+        let lead = u32(byte_at(value,offset));
+        var next = offset + 1;
+        var rune = lead;
+        // String is valid UTF-8. Unicode White_Space has no four-byte scalars.
+        if lead >= 0xf0 {
+            offset += 4;
+            continue;
+        }
+        if lead >= 0x80 {
+            let tail = u32(byte_at(value,next)) & 0x3f;
+            next += 1;
+            if lead < 0xe0 {
+                rune = ((lead & 0x1f) << 6) | tail;
+            } else {
+                rune = ((lead & 0xf) << 12) | (tail << 6) | (u32(byte_at(value,next)) & 0x3f);
+                next += 1;
+            }
+        }
+        if is_space(rune) {
             if start < offset {
-                vec.push(out,__woozy_text_cursor_slice(value,start,offset));
+                vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(offset)));
             }
             start = next;
         }
         offset = next;
     }
-    if start < end { vec.push(out,__woozy_text_cursor_slice(value,start,end)); }
-    return out;
+    if start < end { vec.push(out,__woozy_text_cursor_slice(value,u64(start),u64(end))); }
 }
 pub func join(values Vec[string], separator string) string {
     let count = vec.len(values);
