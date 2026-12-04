@@ -661,22 +661,22 @@ extern "C" void lang_gc_world_poll_v1(void) noexcept {
 
 extern "C" void lang_gc_world_enter_safe_v1(void) noexcept {
   const ThreadId tid = registered_caller_tid();
-  Node *node = find_and_acquire(tid);
-  if (!node)
+  registry_lock();
+  Node *node = find_locked(tid);
+  if (!node) {
+    registry_unlock();
     gc_panic("safe-unregistered");
+  }
 
   bool notify = false;
-  registry_lock();
   if (node->critical_depth != 0) {
     // SAFE asserts the graph is quiescent; a critical region explicitly says a
     // write is in progress. Combining the two would be a false claim.
     registry_unlock();
-    node_release(node);
     gc_panic("safe-in-critical");
   }
   if (node->safe_depth == 0xffffffffu) {
     registry_unlock();
-    node_release(node);
     gc_panic("safe-depth-overflow");
   }
   ++node->safe_depth;
@@ -686,13 +686,11 @@ extern "C" void lang_gc_world_enter_safe_v1(void) noexcept {
     // would consider the thread stopped while it may hold an internal lock.
     if (node->state != kStateActive) {
       registry_unlock();
-      node_release(node);
       gc_panic("state-corruption");
     }
   } else if (node->safe_depth == 1) {
     if (node->state == kStateParked) {
       registry_unlock();
-      node_release(node);
       gc_panic("safe-while-parked");
     }
     if (node->state != kStateSafe) {
@@ -704,21 +702,21 @@ extern "C" void lang_gc_world_enter_safe_v1(void) noexcept {
 
   if (notify)
     notify_waiters();
-  node_release(node);
 }
 
 extern "C" void lang_gc_world_leave_safe_v1(void) noexcept {
   const ThreadId tid = registered_caller_tid();
-  Node *node = find_and_acquire(tid);
-  if (!node)
+  registry_lock();
+  Node *node = find_locked(tid);
+  if (!node) {
+    registry_unlock();
     gc_panic("safe-unregistered");
+  }
 
   bool park = false;
   bool notify = false;
-  registry_lock();
   if (node->safe_depth == 0) {
     registry_unlock();
-    node_release(node);
     gc_panic("leave-without-enter");
   }
   --node->safe_depth;
@@ -727,7 +725,6 @@ extern "C" void lang_gc_world_leave_safe_v1(void) noexcept {
     // locks. The outermost leave_fork_stable will handle a pending request.
     if (node->state != kStateActive) {
       registry_unlock();
-      node_release(node);
       gc_panic("state-corruption");
     }
   } else if (node->safe_depth == 0) {
@@ -735,10 +732,11 @@ extern "C" void lang_gc_world_leave_safe_v1(void) noexcept {
     if (requested && !is_active_collector_locked(tid)) {
       if (node->state != kStateSafe) {
         registry_unlock();
-        node_release(node);
         gc_panic("state-corruption");
       }
       node->state = kStateParked;
+      // Only a parked caller uses the node after unlocking.
+      __atomic_add_fetch(&node->refs, 1u, __ATOMIC_RELAXED);
       park = true;
       notify = true;
     } else {
@@ -746,16 +744,16 @@ extern "C" void lang_gc_world_leave_safe_v1(void) noexcept {
     }
   } else if (node->state != kStateSafe) {
     registry_unlock();
-    node_release(node);
     gc_panic("state-corruption");
   }
   registry_unlock();
 
   if (notify)
     notify_waiters();
-  if (park)
+  if (park) {
     wait_until_resumed(node);
-  node_release(node);
+    node_release(node);
+  }
 }
 
 extern "C" uint32_t lang_gc_world_suspend_safe_v1(void) noexcept {

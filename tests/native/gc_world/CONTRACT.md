@@ -363,8 +363,10 @@ runtime user lock.
   callback. The fork-child hook is the one special case: it inherits the lock
   held, resets it, and only then frees obsolete nodes.
 * The stop scan uses node fields only while holding the lock and never keeps a
-  node pointer across the lock. It therefore cannot race a free. Poll, SAFE
-  enter/leave, stop, and resume hold a lookup reference for their own duration.
+  node pointer across the lock. It therefore cannot race a free. Poll, stop,
+  and resume hold lookup references. SAFE and critical entry/exit look up and
+  update the node under the registry lock. An exit that parks takes an extra
+  node reference before unlocking and drops it after the wait.
 * Notification is `g_epoch` plus `FUTEX_WAKE` of all waiters. A waiter captures
   the epoch under the lock, rechecks the request under the same lock, then waits
   on the captured value. `EAGAIN` and `EINTR` loop.
