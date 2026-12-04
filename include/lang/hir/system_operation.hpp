@@ -582,6 +582,8 @@ inline bool system_operation_allows_module(const SystemOperationSpec &spec,
       logical_path == "std/text") return true;
   if (spec.operation == SystemOperation::vec_try_move_trivial &&
       logical_path == "std/deque") return true;
+  if (spec.operation == SystemOperation::vec_can_discard_trivial &&
+      logical_path == "std/set") return true;
   if (logical_path == "std/map" &&
       (spec.operation == SystemOperation::vec_new_reserved ||
        spec.operation == SystemOperation::vec_keep_copy_effects)) return true;

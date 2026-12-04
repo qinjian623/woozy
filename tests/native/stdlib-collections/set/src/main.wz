@@ -128,5 +128,20 @@ func main() i32 {
     if set.len(basic) != 0 || set.len(alias) != 0 { return 42; }
     if set.contains(basic, 2) || set.contains(alias, 3) { return 43; }
     if vec.len(snapshot) != 2 { return 44; }
+
+    // Clear a grown collision chain with tombstones and insert through an alias.
+    if !set.remove(collisions, CollisionKey(id: 149)) { return 45; }
+    let collision_alias = collisions;
+    let collision_snapshot = set.values(collisions);
+    set.clear(collision_alias);
+    if !set.is_empty(collisions) || vec.len(set.values(collisions)) != 0 { return 46; }
+    if vec.len(collision_snapshot) != 149 { return 47; }
+    for var key_id i32 = 0; key_id < 150; key_id += 1 {
+        if set.contains(collision_alias, CollisionKey(id: key_id)) { return 48; }
+        if !set.add(collisions, CollisionKey(id: key_id)) { return 49; }
+    }
+    if set.len(collision_alias) != 150 { return 50; }
+    if !set.remove(collision_alias, CollisionKey(id: 149)) ||
+       set.contains(collisions, CollisionKey(id: 149)) { return 51; }
     return 0;
 }

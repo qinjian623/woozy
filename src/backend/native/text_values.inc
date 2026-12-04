@@ -1298,8 +1298,13 @@
     case SystemOperation::vec_can_discard_trivial: {
       auto *copy = vec_field(args[0], 6, builder.getPtrTy());
       auto *drop = vec_field(args[0], 7, builder.getPtrTy());
+      auto *iterations = vec_field(args[0], 4, builder.getInt64Ty());
+      iterations->setAtomic(llvm::AtomicOrdering::Acquire);
+      iterations->setAlignment(llvm::Align(8));
       auto *no_owners = builder.CreateAnd(builder.CreateIsNull(copy), builder.CreateIsNull(drop));
-      return builder.CreateAnd(no_owners, builder.CreateIsNull(vec_observer()));
+      auto *unpinned = builder.CreateICmpEQ(iterations, builder.getInt64(0));
+      return builder.CreateAnd(builder.CreateAnd(no_owners, unpinned),
+                               builder.CreateIsNull(vec_observer()));
     }
     case SystemOperation::vec_try_move_trivial:
       return runtime("lang_vec_try_move_trivial_v1", builder.getInt1Ty(),

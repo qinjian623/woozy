@@ -2305,7 +2305,10 @@ func e_value_system_call(instruction nativeir.Instruction,
                 let no_drop = emitvalues.c_icmp("eq", "ptr", drop.reference, "null", inout state);
                 let no_observer = emitvalues.c_icmp("eq", "ptr", observer.reference, "null", inout state);
                 let no_owners = emitvalues.c_binop("and", "i1", no_copy.reference, no_drop.reference, inout state);
-                return option.Option[emitcore.Value].Some(emitvalues.c_binop("and", "i1", no_owners.reference, no_observer.reference, inout state));
+                let iterations = e_vec_iterations_acquire(args[0], inout state);
+                let unpinned = emitvalues.c_icmp("eq", "i64", iterations.reference, "0", inout state);
+                let discard = emitvalues.c_binop("and", "i1", no_owners.reference, unpinned.reference, inout state);
+                return option.Option[emitcore.Value].Some(emitvalues.c_binop("and", "i1", discard.reference, no_observer.reference, inout state));
             }
             if operation == 229 {
                 let moved = emitcore.runtime("lang_vec_try_move_trivial_v1", "i1", args, inout state);

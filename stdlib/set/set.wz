@@ -538,7 +538,16 @@ pub func values[K hash.Hash](values Set[K]) Vec[K] {
 // clear keeps the current table and capacity for the next insertion.
 pub func clear[K hash.Hash](values Set[K]) {
     let header = values.meta[0];
-    clear_slots(values.table[0]);
+    let cells = values.table[0];
+    if __woozy_vec_can_discard_trivial[Slot[K]](cells) {
+        // No callback can inspect the temporary empty prefix. Reuse the same
+        // storage and restore the slot count before publishing the new header.
+        let length = vec.len(cells);
+        vec.clear(cells);
+        vec.resize(cells, length, Slot[K].Empty);
+    } else {
+        clear_slots(cells);
+    }
     values.meta[0] = Header(
         size: 0,
         capacity: header.capacity,
