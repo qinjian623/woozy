@@ -859,8 +859,8 @@ template<uint64_t FixedStride = 0>
 void move_range_one_chunks(LangVec *v, uint64_t first, uint64_t last,
                            bool toward_end, unsigned char *carry) noexcept {
   const uint64_t stride = FixedStride ? FixedStride : v->stride;
-  const auto at = [v, stride](uint64_t index) {
-    return static_cast<unsigned char *>(v->data) + index * stride;
+  const auto at = [v, slot_stride = stride](uint64_t index) {
+    return static_cast<unsigned char *>(v->data) + index * slot_stride;
   };
   constexpr uint64_t kRotationChunkBytes = 4096;
   uint64_t chunk = kRotationChunkBytes / stride;
