@@ -116,6 +116,7 @@ void install_hooks() noexcept {
   hooks_v1.runtime_fork_prepare = &lang_gc_runtime_fork_prepare_v1;
   hooks_v1.runtime_fork_parent = &lang_gc_runtime_fork_parent_v1;
   hooks_v1.runtime_fork_child = &lang_gc_runtime_fork_child_v1;
+  hooks_v1.poll_request = &lang_gc_program_poll_request_v1;
 }
 
 } // namespace

@@ -1015,7 +1015,7 @@ lang_vec_try_clone_reserved_trivial_v1(LangVec *source) noexcept {
   while (used - offset > page_bytes) {
     copy_bytes(to + offset, from + offset, page_bytes);
     offset += page_bytes;
-    lang_gc_program_poll_request_v1();
+    lang::native::gc_program::poll_request();
   }
   copy_bytes(to + offset, from + offset, used - offset);
   result->initialized = length;

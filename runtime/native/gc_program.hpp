@@ -265,9 +265,16 @@ struct Hooks {
   void (*runtime_fork_prepare)(void) noexcept = nullptr;
   void (*runtime_fork_parent)(void) noexcept = nullptr;
   void (*runtime_fork_child)(void) noexcept = nullptr;
+  // Optional bounded-work safepoint for runtime units linked without GC.
+  void (*poll_request)(void) noexcept = nullptr;
 };
 
 inline Hooks hooks_v1{};
+
+inline void poll_request() noexcept {
+  if (enabled() && hooks_v1.poll_request)
+    hooks_v1.poll_request();
+}
 
 // Nestable blocking/foreign-call guard. The disabled path performs one atomic
 // load and a pointer check; it does not gettid or look up the registry.
