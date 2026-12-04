@@ -118,6 +118,13 @@ func check_legacy() i32 {
         return 120;
     }
     if vec.len(text.runes("")) != 0 { return 120; }
+    let boundary_text = "中\u{7f}\u{80}\0\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}😀";
+    let boundary_runes = text.runes(boundary_text[1:text.len(boundary_text)-1]);
+    let expected_runes Vec[u32] = [0x7f, 0x80, 0, 0x7ff, 0x800, 0xffff, 0x10000, 0x10ffff];
+    if vec.len(boundary_runes) != vec.len(expected_runes) { return 120; }
+    for var index usize = 0; index < vec.len(expected_runes); index += 1 {
+        if boundary_runes[index] != expected_runes[index] { return 120; }
+    }
     let rune_source = "中" + text.repeat("A\0z",3) + "😀";
     let ascii_runes = text.runes(rune_source[1:text.len(rune_source)-1]);
     if vec.len(ascii_runes) != 9 { return 120; }

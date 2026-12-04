@@ -101,18 +101,41 @@ pub func compact_byte_slice(value string, first usize, end usize) string {
 pub func runes(value string) Vec[u32] {
     let length = len(value);
     if length == 0 { return vec.empty[u32](); }
+    if byte_len(value) != length { return runes_utf8(value,length); }
     let out = vec.make[u32](length,0);
-    if byte_len(value) == length {
-        for var index usize = 0; index < length; index += 1 {
-            out[index] = value[index];
-        }
-        return out;
-    }
-    var cursor u64 = 0;
     for var index usize = 0; index < length; index += 1 {
-        let read = __woozy_text_cursor_read(value,cursor);
-        out[index] = u32(read >> 32);
-        cursor += read & CURSOR_STEP_MASK;
+        out[index] = value[index];
+    }
+    return out;
+}
+
+func runes_utf8(value string, length usize) Vec[u32] {
+    let out = vec.make[u32](length,0);
+    // All strings contain valid UTF-8. Starting at byte zero and advancing
+    // by the lead byte's width keeps each offset on a scalar boundary.
+    var offset usize = 0;
+    for var index usize = 0; index < length; index += 1 {
+        let first = u32(byte_at(value,offset));
+        var rune = first;
+        offset += 1;
+        if first >= 0x80 {
+            rune = u32(byte_at(value,offset)) & 0x3f;
+            offset += 1;
+            if first < 0xe0 {
+                rune |= (first & 0x1f) << 6;
+            } else {
+                rune = (rune << 6) | (u32(byte_at(value,offset)) & 0x3f);
+                offset += 1;
+                if first < 0xf0 {
+                    rune |= (first & 0xf) << 12;
+                } else {
+                    rune = (rune << 6) | (u32(byte_at(value,offset)) & 0x3f);
+                    offset += 1;
+                    rune |= (first & 7) << 18;
+                }
+            }
+        }
+        out[index] = rune;
     }
     return out;
 }
