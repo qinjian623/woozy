@@ -823,10 +823,11 @@ pub func is_match(compiled Pattern, value string) bool {
         case option.Option.None: {}
     }
     let count = text.len(value);
-    let nfa = compiled.nfa;
-    if (nfa.positions & POSITION_CONSUMING) == 0 {
-        return zero_width_position(nfa.positions, count, 0) != NO_STATE;
+    let positions = compiled.nfa.positions;
+    if (positions & POSITION_CONSUMING) == 0 {
+        return zero_width_position(positions, count, 0) != NO_STATE;
     }
+    let nfa = compiled.nfa;
     let runner = make_runner(nfa);
     let stack = vec.empty[usize]();
     let seeds = vec.empty[usize]();
@@ -1064,6 +1065,7 @@ pub func split_n(compiled Pattern, value string, limit usize) Vec[string] {
 func replace_zero_width(value string, positions u8, replacement string,
     maximum usize) string {
     let count = text.len(value);
+    if zero_width_position(positions, count, 0) == NO_STATE { return value; }
     var cursor = ZeroWidthCursor(search:0, decoded:0, offset:0);
     var piece_start u64 = 0;
     let ranges = vec.empty[u64]();
@@ -1074,7 +1076,6 @@ func replace_zero_width(value string, positions u8, replacement string,
         vec.push(ranges, cursor.offset);
         piece_start = cursor.offset;
     }
-    if vec.is_empty(ranges) { return value; }
     vec.push(ranges, piece_start);
     vec.push(ranges, text.cursor_end(value));
     return text.join_cursor_ranges(value, ranges, replacement);
