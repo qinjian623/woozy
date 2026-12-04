@@ -951,6 +951,12 @@ func test_vec_api() i32 {
     if vec.len(repeated) != 2 || repeated[0][0] != 50 ||
         repeated[1][0] != 6 || shared[0] != 50 { return 433; }
 
+    let ordered Vec[Vec[i32]] = [[9], shared, shared];
+    let taken_ordered = vec.remove_at(ordered, 1);
+    taken_ordered[0] = 51;
+    if vec.len(ordered) != 2 || ordered[0][0] != 9 ||
+        ordered[1][0] != 51 || shared[0] != 51 { return 519; }
+
     let cell = box.new[i32](7);
     let other = box.new[i32](8);
     let boxes = [cell, other, cell];
@@ -958,6 +964,12 @@ func test_vec_api() i32 {
     box.set(taken_box, 70);
     if vec.len(boxes) != 2 || box.get(boxes[0]) != 70 ||
         box.get(boxes[1]) != 8 || box.get(cell) != 70 { return 434; }
+
+    let ordered_boxes = [box.new[i32](9), cell, other];
+    let taken_middle = vec.remove_at(ordered_boxes, 1);
+    box.set(taken_middle, 71);
+    if vec.len(ordered_boxes) != 2 || box.get(ordered_boxes[0]) != 9 ||
+        box.get(ordered_boxes[1]) != 8 || box.get(cell) != 71 { return 520; }
 
     let shared_tail = vec.empty[box.Box[i32]]();
     var tail_link = weak.empty[box.Box[i32]]();
