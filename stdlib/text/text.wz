@@ -631,6 +631,49 @@ func byte_match_table(needle string) Vec[SearchStep] {
     return table;
 }
 
+// Replace up to limit non-overlapping occurrences of a nonempty literal.
+// Complete UTF-8 byte matches start and end on scalar boundaries.
+pub func replace_n_nonempty(value string, old string, replacement string, limit usize) string {
+    let size = byte_len(value);
+    let width = byte_len(old);
+    if width == 0 || width > size || limit == 0 { return value; }
+    let lead = byte_at(old,0);
+    let last = size-width;
+    var found = __woozy_text_find_byte_in_string(value,0,lead);
+    if found > last { return value; }
+    let ranges = vec.empty[u64]();
+    var piece usize = 0;
+    var replaced usize = 0;
+    for found <= last && replaced < limit {
+        if !__woozy_text_match_at(value,found,old) { break; }
+        vec.push(ranges,u64(piece));
+        vec.push(ranges,u64(found));
+        piece = found+width;
+        replaced += 1;
+        if replaced < limit { found = __woozy_text_find_byte_in_string(value,piece,lead); }
+    }
+    if replaced < limit && found <= last {
+        // After the first partial match, switch to a prefix table so that
+        // repeated partial matches cannot make the search quadratic.
+        let table = byte_match_table(old);
+        var matched usize = 0;
+        for var scan = found; scan < size && replaced < limit; scan += 1 {
+            matched = match_rune(table,matched,u32(byte_at(value,scan)));
+            if matched == width {
+                vec.push(ranges,u64(piece));
+                vec.push(ranges,u64(scan+1-width));
+                piece = scan+1;
+                replaced += 1;
+                matched = 0;
+            }
+        }
+    }
+    if replaced == 0 { return value; }
+    vec.push(ranges,u64(piece));
+    vec.push(ranges,u64(size));
+    return join_cursor_ranges(value,ranges,replacement);
+}
+
 func replace_multi_append(out Vec[u8], value string, replacement string,
                           start usize, stop usize, inserted_size usize) {
     if start < stop { __woozy_text_append_utf8_range(out,value,start,stop); }

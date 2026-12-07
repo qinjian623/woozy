@@ -1033,6 +1033,21 @@ func check_bounded_consuming_checkpoint() bool throws regex.Error {
            regex.replace_n(gaps, value, "X", 7) == "XX\0X中XX😀X";
 }
 
+func check_bounded_utf8_literal() bool throws regex.Error {
+    let literal = regex.compile("ééa");
+    let value = "ééa\0猫éééaéé";
+    if regex.replace_n(literal, value, "😀", 0) != value ||
+       regex.replace_n(literal, value, "😀", 1) != "😀\0猫éééaéé" ||
+       regex.replace_n(literal, value, "😀", 2) != "😀\0猫é😀éé" ||
+       regex.replace_n(literal, "ééé", "-", 4) != "ééé" ||
+       regex.replace_n(literal, "", "-", 1) != "" { return false; }
+    let edge = regex.compile("é");
+    let replaced = regex.replace_n(edge, "è😀é", "", 4);
+    return replaced == "è😀" && text.len(replaced) == 2 &&
+           regex.replace_n(edge, "é", "", 1) == "" &&
+           regex.replace_n(edge, "é中é", "*", 1) == "*中é";
+}
+
 func main() i32 throws regex.Error {
     if !check_find_from() { return 1; }
     if !check_split() { return 2; }
@@ -1051,5 +1066,6 @@ func main() i32 throws regex.Error {
     if !check_runner_scratch_reuse() { return 15; }
     if !check_zero_width_operations() { return 16; }
     if !check_bounded_consuming_checkpoint() { return 17; }
+    if !check_bounded_utf8_literal() { return 18; }
     return 0;
 }
