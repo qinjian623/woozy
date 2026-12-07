@@ -122,6 +122,32 @@ class PackageValidationTest(unittest.TestCase):
             (directory / "illegal.json").write_text(
                 '{"broken": true,}\n', encoding="utf-8")
 
+        def drift_selfhost_system_op(package):
+            path = package / "selfhost/src/wzcc/system/system.wz"
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace('name: "__woozy_os_write"', 'name: "__woozy_os_read"', 1),
+                            encoding="utf-8")
+
+        def drift_selfhost_access(package):
+            path = package / "selfhost/src/wzcc/system/access.wz"
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace("operation == 243", "operation == 999", 1),
+                            encoding="utf-8")
+
+        def drift_selfhost_ast_kind(package):
+            path = package / "selfhost/src/wzcc/model/model.wz"
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace("case AstKind.TraitObjectType: return 51;",
+                                         "case AstKind.TraitObjectType: return 52;", 1),
+                            encoding="utf-8")
+
+        def drift_selfhost_type_kind(package):
+            path = package / "selfhost/src/wzcc/model/types.wz"
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace("case TypeKind.BoxCell: return 31;",
+                                         "case TypeKind.BoxCell: return 32;", 1),
+                            encoding="utf-8")
+
         mutations = {
             "invalid contracts JSON": lambda package: (
                 package / "contracts" / "invalid.json").write_text(
@@ -134,6 +160,10 @@ class PackageValidationTest(unittest.TestCase):
             "broken documentation link": lambda package: (
                 package / "docs" / "broken-link.md").write_text(
                     "[missing](missing.md)\n", encoding="utf-8"),
+            "drifted selfhost SystemOperation": drift_selfhost_system_op,
+            "drifted selfhost SystemOperation access": drift_selfhost_access,
+            "drifted selfhost AstKind": drift_selfhost_ast_kind,
+            "drifted selfhost TypeKind": drift_selfhost_type_kind,
         }
         for label, mutate in mutations.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as temporary:

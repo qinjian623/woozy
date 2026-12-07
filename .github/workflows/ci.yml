@@ -3,13 +3,35 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, native-only]
 
 permissions:
   contents: read
 
 jobs:
-  linux-frontend:
+  linux-runtime-and-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install minimal runtime build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential ca-certificates cmake ninja-build python3
+      - name: Validate selfhost contracts and package consistency
+        run: python3 -B tools/validate_package.py
+      - name: Build pure runtime archives and run runtime/tooling tests
+        run: |
+          build="$RUNNER_TEMP/runtime-build"
+          cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_TESTING=ON -DLANG_BUILD_CPP_COMPILER=OFF
+          cmake --build "$build" --parallel 2
+          ctest --test-dir "$build" --output-on-failure --no-tests=error
+
+  linux-frontend-frozen:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -32,7 +54,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$RUNNER_TEMP"
           executable_sha=$(jq -er .artifact_hashes.python_executable_sha256 "$lock")
           printf '%s  %s\n' "$executable_sha" "$RUNNER_TEMP/python/bin/python3.12" | sha256sum -c -
-      - name: Build the frontend
+      - name: Build frozen C++ reference frontend
         run: |
           build="$RUNNER_TEMP/build"
           python="$RUNNER_TEMP/python/bin/python3.12"
@@ -40,8 +62,10 @@ jobs:
             -DBUILD_TESTING=ON -DLANG_ENABLE_LLVM=OFF \
             "-DLANG_TEST_PYTHON=$python"
           cmake --build "$build" --parallel 2
-      - name: Test the frontend
-        run: ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure --no-tests=error
+      - name: Test frozen C++ reference frontend
+        run: |
+          "$RUNNER_TEMP/python/bin/python3.12" -B tools/validate_package.py
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure --no-tests=error
 
   macos-arm64-runtime:
     runs-on: macos-15

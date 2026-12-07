@@ -44,6 +44,10 @@
       "severity": "error"
     },
     {
+      "code": "E_EDITOR_SOURCE",
+      "severity": "error"
+    },
+    {
       "code": "E_EFFECT_UNHANDLED",
       "severity": "error"
     },
@@ -104,6 +108,10 @@
       "severity": "error"
     },
     {
+      "code": "E_MODULE_INVALID",
+      "severity": "error"
+    },
+    {
       "code": "E_NAME_DUPLICATE",
       "severity": "error"
     },
@@ -140,7 +148,15 @@
       "severity": "error"
     },
     {
+      "code": "E_SOURCE_MAKE_FAILED",
+      "severity": "error"
+    },
+    {
       "code": "E_TARGET_UNSUPPORTED",
+      "severity": "error"
+    },
+    {
+      "code": "E_TEMPLATE_SELECTION_INVALID",
       "severity": "error"
     },
     {

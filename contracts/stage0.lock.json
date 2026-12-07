@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "contract": "compiler-dev/1",
+  "compiler_owner": "selfhost",
+  "cpp_compiler": {
+    "status": "frozen",
+    "frozen_directories": [
+      "src/",
+      "include/"
+    ],
+    "active_directories": [
+      "selfhost/",
+      "stdlib/",
+      "runtime/"
+    ],
+    "policy": "Frozen legacy Stage-0 reference. Do not add language features, SystemOperations, diagnostics, or optimizations to src/ or include/. All compiler development occurs in selfhost/."
+  },
+  "stage0": {
+    "mode": "pinned_release_or_transition",
+    "version": "0.1.0-selfhost",
+    "release_tag": "v0.1.0",
+    "artifacts": {
+      "linux-x86_64": {
+        "url": "",
+        "archive_sha256": ""
+      },
+      "macos-arm64": {
+        "url": "",
+        "archive_sha256": ""
+      }
+    },
+    "note": "Once the first selfhost release tarball is published, run tools/fetch_stage0.py --pin to record its url and archive_sha256 and switch mode to pinned_release. Until then, pass WOOZY_STAGE0 for offline/local builds or let release.yml run the one-time frozen C++ transition."
+  }
+}

@@ -1,6 +1,13 @@
 # 实现 agent 工作说明
 
-本文件适用于 Woozy 编译器开发。仓库已有前端、Native/Python 后端、标准库和测试；支持范围以当前源码、语言文档及实际检查结果为准，阶段文档保留当时的状态。
+本文件适用于 Woozy 编译器开发。仓库主开发线已切换为 Wz 自举编译器（`selfhost/`）、标准库（`stdlib/`）和原生运行时（`runtime/`）；支持范围以当前源码、语言文档及实际检查结果为准，阶段文档保留当时的状态。
+
+## 编译器主线与 C++ 冻结边界（Stage-0 策略）
+
+- **唯一主开发线**：`selfhost/`、`stdlib/`、`runtime/`、`contracts/`、`tests/`、`tools/`、`docs/`。
+- **冻结目录（只读参考）**：`src/` 与 `include/` 中的 C++ 编译器已冻结（状态见 `contracts/stage0.lock.json`）。**禁止**在 `src/` 或 `include/` 中新增语言特性、`SystemOperation`、`AstKind`/`TypeKind`、诊断或后端优化；仅在阻断过渡构建或历史审计时做最小修复。
+- **单一真源**：`selfhost/src/wzcc/system/system.wz`、`selfhost/src/wzcc/system/access.wz`、`selfhost/src/wzcc/model/model.wz`、`selfhost/src/wzcc/model/types.wz` 及 `contracts/diagnostic_codes.json` 为权威定义，由 `tools/validate_package.py` 校验内部一致性，不再要求回写 C++ 头文件。
+- **Stage-0 种子与日常验证**：使用 `contracts/stage0.lock.json` 钉死的自举发布版（`tools/fetch_stage0.py` 或 `WOOZY_STAGE0`）编译 `selfhost/lang.toml`；CMake 运行时与端到端测试优先使用 `-DLANG_BUILD_CPP_COMPILER=OFF -DLANG_WOOZY_COMPILER=<selfhost-woozyc>`。
 
 ## 开始任务
 

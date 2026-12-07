@@ -185,6 +185,260 @@ def check_syntax_cases():
             "self_test_output":selftest.stdout.strip(),"self_test_exit_code":selftest.returncode}
 
 
+def _strip_comments(text):
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _split_top_level(text, sep=","):
+    parts = []
+    start = 0
+    brace = 0
+    bracket = 0
+    paren = 0
+    in_string = False
+    escaped = False
+    for index, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+        elif ch == sep and brace == 0 and bracket == 0 and paren == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _parse_wz_enum(text, enum_name):
+    match = re.search(
+        rf"\bpub\s+enum\s+{re.escape(enum_name)}\s*\{{(.*?)\}}",
+        _strip_comments(text),
+        flags=re.S,
+    )
+    require(match is not None, f"missing selfhost enum {enum_name}")
+    members = [item.strip() for item in match.group(1).split(";") if item.strip()]
+    return members
+
+
+def _parse_wz_kind_id_func(text, func_name, enum_name):
+    match = re.search(
+        rf"\bpub\s+func\s+{re.escape(func_name)}\b[^{{]*\{{(.*?)\n\}}",
+        _strip_comments(text),
+        flags=re.S,
+    )
+    require(match is not None, f"missing selfhost function {func_name}")
+    mapping = {}
+    for name, value in re.findall(
+        rf"case\s+{re.escape(enum_name)}\.([A-Za-z0-9_]+)\s*:\s*return\s+(\d+)\s*;",
+        match.group(1),
+    ):
+        require(name not in mapping, f"duplicate case {enum_name}.{name} in {func_name}")
+        mapping[name] = int(value)
+    return mapping
+
+
+def _extract_balanced_calls(text, name):
+    results = []
+    marker = name + "("
+    pos = 0
+    while True:
+        start = text.find(marker, pos)
+        if start < 0:
+            break
+        index = start + len(marker)
+        depth = 1
+        in_string = False
+        escaped = False
+        while index < len(text) and depth > 0:
+            ch = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            index += 1
+        require(depth == 0, f"unterminated {name}(...) call")
+        results.append(text[start + len(marker):index - 1])
+        pos = index
+    return results
+
+
+def _parse_selfhost_system_operations(text):
+    clean = _strip_comments(text)
+    specs = {}
+    for body in _extract_balanced_calls(clean, "OperationSpec"):
+        fields = {}
+        for part in _split_top_level(body):
+            item = part.strip()
+            if not item:
+                continue
+            key, value = item.split(":", 1)
+            fields[key.strip()] = value.strip()
+        op_id = int(fields["operation"], 0)
+        name = json.loads(fields["name"])
+        result = json.loads(fields["result"])
+        param_text = fields["parameters"]
+        require(param_text.startswith("[") and param_text.endswith("]"),
+                f"malformed selfhost parameters for op {op_id}")
+        params = tuple(json.loads(p.strip()) for p in _split_top_level(param_text[1:-1]) if p.strip())
+        owner = json.loads(fields["owner"])
+        type_arity = int(fields["type_arity"], 0)
+        require(op_id not in specs, f"duplicate selfhost OperationSpec ordinal {op_id}")
+        specs[op_id] = (name, result, params, owner, type_arity)
+    return specs
+
+
+def _extract_permission_grants(body, op_extractor):
+    grants = set()
+    # Split on top-level semicolons so each guard statement is paired as ops x modules.
+    for statement in body.split(";"):
+        ops = op_extractor(statement)
+        paths = re.findall(r'logical_path\s*==\s*"([^"]+)"', statement)
+        if ops and paths:
+            for op_id in ops:
+                for path in paths:
+                    grants.add((op_id, path))
+    return grants
+
+
+def check_stage0_lock():
+    lock = read_json("contracts/stage0.lock.json")
+    require(lock.get("schema_version") == 1, "stage0.lock.json schema_version must be 1")
+    require(lock.get("compiler_owner") == "selfhost",
+            "stage0.lock.json compiler_owner must be 'selfhost'")
+    cpp = lock.get("cpp_compiler", {})
+    require(cpp.get("status") == "frozen", "stage0.lock.json cpp_compiler.status must be 'frozen'")
+    stage0 = lock.get("stage0", {})
+    mode = stage0.get("mode")
+    require(mode in ("pinned_release", "pinned_release_or_transition"),
+            f"invalid stage0.mode: {mode}")
+    artifacts = stage0.get("artifacts", {})
+    require("linux-x86_64" in artifacts, "stage0.lock.json missing linux-x86_64 artifact entry")
+    for target, entry in artifacts.items():
+        url = entry.get("url", "")
+        sha = entry.get("archive_sha256", "")
+        if mode == "pinned_release":
+            require(url.startswith("https://"), f"pinned stage0 {target} requires https url")
+            require(re.fullmatch(r"[0-9a-f]{64}", sha) is not None,
+                    f"pinned stage0 {target} requires 64-hex sha256")
+        elif url or sha:
+            require(url.startswith("https://") and re.fullmatch(r"[0-9a-f]{64}", sha) is not None,
+                    f"partially configured stage0 {target} entry")
+    return {"compiler_owner": lock["compiler_owner"], "cpp_status": cpp["status"], "stage0_mode": mode}
+
+
+def check_selfhost_contracts():
+    """Verify internal contract consistency of the authoritative selfhost compiler.
+
+    Because the C++ compiler under src/ and include/ is frozen as legacy reference
+    (contracts/stage0.lock.json), selfhost is free to add new SystemOperations,
+    AstKinds, TypeKinds, and permissions without mirroring them in C++.
+    """
+    sysop_wz = (ROOT / "selfhost/src/wzcc/system/system.wz").read_text(encoding="utf-8")
+    access_wz = (ROOT / "selfhost/src/wzcc/system/access.wz").read_text(encoding="utf-8")
+    model_wz = (ROOT / "selfhost/src/wzcc/model/model.wz").read_text(encoding="utf-8")
+    kinds_wz = (ROOT / "selfhost/src/wzcc/frontcache/kinds.wz").read_text(encoding="utf-8")
+    types_wz = (ROOT / "selfhost/src/wzcc/model/types.wz").read_text(encoding="utf-8")
+
+    # 1. Selfhost SystemOperation table self-consistency (unique ordinals & names)
+    wz_sysops = _parse_selfhost_system_operations(sysop_wz)
+    require(len(wz_sysops) > 0, "selfhost/src/wzcc/system/system.wz has no operations")
+    seen_names = set()
+    for op_id, (name, result, params, owner, type_arity) in wz_sysops.items():
+        require(name.startswith("__woozy_"), f"unexpected selfhost SystemOperation name {name}")
+        require(name not in seen_names, f"duplicate selfhost SystemOperation name {name}")
+        seen_names.add(name)
+        require(bool(result) and bool(owner), f"incomplete selfhost SystemOperation {op_id}")
+
+    # 2. Selfhost cross-module permission grants reference valid operation ordinals
+    wz_allows = re.search(
+        r"pub\s+func\s+allows_module\b[^{]*\{(.*?)\n\}",
+        _strip_comments(access_wz),
+        flags=re.S,
+    )
+    require(wz_allows is not None, "missing allows_module in selfhost/src/wzcc/system/access.wz")
+    wz_grants = _extract_permission_grants(
+        wz_allows.group(1),
+        lambda s: [int(val) for val in re.findall(r"\boperation\s*==\s*(\d+)", s)],
+    )
+    unknown_ops = sorted({op_id for op_id, _ in wz_grants} - set(wz_sysops))
+    require(not unknown_ops,
+            f"selfhost/src/wzcc/system/access.wz references unknown SystemOperation IDs: {unknown_ops}")
+
+    # 3. Selfhost AstKind enum <-> ast_kind_id <-> frontcache/kinds.wz 1:1 consistency
+    wz_ast_members = _parse_wz_enum(model_wz, "AstKind")
+    expected_ast_ids = {name: idx for idx, name in enumerate(wz_ast_members)}
+    wz_ast_ids = _parse_wz_kind_id_func(model_wz, "ast_kind_id", "AstKind")
+    require(
+        wz_ast_ids == expected_ast_ids,
+        "ast_kind_id mismatch against AstKind enum in selfhost/src/wzcc/model/model.wz",
+    )
+    fc_ast_match = re.search(
+        r"func\s+ast_kind\b[^{]*\{(.*?)\n\}",
+        _strip_comments(kinds_wz),
+        flags=re.S,
+    )
+    require(fc_ast_match is not None, "missing ast_kind in selfhost/src/wzcc/frontcache/kinds.wz")
+    fc_ast_ids = {
+        name: int(val)
+        for val, name in re.findall(
+            r"case\s+(\d+)\s*:\s*return\s+model\.AstKind\.([A-Za-z0-9_]+)\s*;",
+            fc_ast_match.group(1),
+        )
+    }
+    # AstKind.Error is intentionally excluded from frontcache deserialization.
+    expected_fc_ast = {name: val for name, val in expected_ast_ids.items() if name != "Error"}
+    require(
+        fc_ast_ids == expected_fc_ast,
+        f"frontcache/kinds.wz ast_kind mismatch: diff={set(fc_ast_ids.items()) ^ set(expected_fc_ast.items())}",
+    )
+
+    # 4. Selfhost TypeKind enum <-> type_kind_id 1:1 consistency
+    wz_type_members = _parse_wz_enum(types_wz, "TypeKind")
+    expected_type_ids = {name: idx for idx, name in enumerate(wz_type_members)}
+    wz_type_ids = _parse_wz_kind_id_func(types_wz, "type_kind_id", "TypeKind")
+    require(
+        wz_type_ids == expected_type_ids,
+        "type_kind_id mismatch against TypeKind enum in selfhost/src/wzcc/model/types.wz",
+    )
+
+    return {
+        "stage0": check_stage0_lock(),
+        "system_operations": len(wz_sysops),
+        "system_operation_grants": len(wz_grants),
+        "ast_kinds": len(wz_ast_members),
+        "type_kinds": len(wz_type_members),
+    }
+
+
 def validate():
     files = package_files()
     parsed = 0
@@ -202,7 +456,12 @@ def validate():
     codes = {c["code"] for c in read_json("contracts/diagnostic_codes.json")["codes"]}
     for path in files:
         relative = path.relative_to(ROOT)
-        if relative.parts[0] not in {"src", "include"} or path.suffix not in {".cpp", ".hpp"}:
+        in_cpp = relative.parts[0] in {"src", "include"} and path.suffix in {".cpp", ".hpp"}
+        in_selfhost = (len(relative.parts) >= 2 and
+                       relative.parts[0] == "selfhost" and
+                       relative.parts[1] == "src" and
+                       path.suffix == ".wz")
+        if not (in_cpp or in_selfhost):
             continue
         used = set(re.findall(r"\b[EW]_[A-Z][A-Z0-9_]*\b", path.read_text()))
         require(used <= codes, f"unregistered codes in {relative}: {used-codes}")
@@ -224,6 +483,7 @@ def validate():
             "schema_engine":"standard_library_subset_for_keywords_used_in_this_package",
             "markdown_files":check_markdown(),"tasks":len(by_id),
             "baseline_files_unchanged":check_baseline(),
+            "selfhost_contracts":check_selfhost_contracts(),
             "syntax":check_syntax_cases(),
             "not_executed":["C++ compiler build","type/effect/ownership checking",
                             "LLVM code generation",

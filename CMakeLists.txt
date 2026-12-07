@@ -1,7 +1,28 @@
 cmake_minimum_required(VERSION 3.20)
 project(lang VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_EXTENSIONS OFF)
+option(LANG_BUILD_CPP_COMPILER "Build the frozen legacy C++ compiler under src/ and include/" ON)
 option(LANG_ENABLE_LLVM "Build the isolated LLVM native helper and integration probe" OFF)
+set(LANG_WOOZY_COMPILER "" CACHE FILEPATH "Selfhost woozyc executable used for stdlib and end-to-end tests")
+set(LANG_TEST_LIBXML_DIR "" CACHE PATH "Legacy libxml directory for fixed LLVM tests")
+
+if(NOT LANG_BUILD_CPP_COMPILER)
+  # Pure runtime + selfhost test mode: zero dependency on src/, LLVM C++ libs, GMP, json-c, or toml++.
+  include(runtime/native/archives.cmake)
+  if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/runtime")
+    add_custom_command(TARGET lang_native_runtime POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink
+        "$<TARGET_FILE:lang_native_runtime>"
+        "${CMAKE_BINARY_DIR}/runtime/liblang_native_runtime.a")
+    add_custom_command(TARGET lang_hosted_runtime POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink
+        "$<TARGET_FILE:lang_hosted_runtime>"
+        "${CMAKE_BINARY_DIR}/runtime/liblang_hosted_runtime.a")
+  endif()
+endif()
+
+if(LANG_BUILD_CPP_COMPILER)
 add_library(lang_frontend STATIC
   src/support/digest.cpp
   src/support/file_digest.cpp
@@ -52,25 +73,42 @@ if(LANG_ENABLE_LLVM)
   target_compile_definitions(woozyc PRIVATE LANG_NATIVE_HELPER="$<TARGET_FILE:lang_native_helper>")
   add_dependencies(woozyc lang_native_helper)
 endif()
+endif()
+
+set(LANG_HAS_E2E_COMPILER OFF)
+if(NOT LANG_WOOZY_COMPILER STREQUAL "")
+  set(LANG_TEST_COMPILER "${LANG_WOOZY_COMPILER}")
+  set(LANG_HAS_E2E_COMPILER ON)
+elseif(LANG_BUILD_CPP_COMPILER)
+  set(LANG_TEST_COMPILER "$<TARGET_FILE:woozyc>")
+  if(LANG_ENABLE_LLVM)
+    set(LANG_HAS_E2E_COMPILER ON)
+  endif()
+endif()
 include(CTest)
 if(BUILD_TESTING)
   find_program(LANG_TEST_PYTHON NAMES python3.12 python3)
   if(LANG_TEST_PYTHON)
-    add_test(NAME tooling.editor_cli COMMAND ${LANG_TEST_PYTHON} -B
-      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/editor_cli_test.py
-      --cli $<TARGET_FILE:woozyc>)
-    set_tests_properties(tooling.editor_cli PROPERTIES TIMEOUT 60)
-    add_test(NAME tooling.native_only_cli COMMAND ${LANG_TEST_PYTHON} -B
-      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/native_only_test.py
-      --cli $<TARGET_FILE:woozyc>)
-    set_tests_properties(tooling.native_only_cli PROPERTIES TIMEOUT 60)
+    if(DEFINED LANG_TEST_COMPILER)
+      add_test(NAME tooling.editor_cli COMMAND ${LANG_TEST_PYTHON} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/editor_cli_test.py
+        --cli "${LANG_TEST_COMPILER}")
+      set_tests_properties(tooling.editor_cli PROPERTIES TIMEOUT 60)
+      add_test(NAME tooling.native_only_cli COMMAND ${LANG_TEST_PYTHON} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/native_only_test.py
+        --cli "${LANG_TEST_COMPILER}")
+      set_tests_properties(tooling.native_only_cli PROPERTIES TIMEOUT 60)
+    endif()
     add_test(NAME tooling.release_archive COMMAND ${LANG_TEST_PYTHON} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/release_archive_test.py)
     add_test(NAME tooling.release_installer COMMAND ${LANG_TEST_PYTHON} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/release_installer_test.py)
     add_test(NAME tooling.editor_setup COMMAND ${LANG_TEST_PYTHON} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/development/editor/test_setup.py)
+    add_test(NAME tooling.stage0_lock COMMAND ${LANG_TEST_PYTHON} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_stage0.py)
   endif()
+  if(LANG_BUILD_CPP_COMPILER)
   add_executable(lang_file_digest_probe tests/incremental/file_digest_probe.cpp)
   target_link_libraries(lang_file_digest_probe PRIVATE lang_frontend lang_driver_process)
   if(LANG_TEST_PYTHON)
@@ -92,23 +130,26 @@ if(BUILD_TESTING)
   add_executable(lang_process_test tests/support/process_test.cpp)
   target_link_libraries(lang_process_test PRIVATE lang_driver_process)
   add_test(NAME support.process COMMAND lang_process_test)
-  if(LANG_ENABLE_LLVM)
-    if(LANG_TEST_PYTHON)
+  endif()
+  if(LANG_BUILD_CPP_COMPILER AND LANG_ENABLE_LLVM AND LANG_TEST_LIBXML_DIR STREQUAL "")
     get_filename_component(LANG_DEFAULT_XML "${LLVM_TOOLS_BINARY_DIR}/../../libxml2-legacy-2.13.9/usr/lib" ABSOLUTE)
-    set(LANG_TEST_LIBXML_DIR "${LANG_DEFAULT_XML}" CACHE PATH "Legacy libxml directory for fixed LLVM tests")
+    set(LANG_TEST_LIBXML_DIR "${LANG_DEFAULT_XML}" CACHE PATH "Legacy libxml directory for fixed LLVM tests" FORCE)
+  endif()
+  if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
     add_test(NAME native.package_incremental_scalar
       COMMAND ${LANG_TEST_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py
         ${CMAKE_BINARY_DIR}/package-incremental-results
         -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental/package_objects_test.py
-        --cli $<TARGET_FILE:woozyc>
+        --cli "${LANG_TEST_COMPILER}"
         --libxml ${LANG_TEST_LIBXML_DIR})
     add_test(NAME native.package_incremental_fixtures
       COMMAND ${LANG_TEST_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py
         ${CMAKE_BINARY_DIR}/package-fixture-results
         -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental/fixture_cache_test.py
-        --cli $<TARGET_FILE:woozyc> --libxml ${LANG_TEST_LIBXML_DIR}
+        --cli "${LANG_TEST_COMPILER}" --libxml ${LANG_TEST_LIBXML_DIR}
         --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental/fixtures)
-    endif()
+  endif()
+  if(LANG_BUILD_CPP_COMPILER AND LANG_ENABLE_LLVM)
     add_subdirectory(tests/native)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
       add_subdirectory(tests/stdlib_fs_at)
@@ -130,10 +171,10 @@ if(BUILD_TESTING)
   function(lang_add_stdlib_fixture suite project_dir)
     set(stdlib_manifest "${CMAKE_CURRENT_SOURCE_DIR}/tests/${project_dir}/lang.toml")
     set(stdlib_runner "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py")
-    if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON)
+    if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
       foreach(mode IN ITEMS native-o0 native-o2)
         add_test(NAME stdlib.${suite}.${mode} COMMAND "${LANG_TEST_PYTHON}" -B
-          "${stdlib_runner}" $<TARGET_FILE:woozyc> "${stdlib_manifest}" "${mode}"
+          "${stdlib_runner}" "${LANG_TEST_COMPILER}" "${stdlib_manifest}" "${mode}"
           --libxml "${LANG_TEST_LIBXML_DIR}")
         set_tests_properties(stdlib.${suite}.${mode} PROPERTIES TIMEOUT 240)
       endforeach()
@@ -154,11 +195,11 @@ if(BUILD_TESTING)
   lang_add_stdlib_fixture(json stdlib_json_helpers/pure)
   lang_add_stdlib_fixture(json_io stdlib_json_helpers/native)
   lang_add_stdlib_fixture(unicode_time_linear stdlib_unicode_time_linear)
-  if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON)
+  if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
     add_test(NAME stdlib.fs_helpers.native
       COMMAND "${LANG_TEST_PYTHON}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_fs_helpers/run.py"
-        --compiler $<TARGET_FILE:woozyc> --libxml "${LANG_TEST_LIBXML_DIR}")
+        --compiler "${LANG_TEST_COMPILER}" --libxml "${LANG_TEST_LIBXML_DIR}")
     set_tests_properties(stdlib.fs_helpers.native PROPERTIES TIMEOUT 480)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       add_test(NAME stdlib.task_group.native
@@ -166,7 +207,7 @@ if(BUILD_TESTING)
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
           "${CMAKE_BINARY_DIR}/task-group-results" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_task_group/run_tests.py"
-          --compiler $<TARGET_FILE:woozyc> --libxml "${LANG_TEST_LIBXML_DIR}")
+          --compiler "${LANG_TEST_COMPILER}" --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(stdlib.task_group.native PROPERTIES TIMEOUT 480)
     endif()
     foreach(opt IN ITEMS 0 2)
@@ -175,7 +216,7 @@ if(BUILD_TESTING)
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
           "${CMAKE_BINARY_DIR}/http-async-handler-o${opt}-results" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_http_async_handler/run_async_handler.py"
-          --cli $<TARGET_FILE:woozyc> --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
+          --cli "${LANG_TEST_COMPILER}" --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(stdlib.http_async_handler.native-o${opt} PROPERTIES TIMEOUT 690)
       if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME stdlib.http_server_stream.native-o${opt}
@@ -183,18 +224,18 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
             "${CMAKE_BINARY_DIR}/http-server-stream-o${opt}-results" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_http_server_stream/run_stream_server.py"
-            --cli $<TARGET_FILE:woozyc> --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
+            --cli "${LANG_TEST_COMPILER}" --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
         set_tests_properties(stdlib.http_server_stream.native-o${opt} PROPERTIES TIMEOUT 690)
       endif()
     endforeach()
   endif()
   function(lang_add_stdlib_panic_fixture suite project_dir reason)
-    if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON)
+    if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
       foreach(opt IN ITEMS 0 2)
         add_test(NAME stdlib.${suite}.native-o${opt}
           COMMAND "${LANG_TEST_PYTHON}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py"
-            $<TARGET_FILE:woozyc> "${CMAKE_CURRENT_SOURCE_DIR}/tests/${project_dir}/lang.toml"
+            "${LANG_TEST_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/${project_dir}/lang.toml"
             native-o${opt} --libxml "${LANG_TEST_LIBXML_DIR}" --panic ${reason})
         set_tests_properties(stdlib.${suite}.native-o${opt} PROPERTIES TIMEOUT 240)
       endforeach()
@@ -223,17 +264,18 @@ if(BUILD_TESTING)
     string(REPLACE "/" "." suite "${path}")
     set(manifest "${CMAKE_CURRENT_SOURCE_DIR}/tests/${path}/lang.toml")
     set(runner "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py")
-    if(LANG_ENABLE_LLVM AND LANG_TEST_PYTHON AND NOT path STREQUAL "stdlib_containers/panic-reentrant-push")
+    if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON AND NOT path STREQUAL "stdlib_containers/panic-reentrant-push")
       foreach(mode IN ITEMS native-o0 native-o2)
         add_test(NAME ${suite}.${mode} COMMAND "${LANG_TEST_PYTHON}" -B
-          "${runner}" $<TARGET_FILE:woozyc> "${manifest}" "${mode}"
+          "${runner}" "${LANG_TEST_COMPILER}" "${manifest}" "${mode}"
           --libxml "${LANG_TEST_LIBXML_DIR}" --expect-panic active-iteration)
       endforeach()
     endif()
   endforeach()
+  add_subdirectory(tests/async_runtime)
+  if(LANG_BUILD_CPP_COMPILER)
   add_subdirectory(tests/generics)
   add_subdirectory(tests/trait_objects)
-  add_subdirectory(tests/async_runtime)
   if(LANG_ENABLE_LLVM)
     add_subdirectory(tests/async)
     add_subdirectory(tests/async_parameter_copy)
@@ -320,4 +362,17 @@ if(BUILD_TESTING)
   add_test(NAME support.core COMMAND lang_support_test)
   add_test(NAME bootstrap.cli COMMAND ${CMAKE_COMMAND}
     -DLANGC=$<TARGET_FILE:woozyc> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/bootstrap/cli.cmake)
+  set_tests_properties(
+    sema.concurrency sema.value_library sema.system sema.scalar sema.cli
+    hir.types hir.scalar hir.reference_values_schema
+    reference_frontend.weak reference_closure_frontend
+    modules.identity modules.declaration_key modules.project modules.names
+    syntax.lexer syntax.parser support.phase support.core support.publish support.process
+    bootstrap.cli
+    PROPERTIES LABELS "cpp-frozen")
+  if(LANG_TEST_PYTHON)
+    set_tests_properties(support.file_digest modules.cases syntax.cases syntax.fixture_guard
+      PROPERTIES LABELS "cpp-frozen")
+  endif()
+  endif()
 endif()

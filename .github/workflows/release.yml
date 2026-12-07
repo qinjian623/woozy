@@ -36,20 +36,45 @@ jobs:
           python3.12 -B tools/extract_release_llvm.py "$RUNNER_TEMP/llvm.tar.xz" "$RUNNER_TEMP/llvm" "$version"
           rm "$RUNNER_TEMP/llvm.tar.xz"
 
-      - name: Build the seed and Woozy compiler
+      - name: Build runtimes and selfhost Woozy compiler
         run: |
           llvm="$RUNNER_TEMP/llvm"
-          seed="$RUNNER_TEMP/seed"
-          cmake -S . -B "$seed" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DLANG_ENABLE_LLVM=ON "-DLLVM_DIR=$llvm/lib/cmake/llvm" \
-            "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++" \
-            "-Dzstd_STATIC_LIBRARY=/usr/lib/$(gcc -print-multiarch)/libzstd.a"
-          cmake --build "$seed" --parallel 2 --target woozyc \
-            lang_stdlib_fs_at_runtime_test lang_stdlib_fs_copy_runtime_test
           python3.12 -B tools/validate_package.py
-          ctest --test-dir "$seed" --output-on-failure -R '^(tooling\.(release_archive|editor_cli)|stdlib\.)'
-          "$seed/woozyc" build --project selfhost/lang.toml --package-objects --opt 0 \
-            --out-dir "$RUNNER_TEMP/compiler"
+          set +e
+          stage0_bin=$(python3.12 -B tools/fetch_stage0.py --target linux-x86_64 --out-dir "$RUNNER_TEMP/stage0")
+          stage0_status=$?
+          set -e
+          if [[ "$stage0_status" -eq 0 ]]; then
+            echo "Using pinned Stage-0 selfhost compiler: $stage0_bin"
+            rt_build="$RUNNER_TEMP/seed"
+            cmake -S . -B "$rt_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DLANG_BUILD_CPP_COMPILER=OFF \
+              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++"
+            cmake --build "$rt_build" --parallel 2 --target lang_native_runtime lang_hosted_runtime
+            ulimit -S -s 16384
+            WOOZY_LLVM_BIN="$llvm/bin" \
+              "$stage0_bin" build --project selfhost/lang.toml --source-make --jobs 2 --opt 0 \
+                --out-dir "$RUNNER_TEMP/compiler"
+            test_build="$RUNNER_TEMP/selfhost-test"
+            cmake -S . -B "$test_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DLANG_BUILD_CPP_COMPILER=OFF "-DLANG_WOOZY_COMPILER=$RUNNER_TEMP/compiler/program" \
+              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++"
+            ctest --test-dir "$test_build" --output-on-failure -R '^(tooling\.(release_archive|stage0_lock|editor_cli)|stdlib\.)'
+          elif [[ "$stage0_status" -eq 2 ]]; then
+            echo "Stage-0 lock is in initial transition mode; building frozen C++ seed once."
+            seed="$RUNNER_TEMP/seed"
+            cmake -S . -B "$seed" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DLANG_ENABLE_LLVM=ON "-DLLVM_DIR=$llvm/lib/cmake/llvm" \
+              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++" \
+              "-Dzstd_STATIC_LIBRARY=/usr/lib/$(gcc -print-multiarch)/libzstd.a"
+            cmake --build "$seed" --parallel 2 --target woozyc \
+              lang_stdlib_fs_at_runtime_test lang_stdlib_fs_copy_runtime_test
+            ctest --test-dir "$seed" --output-on-failure -R '^(tooling\.(release_archive|stage0_lock|editor_cli)|stdlib\.)'
+            "$seed/woozyc" build --project selfhost/lang.toml --package-objects --opt 0 \
+              --out-dir "$RUNNER_TEMP/compiler"
+          else
+            exit "$stage0_status"
+          fi
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
             reported=$("$RUNNER_TEMP/compiler/program" --version)
@@ -88,7 +113,7 @@ jobs:
             release_version="${GITHUB_REF_NAME#v}-selfhost"
           fi
           python3.12 -B tools/build_release.py --out-dir "$RUNNER_TEMP/release" \
-            --compiler "$RUNNER_TEMP/compiler/program" --runtime-dir "$RUNNER_TEMP/seed/native" \
+            --compiler "$RUNNER_TEMP/compiler/program" --runtime-dir "$RUNNER_TEMP/seed/runtime" \
             --llvm-bin "$llvm/bin" --notice "$RUNNER_TEMP/LLVM-LICENSE.txt" \
             --version "$release_version" --commit "$GITHUB_SHA" "${extra[@]}"
 
