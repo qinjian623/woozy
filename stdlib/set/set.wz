@@ -32,6 +32,7 @@ enum Slot[K] {
 
 struct Header {
     size usize;
+    occupied usize;
     capacity usize;
     generation usize;
 }
@@ -44,7 +45,7 @@ pub struct Set[K hash.Hash] {
 pub func new[K hash.Hash]() Set[K] {
     return Set[K](
         table: [vec.make[Slot[K]](INITIAL_CAPACITY, Slot[K].Empty)],
-        meta: [Header(size: 0, capacity: INITIAL_CAPACITY, generation: 0)],
+        meta: [Header(size: 0, occupied: 0, capacity: INITIAL_CAPACITY, generation: 0)],
     );
 }
 
@@ -230,16 +231,19 @@ func insertion_position[K hash.Hash](cells Vec[Slot[K]], key K, header Header, h
 func grow[K hash.Hash](values Set[K], header Header) {
     var current = header;
     for var attempt usize = 0; attempt < MAX_RESTARTS; attempt += 1 {
-        if current.size <= current.capacity - current.capacity / 4 {
+        if current.occupied <= current.capacity - current.capacity / 4 {
             return;
         }
         let cells = values.table[0];
-        if current.capacity > NO_POSITION / 2 {
-            // Let Vec report allocation-size overflow instead of wrapping.
-            vec.reserve(cells, NO_POSITION);
-            return;
+        var capacity = current.capacity;
+        if current.size > current.capacity / 2 {
+            if current.capacity > NO_POSITION / 2 {
+                // Let Vec report allocation-size overflow instead of wrapping.
+                vec.reserve(cells, NO_POSITION);
+                return;
+            }
+            capacity = current.capacity * 2;
         }
-        let capacity = current.capacity * 2;
         let replacement = vec.make[Slot[K]](capacity, Slot[K].Empty);
         let mask = capacity - 1;
         for var index usize = 0; index < current.capacity; index += 1 {
@@ -274,6 +278,7 @@ func grow[K hash.Hash](values Set[K], header Header) {
             values.table[0] = replacement;
             values.meta[0] = Header(
                 size: now.size,
+                occupied: now.size,
                 capacity: capacity,
                 generation: now.generation + 1,
             );
@@ -286,14 +291,24 @@ func grow[K hash.Hash](values Set[K], header Header) {
 }
 
 func insert_at[K hash.Hash](values Set[K], cells Vec[Slot[K]], header Header, position usize, key K) {
+    var next_occupied = header.occupied;
+    switch cells[position] {
+        case Slot.Empty:
+            next_occupied = header.occupied + 1;
+        case Slot.Tomb:
+            {}
+        case Slot.Member(existing):
+            {}
+    }
     cells[position] = Slot[K].Member(key);
     let updated = Header(
         size: header.size + 1,
+        occupied: next_occupied,
         capacity: header.capacity,
         generation: header.generation + 1,
     );
     values.meta[0] = updated;
-    if updated.size > updated.capacity - updated.capacity / 4 {
+    if updated.occupied > updated.capacity - updated.capacity / 4 {
         grow(values, updated);
     }
 }
@@ -423,6 +438,7 @@ func erase[K hash.Hash](values Set[K], cells Vec[Slot[K]], header Header, positi
     cells[position] = Slot[K].Tomb;
     values.meta[0] = Header(
         size: header.size - 1,
+        occupied: header.occupied,
         capacity: header.capacity,
         generation: header.generation + 1,
     );
@@ -471,6 +487,7 @@ pub func remove[K hash.Hash](values Set[K], key K) bool {
                     cells[position] = Slot[K].Tomb;
                     values.meta[0] = Header(
                         size: header.size - 1,
+                        occupied: header.occupied,
                         capacity: header.capacity,
                         generation: header.generation + 1,
                     );
@@ -550,6 +567,7 @@ pub func clear[K hash.Hash](values Set[K]) {
     }
     values.meta[0] = Header(
         size: 0,
+        occupied: 0,
         capacity: header.capacity,
         generation: header.generation + 1,
     );
@@ -573,6 +591,7 @@ func reserve_empty[K hash.Hash](values Set[K], minimum usize) {
     values.table[0] = vec.make[Slot[K]](capacity, Slot[K].Empty);
     values.meta[0] = Header(
         size: 0,
+        occupied: 0,
         capacity: capacity,
         generation: header.generation + 1,
     );

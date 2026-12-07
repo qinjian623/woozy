@@ -3,35 +3,92 @@ import "std/box" as box;
 import "std/hash" as hash;
 import "std/map" as map;
 import "std/option" as option;
+import "std/vec" as vec;
+
+const ACT_NONE i32 = 0;
+const ACT_REMOVE_SELF i32 = 1;
+const ACT_CLEAR i32 = 2;
+const ACT_INSERT_SAME i32 = 3;
 
 struct Key {
     id i32;
     target box.Box[map.Map[Key,i32]];
-    remove_match bool;
+    action box.Box[i32];
+}
+
+func make_key(id i32, target box.Box[map.Map[Key,i32]], action i32) Key {
+    return Key(id: id, target: target, action: box.new(action));
 }
 
 impl hash.Hash for Key {
-    func hash(value Self) u64 { return u64(value.id); }
+    func hash(value Self) u64 { return u64(value.id & 7); }
     func equals(left Self, right Self) bool {
-        if left.id != right.id { return false; }
-        if right.remove_match {
-            let entry = Key(id: right.id, target: right.target, remove_match: false);
-            switch map.remove(box.get(right.target), entry) {
-                case option.Option.Some(removed): return removed == 19;
-                case option.Option.None: return false;
+        let act = box.get(right.action);
+        if act != ACT_NONE {
+            box.set(right.action, ACT_NONE);
+            let m = box.get(right.target);
+            if act == ACT_REMOVE_SELF {
+                let plain = make_key(right.id, right.target, ACT_NONE);
+                let _ = map.remove(m, plain);
+            } else if act == ACT_CLEAR {
+                map.clear(m);
+            } else if act == ACT_INSERT_SAME {
+                let plain = make_key(right.id, right.target, ACT_NONE);
+                let _ = map.insert(m, plain, 77);
             }
         }
-        return true;
+        return left.id == right.id;
     }
 }
 
 func main() i32 {
-    let values = map.new[Key,i32]();
-    let target = box.new(values);
-    let entry = Key(id: 10, target: target, remove_match: false);
-    map.insert(values, entry, 19);
-    // The outer remove still sees a match after equals has emptied its bucket.
-    let query = Key(id: 10, target: target, remove_match: true);
-    map.remove(values, query);
-    return 1;
+    // 1. equals removes the matched slot during remove: outer remove must
+    // retry and observe None without panicking or underflowing size.
+    let m1 = map.new[Key,i32]();
+    let b1 = box.new(m1);
+    map.insert(m1, make_key(10, b1, ACT_NONE), 19);
+    switch map.remove(m1, make_key(10, b1, ACT_REMOVE_SELF)) {
+        case option.Option.Some(_): return 1;
+        case option.Option.None: {}
+    }
+    if map.len(m1) != 0 { return 2; }
+
+    // 2. equals clears the map during remove: must NOT underflow size to usize::MAX.
+    let m2 = map.new[Key,i32]();
+    let b2 = box.new(m2);
+    map.insert(m2, make_key(10, b2, ACT_NONE), 19);
+    switch map.remove(m2, make_key(10, b2, ACT_CLEAR)) {
+        case option.Option.Some(_): return 3;
+        case option.Option.None: {}
+    }
+    if map.len(m2) != 0 { return 4; }
+
+    // 3. equals clears the map during insert: inserted entry must land in the
+    // new table (not lost in the retired table) and len must match entries().
+    let m3 = map.new[Key,i32]();
+    let b3 = box.new(m3);
+    map.insert(m3, make_key(2, b3, ACT_NONE), 100);
+    map.insert(m3, make_key(10, b3, ACT_CLEAR), 200);
+    if map.len(m3) != 1 { return 5; }
+    if vec.len(map.entries(m3)) != 1 { return 6; }
+    switch map.get(m3, make_key(10, b3, ACT_NONE)) {
+        case option.Option.Some(v): if v != 200 { return 7; }
+        case option.Option.None: return 8;
+    }
+
+    // 4. equals inserts the same key during insert: must overwrite instead of
+    // creating duplicate entries in the bucket.
+    let m4 = map.new[Key,i32]();
+    let b4 = box.new(m4);
+    map.insert(m4, make_key(2, b4, ACT_NONE), 100);
+    switch map.insert(m4, make_key(10, b4, ACT_INSERT_SAME), 300) {
+        case option.Option.Some(prev): if prev != 77 { return 9; }
+        case option.Option.None: return 10;
+    }
+    if map.len(m4) != 2 || vec.len(map.entries(m4)) != 2 { return 11; }
+    switch map.get(m4, make_key(10, b4, ACT_NONE)) {
+        case option.Option.Some(v): if v != 300 { return 12; }
+        case option.Option.None: return 13;
+    }
+    return 0;
 }

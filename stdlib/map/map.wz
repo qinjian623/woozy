@@ -1,16 +1,15 @@
-// Hash map with separate chaining and lazily allocated Vec buckets.
-// With well-distributed hashes, insert/get/remove take amortized O(1) time;
-// doubling and rehashing keep the load factor at or below 0.75.
+// Hash map with flat linear probing and a shared, replaceable slot Vec.
+// With well-distributed hashes, insert/get/contains/remove take amortized O(1)
+// time; doubling (or same-capacity rehash when tombstones dominate) keeps the
+// occupied load factor at or below 0.75.
 //
-// Map is a value struct, but all mutable state lives behind shared Vec
-// handles. Untouched slots share a zero-capacity bucket, which is
-// replaced before insertion.
-// Copying a Map therefore shares the same logical map, matching the language
-// rule for Vec identity. Operations read buckets[0] at entry, so replacing
-// the bucket vector after growth is visible through every Map alias.
+// Map is a value struct whose mutable state lives behind shared Vec handles,
+// so copying a Map shares the same logical map, matching the language rule for
+// Vec identity. A grow or clear publishes a fresh slot Vec, keeping in-flight
+// read snapshots isolated until their callbacks return.
 //
-// Keys are compared with hash.Hash.equals. Hash functions are
-// non-cryptographic (see std/hash) and are not a security boundary.
+// Keys are compared with hash.Hash.equals. Hash functions are non-cryptographic
+// (see std/hash) and are not a security boundary.
 package map;
 
 import "std/hash" as hash;
@@ -18,52 +17,44 @@ import "std/option" as option;
 import "std/vec" as vec;
 
 const INITIAL_CAPACITY usize = 8;
-// The largest representable usize. Bucket growth must never double past half
-// of this value; see grow.
-const MAX_USIZE usize = ~usize(0);
+const NO_POSITION usize = ~usize(0);
+// Bound reentrant retry loops when a key's Hash/Equals mutates the map on
+// every invocation (matching std/set).
+const MAX_RESTARTS usize = 64;
 
 pub struct Entry[K,V] {
     pub key K;
     pub value V;
 }
 
+enum Slot[K,V] {
+    Empty;
+    Tomb;
+    Occupied(key K, value V);
+}
+
+struct Header {
+    size usize;
+    occupied usize;
+    capacity usize;
+    generation usize;
+}
+
 pub struct Map[K hash.Hash,V] {
-    buckets Vec[Vec[Vec[Entry[K,V]]]];
-    size Vec[usize];
+    table Vec[Vec[Slot[K,V]]];
+    meta Vec[Header];
 }
 
-func empty_buckets[K hash.Hash,V](capacity usize) Vec[Vec[Entry[K,V]]] {
-    return vec.make[Vec[Entry[K,V]]](capacity, vec.empty[Entry[K,V]]());
-}
-
-func ensure_bucket[K hash.Hash,V](buckets Vec[Vec[Entry[K,V]]], index usize) Vec[Entry[K,V]] {
-    let bucket = buckets[index];
-    if vec.capacity(bucket) != 0 {
-        return move bucket;
-    }
-    // A real bucket keeps its capacity after pop. An outer probe may still
-    // hold it when a reentrant callback empties and then refills it.
-    // A small unobserved bucket can keep its first slots beside the Vec
-    // descriptor. Publish the empty bucket before the caller appends.
-    if !__woozy_vec_keep_copy_effects[Vec[Entry[K,V]]]() {
-        let fresh = __woozy_vec_new_reserved[Entry[K,V]](1);
-        buckets[index] = fresh;
-        return move fresh;
-    }
-    let fresh = vec.empty[Entry[K,V]]();
-    vec.reserve(fresh, 1);
-    buckets[index] = fresh;
-    return move fresh;
-}
-
-// new creates an empty map with an initial capacity of eight buckets.
+// new creates an empty map with an initial capacity of eight slots.
 pub func new[K hash.Hash,V]() Map[K,V] {
-    let buckets = [empty_buckets[K,V](INITIAL_CAPACITY)];
-    return Map[K,V](buckets: buckets, size: [usize(0)]);
+    return Map[K,V](
+        table: [vec.make[Slot[K,V]](INITIAL_CAPACITY, Slot[K,V].Empty)],
+        meta: [Header(size: 0, occupied: 0, capacity: INITIAL_CAPACITY, generation: 0)],
+    );
 }
 
 pub func len[K hash.Hash,V](values Map[K,V]) usize {
-    return values.size[0];
+    return values.meta[0].size;
 }
 
 // is_empty reports whether the map has no entries.
@@ -71,191 +62,450 @@ pub func is_empty[K hash.Hash,V](values Map[K,V]) bool {
     return len(values) == 0;
 }
 
-// Capture the table before calling hash, which can re-enter the Map. Use its
-// result as a separate index so the existing table handle can be borrowed.
-func bucket_index[K hash.Hash](key K, capacity usize) usize {
-    // Bucket arrays start at INITIAL_CAPACITY and only grow by doubling.
-    return usize(K.hash(key) & u64(capacity - 1));
+func grow[K hash.Hash,V](values Map[K,V], initial Header) {
+    var header = initial;
+    for var attempt usize = 0; attempt < MAX_RESTARTS; attempt += 1 {
+        if header.occupied <= header.capacity - header.capacity / 4 {
+            return;
+        }
+        let cells = values.table[0];
+        var next_capacity = header.capacity;
+        if header.size > header.capacity / 2 {
+            if header.capacity > NO_POSITION / 2 {
+                // Let Vec report allocation-size overflow instead of wrapping.
+                vec.reserve(cells, NO_POSITION);
+                return;
+            }
+            next_capacity = header.capacity * 2;
+        }
+        let replacement = vec.make[Slot[K,V]](next_capacity, Slot[K,V].Empty);
+        let mask = next_capacity - 1;
+        var aborted = false;
+        for var index usize = 0; index < header.capacity && !aborted; index += 1 {
+            switch cells[index] {
+                case Slot.Occupied(key, value): {
+                    let hashed = K.hash(key);
+                    if values.meta[0].generation != header.generation {
+                        aborted = true;
+                    } else {
+                        var offset = usize(hashed & u64(mask));
+                        var inserted = false;
+                        for !inserted {
+                            switch replacement[offset] {
+                                case Slot.Empty: {
+                                    replacement[offset] = Slot[K,V].Occupied(key: key, value: value);
+                                    inserted = true;
+                                }
+                                case Slot.Tomb: {}
+                                case Slot.Occupied(other_key, other_value): {}
+                            }
+                            offset = (offset + 1) & mask;
+                        }
+                    }
+                }
+                case Slot.Empty: {}
+                case Slot.Tomb: {}
+            }
+        }
+        let now = values.meta[0];
+        if !aborted && now.generation == header.generation {
+            values.table[0] = replacement;
+            values.meta[0] = Header(
+                size: now.size,
+                occupied: now.size,
+                capacity: next_capacity,
+                generation: now.generation + 1,
+            );
+            return;
+        }
+        header = now;
+    }
 }
 
-func find_index[K hash.Hash,V](bucket Vec[Entry[K,V]], key K) option.Option[usize] {
-    // Index loop: an element is replaced only after this loop has ended.
-    for var index usize = 0; index < vec.len(bucket); index += 1 {
-        if K.equals(bucket[index].key, key) {
-            return option.Option[usize].Some(index);
-        }
+func insert_new_at[K hash.Hash,V](values Map[K,V], cells Vec[Slot[K,V]], header Header,
+                                  position usize, is_empty_slot bool, key K, value V) {
+    cells[position] = Slot[K,V].Occupied(key: key, value: value);
+    var next_occupied = header.occupied;
+    if is_empty_slot {
+        next_occupied += 1;
     }
-    return option.Option[usize].None;
+    let updated = Header(
+        size: header.size + 1,
+        occupied: next_occupied,
+        capacity: header.capacity,
+        generation: header.generation + 1,
+    );
+    values.meta[0] = updated;
+    if updated.occupied > updated.capacity - updated.capacity / 4 {
+        grow(values, updated);
+    }
 }
 
-func grow[K hash.Hash,V](values Map[K,V], current Vec[Vec[Entry[K,V]]]) {
-    let capacity = vec.len(current);
-    if capacity > MAX_USIZE / 2 {
-        // A Vec of bucket handles cannot hold this many elements. Let Vec
-        // report the same allocation-size Panic before publishing any state.
-        let rejected = empty_buckets[K,V](MAX_USIZE);
-        return;
-    }
-    let larger = capacity * 2;
-    let buckets = empty_buckets[K,V](larger);
-    for var index usize = 0; index < capacity; index += 1 {
-        let bucket = current[index];
-        for var position usize = 0; position < vec.len(bucket); position += 1 {
-            let entry = bucket[position];
-            let target = bucket_index(entry.key, larger);
-            vec.push(ensure_bucket[K,V](buckets, target), entry);
+func insert_probe[K hash.Hash,V](values Map[K,V], cells Vec[Slot[K,V]], header Header,
+                                 home usize, initial_tomb usize, key K, value V,
+                                 attempt usize) option.Option[V] {
+    let mask = header.capacity - 1;
+    var offset = (home + 1) & mask;
+    var first_tomb = initial_tomb;
+    for offset != home {
+        let position = offset;
+        switch cells[position] {
+            case Slot.Occupied(found_key, found_value): {
+                let equal = K.equals(found_key, key);
+                if values.meta[0].generation != header.generation {
+                    return insert_retry(values, key, value, attempt + 1);
+                }
+                if equal {
+                    cells[position] = Slot[K,V].Occupied(key: found_key, value: value);
+                    values.meta[0] = Header(
+                        size: header.size,
+                        occupied: header.occupied,
+                        capacity: header.capacity,
+                        generation: header.generation + 1,
+                    );
+                    return option.Option[V].Some(found_value);
+                }
+            }
+            case Slot.Empty: {
+                if first_tomb == NO_POSITION {
+                    insert_new_at(values, cells, header, position, true, key, value);
+                } else {
+                    insert_new_at(values, cells, header, first_tomb, false, key, value);
+                }
+                return option.Option[V].None;
+            }
+            case Slot.Tomb: {
+                if first_tomb == NO_POSITION {
+                    first_tomb = position;
+                }
+            }
         }
+        offset = (offset + 1) & mask;
     }
-    values.buckets[0] = buckets;
+    if first_tomb != NO_POSITION {
+        insert_new_at(values, cells, header, first_tomb, false, key, value);
+        return option.Option[V].None;
+    }
+    return insert_retry(values, key, value, attempt + 1);
+}
+
+func insert_retry[K hash.Hash,V](values Map[K,V], key K, value V, attempt usize) option.Option[V] {
+    if attempt >= MAX_RESTARTS {
+        return option.Option[V].None;
+    }
+    let hashed = K.hash(key);
+    let header = values.meta[0];
+    let cells = values.table[0];
+    let home = usize(hashed & u64(header.capacity - 1));
+    switch cells[home] {
+        case Slot.Empty: {
+            insert_new_at(values, cells, header, home, true, key, value);
+            return option.Option[V].None;
+        }
+        case Slot.Occupied(found_key, found_value): {
+            let equal = K.equals(found_key, key);
+            if values.meta[0].generation != header.generation {
+                return insert_retry(values, key, value, attempt + 1);
+            }
+            if equal {
+                cells[home] = Slot[K,V].Occupied(key: found_key, value: value);
+                values.meta[0] = Header(
+                    size: header.size,
+                    occupied: header.occupied,
+                    capacity: header.capacity,
+                    generation: header.generation + 1,
+                );
+                return option.Option[V].Some(found_value);
+            }
+            return insert_probe(values, cells, header, home, NO_POSITION, key, value, attempt);
+        }
+        case Slot.Tomb:
+            return insert_probe(values, cells, header, home, home, key, value, attempt);
+    }
 }
 
 // insert replaces an existing value or adds a new entry. It returns the
 // previous value when the key was already present.
 pub func insert[K hash.Hash,V](values Map[K,V], key K, value V) option.Option[V] {
-    let buckets = values.buckets[0];
-    let capacity = vec.len(buckets);
-    let index = bucket_index(key, capacity);
-    var bucket = buckets[index];
-    switch find_index(bucket, key) {
-        case option.Option.Some(position): {
-            // Foreign retain/release callbacks can observe the ordinary copy.
-            if __woozy_map_probe_requires_copy[Vec[Vec[Entry[K,V]]]](values.buckets) {
-                let previous = bucket[position].value;
-                bucket[position].value = value;
-                return option.Option[V].Some(previous);
-            }
-            let previous = option.Option[V].Some(bucket[position].value);
-            bucket[position].value = value;
-            return move previous;
-        }
-        case option.Option.None: {
-            // An untouched bucket is empty, so the search called no equality
-            // callback. Only replace that sentinel when inserting a new key.
-            if vec.capacity(bucket) == 0 {
-                bucket = ensure_bucket[K,V](buckets, index);
-            }
-            vec.push(bucket, Entry[K,V](key: key, value: value));
-            values.size[0] = values.size[0] + 1;
-            if values.size[0] > capacity - capacity / 4 {
-                grow(values, buckets);
-            }
+    let hashed = K.hash(key);
+    let header = values.meta[0];
+    let cells = values.table[0];
+    let home = usize(hashed & u64(header.capacity - 1));
+    switch cells[home] {
+        case Slot.Empty: {
+            insert_new_at(values, cells, header, home, true, key, value);
             return option.Option[V].None;
         }
+        case Slot.Occupied(found_key, found_value): {
+            let equal = K.equals(found_key, key);
+            if values.meta[0].generation != header.generation {
+                return insert_retry(values, key, value, 1);
+            }
+            if equal {
+                cells[home] = Slot[K,V].Occupied(key: found_key, value: value);
+                values.meta[0] = Header(
+                    size: header.size,
+                    occupied: header.occupied,
+                    capacity: header.capacity,
+                    generation: header.generation + 1,
+                );
+                return option.Option[V].Some(found_value);
+            }
+            return insert_probe(values, cells, header, home, NO_POSITION, key, value, 0);
+        }
+        case Slot.Tomb:
+            return insert_probe(values, cells, header, home, home, key, value, 0);
     }
+}
+
+func probe_get[K hash.Hash,V](cells Vec[Slot[K,V]], header Header, home usize, key K) option.Option[V] {
+    let mask = header.capacity - 1;
+    var offset = (home + 1) & mask;
+    for offset != home {
+        switch cells[offset] {
+            case Slot.Occupied(found_key, found_value): {
+                if K.equals(found_key, key) {
+                    return option.Option[V].Some(found_value);
+                }
+            }
+            case Slot.Empty:
+                return option.Option[V].None;
+            case Slot.Tomb: {}
+        }
+        offset = (offset + 1) & mask;
+    }
+    return option.Option[V].None;
 }
 
 // get returns a copy of the stored value; owned values are retained by the
 // returned Option and can outlive the map.
 pub func get[K hash.Hash,V](values Map[K,V], key K) option.Option[V] {
-    let buckets = values.buckets[0];
-    let index = bucket_index(key, vec.len(buckets));
-    let bucket = buckets[index];
-    for var position usize = 0; position < vec.len(bucket); position += 1 {
-        if K.equals(bucket[position].key, key) {
-            // Equality can re-enter the map and replace the matched slot.
-            return option.Option[V].Some(bucket[position].value);
-        }
+    // Capture the table before calling hash, which may re-enter the Map.
+    let header = values.meta[0];
+    let cells = values.table[0];
+    let hashed = K.hash(key);
+    if header.size == 0 {
+        return option.Option[V].None;
     }
-    return option.Option[V].None;
+    let home = usize(hashed & u64(header.capacity - 1));
+    switch cells[home] {
+        case Slot.Occupied(found_key, found_value): {
+            if K.equals(found_key, key) {
+                return option.Option[V].Some(found_value);
+            }
+            return probe_get(cells, header, home, key);
+        }
+        case Slot.Empty:
+            return option.Option[V].None;
+        case Slot.Tomb:
+            return probe_get(cells, header, home, key);
+    }
 }
 
-// contains follows get's captured table, hash and bucket selection.
-pub func contains[K hash.Hash,V](values Map[K,V], key K) bool {
-    // The compiler inspects the entry type without touching the table.
-    // Keep the original copy and drop when either can call foreign code.
-    if __woozy_map_probe_requires_copy[Vec[Vec[Entry[K,V]]]](values.buckets) {
-        switch get(values, key) {
-            case option.Option.Some(found): return true;
-            case option.Option.None: return false;
+func probe_contains[K hash.Hash,V](cells Vec[Slot[K,V]], header Header, home usize, key K) bool {
+    let mask = header.capacity - 1;
+    var offset = (home + 1) & mask;
+    for offset != home {
+        switch cells[offset] {
+            case Slot.Occupied(found_key, found_value): {
+                if K.equals(found_key, key) {
+                    return true;
+                }
+            }
+            case Slot.Empty:
+                return false;
+            case Slot.Tomb: {}
         }
-    }
-    let buckets = values.buckets[0];
-    let index = bucket_index(key, vec.len(buckets));
-    let bucket = buckets[index];
-    for var position usize = 0; position < vec.len(bucket); position += 1 {
-        if K.equals(bucket[position].key, key) {
-            if position < vec.len(bucket) { return true; }
-            // Match get's bounds failure when equality removes the slot.
-            let rejected = bucket[position];
-            return true;
-        }
+        offset = (offset + 1) & mask;
     }
     return false;
 }
 
-// remove deletes an entry and returns the removed value. Removal uses
-// swap-with-last inside the bucket, so it is O(bucket length). Capacity is
-// not shrunk.
-pub func remove[K hash.Hash,V](values Map[K,V], key K) option.Option[V] {
-    let buckets = values.buckets[0];
-    let index = bucket_index(key, vec.len(buckets));
-    let bucket = buckets[index];
-    switch find_index(bucket, key) {
-        case option.Option.Some(position): {
-            // An external retain or release can observe the order of the old
-            // replacement, pop and count update, so keep that path for such entries.
-            if !__woozy_map_probe_requires_copy[Vec[Vec[Entry[K,V]]]](values.buckets) {
-                let removed = __woozy_map_swap_take[Entry[K,V]](bucket, position);
-                values.size[0] = values.size[0] - 1;
-                return option.Option[V].Some(removed.value);
+// contains follows get's captured table and hash semantics.
+pub func contains[K hash.Hash,V](values Map[K,V], key K) bool {
+    let header = values.meta[0];
+    let cells = values.table[0];
+    let hashed = K.hash(key);
+    if header.size == 0 {
+        return false;
+    }
+    let home = usize(hashed & u64(header.capacity - 1));
+    switch cells[home] {
+        case Slot.Occupied(found_key, found_value): {
+            if K.equals(found_key, key) {
+                return true;
             }
-            let removed = bucket[position].value;
-            let last = vec.len(bucket) - 1;
-            if position != last {
-                bucket[position] = bucket[last];
-            }
-            let discarded = vec.pop(bucket);
-            values.size[0] = values.size[0] - 1;
-            return option.Option[V].Some(removed);
+            return probe_contains(cells, header, home, key);
         }
-        case option.Option.None: return option.Option[V].None;
+        case Slot.Empty:
+            return false;
+        case Slot.Tomb:
+            return probe_contains(cells, header, home, key);
     }
 }
 
-// clear removes all entries and resets the bucket array to the initial
-// capacity. Existing aliases observe the cleared map.
+func probe_remove[K hash.Hash,V](values Map[K,V], cells Vec[Slot[K,V]], header Header,
+                                 home usize, key K, attempt usize) option.Option[V] {
+    let mask = header.capacity - 1;
+    var offset = (home + 1) & mask;
+    for offset != home {
+        let position = offset;
+        switch cells[position] {
+            case Slot.Occupied(found_key, found_value): {
+                let equal = K.equals(found_key, key);
+                if values.meta[0].generation != header.generation {
+                    return remove_retry(values, key, attempt + 1);
+                }
+                if equal {
+                    cells[position] = Slot[K,V].Tomb;
+                    values.meta[0] = Header(
+                        size: header.size - 1,
+                        occupied: header.occupied,
+                        capacity: header.capacity,
+                        generation: header.generation + 1,
+                    );
+                    return option.Option[V].Some(found_value);
+                }
+            }
+            case Slot.Empty:
+                return option.Option[V].None;
+            case Slot.Tomb: {}
+        }
+        offset = (offset + 1) & mask;
+    }
+    return option.Option[V].None;
+}
+
+func remove_retry[K hash.Hash,V](values Map[K,V], key K, attempt usize) option.Option[V] {
+    if attempt >= MAX_RESTARTS {
+        return option.Option[V].None;
+    }
+    let hashed = K.hash(key);
+    let header = values.meta[0];
+    if header.size == 0 {
+        return option.Option[V].None;
+    }
+    let cells = values.table[0];
+    let home = usize(hashed & u64(header.capacity - 1));
+    switch cells[home] {
+        case Slot.Empty:
+            return option.Option[V].None;
+        case Slot.Occupied(found_key, found_value): {
+            let equal = K.equals(found_key, key);
+            if values.meta[0].generation != header.generation {
+                return remove_retry(values, key, attempt + 1);
+            }
+            if equal {
+                cells[home] = Slot[K,V].Tomb;
+                values.meta[0] = Header(
+                    size: header.size - 1,
+                    occupied: header.occupied,
+                    capacity: header.capacity,
+                    generation: header.generation + 1,
+                );
+                return option.Option[V].Some(found_value);
+            }
+            return probe_remove(values, cells, header, home, key, attempt);
+        }
+        case Slot.Tomb:
+            return probe_remove(values, cells, header, home, key, attempt);
+    }
+}
+
+// remove deletes an entry and returns the removed value. Capacity is not
+// shrunk; tombstones are reclaimed on the next rehash.
+pub func remove[K hash.Hash,V](values Map[K,V], key K) option.Option[V] {
+    let hashed = K.hash(key);
+    let header = values.meta[0];
+    if header.size == 0 {
+        return option.Option[V].None;
+    }
+    let cells = values.table[0];
+    let home = usize(hashed & u64(header.capacity - 1));
+    switch cells[home] {
+        case Slot.Empty:
+            return option.Option[V].None;
+        case Slot.Occupied(found_key, found_value): {
+            let equal = K.equals(found_key, key);
+            if values.meta[0].generation != header.generation {
+                return remove_retry(values, key, 1);
+            }
+            if equal {
+                cells[home] = Slot[K,V].Tomb;
+                values.meta[0] = Header(
+                    size: header.size - 1,
+                    occupied: header.occupied,
+                    capacity: header.capacity,
+                    generation: header.generation + 1,
+                );
+                return option.Option[V].Some(found_value);
+            }
+            return probe_remove(values, cells, header, home, key, 0);
+        }
+        case Slot.Tomb:
+            return probe_remove(values, cells, header, home, key, 0);
+    }
+}
+
+// clear removes all entries and resets the slot table to the initial capacity.
+// Existing aliases observe the cleared map, while in-flight read snapshots
+// remain isolated until they finish.
 pub func clear[K hash.Hash,V](values Map[K,V]) {
-    values.size[0] = 0;
-    let buckets = empty_buckets[K,V](INITIAL_CAPACITY);
-    values.buckets[0] = buckets;
+    let header = values.meta[0];
+    values.table[0] = vec.make[Slot[K,V]](INITIAL_CAPACITY, Slot[K,V].Empty);
+    values.meta[0] = Header(
+        size: 0,
+        occupied: 0,
+        capacity: INITIAL_CAPACITY,
+        generation: header.generation + 1,
+    );
 }
 
 // keys, values and entries return snapshots. Mutating the map afterwards
 // does not invalidate the returned Vec.
 pub func keys[K hash.Hash,V](values Map[K,V]) Vec[K] {
+    let header = values.meta[0];
+    let cells = values.table[0];
     let out = vec.empty[K]();
-    vec.reserve(out, len(values));
-    let buckets = values.buckets[0];
-    for var index usize = 0; index < vec.len(buckets); index += 1 {
-        let bucket = buckets[index];
-        for var position usize = 0; position < vec.len(bucket); position += 1 {
-            vec.push(out, bucket[position].key);
+    vec.reserve(out, header.size);
+    for var index usize = 0; index < header.capacity; index += 1 {
+        switch cells[index] {
+            case Slot.Occupied(key, value):
+                vec.push(out, key);
+            case Slot.Empty: {}
+            case Slot.Tomb: {}
         }
     }
     return out;
 }
 
 pub func values[K hash.Hash,V](values Map[K,V]) Vec[V] {
+    let header = values.meta[0];
+    let cells = values.table[0];
     let out = vec.empty[V]();
-    vec.reserve(out, len(values));
-    let buckets = values.buckets[0];
-    for var index usize = 0; index < vec.len(buckets); index += 1 {
-        let bucket = buckets[index];
-        for var position usize = 0; position < vec.len(bucket); position += 1 {
-            vec.push(out, bucket[position].value);
+    vec.reserve(out, header.size);
+    for var index usize = 0; index < header.capacity; index += 1 {
+        switch cells[index] {
+            case Slot.Occupied(key, value):
+                vec.push(out, value);
+            case Slot.Empty: {}
+            case Slot.Tomb: {}
         }
     }
     return out;
 }
 
 pub func entries[K hash.Hash,V](values Map[K,V]) Vec[Entry[K,V]] {
+    let header = values.meta[0];
+    let cells = values.table[0];
     let out = vec.empty[Entry[K,V]]();
-    vec.reserve(out, len(values));
-    let buckets = values.buckets[0];
-    for var index usize = 0; index < vec.len(buckets); index += 1 {
-        let bucket = buckets[index];
-        for var position usize = 0; position < vec.len(bucket); position += 1 {
-            vec.push(out, bucket[position]);
+    vec.reserve(out, header.size);
+    for var index usize = 0; index < header.capacity; index += 1 {
+        switch cells[index] {
+            case Slot.Occupied(key, value):
+                vec.push(out, Entry[K,V](key: key, value: value));
+            case Slot.Empty: {}
+            case Slot.Tomb: {}
         }
     }
     return out;

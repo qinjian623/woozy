@@ -25,8 +25,10 @@ func main() i32 {
     let entry = Key(id: 10, target: target, remove_match: false);
     let data Vec[i32] = [19];
     map.insert(values, entry, data);
-    // equals removes the matched slot before contains can confirm the hit.
+    // equals removes the matched slot during contains; flat probing linearizes
+    // at the equality match (matching std/set) without panicking.
     let query = Key(id: 10, target: target, remove_match: true);
-    map.contains(values, query);
-    return 1;
+    if !map.contains(values, query) { return 1; }
+    if !map.is_empty(values) { return 2; }
+    return 0;
 }

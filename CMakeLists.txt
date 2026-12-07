@@ -242,8 +242,26 @@ if(BUILD_TESTING)
     endif()
   endfunction()
   lang_add_stdlib_panic_fixture(deque_overflow stdlib_containers/oversized_reserve allocation-size-overflow)
-  lang_add_stdlib_panic_fixture(map.contains_reentry stdlib_containers/panic-map-contains-reentry vec-index)
-  lang_add_stdlib_panic_fixture(map.remove_reentry stdlib_containers/panic-map-remove-reentry vec-index)
+  if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
+    foreach(opt IN ITEMS 0 2)
+      add_test(NAME stdlib.map.contains_reentry.native-o${opt}
+        COMMAND "${LANG_TEST_PYTHON}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py"
+          "${LANG_TEST_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_containers/panic-map-contains-reentry/lang.toml"
+          native-o${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(stdlib.map.contains_reentry.native-o${opt} PROPERTIES TIMEOUT 240)
+    endforeach()
+  endif()
+  if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
+    foreach(opt IN ITEMS 0 2)
+      add_test(NAME stdlib.map.remove_reentry.native-o${opt}
+        COMMAND "${LANG_TEST_PYTHON}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/stdlib_project_test.py"
+          "${LANG_TEST_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_containers/panic-map-remove-reentry/lang.toml"
+          native-o${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(stdlib.map.remove_reentry.native-o${opt} PROPERTIES TIMEOUT 240)
+    endforeach()
+  endif()
   lang_add_stdlib_panic_fixture(vec.owning_pop_pinned stdlib_containers/panic-owning-pop-pinned active-iteration)
   lang_add_stdlib_panic_fixture(heap.compare_alias_push stdlib_containers/panic-reentrant-push active-iteration)
   lang_add_stdlib_panic_fixture(sort.compare_alias_push stdlib_sort/fixtures/panic-compare-alias-push active-iteration)

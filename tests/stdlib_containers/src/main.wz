@@ -1447,6 +1447,23 @@ impl hash.Hash for MapKey {
     func equals(left Self, right Self) bool { return left.id == right.id; }
 }
 
+func test_set_tombstone_churn() i32 {
+    let values = set.new[i64]();
+    for var id i64 = 0; id < 256; id += 1 { set.add(values, id); }
+    for var id i64 = 4; id < 256; id += 1 { set.remove(values, id); }
+    if set.len(values) != 4 { return 355; }
+    for var id i64 = 1000; id < 11000; id += 1 {
+        if !set.add(values, id) { return 356; }
+        if !set.contains(values, id) || set.contains(values, id + 100000) { return 357; }
+        if !set.remove(values, id) { return 358; }
+    }
+    if set.len(values) != 4 { return 359; }
+    for var id i64 = 0; id < 4; id += 1 {
+        if !set.contains(values, id) { return 360; }
+    }
+    return 0;
+}
+
 func test_map_bucket_growth() i32 {
     let values = map.new[MapKey,i32]();
     let alias = values;
@@ -1555,7 +1572,7 @@ func test_map_hash_snapshot() i32 {
 func test_map_match_position_after_removal() i32 {
     let values = map.new[ReentrantMapKey,Vec[i32]]();
     let target = box.new(values);
-    // These three keys occupy one bucket in insertion order.
+    // These three keys share the same initial home slot (mod 8 == 2).
     for var id i32 = 2; id <= 18; id += 8 {
         let key = ReentrantMapKey(id: id, target: target, calls: [], hash_calls: [],
             remove_on_match: false, replacement: []);
@@ -1564,9 +1581,10 @@ func test_map_match_position_after_removal() i32 {
     let calls Vec[i32] = [0];
     let query = ReentrantMapKey(id: 10, target: target, calls: calls, hash_calls: [],
         remove_on_match: true, replacement: []);
-    // The nested removal swaps key 18 into the matched position.
+    // Flat probing binds the matched entry before equals runs, so a reentrant
+    // removal still returns the matched key's own value (10), never an unrelated key.
     switch map.get(values, query) {
-        case option.Option.Some(found): { if found[0] != 18 { return 431; } }
+        case option.Option.Some(found): { if found[0] != 10 { return 431; } }
         case option.Option.None: return 432;
     }
     if calls[0] != 1 || map.len(values) != 2 { return 433; }
@@ -1582,26 +1600,52 @@ func test_map_refill_during_lookup() i32 {
     let entry = ReentrantMapKey(id: 10, target: target, calls: [], hash_calls: [],
         remove_on_match: false, replacement: []);
     map.insert(values, entry, [19]);
-    // The callback empties and refills the same bucket while get holds it.
+    // The callback removes and refills key 10 with [20] during get's equals.
     let calls Vec[i32] = [0];
     let query = ReentrantMapKey(id: 10, target: target, calls: calls, hash_calls: [],
         remove_on_match: true, replacement: [20]);
     switch map.get(values, query) {
         case option.Option.Some(found): {
-            if found[0] != 20 { return 435; }
+            if found[0] != 19 { return 435; }
         }
         case option.Option.None: return 436;
     }
     if map.len(values) != 1 || calls[0] != 1 { return 437; }
-    // Overwrite must use that same bucket after the reentrant replacement.
-    switch map.insert(values, query, [21]) {
+    switch map.get(values, entry) {
+        case option.Option.Some(found): { if found[0] != 20 { return 438; } }
+        case option.Option.None: return 439;
+    }
+    // An always-mutating callback during insert must stay bounded and leave the
+    // map consistent (single entry, no duplicates, no panic).
+    let ignored = map.insert(values, query, [21]);
+    if map.len(values) != 1 || calls[0] < 2 { return 472; }
+    // A subsequent non-reentrant overwrite cleanly updates the live entry.
+    switch map.insert(values, entry, [21]) {
         case option.Option.Some(previous): { if previous[0] != 20 { return 470; } }
         case option.Option.None: return 471;
     }
-    if map.len(values) != 1 || calls[0] != 2 { return 472; }
     switch map.get(values, entry) {
         case option.Option.Some(found): { if found[0] != 21 { return 473; } }
         case option.Option.None: return 474;
+    }
+    return 0;
+}
+
+func test_map_tombstone_churn() i32 {
+    let values = map.new[i64,i64]();
+    for var i i64 = 0; i < 10000; i += 1 {
+        map.insert(values, i, i * 2);
+        if i > 0 {
+            switch map.remove(values, i - 1) {
+                case option.Option.Some(v): { if v != (i - 1) * 2 { return 495; } }
+                case option.Option.None: return 496;
+            }
+        }
+    }
+    if map.len(values) != 1 { return 497; }
+    switch map.get(values, 9999) {
+        case option.Option.Some(v): { if v != 19998 { return 498; } }
+        case option.Option.None: return 499;
     }
     return 0;
 }
@@ -1702,6 +1746,8 @@ func main() i32 {
     if failure != 0 { return failure; }
     failure = test_set_union_reentrant_growth();
     if failure != 0 { return failure; }
+    failure = test_set_tombstone_churn();
+    if failure != 0 { return failure; }
     failure = test_map_bucket_growth();
     if failure != 0 { return failure; }
     failure = test_map_contains_reentry();
@@ -1711,6 +1757,8 @@ func main() i32 {
     failure = test_map_match_position_after_removal();
     if failure != 0 { return failure; }
     failure = test_map_refill_during_lookup();
+    if failure != 0 { return failure; }
+    failure = test_map_tombstone_churn();
     if failure != 0 { return failure; }
     return test_map_overwrite_result_lifetime();
 }
