@@ -148,31 +148,33 @@ static inline uintptr_t node_address(const Node &node) noexcept {
 // In-place heapsort by object address.  Addresses are compared as integers so
 // unrelated pointers are never ordered with operator<.  The runtime uses no
 // libc qsort or heap allocation here.
-static void sift_down(Node *nodes, uint64_t root, uint64_t end) noexcept {
+static void sift_down(Node *nodes, uint64_t root, uint64_t end,
+                      const Node &pending) noexcept {
+  const uintptr_t address = node_address(pending);
   for (;;) {
     const uint64_t left = root * 2 + 1;
-    if (left >= end) return;
+    if (left >= end) break;
     uint64_t child = left;
     if (left + 1 < end &&
         node_address(nodes[left]) < node_address(nodes[left + 1]))
       child = left + 1;
-    if (node_address(nodes[root]) >= node_address(nodes[child])) return;
-    const Node temporary = nodes[root];
+    if (address >= node_address(nodes[child])) break;
     nodes[root] = nodes[child];
-    nodes[child] = temporary;
     root = child;
   }
+  nodes[root] = pending;
 }
 
 static void sort_nodes(Node *nodes, uint64_t count) noexcept {
   if (count < 2) return;
-  for (uint64_t root = count / 2; root > 0; --root)
-    sift_down(nodes, root - 1, count);
+  for (uint64_t root = count / 2; root > 0; --root) {
+    const Node pending = nodes[root - 1];
+    sift_down(nodes, root - 1, count, pending);
+  }
   for (uint64_t end = count - 1; end > 0; --end) {
-    const Node temporary = nodes[0];
-    nodes[0] = nodes[end];
-    nodes[end] = temporary;
-    sift_down(nodes, 0, end);
+    const Node pending = nodes[end];
+    nodes[end] = nodes[0];
+    sift_down(nodes, 0, end, pending);
   }
 }
 
