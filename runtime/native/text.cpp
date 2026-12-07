@@ -888,31 +888,79 @@ extern "C" void lang_text_join_ranges_v1(
   const auto *ends = static_cast<const uint64_t *>(ranges->data);
   const uint64_t gaps = ranges->length / 2 - 1;
   if (gaps && separator->bytes > kMax / gaps) panic(6);
-  uint64_t bytes = gaps * separator->bytes;
+  const auto separator_bytes = gaps * separator->bytes;
+  uint64_t bytes = separator_bytes;
   uint64_t points = gaps * separator->length;
-  // Count consecutive ranges as a single span. Still validate every cut:
-  // a separator may only be inserted between complete UTF-8 scalars.
   uint64_t run_start = ends[0], run_end = run_start;
   if (!cursor_boundary(*source, run_start)) panic(9);
   auto run_points = [&]() {
-    // LangText already records the scalar count of the complete source.
-    if (run_start == 0 && run_end == source->bytes) return source->length;
     return cursor_span_length(*source, run_start, run_end);
   };
-  for (uint64_t i = 0; i < ranges->length; i += 2) {
-    const auto start = ends[i], end = ends[i + 1];
-    if (start > end || !cursor_boundary(*source, end)) panic(9);
-    if (start != run_end) {
-      if (!cursor_boundary(*source, start)) panic(9);
-      points += run_points();
-      run_start = start;
+  bool ordered = true;
+  auto validate_ranges = [&]<bool TryComplement>() {
+    // Still validate every cut. A separator may only be inserted between
+    // complete UTF-8 scalars.
+    for (uint64_t i = 0; i < ranges->length; i += 2) {
+      const auto start = ends[i], end = ends[i + 1];
+      if (start > end || !cursor_boundary(*source, end)) panic(9);
+      if (start != run_end) {
+        if (!cursor_boundary(*source, start)) panic(9);
+        if constexpr (TryComplement) {
+          if (start < run_end) ordered = false;
+        } else {
+          points += run_points();
+        }
+        run_start = start;
+      }
+      run_end = end;
+      const auto width = end - start;
+      if (width > kMax - bytes) panic(6);
+      bytes += width;
     }
-    run_end = end;
-    const auto width = end - start;
-    if (width > kMax - bytes) panic(6);
-    bytes += width;
+    if constexpr (!TryComplement) points += run_points();
+  };
+
+  const auto last = ends[ranges->length - 1];
+  const auto extent = last >= run_start && last <= source->bytes ? last - run_start : 0;
+  // Ordered ranges cannot retain more than their combined extent. Only
+  // consider a second pass if its endpoint table could cost fewer bytes
+  // to read than the largest possible saving in scalar counting.
+  const bool try_complement = source->bytes != source->length &&
+      extent > source->bytes / 2 &&
+      ranges->length < (extent - (source->bytes - extent)) / sizeof(*ends);
+  if (!try_complement) {
+    validate_ranges.operator()<false>();
+  } else {
+    validate_ranges.operator()<true>();
+    const auto kept_bytes = bytes - separator_bytes;
+    if (ordered && kept_bytes == source->bytes) {
+      points += source->length;
+    } else if (ordered && source->bytes - kept_bytes < kept_bytes) {
+      // Count the smaller complement and subtract it from the cached total.
+      uint64_t retained = source->length;
+      uint64_t offset = 0;
+      for (uint64_t i = 0; i < ranges->length; i += 2) {
+        const auto start = ends[i];
+        if (start != offset) retained -= cursor_span_length(*source, offset, start);
+        offset = ends[i + 1];
+      }
+      if (offset < source->bytes)
+        retained -= cursor_span_length(*source, offset, source->bytes);
+      points += retained;
+    } else {
+      // Overlap, reordering, or unexpectedly little retained text: count
+      // the kept runs with their original multiplicity.
+      uint64_t start = ends[0], end = start;
+      for (uint64_t i = 0; i < ranges->length; i += 2) {
+        if (ends[i] != end) {
+          points += cursor_span_length(*source, start, end);
+          start = ends[i];
+        }
+        end = ends[i + 1];
+      }
+      points += cursor_span_length(*source, start, end);
+    }
   }
-  points += run_points();
   auto result = allocate(bytes, points);
   if (bytes) {
     auto *dest = const_cast<uint8_t *>(result.data);

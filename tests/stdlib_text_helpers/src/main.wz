@@ -458,8 +458,36 @@ func check_byte_slice() i32 {
     return 0;
 }
 
+func check_join_cursor_ranges() i32 {
+    let source = "中é😀尾z";
+    let large = text.join_cursor_ranges(source,[0,5,9,13],"•");
+    if large != "中é•尾z" || text.len(large) != 5 ||
+       text.byte_len(large) != 12 { return 1890; }
+    let small = text.join_cursor_ranges(source,[3,5,12,13],"\0");
+    if small != "é\0z" || text.len(small) != 3 { return 1891; }
+    let reordered = text.join_cursor_ranges(source,[5,9,0,3,5,9],"|");
+    if reordered != "😀|中|😀" || text.len(reordered) != 5 { return 1892; }
+    let adjacent = text.join_cursor_ranges(source,[0,0,0,5,5,5,5,13,13,13],"=");
+    if adjacent != "=中é==😀尾z=" || text.len(adjacent) != 9 { return 1893; }
+    let ascii = text.join_cursor_ranges("abc",[0,2,1,3],"é");
+    if ascii != "abébc" || text.len(ascii) != 5 ||
+       text.byte_len(ascii) != 6 { return 1894; }
+    let left = text.repeat("中😀",72);
+    let right = text.repeat("é尾",53);
+    let long_source = left + "~" + right;
+    let gap = u64(text.byte_len(left));
+    let end = u64(text.byte_len(long_source));
+    let complement = text.join_cursor_ranges(long_source,[0,gap,gap+1,end],"é");
+    if complement != left + "é" + right || text.len(complement) != 251 { return 1895; }
+    let repeated = text.join_cursor_ranges(long_source,[0,gap,0,gap,gap+1,end],"");
+    if repeated != left + left + right || text.len(repeated) != 394 { return 1896; }
+    return 0;
+}
+
 func main() i32 {
     var code = check_byte_slice();
+    if code != 0 { return code; }
+    code = check_join_cursor_ranges();
     if code != 0 { return code; }
     code = check_split_whitespace();
     if code != 0 { return code; }
