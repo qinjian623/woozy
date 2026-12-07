@@ -208,8 +208,17 @@ pub func pop_back[T](values Deque[T]) option.Option[T] {
     let tail = ring - state.head;
     var position = offset - tail;
     if offset < tail { position = state.head + offset; }
+    let next = Cursor(head:state.head,length:offset,capacity:ring);
+    // The checked transfer publishes the cursor and takes an owned Some.
+    // A declined transfer has not touched either the cursor or the slot.
+    let taken = __woozy_vec_try_take_option_with_state[T,Cursor](
+        values.slots, position, values.cursor, next);
+    switch taken {
+        case option.Option.Some(_): return move taken;
+        case option.Option.None: {}
+    }
     let stored = values.slots[position];
-    box.set(values.cursor, Cursor(head:state.head,length:state.length - 1,capacity:ring));
+    box.set(values.cursor, next);
     values.slots[position] = option.Option[T].None;
     return move stored;
 }

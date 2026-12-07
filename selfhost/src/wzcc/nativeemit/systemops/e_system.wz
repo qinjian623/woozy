@@ -1881,6 +1881,25 @@ func e_vec_swap_take(value emitcore.Value, index emitcore.Value, element usize, 
     return e_vec_move_finish(blocks.done, typed_value, typed_end, fallback_value, inout state);
 }
 
+// An owner is either a built-in pointer handle or the sole field of a
+// nominal wrapper. Do not inspect aggregate layouts with arbitrary callbacks.
+func e_vec_pointer_owner_type(element usize, state inout emitcore.Emitter)
+    option.Option[usize] throws emitcore.Error {
+    var owner_type = element;
+    let declared = emitcore.type_of(state, element);
+    if emitcore.b_kind_is(declared.kind, model.TypeKind.NominalStruct) {
+        let fields = emitcore.aggregate_fields(element, option.Option[usize].None, inout state);
+        if vec.len(fields) != 1 { return option.Option[usize].None; }
+        owner_type = fields[0].type_id;
+    }
+    let owner = emitcore.type_of(state, owner_type);
+    if emitcore.b_kind_is(owner.kind, model.TypeKind.Vec) ||
+       emitcore.b_kind_is(owner.kind, model.TypeKind.BoxCell) {
+        return option.Option[usize].Some(owner_type);
+    }
+    return option.Option[usize].None;
+}
+
 // Try the owning swap-take only for the pointer-sized built-in handle shapes.
 // Every rejected case leaves the Vec unchanged for the public fallback.
 func e_vec_try_swap_take(value emitcore.Value, index emitcore.Value, element usize,
@@ -1892,17 +1911,13 @@ func e_vec_try_swap_take(value emitcore.Value, index emitcore.Value, element usi
        !state.c.single_thread_vec_refs || emitvalues.map_probe_requires_copy(element, inout state) {
         return none;
     }
-    var owner_type = element;
-    let declared = emitcore.type_of(state, element);
-    if emitcore.b_kind_is(declared.kind, model.TypeKind.NominalStruct) {
-        let fields = emitcore.aggregate_fields(element, option.Option[usize].None, inout state);
-        if vec.len(fields) != 1 { return none; }
-        owner_type = fields[0].type_id;
+    var owner_type usize = 0;
+    switch e_vec_pointer_owner_type(element, inout state) {
+        case option.Option.Some(type_id): owner_type = type_id;
+        case option.Option.None: return none;
     }
     let owner = emitcore.type_of(state, owner_type);
-    let is_vec = emitcore.b_kind_is(owner.kind, model.TypeKind.Vec);
     let is_box = emitcore.b_kind_is(owner.kind, model.TypeKind.BoxCell);
-    if !is_vec && !is_box { return none; }
 
     let runtime = emitvalues.vec_rc_requires_runtime(inout state);
     let inline_rc = emitvalues.c_binop("xor", "i1", runtime.reference, "true", inout state);
@@ -2015,6 +2030,119 @@ func e_vec_try_swap_take(value emitcore.Value, index emitcore.Value, element usi
         element_layout, span, inout state);
     let moved = e_vec_move_finish(blocks.done, typed, typed_end, fallback, inout state);
     return emitvalues.e_stdlib_finish(result, moved, inout state);
+}
+
+// Transfer a Some from an initialized slot only after every check succeeds.
+// The caller owns the original read/cursor update/set fallback.
+func e_vec_try_take_option_with_state(instruction nativeir.Instruction,
+                                      args Vec[emitcore.Value],
+                                      state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let slot_type = instruction.type_id;
+    let layout = emitcore.lower_type(slot_type, inout state);
+    let none = emitvalues.e_zero(layout);
+    if !state.c.single_thread_vec_refs ||
+       emitvalues.type_owns_c_resource(slot_type, inout state) ||
+       !emitvalues.gc_type_graph_acyclic(slot_type, inout state) {
+        return none;
+    }
+
+    let element = emitcore.type_of(state, slot_type).type_args[0];
+    var owner_type usize = 0;
+    switch e_vec_pointer_owner_type(element, inout state) {
+        case option.Option.Some(type_id): owner_type = type_id;
+        case option.Option.None: return none;
+    }
+    let owner = emitcore.type_of(state, owner_type);
+    let cursor_type = emitcore.value_type(state, instruction.inputs[2]);
+    let cursor_element = e_box_element(cursor_type, inout state);
+    if !emitvalues.compact_box_element(cursor_element, inout state) { return none; }
+    let cursor_layout = e_box_compact_layout(cursor_element, inout state);
+
+    // The cursor itself requires the compact Box ABI even if the slot
+    // owner is a Vec or a noncompact Box.
+    let vec_allowed = e_gc_free_vec_local_allowed(inout state);
+    let box_marker = emitvalues.c_owner_marker(true, inout state);
+    let box_allowed = emitvalues.c_icmp("ne", "ptr", box_marker.reference, "null", inout state);
+    let markers = emitvalues.c_binop("and", "i1", vec_allowed.reference, box_allowed.reference, inout state);
+    let slots = args[0];
+    let index = args[1];
+    let cursor = emitvalues.c_extract("ptr", args[2], 0, inout state);
+    let have_slots = emitvalues.c_icmp("ne", "ptr", slots.reference, "null", inout state);
+    let have_cursor = emitvalues.c_icmp("ne", "ptr", cursor.reference, "null", inout state);
+    let nonnull = emitvalues.c_binop("and", "i1", have_slots.reference, have_cursor.reference, inout state);
+    let allowed = emitvalues.c_binop("and", "i1", markers.reference, nonnull.reference, inout state);
+    let blocks = e_vec_move_begin(allowed, false, inout state);
+    let fn = emitcore.current_function(state);
+    let inspect = emitcore.new_block(fn, "vec.take_option.inspect", inout state);
+    let payload = emitcore.new_block(fn, "vec.take_option.payload", inout state);
+    let counts = emitcore.new_block(fn, "vec.take_option.counts", inout state);
+    let transfer = emitcore.new_block(fn, "vec.take_option.transfer", inout state);
+
+    let length = emitcore.vec_field(slots, 1, "i64", inout state);
+    let initialized = emitcore.vec_field(slots, 2, "i64", inout state);
+    let in_bounds = emitvalues.c_icmp("ult", "i64", index.reference, length.reference, inout state);
+    let full = emitvalues.c_icmp("eq", "i64", initialized.reference, length.reference, inout state);
+    let iterations = e_vec_iterations_acquire(slots, inout state);
+    let unpinned = emitvalues.c_icmp("eq", "i64", iterations.reference, "0", inout state);
+    let data = emitcore.vec_field(slots, 5, "ptr", inout state);
+    let have_data = emitvalues.c_icmp("ne", "ptr", data.reference, "null", inout state);
+    let stride = emitcore.vec_field(slots, 3, "i64", inout state);
+    let expected_stride = emitcore.stride(slot_type, inout state);
+    let stride_ok = emitvalues.c_icmp("eq", "i64", stride.reference, expected_stride.reference, inout state);
+    let actual_copy = emitcore.vec_field(slots, 6, "ptr", inout state);
+    let actual_drop = emitcore.vec_field(slots, 7, "ptr", inout state);
+    let copy = emitvalues.value_op(slot_type, true, inout state);
+    let drop = emitvalues.value_op(slot_type, false, inout state);
+    let copy_ok = emitvalues.c_icmp("eq", "ptr", actual_copy.reference, copy.reference, inout state);
+    let drop_ok = emitvalues.c_icmp("eq", "ptr", actual_drop.reference, drop.reference, inout state);
+    var valid = in_bounds;
+    for condition in [full, unpinned, have_data, stride_ok, copy_ok, drop_ok] {
+        valid = emitvalues.c_binop("and", "i1", valid.reference, condition.reference, inout state);
+    }
+    emitvalues.c_cond_branch(valid, inspect, blocks.fallback, inout state);
+
+    emitcore.position(inspect, inout state);
+    let address = emitcore.result("ptr", "getelementptr " + layout + ", ptr " +
+        data.reference + ", i64 " + index.reference, inout state);
+    let moved = emitvalues.c_load_tagged(layout, address, inout state);
+    let tag = emitvalues.c_extract("i32", moved, 0, inout state);
+    let some = emitvalues.c_icmp("eq", "i32", tag.reference, "1", inout state);
+    emitvalues.c_cond_branch(some, payload, blocks.fallback, inout state);
+
+    emitcore.position(payload, inout state);
+    let slot = emitcore.enum_payload_slot(slot_type, 1, state);
+    var owner_path = emitcore.number(slot) + ", 0";
+    if owner_type != element { owner_path += ", 0"; }
+    let target = emitcore.result("ptr", "extractvalue " + emitcore.typed(moved) +
+        ", " + owner_path, inout state);
+    let have_target = emitvalues.c_icmp("ne", "ptr", target.reference, "null", inout state);
+    emitvalues.c_cond_branch(have_target, counts, blocks.fallback, inout state);
+
+    emitcore.position(counts, inout state);
+    // Both supported owner layouts start with refs. The original copy
+    // must still take its normal Panic before either store at saturation.
+    let compact_owner = emitcore.b_kind_is(owner.kind, model.TypeKind.BoxCell) &&
+        emitvalues.compact_box_element(owner.type_args[0], inout state);
+    var owner_memory = "";
+    if !compact_owner { owner_memory = emitcore.vec_memory(true, inout state); }
+    let refs = emitcore.result("i64", "load i64, ptr " + target.reference +
+        ", align 8" + owner_memory, inout state);
+    let previous = emitvalues.c_binop("sub", "i64", refs.reference, "1", inout state);
+    let room = emitvalues.c_icmp("ult", "i64", previous.reference, "18446744073709551614", inout state);
+    emitvalues.c_cond_branch(room, transfer, blocks.fallback, inout state);
+
+    emitcore.position(transfer, inout state);
+    let cursor_address = e_box_payload(cursor, inout state);
+    let memory = emitcore.vec_memory(false, inout state);
+    emitcore.append("store " + emitcore.typed(args[3]) + ", ptr " + cursor_address.reference +
+        ", align " + emitcore.number(cursor_layout.alignment) + memory, inout state);
+    emitvalues.c_store_tagged(none, address, inout state);
+    let moved_end = emitcore.here(state);
+    emitvalues.c_branch(blocks.done, inout state);
+
+    emitcore.position(blocks.fallback, inout state);
+    return e_vec_move_finish(blocks.done, moved, moved_end, none, inout state);
 }
 
 // ---- text cursor read fast path --------------------------------------------
@@ -2219,6 +2347,10 @@ func e_value_system_call(instruction nativeir.Instruction,
     switch instruction.system {
         case option.Option.None: throw emitcore.invalid("system operation missing");
         case option.Option.Some(operation): {
+            if operation == 284 {
+                return option.Option[emitcore.Value].Some(
+                    e_vec_try_take_option_with_state(instruction, args, inout state));
+            }
             if operation == 275 {
                 let vec_type = emitcore.type_of(state, emitcore.value_type(state, instruction.inputs[0]));
                 return option.Option[emitcore.Value].Some(e_vec_try_swap_take(args[0], args[1],

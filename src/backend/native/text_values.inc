@@ -579,6 +579,116 @@
     return result;
   }
 
+  llvm::Value *try_vec_take_option_with_state(const ir::Instruction &i,
+                                             llvm::ArrayRef<llvm::Value *> args) {
+    auto *layout = lower_type(i.type);
+    auto *none = llvm::Constant::getNullValue(layout);
+    if (!single_thread_vec_refs ||
+        !gc_type_graph_acyclic(i.type) || type_owns_c_resource(i.type, true))
+      return none;
+
+    const auto &signature = type(i.signature);
+    const auto cursor_type = signature.parameters[2].type;
+    const auto state_type = signature.parameters[3].type;
+    if (!compact_box_element(state_type))
+      return none;
+    const auto fields = aggregates.fields(cursor_type);
+    if (fields.size() != 1)
+      return none;
+    const auto &cell_type = type(fields.front().type);
+    if (cell_type.kind != hir::TypeKind::BoxCell ||
+        cell_type.type_args.size() != 1 || cell_type.type_args[0] != state_type)
+      return none;
+
+    const auto element = type(i.type).type_args.at(0);
+    const auto compact_owner = vec_swap_take_compact_owner(element);
+    if (!compact_owner)
+      return none;
+    const auto &data_layout = module.getDataLayout();
+    const auto bytes = data_layout.getTypeAllocSize(layout).getFixedValue();
+    if (bytes != stride(i.type) || data_layout.getABITypeAlign(layout).value() > 16)
+      return none;
+
+    auto *vec = args[0];
+    auto *index = args[1];
+    auto *cell = builder.CreateExtractValue(args[2], {0});
+    auto *i64 = builder.getInt64Ty();
+    auto *function = builder.GetInsertBlock()->getParent();
+    auto block = [&](const char *name) {
+      return llvm::BasicBlock::Create(context, name, function);
+    };
+    auto *inspect = block("vec.take_option.inspect");
+    auto *read = block("vec.take_option.read");
+    auto *count = block("vec.take_option.count");
+    auto *publish = block("vec.take_option.publish");
+    auto *decline = block("vec.take_option.decline");
+    auto *done = block("vec.take_option.done");
+
+    auto *allowed = builder.CreateAnd(gc_free_vec_local_allowed(),
+        builder.CreateIsNotNull(single_thread_owner_marker(true)));
+    allowed = builder.CreateAnd(allowed, builder.CreateIsNotNull(vec));
+    allowed = builder.CreateAnd(allowed, builder.CreateIsNotNull(cell));
+    builder.CreateCondBr(allowed, inspect, decline);
+
+    builder.SetInsertPoint(inspect);
+    auto *length = vec_field(vec, 1, i64);
+    auto *initialized = vec_field(vec, 2, i64);
+    auto *iterations = builder.CreateLoad(i64, builder.CreateStructGEP(vec_type, vec, 4));
+    iterations->setAtomic(llvm::AtomicOrdering::Acquire);
+    iterations->setAlignment(llvm::Align(8));
+    vec_memory(iterations, true);
+    auto *data = vec_field(vec, 5, builder.getPtrTy());
+    llvm::Value *valid = builder.CreateICmpULT(index, length);
+    valid = builder.CreateAnd(valid, builder.CreateICmpEQ(initialized, length));
+    valid = builder.CreateAnd(valid, builder.CreateICmpEQ(iterations, builder.getInt64(0)));
+    valid = builder.CreateAnd(valid, builder.CreateIsNotNull(data));
+    valid = builder.CreateAnd(valid,
+        builder.CreateICmpEQ(vec_field(vec, 3, i64), builder.getInt64(bytes)));
+    valid = builder.CreateAnd(valid,
+        builder.CreateICmpEQ(vec_field(vec, 6, builder.getPtrTy()), value_op(i.type, true)));
+    valid = builder.CreateAnd(valid,
+        builder.CreateICmpEQ(vec_field(vec, 7, builder.getPtrTy()), value_op(i.type, false)));
+    builder.CreateCondBr(valid, read, decline);
+
+    builder.SetInsertPoint(read);
+    auto *slot = builder.CreateGEP(layout, data, index);
+    auto *value = builder.CreateLoad(layout, slot);
+    vec_memory(value, false);
+    auto *payload = builder.CreateExtractValue(value, {enum_payload_slot(i.type, 1), 0});
+    auto *owner = type(element).kind == hir::TypeKind::NominalStruct
+        ? builder.CreateExtractValue(payload, {0}) : payload;
+    auto *some = builder.CreateICmpEQ(builder.CreateExtractValue(value, {0}),
+                                     builder.getInt32(1));
+    // An inactive enum payload may contain undefined bytes.
+    auto *present = builder.CreateSelect(some, builder.CreateIsNotNull(owner),
+                                         builder.getFalse());
+    builder.CreateCondBr(present, count, decline);
+
+    builder.SetInsertPoint(count);
+    auto *refs = builder.CreateLoad(i64, owner);
+    refs->setAlignment(llvm::Align(8));
+    if (!*compact_owner) vec_memory(refs, true);
+    auto *room = builder.CreateICmpULT(builder.CreateSub(refs, builder.getInt64(1)),
+                                      builder.getInt64(UINT64_MAX - 1));
+    builder.CreateCondBr(room, publish, decline);
+
+    builder.SetInsertPoint(publish);
+    // The original retain had room and the new state has no ARC edges.
+    // Publish the next cursor before clearing the slot. There is no call or
+    // safepoint while moving the slot's one reference to the returned value.
+    vec_memory(builder.CreateStore(args[3], compact_box_payload(cell)), false);
+    vec_memory(builder.CreateStore(none, slot), false);
+    builder.CreateBr(done);
+
+    builder.SetInsertPoint(decline);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    auto *result = builder.CreatePHI(layout, 2);
+    result->addIncoming(value, publish);
+    result->addIncoming(none, decline);
+    return result;
+  }
+
   llvm::Value *value_system_call(const ir::Instruction &i,
                                   llvm::ArrayRef<llvm::Value *> args) {
     using hir::SystemOperation;
@@ -1051,6 +1161,8 @@
     }
     case SystemOperation::vec_try_swap_take:
       return try_vec_swap_take(args[0], args[1], element(), i.type, i.source);
+    case SystemOperation::vec_try_take_option_with_state:
+      return try_vec_take_option_with_state(i, args);
     case SystemOperation::map_swap_take: {
       // This operation returns an element, even when that element is a Vec.
       const auto t = i.type;

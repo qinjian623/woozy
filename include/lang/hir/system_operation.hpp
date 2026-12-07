@@ -128,7 +128,8 @@ enum class SystemOperation : uint16_t {
   text_find_byte_before = 280,
   vec_can_discard_trivial = 281,
   net_prepare_resolver = 282,
-  net_dns_plan_buffer = 283
+  net_dns_plan_buffer = 283,
+  vec_try_take_option_with_state = 284
 };
 struct SystemOperationSpec {
   SystemOperation operation;
@@ -245,7 +246,7 @@ inline constexpr std::array<SystemOperationSpec, 18> concurrency_system_operatio
    "__woozy_atomic_i64_compare_exchange", "bool",
    {"__woozy_AtomicI64", "i64", "i64", ""}, 3, "std/sync"},
 }};
-inline constexpr std::array<SystemOperationSpec, 96> value_system_operations{{
+inline constexpr std::array<SystemOperationSpec, 97> value_system_operations{{
   {SystemOperation::unicode_normalize, "__woozy_unicode_normalize", "string", {"string", "i32"}, 2, "std/unicode"},
   {SystemOperation::unicode_casefold, "__woozy_unicode_casefold", "string", {"string"}, 1, "std/unicode"},
   {SystemOperation::unicode_boundaries, "__woozy_unicode_boundaries", "Vec[usize]", {"string"}, 1, "std/unicode"},
@@ -300,6 +301,8 @@ inline constexpr std::array<SystemOperationSpec, 96> value_system_operations{{
    "bool", {}, 0, "std/vec", 1},
   {SystemOperation::vec_try_swap_take, "__woozy_vec_try_swap_take",
    "Option[A]", {"Vec[A]", "usize"}, 2, "std/vec", 1},
+  {SystemOperation::vec_try_take_option_with_state, "__woozy_vec_try_take_option_with_state",
+   "Option[A]", {"Vec[Option[A]]", "usize", "std/box.Box[B]", "B"}, 4, "std/deque", 2},
   {SystemOperation::map_swap_take, "__woozy_map_swap_take", "A", {"Vec[A]", "usize"}, 2, "std/map", 1},
   {SystemOperation::map_probe_requires_copy, "__woozy_map_probe_requires_copy", "bool", {"Vec[A]"}, 1, "std/map", 1},
   {SystemOperation::num_parse_i64, "__woozy_num_parse_i64", "Result[i64,i32]", {"string"}, 1, "std/strconv"},

@@ -1,3 +1,12 @@
+  // Mirrors runtime/native/box_cell.hpp version 1.
+  static constexpr uint64_t kBoxCellPayloadOffset = 32;
+  static constexpr uint64_t kBoxCellMaxPayloadAlign = 8;
+
+  llvm::Value *compact_box_payload(llvm::Value *cell) {
+    return builder.CreateGEP(builder.getInt8Ty(), cell,
+                             builder.getInt64(kBoxCellPayloadOffset));
+  }
+
   // Private std/box operations. The public Box[A] value carries exactly one
   // private BoxCell[A] handle. A single static predicate decides whether the
   // handle is a compact fixed-payload cell or the legacy one-element Vec, and
@@ -35,17 +44,6 @@
         fail("Box cell operation target field is not BoxCell[T]");
       return element;
     };
-    // Mirrors runtime/native/box_cell.hpp version 1. The compiler cannot
-    // include the freestanding runtime header, so the two sides stay in sync
-    // through the private ABI constants and the final runtime link tests.
-    constexpr uint64_t kBoxCellPayloadOffset = 32;
-    constexpr uint64_t kBoxCellMaxPayloadAlign = 8;
-    auto *i64 = builder.getInt64Ty();
-    auto *i8 = builder.getInt8Ty();
-    auto payload = [&](llvm::Value *cell) {
-      return builder.CreateGEP(i8, cell,
-                               builder.getInt64(kBoxCellPayloadOffset));
-    };
     auto layout_of = [&](TypeId element) {
       auto *layout = lower_type(element);
       if (!layout->isSized()) fail("Box cell element has no fixed layout");
@@ -76,7 +74,7 @@
           fail("compact Box element violates the fixed cell ABI");
         cell = runtime("lang_box_cell_new_v1", builder.getPtrTy(),
                        {builder.getInt64(bytes), builder.getInt64(align)});
-        auto *store = builder.CreateStore(args[0], payload(cell));
+        auto *store = builder.CreateStore(args[0], compact_box_payload(cell));
         store->setAlignment(llvm::Align(align));
         vec_memory(store, false);
       } else {
@@ -111,7 +109,7 @@
     if (*i.system == SystemOperation::box_cell_get) {
       if (args.size() != 1) fail("Box cell get requires one Box value");
       if (compact_box_element(element)) {
-        auto *load = builder.CreateLoad(lower_type(element), payload(cell));
+        auto *load = builder.CreateLoad(lower_type(element), compact_box_payload(cell));
         load->setAlignment(llvm::Align(align));
         vec_memory(load, false);
         return copy_value(element, load);
@@ -129,7 +127,7 @@
     if (args.size() != 2) fail("Box cell set requires a Box and a value");
     if (compact_box_element(element)) {
       auto *stored = copy_value(element, args[1]);
-      auto *store = builder.CreateStore(stored, payload(cell));
+      auto *store = builder.CreateStore(stored, compact_box_payload(cell));
       store->setAlignment(llvm::Align(align));
       vec_memory(store, false);
     } else {

@@ -87,6 +87,7 @@ pub func operations() Vec[OperationSpec] {
         OperationSpec(operation: 42, name: "__woozy_vec_clear", result: "Unit", parameters: ["Vec[A]"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 229, name: "__woozy_vec_try_move_trivial", result: "bool", parameters: ["Vec[A]", "usize", "usize", "usize"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 281, name: "__woozy_vec_can_discard_trivial", result: "bool", parameters: ["Vec[A]"], owner: "std/deque", type_arity: 1),
+        OperationSpec(operation: 284, name: "__woozy_vec_try_take_option_with_state", result: "Option[A]", parameters: ["Vec[Option[A]]", "usize", "std/box.Box[B]", "B"], owner: "std/deque", type_arity: 2),
         OperationSpec(operation: 231, name: "__woozy_vec_pin_begin", result: "Unit", parameters: ["Vec[A]"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 232, name: "__woozy_vec_pin_end", result: "Unit", parameters: ["Vec[A]"], owner: "std/vec", type_arity: 1),
         OperationSpec(operation: 237, name: "__woozy_vec_extend_trivial", result: "bool", parameters: ["Vec[A]", "Vec[A]"], owner: "std/vec", type_arity: 1),
