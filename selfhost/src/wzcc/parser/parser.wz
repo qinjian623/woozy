@@ -316,7 +316,9 @@ func type(state inout Parser, depth usize, named bool) usize throws ParseAbort {
         return add_node(inout state, model.AstKind.FunctionType, start,
                         children);
     }
-    if !named && at(state.tokens, state.p, "dyn") {
+    if !named && at(state.tokens, state.p, "dyn") &&
+       state.p + 1 < vec.len(state.tokens) &&
+       model.token_kind_id(state.tokens[state.p + 1].kind) == 1 {
         advance(inout state);
         let name_start = state.p;
         ident(inout state);
@@ -407,7 +409,10 @@ func expr(state inout Parser, depth usize, minimum i32) usize throws ParseAbort 
                         let item_start = state.p;
                         var value usize = 0;
                         if at(state.tokens, state.p, "func") ||
-                           at(state.tokens, state.p, "(") {
+                           at(state.tokens, state.p, "(") ||
+                           (at(state.tokens, state.p, "dyn") &&
+                            state.p + 1 < vec.len(state.tokens) &&
+                            model.token_kind_id(state.tokens[state.p + 1].kind) == 1) {
                             let save = state.p;
                             let node_count = vec.len(state.nodes);
                             let diagnostic_count = vec.len(state.diagnostics);
@@ -753,6 +758,7 @@ func declaration(state inout Parser) usize throws ParseAbort {
     var children = vec.empty[usize]();
     let is_async = async_marker(inout state, children);
     if binding_start(state.tokens, state.p) {
+        if is_async { fail(inout state, "expected 'func' after 'async'"); }
         let value = binding(inout state, 0);
         expect(inout state, ";");
         state.nodes[value].token_begin = start;

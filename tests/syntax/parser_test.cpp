@@ -156,6 +156,32 @@ void integration_tests() {
   stop.request_stop();
   auto cancelled = parse(*tokens.value, stop.get_token());
   require(cancelled.state == PhaseState::cancelled && !cancelled.value);
+  {
+    auto dyn_bracket = real_parse(
+        "package p; trait T { func f(self Self) i32; } "
+        "func g() { let xs = empty[dyn T](); }");
+    require(dyn_bracket.success());
+    validate_ast(*dyn_bracket.value);
+    bool has_trait_obj = false;
+    for (const auto &n : dyn_bracket.value->nodes)
+      has_trait_obj |= n.kind == AstKind::TraitObjectType;
+    require(has_trait_obj);
+  }
+  {
+    auto dyn_ident = real_parse(
+        "package p; struct dyn { x i32; } "
+        "func f(v dyn) dyn { let d dyn = dyn(x: v.x); return d; }");
+    require(dyn_ident.success());
+    validate_ast(*dyn_ident.value);
+  }
+  {
+    auto async_const = real_parse("package p; async const X i32 = 1;");
+    require(!async_const.success());
+    bool expected_func = false;
+    for (const auto &d : async_const.diagnostics)
+      expected_func |= d.message == "expected 'func' after 'async'";
+    require(expected_func);
+  }
   std::cout << "real lexer AST/recovery/depth/cancel tests passed\n";
 }
 } // namespace

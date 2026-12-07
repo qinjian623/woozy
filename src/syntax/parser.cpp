@@ -104,7 +104,8 @@ class Parser {
       signature(c);
       return node(AstKind::FunctionType, s, c);
     }
-    if (!named && at("dyn")) {
+    if (!named && at("dyn") && p + 1 < b.tokens.size() &&
+        b.tokens[p + 1].kind == TokenKind::identifier) {
       advance();
       size_t q = p;
       ident();
@@ -244,7 +245,9 @@ class Parser {
             do {
               size_t q = p;
               AstNodeId x;
-              if (at("func") || at("(")) {
+              if (at("func") || at("(") ||
+                  (at("dyn") && p + 1 < b.tokens.size() &&
+                   b.tokens[p + 1].kind == TokenKind::identifier)) {
                 size_t save = p;
                 size_t count = a.nodes.size();
                 size_t ds = diagnostics.size();
@@ -481,6 +484,8 @@ class Parser {
     std::vector<AstNodeId> c;
     const bool async = async_marker(c);
     if (binding_start()) {
+      if (async)
+        fail("expected 'func' after 'async'");
       auto x = binding();
       expect(";");
       auto &declaration = a.nodes[x.value];

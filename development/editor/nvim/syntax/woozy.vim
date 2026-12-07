@@ -13,7 +13,7 @@ syntax keyword woozyConditional case default else if switch
 syntax keyword woozyRepeat for in
 syntax keyword woozyException catch throw throws try
 syntax keyword woozyStatement break continue defer return
-syntax keyword woozyKeyword as async await func unsafe
+syntax keyword woozyKeyword as async await dyn func unsafe
 syntax keyword woozyBoolean false true
 syntax keyword woozyReserved class extends extern operator
 

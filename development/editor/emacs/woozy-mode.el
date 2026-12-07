@@ -34,7 +34,7 @@
 (defconst woozy--font-lock-keywords
   `((,(regexp-opt
        '("as" "async" "await" "break" "case" "catch" "const" "continue"
-         "default" "defer" "else" "enum" "for" "func" "if" "impl" "import"
+         "default" "defer" "dyn" "else" "enum" "for" "func" "if" "impl" "import"
          "in" "inout" "let" "move" "package" "pub" "return" "struct" "switch"
          "throw" "throws" "trait" "try" "unsafe" "var")
        'symbols)
