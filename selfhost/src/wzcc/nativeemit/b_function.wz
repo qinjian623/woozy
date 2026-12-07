@@ -463,7 +463,7 @@ func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option
     }
     let guarded_awaits = direct_awaits(function, state);
     var text_restores Vec[patternborrow.Restore] = [];
-    if state.d.closed_gc_world {
+    if state.d.closed_layout_world && !function.is_async {
         switch push_wrappers {
             case option.Option.Some(wrappers):
                 state.frame.transferred_pushes = transferred_vec_pushes(function, wrappers, inout state);

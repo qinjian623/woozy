@@ -106,7 +106,7 @@
     restore_text_patterns_at_exit.clear();
     restore_text_patterns_before.clear();
     const auto &h = input.hir.module();
-    if (!closed_gc_world)
+    if (!closed_layout_world || f.async)
       return;
 
     using ir::Op;

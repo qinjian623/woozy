@@ -220,6 +220,7 @@ pub struct DState {
     pub gc_invalidate option.Option[Value];
     pub gc_program_required bool;
     pub gc_free_vec_move bool;
+    pub closed_layout_world bool;
     pub closed_gc_world bool;
     pub gc_only_acyclic_vecs bool;
     pub gc_acyclic_types Vec[bool];
@@ -394,7 +395,8 @@ pub func new_emitter(input nativeir.Module, options Settings) Emitter throws Err
             single_thread_vec_refs: false),
         d: DState(async_symbols: [], promises: [], trace_vecs: [], trace_fields: [], ops_vecs: [],
             ops_fields: [], gc_ops_type: option.Option[string].None, gc_invalidate: option.Option[Value].None,
-            gc_program_required: false, gc_free_vec_move: false, closed_gc_world: false, gc_only_acyclic_vecs: true,
+            gc_program_required: false, gc_free_vec_move: false, closed_layout_world: false,
+            closed_gc_world: false, gc_only_acyclic_vecs: true,
             gc_acyclic_types: [], gc_poll_loads: [],
             closure_owns_c_resource: false, trait_box_owns_c_resource: false),
         e: EState(c_records: [], callback_bridges: [], registration_dispatchers: [],

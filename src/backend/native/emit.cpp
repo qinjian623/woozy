@@ -1286,7 +1286,7 @@ class Emitter {
   llvm::Value *slice_element(TypeId receiver_type, llvm::Value *slice,
                              llvm::Value *index, llvm::Value *storage = nullptr) {
     const auto element = type(receiver_type).type_args[0];
-    if (!closed_gc_world || !direct_vec_element(element, true))
+    if (!closed_layout_world || !direct_vec_element(element, true))
       return runtime("lang_slice_at_v1", builder.getPtrTy(),
                      {storage ? storage : value_address(receiver_type, slice), index});
     if (storage) slice = builder.CreateLoad(lower_type(receiver_type), storage);
@@ -1308,7 +1308,7 @@ class Emitter {
   llvm::Value *checked_vec_load(llvm::Value *vec, TypeId element,
                                llvm::Value *index) {
     llvm::Value *address;
-    if (closed_gc_world) {
+    if (closed_layout_world) {
       // Match lang_vec_at_v1's initialized-prefix check and Panic record.
       emit_vec_check(vec, index, SourceSpan{SourceSnapshotId{0}, 0, 0});
       // Every Vec of this type was created with the same layout-derived stride.
@@ -1347,7 +1347,7 @@ class Emitter {
     const auto &receiver = type(value_types.at(i.inputs[0]));
     if (receiver.kind != hir::TypeKind::Vec || receiver.type_args.empty())
       return false;
-    return direct_vec_element(receiver.type_args[0], closed_gc_world);
+    return direct_vec_element(receiver.type_args[0], closed_layout_world);
   }
   void retain_and_pin_slice(llvm::Value *owner, SourceSpan no_source) {
     auto *i64 = builder.getInt64Ty();
@@ -3561,12 +3561,11 @@ public:
   Output run(SymbolId entry, const Options &options) {
     optimize_constant_switches = options.optimization == 2 && !options.debug_info;
     const auto &layout_project = *input.hir.module().resolved->project;
-    merge_equal_enum_payloads = options.standalone_executable && !package &&
+    closed_layout_world = options.standalone_executable && !package &&
         options.optimization == 2 && !options.debug_info &&
-        options.triple == "x86_64-unknown-linux-gnu" && !layout_project.hosted &&
-        layout_project.c_bindings.empty() && layout_project.c_libraries.empty() &&
-        std::none_of(input.functions.begin(), input.functions.end(),
-                     [](const auto &function) { return function.async; });
+        !layout_project.hosted && layout_project.c_bindings.empty();
+    merge_equal_enum_payloads = closed_layout_world &&
+        layout_project.c_libraries.empty();
     optimize_direct_await = options.optimization == 2 && !options.debug_info &&
         options.standalone_executable && !package && !layout_project.hosted &&
         options.triple == "x86_64-unknown-linux-gnu" &&
@@ -3753,10 +3752,8 @@ public:
     }
     gc_entry_symbol = entry;
     const auto &project = *input.hir.module().resolved->project;
-    closed_gc_world = options.standalone_executable && !package &&
-        options.optimization == 2 && !options.debug_info && !has_async &&
-        options.triple == "x86_64-unknown-linux-gnu" &&
-        !project.hosted && project.c_bindings.empty();
+    closed_gc_world = closed_layout_world && !has_async &&
+        options.triple == "x86_64-unknown-linux-gnu";
     // This executable has no foreign producer of a thread and no reachable
     // Woozy thread spawn. A process fork retains a separate address space.
     single_thread_vec_refs = closed_gc_world && project.c_libraries.empty() &&

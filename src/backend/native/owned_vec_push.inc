@@ -59,7 +59,7 @@
   void identify_transferred_vec_pushes(const ir::Function &f) {
     using ir::Op;
     transferred_vec_pushes.clear();
-    if (!closed_gc_world || f.async) return;
+    if (!closed_layout_world || f.async) return;
     if (!vec_push_wrappers) {
       vec_push_wrappers.emplace();
       for (const auto &candidate : input.functions)

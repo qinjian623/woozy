@@ -69,14 +69,15 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
         state.immutable_await_bindings = option.Option[map.Map[usize, bool]].Some(
             await_immutable_bindings(input.hir));
     }
-    state.d.closed_gc_world = settings.standalone_executable && option.is_none(package_id) &&
+    state.d.closed_layout_world = settings.standalone_executable && option.is_none(package_id) &&
         vec.len(externals) == 0 && settings.optimization == 2 && !settings.debug_info &&
-        settings.triple == "x86_64-unknown-linux-gnu" && !has_async &&
         !project.hosted && vec.len(project.c_bindings) == 0;
-    if state.d.closed_gc_world && vec.len(project.c_libraries) == 0 {
+    if state.d.closed_layout_world && vec.len(project.c_libraries) == 0 {
         state.b.enum_payload_slots = option.Option[map.Map[usize, Vec[usize]]].Some(
             map.new[usize, Vec[usize]]());
     }
+    state.d.closed_gc_world = state.d.closed_layout_world && !has_async &&
+        settings.triple == "x86_64-unknown-linux-gnu";
     emitcore.declare_runtime_types(inout state);
     emitvalues.scan_c_resource_flags(inout state);
     declare_source_functions(inout state);
@@ -89,7 +90,7 @@ func emit_package_assembly(input nativeir.Module, entry usize, settings emitcore
     var comparisons = option.Option[map.Map[usize, bool]].None;
     var string_reads = option.Option[StringReadProof].None;
     var push_wrappers = option.Option[map.Map[usize, bool]].None;
-    if state.d.closed_gc_world {
+    if state.d.closed_layout_world {
         push_wrappers = option.Option[map.Map[usize, bool]].Some(vec_push_wrappers(state));
         comparisons = option.Option[map.Map[usize, bool]].Some(projected_string_comparisons(state));
         try {

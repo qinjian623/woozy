@@ -176,7 +176,7 @@
     projected_vec_reads.clear();
     projected_vec_temporaries.clear();
     projected_vec_copies.clear();
-    if (!closed_gc_world || f.async || !f.handlers.empty()) return;
+    if (!closed_layout_world || f.async || !f.handlers.empty()) return;
 
     using ir::Op;
     const auto &nodes = input.hir.module().nodes;
@@ -588,7 +588,7 @@
 
   void prepare_vec_read_proofs() {
     vec_read_proofs_ready = true;
-    if (!closed_gc_world) return;
+    if (!closed_layout_world) return;
     struct Node {
       bool discovered = false;
       bool string_reads_blocked = false;

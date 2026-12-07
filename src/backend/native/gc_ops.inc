@@ -23,6 +23,12 @@
   // flag explicitly. A future Task FrameGcOps generator that emits
   // lang_gc_program_register_v1 must set gc_program_required too.
   bool gc_program_required = false;
+  // Layered optimization capabilities:
+  // - closed_layout_world: whole standalone O2 executable with no foreign ABI
+  //   boundary (target-independent, safe alongside async functions).
+  // - closed_gc_world: non-async Linux ELF closed world permitting whole-program
+  //   acyclic GC elimination and weak-observer runtime probes.
+  bool closed_layout_world = false;
   bool closed_gc_world = false;
   bool gc_only_acyclic_vecs = true;
   std::set<uint64_t> gc_acyclic_types;

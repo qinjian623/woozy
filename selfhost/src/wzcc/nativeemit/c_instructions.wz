@@ -182,7 +182,7 @@ func c_emit_vec_init(instruction nativeir.Instruction, args Vec[emitcore.Value],
 func c_checked_vec_load(values emitcore.Value, element_type usize, index emitcore.Value,
                         state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     let layout = emitcore.lower_type(element_type, inout state);
-    if state.d.closed_gc_world {
+    if state.d.closed_layout_world {
         // Keep the runtime's checks and use the stride from the Vec constructor.
         let span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
         c_emit_vec_check(values, index, span, inout state);
@@ -219,7 +219,7 @@ func c_direct_vec_element(type_id usize, state inout emitcore.Emitter) bool thro
 }
 
 func c_inline_slice_element(element usize, state inout emitcore.Emitter) bool throws emitcore.Error {
-    return state.d.closed_gc_world && !emitcore.b_empty_size_id(element, inout state);
+    return state.d.closed_layout_world && !emitcore.b_empty_size_id(element, inout state);
 }
 
 func c_checked_slice_element(slice emitcore.Value, index emitcore.Value, element usize,
@@ -937,7 +937,7 @@ func emit_value_instruction(instruction nativeir.Instruction, args Vec[emitcore.
                     // The preceding check fixed the bounds and Panic point.
                     // An empty element uses a stride of one, not a typed GEP.
                     if state.reuse_vec_address_check &&
-                        (state.d.closed_gc_world || !emitvalues.owning(instruction.type_id, inout state)) &&
+                        (state.d.closed_layout_world || !emitvalues.owning(instruction.type_id, inout state)) &&
                         !emitcore.b_empty_size_id(instruction.type_id, inout state) {
                         let data = emitcore.vec_field(emitvalues.c_argument(args, 0), 5, "ptr", inout state);
                         let layout = emitcore.lower_type(instruction.type_id, inout state);
