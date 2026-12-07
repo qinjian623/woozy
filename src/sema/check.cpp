@@ -2581,9 +2581,11 @@ class Checker {
         return true;
       const Type t = *found;
       if (t.kind == TypeKind::Vec || t.kind == TypeKind::Slice ||
-          t.kind == TypeKind::Weak || t.kind == TypeKind::TraitObject ||
-          t.kind == TypeKind::Function ||
-          t.kind == TypeKind::TypeParameter)
+          t.kind == TypeKind::Weak || t.kind == TypeKind::BoxCell ||
+          t.kind == TypeKind::TraitObject || t.kind == TypeKind::Function ||
+          t.kind == TypeKind::TypeParameter ||
+          t.kind == TypeKind::CForeignCallback ||
+          t.kind == TypeKind::CForeignResource)
         return true;
       if (t.kind == TypeKind::Task)
         return true;
@@ -4286,8 +4288,12 @@ class Checker {
       if (inout_place) {
         collect_place_index_paths(root, accesses);
         check(accesses);
-        if (container_borrow)
+        if (container_borrow) {
           collect_place_index_risks(root, risks);
+          if (borrowed.size() > 1 &&
+              may_hold_shared(m.nodes.at(root.value).type))
+            risks.push_back(m.nodes.at(root.value).type);
+        }
       } else {
         collect_access_paths(root, accesses);
         check(accesses);

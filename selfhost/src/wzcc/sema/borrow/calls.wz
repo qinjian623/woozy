@@ -63,6 +63,10 @@ pub func check_call_borrows(module hir.HirModule,
             }
             if container_borrow {
                 collect_place_index_risks(module, nominal_ids, root, risks);
+                if vec.len(borrowed) > 1 &&
+                   may_hold_shared(module, nominal_ids, module.nodes[root].type_id) {
+                    vec.push(risks, module.nodes[root].type_id);
+                }
             }
         } else {
             collect_access_paths(module, root, accesses);

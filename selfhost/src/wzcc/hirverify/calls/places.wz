@@ -914,6 +914,8 @@ func may_hold_shared_visit(state inout hircore.Verifier, scratch inout types.Con
        hircore.kind_is(value.kind, model.TypeKind.TraitObject) ||
        hircore.kind_is(value.kind, model.TypeKind.Function) ||
        hircore.kind_is(value.kind, model.TypeKind.TypeParameter) ||
+       hircore.kind_is(value.kind, model.TypeKind.CForeignCallback) ||
+       hircore.kind_is(value.kind, model.TypeKind.CForeignResource) ||
        hircore.kind_is(value.kind, model.TypeKind.Task) {
         return true;
     }
@@ -1134,6 +1136,11 @@ pub func check_call_aliases(state inout hircore.Verifier, args Vec[hir.CallArg],
             if container_borrow {
                 collect_place_index_risks(inout state, argument.expression,
                     risks);
+                let arg_node = hircore.verifier_node(state, argument.expression);
+                if vec.len(borrowed) > 1 &&
+                   may_hold_shared(inout state, arg_node.type_id) {
+                    vec.push(risks, arg_node.type_id);
+                }
             }
         } else {
             let accesses = vec.empty[PlaceAccess]();

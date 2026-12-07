@@ -41,6 +41,8 @@ func may_hold_shared_visit(module hir.HirModule,
        effects.b_type_kind_is(kind, model.TypeKind.TraitObject) ||
        effects.b_type_kind_is(kind, model.TypeKind.Function) ||
        effects.b_type_kind_is(kind, model.TypeKind.TypeParameter) ||
+       effects.b_type_kind_is(kind, model.TypeKind.CForeignCallback) ||
+       effects.b_type_kind_is(kind, model.TypeKind.CForeignResource) ||
        effects.b_type_kind_is(kind, model.TypeKind.Task) {
         return true;
     }

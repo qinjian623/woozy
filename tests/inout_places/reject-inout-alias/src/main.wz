@@ -1,0 +1,15 @@
+package app;
+
+import "std/vec" as vec;
+
+func nuke(other inout Vec[i32], slot inout i32) {
+    vec.reserve[i32](other, 4096);
+    slot = 42;
+}
+
+func main() i32 {
+    var items Vec[i32] = [1, 2];
+    var alias Vec[i32] = items;
+    nuke(inout alias, inout items[0]);
+    return items[0];
+}

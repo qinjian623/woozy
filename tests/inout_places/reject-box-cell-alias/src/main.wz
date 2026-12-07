@@ -1,0 +1,16 @@
+package app;
+
+import "std/box" as box;
+import "std/vec" as vec;
+
+func nuke(holder box.Box[Vec[i32]], slot inout i32) {
+    vec.reserve[i32](box.get(holder), 4096);
+    slot = 42;
+}
+
+func main() i32 {
+    var items Vec[i32] = [1, 2];
+    let holder = box.new[Vec[i32]](items);
+    nuke(holder, inout items[0]);
+    return items[0];
+}

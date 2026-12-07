@@ -1,0 +1,20 @@
+package app;
+
+import "std/vec" as vec;
+
+struct Pair {
+    x Vec[i32];
+    y Vec[i32];
+}
+
+func nuke(other inout Vec[i32], slot inout i32) {
+    vec.reserve[i32](other, 4096);
+    slot = 42;
+}
+
+func main() i32 {
+    var items Vec[i32] = [1, 2];
+    var pair = Pair(x: items, y: items);
+    nuke(inout pair.x, inout pair.y[0]);
+    return pair.y[0];
+}

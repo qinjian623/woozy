@@ -1963,7 +1963,9 @@ class Verifier {
           t.kind == TypeKind::Weak || t.kind == TypeKind::BoxCell ||
           t.kind == TypeKind::TraitObject ||
           t.kind == TypeKind::Function ||
-          t.kind == TypeKind::TypeParameter || t.kind == TypeKind::Task)
+          t.kind == TypeKind::TypeParameter ||
+          t.kind == TypeKind::CForeignCallback ||
+          t.kind == TypeKind::CForeignResource || t.kind == TypeKind::Task)
         return true;
       if (t.kind != TypeKind::NominalStruct &&
           t.kind != TypeKind::NominalEnum)
@@ -2136,8 +2138,11 @@ class Verifier {
         std::vector<PlaceAccess> indexes;
         collect_place_index_paths(a.expression, indexes);
         check(indexes);
-        if (container_borrow)
+        if (container_borrow) {
           collect_place_index_risks(a.expression, risks);
+          if (borrowed.size() > 1 && may_hold_shared(node(a.expression).type))
+            risks.push_back(node(a.expression).type);
+        }
       } else {
         std::vector<PlaceAccess> accesses;
         collect_access_paths(a.expression, accesses);

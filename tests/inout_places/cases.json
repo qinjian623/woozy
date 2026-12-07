@@ -2,7 +2,7 @@
   "schema": "compiler-dev/inout-places-fixtures/1",
   "contract": "compiler-dev/1",
   "description": "LANG03 field/index inout places: positive native/Python write-back and rejected overlapping or escaping uses.",
-  "case_count": 22,
+  "case_count": 25,
   "cases": [
     {
       "id": "nested-field",
@@ -179,6 +179,30 @@
       "manifest": "tests/inout_places/inout-local-element/lang.toml",
       "source": "tests/inout_places/inout-local-element/src/main.wz",
       "expected_main_return": 0
+    },
+    {
+      "id": "reject-inout-alias",
+      "kind": "reject",
+      "purpose": "Another inout Vec binding cannot be passed alongside a container-element inout borrow because it may alias and resize the borrowed storage.",
+      "manifest": "tests/inout_places/reject-inout-alias/lang.toml",
+      "source": "tests/inout_places/reject-inout-alias/src/main.wz",
+      "expected_code": "E_CALL_ARGUMENT"
+    },
+    {
+      "id": "reject-inout-struct-field",
+      "kind": "reject",
+      "purpose": "A sibling inout struct field holding a shared Vec handle cannot be passed alongside an element inout borrow from another field.",
+      "manifest": "tests/inout_places/reject-inout-struct-field/lang.toml",
+      "source": "tests/inout_places/reject-inout-struct-field/src/main.wz",
+      "expected_code": "E_CALL_ARGUMENT"
+    },
+    {
+      "id": "reject-box-cell-alias",
+      "kind": "reject",
+      "purpose": "A Box[Vec[T]] holding a shared Vec alias must be rejected by Sema as E_CALL_ARGUMENT rather than passing to the HIR verifier.",
+      "manifest": "tests/inout_places/reject-box-cell-alias/lang.toml",
+      "source": "tests/inout_places/reject-box-cell-alias/src/main.wz",
+      "expected_code": "E_CALL_ARGUMENT"
     }
   ]
 }
