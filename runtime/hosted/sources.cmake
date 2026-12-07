@@ -2,7 +2,7 @@
 #
 # This manifest is data only; it does not modify the existing native target.
 # The existing freestanding archive remains:
-#   runtime/native/*.cpp + runtime/native/math/sources.cmake
+#   runtime/native/*.cpp (excluding retired vendored math/unicode/numbers units)
 # A hosted archive replaces start/thread, adds the hosted process/fork wrapper,
 # compiles runtime/native/process.cpp with LANG_RUNTIME_HOSTED, and omits
 # freestanding.cpp.
@@ -39,14 +39,7 @@ set(LANG_HOSTED_PUBLIC_SOURCES
   ${LANG_HOSTED_LANG_ROOT}/runtime/native/dns.cpp
   ${LANG_HOSTED_LANG_ROOT}/runtime/native/network_buffers.cpp
   ${LANG_HOSTED_LANG_ROOT}/runtime/native/network.cpp
-  ${LANG_HOSTED_LANG_ROOT}/runtime/native/numbers.cpp
-  ${LANG_HOSTED_LANG_ROOT}/runtime/native/slice.cpp
-  # Unicode is public runtime functionality and must be present in hosted
-  # links of std/unicode. The C adapter keeps the vendored utf8proc TU local to
-  # this runtime and introduces no libc memory symbols.
-  ${LANG_HOSTED_LANG_ROOT}/runtime/native/unicode/unicode.cpp
-  ${LANG_HOSTED_LANG_ROOT}/runtime/native/unicode/utf8proc_adapter.c
-  ${LANG_HOSTED_LANG_ROOT}/runtime/native/math/support.cpp)
+  ${LANG_HOSTED_LANG_ROOT}/runtime/native/slice.cpp)
 
 # These are intentionally absent from the hosted archive.
 set(LANG_HOSTED_EXCLUDED_NATIVE_SOURCES

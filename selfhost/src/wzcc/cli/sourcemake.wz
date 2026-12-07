@@ -345,7 +345,7 @@ pub func source_make_build(input Options, original model.Project,
             vec.push(tools, "clang"); vec.push(tools, "ld64.lld");
             try {
                 let sdk = resources.darwin_sdk(stage.path + "/sdk-capture");
-                if !fs.is_file(os.stat(root + "/runtime/liblang_darwin_core.a")) { throw invalid_state(); }
+                if !fs.is_file(os.stat(resources.runtime_archive(root, true, false))) { throw invalid_state(); }
                 process.setenv("SDKROOT", sdk, true);
             } catch problem os.Error {
                 return fail(input, manager.snapshots, "E_TOOLCHAIN_MISSING", "link",
@@ -826,7 +826,7 @@ func link_arguments(state MakeState, compile_program_object bool) Vec[string] th
     if compile_program_object {
         if state.target == nativeemit.DARWIN_ARM64_TRIPLE {
             vec.push(result, tools + "/llvm-ar"); vec.push(result, "--format=darwin");
-            vec.push(result, "rcs"); vec.push(result, "program.a");
+            vec.push(result, "rcsD"); vec.push(result, "program.a");
             for package_value in state.packages { vec.push(result, object_name(package_value)); }
             return result;
         }
@@ -835,21 +835,17 @@ func link_arguments(state MakeState, compile_program_object bool) Vec[string] th
         vec.push(result, "-o"); vec.push(result, "program.o");
         return result;
     }
-    if state.target == nativeemit.DARWIN_ARM64_TRIPLE {
+    let darwin = state.target == nativeemit.DARWIN_ARM64_TRIPLE;
+    let runtime = resources.runtime_archive(root, darwin, state.hosted);
+    if darwin {
         let sdk = resources.darwin_sdk("sdk-capture");
         result = resources.darwin_linker(tools, sdk);
         for argument in ["-Xlinker", "-force_load", "-Xlinker", "program.a",
-                         root + "/runtime/liblang_darwin_core.a"] { vec.push(result, argument); }
+                         runtime] { vec.push(result, argument); }
     } else {
-        vec.push(result, tools + "/clang"); vec.push(result, "--target=" + state.target);
-        if state.hosted {
-            vec.push(result, "-Wl,-u,lang_hosted_startup_v1"); vec.push(result, "-pthread");
-        } else {
-            vec.push(result, "-nostdlib"); vec.push(result, "-static");
-        }
-        vec.push(result, "--ld-path=" + tools + "/ld.lld"); vec.push(result, "program.o");
-        if state.hosted { vec.push(result, root + "/runtime/liblang_hosted_runtime.a"); }
-        else { vec.push(result, root + "/runtime/liblang_native_runtime.a"); }
+        result = resources.linux_linker(tools, state.target, state.hosted);
+        vec.push(result, "program.o");
+        vec.push(result, runtime);
     }
     for directory in state.c_library_dirs { vec.push(result, "-L" + directory); }
     for library in state.c_libraries { vec.push(result, "-l" + library); }

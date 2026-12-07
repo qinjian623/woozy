@@ -89,6 +89,25 @@ pub func darwin_debug_command(tools string, program string) Vec[string] {
     return [dsymutil, "--flat", program, "-o", program + ".dwarf"];
 }
 
+pub func runtime_archive(root string, darwin bool, hosted bool) string {
+    if darwin { return root + "/runtime/liblang_darwin_core.a"; }
+    if hosted { return root + "/runtime/liblang_hosted_runtime.a"; }
+    return root + "/runtime/liblang_native_runtime.a";
+}
+
+pub func linux_linker(tools string, target string, hosted bool) Vec[string] {
+    let args = [tools + "/clang", "--target=" + target];
+    if hosted {
+        vec.push(args, "-Wl,-u,lang_hosted_startup_v1");
+        vec.push(args, "-pthread");
+    } else {
+        vec.push(args, "-nostdlib");
+        vec.push(args, "-static");
+    }
+    vec.push(args, "--ld-path=" + tools + "/ld.lld");
+    return args;
+}
+
 // Ninja is a build tool selected by configuration or the caller's PATH.
 pub func ninja() string throws os.Error {
     switch process.getenv("WOOZY_NINJA") {

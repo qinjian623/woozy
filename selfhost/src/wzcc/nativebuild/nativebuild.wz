@@ -166,19 +166,17 @@ func compile(output nativeemit.Output, project model.Project, stage toolio.Stage
     var optimized = stage.path + "/verified.ll";
     let object = stage.path + "/program.o";
     let program = stage.path + "/program";
-    let native_runtime = root + "/runtime/liblang_native_runtime.a";
-    let hosted_runtime = root + "/runtime/liblang_hosted_runtime.a";
     let darwin = output.triple == nativeemit.DARWIN_ARM64_TRIPLE;
     var sdk = "";
-    let darwin_runtime = root + "/runtime/liblang_darwin_core.a";
+    let runtime = resources.runtime_archive(root, darwin, project.hosted);
     if darwin {
         check_versions(tools, capture, "ld64.lld");
         sdk = require_darwin_sdk(capture);
-        require_runtime(darwin_runtime);
+        require_runtime(runtime);
     } else {
         check_versions(tools, capture, "ld.lld");
-        require_runtime(native_runtime);
-        if project.hosted { require_runtime(hosted_runtime); }
+        require_runtime(resources.runtime_archive(root, false, false));
+        if project.hosted { require_runtime(runtime); }
     }
     write_sections(source, output.llvm_sections);
     var passes = "verify";
@@ -212,21 +210,9 @@ func compile(output nativeemit.Output, project model.Project, stage toolio.Stage
         }
         link_tool(arguments, capture, true);
     }
-    var arguments = [tools + "/clang", "--target=" + output.triple];
-    var runtime = native_runtime;
+    var arguments = resources.linux_linker(tools, output.triple, project.hosted);
     if darwin {
         arguments = resources.darwin_linker(tools, sdk);
-        runtime = darwin_runtime;
-    } else {
-        if project.hosted {
-            vec.push(arguments, "-Wl,-u,lang_hosted_startup_v1");
-            vec.push(arguments, "-pthread");
-            runtime = hosted_runtime;
-        } else {
-            vec.push(arguments, "-nostdlib");
-            vec.push(arguments, "-static");
-        }
-        vec.push(arguments, "--ld-path=" + tools + "/ld.lld");
     }
     vec.push(arguments, object);
     if adapter { vec.push(arguments, adapter_object); }
@@ -254,24 +240,21 @@ func compile_packages(inputs Vec[PackageInput], project model.Project, stage too
     let tools = llvm_tools(root);
     let capture = stage.path + "/tool-output";
     let darwin = settings.triple == nativeemit.DARWIN_ARM64_TRIPLE;
-    var archive = root + "/runtime/liblang_native_runtime.a";
+    let archive = resources.runtime_archive(root, darwin, project.hosted);
     var combine = ninja_escape(shell_quote(tools + "/ld.lld")) + " -r $in -o $out";
     var combined = "program.o";
-    var link = shell_quote(tools + "/clang") + " --target=" + settings.triple + " --ld-path=" + shell_quote(tools + "/ld.lld");
+    var link = "";
     if darwin {
         check_versions(tools, capture, "ld64.lld");
         let sdk = require_darwin_sdk(capture);
-        archive = root + "/runtime/liblang_darwin_core.a";
         combine = ninja_escape(shell_quote(tools + "/llvm-ar")) + " --format=darwin rcsD $out $in";
         combined = "program.a";
-        link = "";
         for argument in resources.darwin_linker(tools, sdk) { link += shell_quote(argument) + " "; }
     } else {
         check_versions(tools, capture, "ld.lld");
-        if project.hosted {
-            archive = root + "/runtime/liblang_hosted_runtime.a";
-            link += " -Wl,-u,lang_hosted_startup_v1 -pthread";
-        } else { link += " -nostdlib -static"; }
+        for argument in resources.linux_linker(tools, settings.triple, project.hosted) {
+            link += shell_quote(argument) + " ";
+        }
     }
     require_runtime(archive);
     let opt = ninja_escape(shell_quote(tools + "/opt"));

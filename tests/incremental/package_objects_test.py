@@ -70,9 +70,15 @@ def build(label, *, cache_path=cache, project_path=p, output=None, opt='2', expe
 
 try:
     hashes = {str(args.cli): digest(args.cli.read_bytes())}
-    for file in [args.cli.parent / 'native/lang_native_helper', args.cli.parent / 'native/liblang_native_runtime.a',
-                 args.cli.parent / 'native/liblang_hosted_runtime.a']:
-        hashes[str(file)] = digest(file.read_bytes())
+    for candidate in (
+        args.cli.parent / 'native/lang_native_helper',
+        args.cli.parent / 'native/liblang_native_runtime.a',
+        args.cli.parent / 'native/liblang_hosted_runtime.a',
+        args.cli.parent / 'runtime/liblang_native_runtime.a',
+        args.cli.parent / 'runtime/liblang_hosted_runtime.a',
+    ):
+        if candidate.is_file():
+            hashes[str(candidate)] = digest(candidate.read_bytes())
     (args.out / 'compiler-runtime-inputs.json').write_text(json.dumps(hashes, indent=2))
     cold = build('cold')
     cold_ir = {record['logical_path']: record['llvm_ir_sha256'] for record in json.loads((args.out / 'cold/package-records.json').read_text())}

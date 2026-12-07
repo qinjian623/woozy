@@ -16,10 +16,7 @@ add_library(lang_darwin_core STATIC
   ../native/os_buffers.cpp ../native/system_buffers.cpp ../native/network_buffers.cpp
   ../hosted/thread.cpp ../hosted/c_callback.cpp ../native/sync.cpp
   ../native/dns.cpp ../native/ipc.cpp ../native/async.cpp
-  ../native/text.cpp ../native/numbers.cpp ../native/slice.cpp
-  ../native/unicode/unicode.cpp ../native/unicode/utf8proc_adapter.c)
-include(${CMAKE_CURRENT_LIST_DIR}/../native/math/sources.cmake)
-lang_native_math_sources(lang_darwin_core)
+  ../native/text.cpp ../native/slice.cpp)
 target_compile_features(lang_darwin_core PRIVATE cxx_std_20)
 set_target_properties(lang_darwin_core PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 target_compile_options(lang_darwin_core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
@@ -35,11 +32,16 @@ if(BUILD_TESTING)
     target_link_options(woozy_darwin_${suite}_test PRIVATE -Wl,-dead_strip)
     add_test(NAME darwin.${suite} COMMAND woozy_darwin_${suite}_test)
   endforeach()
+  include(${CMAKE_CURRENT_LIST_DIR}/../native/math/sources.cmake)
   add_executable(woozy_darwin_math_test ../../tests/native/math_runtime_test.cpp)
+  lang_native_math_sources(woozy_darwin_math_test)
   target_compile_features(woozy_darwin_math_test PRIVATE cxx_std_20)
   target_link_libraries(woozy_darwin_math_test PRIVATE lang_darwin_core)
   add_test(NAME darwin.math COMMAND woozy_darwin_math_test)
-  add_executable(woozy_darwin_unicode_test ../../tests/native/unicode/host_smoke_test.cpp)
+  add_executable(woozy_darwin_unicode_test
+    ../../tests/native/unicode/host_smoke_test.cpp
+    ../native/unicode/unicode.cpp
+    ../native/unicode/utf8proc_adapter.c)
   target_compile_features(woozy_darwin_unicode_test PRIVATE cxx_std_20)
   target_link_libraries(woozy_darwin_unicode_test PRIVATE lang_darwin_core)
   add_test(NAME darwin.unicode COMMAND woozy_darwin_unicode_test)
