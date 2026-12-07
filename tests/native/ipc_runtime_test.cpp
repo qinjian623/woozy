@@ -1,6 +1,8 @@
 #include "../../runtime/native/ipc.hpp"
 #include "../../runtime/native/process.hpp"
 #include <cstring>
+#include <csignal>
+#include <sys/time.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -77,5 +79,27 @@ void named(){
   need(lang_ipc_shm_unlink_v1(&t)==0,"shm unlink failed");need(lang_ipc_write_i32_v1(a,0,42)==0,"file write failed");int32_t n;need(lang_ipc_read_i32_v1(&n,b,0)==0&&n==42,"file mappings do not share");lang_handle_release_v1(a);lang_handle_release_v1(b);
   for(const auto &s:{std::string("bad"),std::string("/a/b"),std::string("/.."),std::string("/.")}){auto bad=text(s);need(lang_ipc_shm_open_v1(&bad,2|64,0600)==-22,"unsafe shm name accepted");}
 }
+volatile sig_atomic_t g_sem_eintr_sig = 0;
+void on_sem_eintr_sig(int) { g_sem_eintr_sig = 1; }
+void sem_eintr() {
+  LangHandle *h = nullptr;
+  need(lang_ipc_map_anon_v1(&h, 4096, 3) == 0, "sem_eintr map failed");
+  need(lang_ipc_sem_init_v1(h, 0, 0) == 0, "sem_eintr init failed");
+  g_sem_eintr_sig = 0;
+  struct sigaction sa{}, old_sa{};
+  sa.sa_handler = on_sem_eintr_sig;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  need(sigaction(SIGALRM, &sa, &old_sa) == 0, "sigaction failed");
+  struct itimerval it{};
+  it.it_value.tv_usec = 20000;
+  need(setitimer(ITIMER_REAL, &it, nullptr) == 0, "setitimer failed");
+  const int64_t rc = lang_ipc_sem_wait_v1(h, 0, 80LL * 1000000LL);
+  (void)sigaction(SIGALRM, &old_sa, nullptr);
+  need(g_sem_eintr_sig == 1, "SIGALRM was not delivered");
+  need(rc == -110, "sem_wait did not retry across EINTR");
+  need(lang_ipc_sem_destroy_v1(h, 0) == 0, "sem_eintr destroy failed");
+  lang_handle_release_v1(h);
 }
-int main(){try{mapping();shared();named();std::cout<<"ipc runtime: ok\n";}catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}
+}
+int main(){try{mapping();shared();named();sem_eintr();std::cout<<"ipc runtime: ok\n";}catch(const std::exception &e){std::cerr<<e.what()<<'\n';return 1;}}

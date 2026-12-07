@@ -22,3 +22,28 @@ add_test(NAME native.async_runtime_lifetime
 set_tests_properties(native.async_runtime_lifetime PROPERTIES
   TIMEOUT 120
   ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
+find_package(Threads REQUIRED)
+add_executable(lang_async_review_counterexamples
+  review_counterexamples.cpp)
+target_compile_features(lang_async_review_counterexamples PRIVATE cxx_std_20)
+target_compile_options(lang_async_review_counterexamples PRIVATE
+  -fno-exceptions -fno-rtti -fno-omit-frame-pointer
+  -fsanitize=address,undefined
+  -Wall -Wextra -Wno-unused-const-variable)
+target_link_libraries(lang_async_review_counterexamples PRIVATE Threads::Threads)
+target_link_options(lang_async_review_counterexamples PRIVATE
+  -fsanitize=address,undefined)
+add_test(NAME native.async_review_counterexamples.registry
+  COMMAND lang_async_review_counterexamples)
+add_test(NAME native.async_review_counterexamples.cancel_waiter
+  COMMAND lang_async_review_counterexamples second)
+add_test(NAME native.async_review_counterexamples.epoll_race
+  COMMAND lang_async_review_counterexamples epoll)
+set_tests_properties(
+  native.async_review_counterexamples.registry
+  native.async_review_counterexamples.cancel_waiter
+  native.async_review_counterexamples.epoll_race
+  PROPERTIES
+  TIMEOUT 120
+  ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")

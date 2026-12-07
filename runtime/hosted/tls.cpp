@@ -18,8 +18,17 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 
-#if !defined(MSG_NOSIGNAL)
-#error "hosted TLS requires MSG_NOSIGNAL for SIGPIPE-safe writes"
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendNoSigpipeFlags = MSG_NOSIGNAL;
+inline bool configure_socket_nosigpipe(int) noexcept { return true; }
+#elif defined(SO_NOSIGPIPE)
+constexpr int kSendNoSigpipeFlags = 0;
+inline bool configure_socket_nosigpipe(int fd) noexcept {
+  int one = 1;
+  return ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+}
+#else
+#error "hosted TLS requires MSG_NOSIGNAL or SO_NOSIGPIPE for SIGPIPE-safe writes"
 #endif
 
 enum class Role : int32_t { client = 1, server = 2 };
@@ -126,7 +135,7 @@ int bio_write(BIO *bio, const char *data, int length) noexcept {
   const int fd = bio_descriptor(bio);
   for (;;) {
     const ssize_t written = ::send(fd, data, static_cast<size_t>(length),
-                                   MSG_NOSIGNAL);
+                                   kSendNoSigpipeFlags);
     if (written >= 0) return static_cast<int>(written);
     if (errno == EINTR) {
       BIO_set_retry_write(bio);
@@ -448,6 +457,7 @@ LangTlsStream *make_client_stream(LangTlsContext *context, int32_t fd,
       return fail(LANG_TLS_ERROR_CONTEXT);
   }
 
+  if (!configure_socket_nosigpipe(fd)) return fail(LANG_TLS_ERROR_IO);
   BIO_METHOD *method = socket_bio_method();
   if (method == nullptr) return fail(LANG_TLS_ERROR_INTERNAL);
   BIO *bio = BIO_new(method);
@@ -496,6 +506,7 @@ LangTlsStream *make_server_stream(LangTlsContext *context, int32_t fd,
     return nullptr;
   };
 
+  if (!configure_socket_nosigpipe(fd)) return fail(LANG_TLS_ERROR_IO);
   BIO_METHOD *method = socket_bio_method();
   if (method == nullptr) return fail(LANG_TLS_ERROR_INTERNAL);
   BIO *bio = BIO_new(method);

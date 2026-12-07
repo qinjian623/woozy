@@ -314,7 +314,7 @@ int64_t semaphore_wait(Semaphore &s,Deadline &deadline,bool attempt) noexcept {
       continue;
     }
     result=wait(&s.value,0,deadline);
-    if(result<0 && result!= -11) break;
+    if(result<0 && result!= -4 && result!= -11) break;
   }
   __atomic_fetch_sub(&s.waiters,1u,__ATOMIC_RELAXED);
   return result<0?result:0;

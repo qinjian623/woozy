@@ -99,8 +99,9 @@ func current_tid() i64 {
     try {
         return i64(os.gettid());
     } catch error os.Error {
-        // gettid is not expected to fail. A zero fallback keeps the worker
-        // functional; self-join detection still works if both calls fail.
+        // gettid is not expected to fail (except 32-bit overflow on Darwin).
+        // Zero marks an unavailable ID so it is never registered in state.tids;
+        // thread.join's EDEADLK check still detects self-join safely.
         return 0;
     }
 }
@@ -115,12 +116,14 @@ func os_code(error os.Error) i32 {
 }
 
 func register_worker[A,R](state PoolState[A,R], tid i64) {
+    if tid == 0 { return; }
     sync.lock(state.registry);
     defer { sync.unlock(state.registry); }
     vec.push(state.tids, tid);
 }
 
 func unregister_worker[A,R](state PoolState[A,R], tid i64) {
+    if tid == 0 { return; }
     sync.lock(state.registry);
     defer { sync.unlock(state.registry); }
     for var index usize = 0; index < vec.len(state.tids); index += 1 {
@@ -134,6 +137,7 @@ func unregister_worker[A,R](state PoolState[A,R], tid i64) {
 }
 
 func is_worker[A,R](state PoolState[A,R], tid i64) bool {
+    if tid == 0 { return false; }
     sync.lock(state.registry);
     defer { sync.unlock(state.registry); }
     for var index usize = 0; index < vec.len(state.tids); index += 1 {

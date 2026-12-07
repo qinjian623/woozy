@@ -208,9 +208,7 @@ struct Future {
   uint32_t events;
   uint32_t gc_registered;
   uint64_t deadline;
-#if defined(__APPLE__)
   uint64_t watch_id;
-#endif
   void *handle;
   void (*resume)(void *);
   void (*destroy)(void *);
@@ -278,10 +276,10 @@ ThreadId g_executor_tid = 0; // 0 = unbound; bound by the first executor call
 // it without holding an internal runtime lock. A final Task release never uses
 // this gate; it keeps refs == 1 through the real GC unregister instead.
 uint64_t g_fork_gate = 0;
+uint64_t g_watch_id = 0;
 #if defined(__APPLE__)
 // Darwin IDs use all 64 bits. Only the owner may access its nesting count.
 uint32_t g_fork_depth = 0;
-uint64_t g_watch_id = 0;
 #endif
 ThreadId g_fork_parent_tid = 0;
 // Only one non-exec fork can be in the gate at a time, so one flag records
@@ -699,11 +697,7 @@ uint32_t interests(const Future *future) noexcept {
 }
 
 uint64_t watch_token(const Future *future) noexcept {
-#if defined(__APPLE__)
   return future->watch_id;
-#else
-  return reinterpret_cast<uint64_t>(future);
-#endif
 }
 
 int ensure_event_queue_locked() noexcept {
@@ -760,9 +754,7 @@ void deregister_fd(Future *future) noexcept {
   // Before a deferred rebuild g_epoll is -1. Clearing the local intent is the
   // only change; the parent's inherited instance is never touched.
   future->flags &= ~kFdRegistered;
-#if defined(__APPLE__)
   future->watch_id = 0;
-#endif
 }
 
 void register_fd(Future *future) noexcept {
@@ -782,10 +774,10 @@ void register_fd(Future *future) noexcept {
     if (other->kind == kKindFd && (other->flags & kFdRegistered) &&
         other->fd == future->fd)
       fail("descriptor already registered");
+#endif
   if (++g_watch_id == 0)
     fail("watch token overflow");
   future->watch_id = g_watch_id;
-#endif
   if (async_register(queue, future->fd, interests(future), watch_token(future)) < 0)
     fail("async descriptor registration");
   future->flags |= kFdRegistered;
@@ -1127,8 +1119,16 @@ void destroy_future(Future *future) noexcept {
 // taken from a borrowed registry/run-queue pointer must go through
 // try_retain_nonzero, otherwise a zero-count node can be revived.
 void retain(Future *future) noexcept {
-  if (future)
-    __atomic_add_fetch(&future->refs, 1, __ATOMIC_RELAXED);
+  if (!future)
+    return;
+  uint64_t refs = __atomic_load_n(&future->refs, __ATOMIC_RELAXED);
+  for (;;) {
+    if (refs == ~uint64_t{0})
+      fail("async future reference-count-overflow");
+    if (__atomic_compare_exchange_n(&future->refs, &refs, refs + 1, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return;
+  }
 }
 
 void release(Future *future) noexcept {
@@ -1503,19 +1503,20 @@ void run_one(Future *future) noexcept {
     future->flags |= kSuspended;
 }
 
-#if defined(__APPLE__)
 Future *retain_watch(uint64_t token, bool listener_shutdown) noexcept {
   if (token == 0) return nullptr; // internal wake event
+  (void)listener_shutdown;
   ExecutorLockGuard guard;
   for (Future *future = g_all; future; future = future->next_all)
     if (future->kind == kKindFd && future->watch_id == token &&
+#if defined(__APPLE__)
         (!listener_shutdown ||
          darwin::async_live_read_watch(g_epoll, future->fd, token)) &&
+#endif
         try_retain_nonzero(future))
       return future;
   return nullptr;
 }
-#endif
 
 void run_loop(Future *until) noexcept {
   for (;;) {
@@ -1563,16 +1564,20 @@ void run_loop(Future *until) noexcept {
     }
     for (int i = 0; i < count; ++i) {
       const uint64_t token = async_token(events[i]);
+      // A foreign release or an earlier event in the same batch can cancel and
+      // free a descriptor waiter while the executor is in SAFE or completing
+      // prior events. Look up the monotonic watch token under the lock and
+      // retain before completing.
+      const bool listener_shutdown =
 #if defined(__APPLE__)
-      // Read + write may return two records for one wait; a foreign release
-      // can also remove a watch while the executor is in SAFE.
-      if (Future *future = retain_watch(token, events[i].filter == EVFILT_USER)) {
+          events[i].filter == EVFILT_USER;
+#else
+          false;
+#endif
+      if (Future *future = retain_watch(token, listener_shutdown)) {
         complete(future, kDone);
         release(future);
       }
-#else
-      complete(reinterpret_cast<Future *>(token), kDone);
-#endif
     }
     // Expired timers are handled at the top of the next iteration.
   }
@@ -1591,9 +1596,7 @@ Future *new_future(uint32_t kind) noexcept {
   future->events = 0;
   future->gc_registered = 0;
   future->deadline = 0;
-#if defined(__APPLE__)
   future->watch_id = 0;
-#endif
   future->handle = nullptr;
   future->resume = nullptr;
   future->destroy = nullptr;
@@ -1998,7 +2001,7 @@ uint32_t lang_async_await_v1(void *raw) noexcept {
   // Awaiting a task that was created but never spawned starts it implicitly;
   // this keeps nested `await f()` useful without an explicit spawn.
   if (target->kind == kKindTask &&
-      !(target->flags & (kStarted | kQueued)) &&
+      !(target->flags & (kActive | kStarted | kQueued)) &&
       !((target->flags & kScopedGroup) && (target->flags & kScopeFrameDone))) {
     retain(target);
     target->flags |= kActive;

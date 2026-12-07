@@ -32,7 +32,12 @@ struct DeferredRelease {
 };
 
 // Controller phase is advisory/statistical except for the fork callback guard.
+// All transitions run under queue_lock() via refresh_phase_locked() so an
+// overlapping post-resume drain can never overwrite a concurrent collector's
+// STOPPING or KERNEL phase.
 uint32_t g_phase = LANG_GC_RUNTIME_PHASE_IDLE;
+uint32_t g_active_phase = LANG_GC_RUNTIME_PHASE_IDLE;
+uint32_t g_draining_count = 0;
 uint32_t g_busy = 0;
 uint32_t g_enqueue_open = 0;
 ThreadId g_collector_tid = 0;
@@ -237,11 +242,21 @@ void publish_pressure_budget(uint64_t limit, uint64_t pending) noexcept {
   }
 }
 
+void refresh_phase_locked() noexcept {
+  const uint32_t phase =
+      g_active_phase != LANG_GC_RUNTIME_PHASE_IDLE
+          ? g_active_phase
+          : (g_draining_count != 0 ? LANG_GC_RUNTIME_PHASE_DRAINING
+                                   : LANG_GC_RUNTIME_PHASE_IDLE);
+  __atomic_store_n(&g_phase, phase, __ATOMIC_RELEASE);
+}
+
 void begin_enqueue(ThreadId tid) noexcept {
   queue_lock();
   __atomic_store_n(&g_collector_tid, tid, __ATOMIC_RELAXED);
   __atomic_store_n(&g_enqueue_open, 1u, __ATOMIC_RELEASE);
-  __atomic_store_n(&g_phase, LANG_GC_RUNTIME_PHASE_KERNEL, __ATOMIC_RELEASE);
+  g_active_phase = LANG_GC_RUNTIME_PHASE_KERNEL;
+  refresh_phase_locked();
   queue_unlock();
 }
 
@@ -374,14 +389,18 @@ extern "C" int64_t lang_gc_runtime_collect_v1(
   const uint64_t pressure_snapshot =
       __atomic_load_n(&lang_gc_runtime_pressure_accum_v1, __ATOMIC_ACQUIRE);
 
-  __atomic_store_n(&g_phase, LANG_GC_RUNTIME_PHASE_STOPPING,
-                   __ATOMIC_RELEASE);
+  queue_lock();
+  g_active_phase = LANG_GC_RUNTIME_PHASE_STOPPING;
+  refresh_phase_locked();
+  queue_unlock();
   const int64_t stop_status = lang_gc_world_stop_v1(timeout_ns);
   if (stop_status != 0) {
-    __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+    queue_lock();
     __atomic_store_n(&g_collector_tid, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_phase, LANG_GC_RUNTIME_PHASE_IDLE,
-                     __ATOMIC_RELEASE);
+    g_active_phase = LANG_GC_RUNTIME_PHASE_IDLE;
+    refresh_phase_locked();
+    queue_unlock();
+    __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
     return map_world_failure(stop_status);
   }
 
@@ -415,11 +434,14 @@ extern "C" int64_t lang_gc_runtime_collect_v1(
   // controller busy state is cleared before draining as well, so callbacks may
   // re-enter register/collect and create a fresh queue.
   lang_gc_world_resume_v1();
+  const bool draining = kernel_ok || batch != nullptr;
+  queue_lock();
+  g_active_phase = LANG_GC_RUNTIME_PHASE_IDLE;
+  if (draining)
+    ++g_draining_count;
+  refresh_phase_locked();
+  queue_unlock();
   __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
-  __atomic_store_n(&g_phase,
-                   kernel_ok ? LANG_GC_RUNTIME_PHASE_DRAINING
-                             : LANG_GC_RUNTIME_PHASE_IDLE,
-                   __ATOMIC_RELEASE);
 
   if (out && kernel_ok)
     *out = local;
@@ -428,7 +450,13 @@ extern "C" int64_t lang_gc_runtime_collect_v1(
   // for this attempt). Draining an unexpected batch after resume at least
   // releases transferred references without running anything under a stop.
   drain_batch(batch);
-  __atomic_store_n(&g_phase, LANG_GC_RUNTIME_PHASE_IDLE, __ATOMIC_RELEASE);
+  if (draining) {
+    queue_lock();
+    if (g_draining_count != 0)
+      --g_draining_count;
+    refresh_phase_locked();
+    queue_unlock();
+  }
   return kernel_ok ? 0 : -16;
 }
 
@@ -543,6 +571,8 @@ extern "C" void lang_gc_runtime_fork_child_v1(void) noexcept {
   __atomic_store_n(&g_enqueue_open, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&g_collector_tid, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+  g_active_phase = LANG_GC_RUNTIME_PHASE_IDLE;
+  g_draining_count = 0;
   __atomic_store_n(&g_phase, LANG_GC_RUNTIME_PHASE_IDLE, __ATOMIC_RELEASE);
   // Re-derive the advisory budget from the inherited authoritative state. A
   // fork taken while another thread was between the accumulator subtraction and
