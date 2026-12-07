@@ -1004,6 +1004,14 @@ func check_zero_width_operations() bool throws regex.Error {
        regex.replace_all(empty_only, value, "-") != value { return false; }
 
     let all_positions = regex.compile("($)?");
+    if regex.replace_all(all_positions, value, "") != value ||
+       regex.replace_n(all_positions, value, "中", 0) != value ||
+       regex.replace_all(ends, "", "中") != "中" ||
+       regex.replace_all(ends, "😀", "中") != "中😀中" ||
+       regex.replace_all(regex.compile("$"), "😀", "中") != "😀中" ||
+       regex.replace_n(all_positions, "😀", "中", 1) != "中😀" ||
+       regex.replace_all(all_positions, "😀", "中") != "中😀中" ||
+       regex.replace_all(regex.compile("a*|$"), "aa", "") != "" { return false; }
     return !none_span(regex.find_from(all_positions, value, 2)) &&
            same_strings(regex.split_n(all_positions, value, 3), ["", "😀", "\0a"]) &&
            regex.replace_n(all_positions, value, "-", 3) == "-😀-\0-a";

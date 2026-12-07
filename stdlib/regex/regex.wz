@@ -1177,23 +1177,52 @@ pub func split_n(compiled Pattern, value string, limit usize) Vec[string] {
 // leaving value unchanged.  Zero-width matches follow the same advance rule as
 // split: after a match at position p the next search begins at p+1, while the
 // character at p is still copied before the next replacement.
+// A matching interior position implies every interior position also
+// matches. Prepare all ranges in one allocation when their count is known.
 func replace_zero_width(value string, positions u8, replacement string,
     maximum usize) string {
+    if text.byte_len(replacement) == 0 { return value; }
     let count = text.len(value);
-    if zero_width_position(positions, count, 0) == NO_STATE { return value; }
-    var cursor = ZeroWidthCursor(search:0, decoded:0, offset:0);
-    var piece_start u64 = 0;
-    let ranges = vec.empty[u64]();
-    for var index usize = 0;
-        index < maximum && next_zero_width_cursor(value, positions, count, inout cursor);
-        index += 1 {
-        vec.push(ranges, piece_start);
-        vec.push(ranges, cursor.offset);
-        piece_start = cursor.offset;
+    let first = zero_width_position(positions, count, 0);
+    if first == NO_STATE { return value; }
+    if count == 0 { return replacement; }
+
+    let end = text.cursor_end(value);
+    if count == 1 || (positions & POSITION_INTERIOR) == 0 {
+        if first != 0 { return text.join_cursor_ranges(value,[0,end,end,end],replacement); }
+        if maximum > 1 && (positions & POSITION_END) != 0 {
+            return text.join_cursor_ranges(value,[0,0,0,end,end,end],replacement);
+        }
+        return text.join_cursor_ranges(value,[0,0,0,end],replacement);
     }
-    vec.push(ranges, piece_start);
-    vec.push(ranges, text.cursor_end(value));
-    return text.join_cursor_ranges(value, ranges, replacement);
+
+    // Interior matches are exactly the consecutive positions from first
+    // through count-1. Include the last position only if its mask admits it.
+    var hits = count - first;
+    if (positions & POSITION_END) != 0 { hits += 1; }
+    if hits > maximum { hits = maximum; }
+    let ranges = vec.empty[u64]();
+    if hits < (~usize(0))/2 {
+        vec.reserve(ranges,2*(hits+1));
+    }
+    let ascii = text.byte_len(value) == count;
+    var previous u64 = 0;
+    var offset u64 = 0;
+    for var index usize = 0; index < hits; index += 1 {
+        let point = first+index;
+        if ascii || point == count {
+            offset = u64(point);
+            if point == count { offset = end; }
+        } else if point != 0 {
+            let rune = text.cursor_next(value,inout offset);
+        }
+        vec.push(ranges,previous);
+        vec.push(ranges,offset);
+        previous = offset;
+    }
+    vec.push(ranges,previous);
+    vec.push(ranges,end);
+    return text.join_cursor_ranges(value,ranges,replacement);
 }
 
 func replace_runes(input inout RuneInput, runner Runner, scratch Scratch, value string,
