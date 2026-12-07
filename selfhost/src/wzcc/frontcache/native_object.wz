@@ -9,57 +9,68 @@ import "std/vec" as vec;
 
 const DARWIN_OBJECT_TARGET string = "arm64-apple-macosx11.0.0";
 
+pub struct BuildKey {
+    pub directory string;
+    pub mode string;
+    pub optimization string;
+    pub target string;
+    pub debug_info bool;
+    pub objects_only bool;
+    pub include_ninja bool;
+}
+
 func darwin_object_inputs(root string, tools string, objects_only bool) Vec[string] throws os.Error {
     let inputs = [os.executable_path(), tools + "/opt", tools + "/llc",
         tools + "/llvm-ar"];
     if !objects_only {
-        vec.push(inputs, root + "/runtime/liblang_darwin_core.a");
+        vec.push(inputs, resources.runtime_archive(root, true, false));
         vec.push(inputs, tools + "/clang");
         vec.push(inputs, tools + "/ld64.lld");
     }
     return inputs;
 }
 
-pub func configure(directory string, optimization string, target string) Context throws os.Error {
-    if directory == "" { return context("", ""); }
-    var cache = context(directory, "");
-    let bytes = vec.empty[u8](); put_string(bytes, "wz-package-build/1");
-    put_string(bytes, optimization); put_string(bytes, target);
+// Single build-key fingerprint shared across whole-module, --package-objects,
+// and --source-make builds so target, optimization, debug_info, and toolchain
+// inputs cannot drift between build modes.
+pub func configure_build(key BuildKey) Context throws os.Error {
+    if key.directory == "" { return context("", ""); }
+    var cache = context(key.directory, "");
+    let bytes = vec.empty[u8](); put_string(bytes, key.mode);
+    put_string(bytes, key.optimization); put_string(bytes, key.target);
+    if key.debug_info { put_string(bytes, "debug"); } else { put_string(bytes, "nodebug"); }
     let root = resources.directory();
     let tools = resources.llvm_bin(root);
     var paths Vec[string] = [];
-    if target == DARWIN_OBJECT_TARGET {
-        paths = darwin_object_inputs(root, tools, false);
-        vec.push(paths, resources.ninja());
+    if key.target == DARWIN_OBJECT_TARGET {
+        paths = darwin_object_inputs(root, tools, key.objects_only);
+    } else {
+        paths = [os.executable_path(), resources.runtime_archive(root, false, false),
+            resources.runtime_archive(root, false, true), tools + "/opt",
+            tools + "/llc", tools + "/clang", tools + "/ld.lld"];
     }
-    else { paths = [os.executable_path(), root + "/runtime/liblang_native_runtime.a", root + "/runtime/liblang_hosted_runtime.a",
-        tools + "/opt", tools + "/llc", tools + "/clang", tools + "/ld.lld", resources.ninja()]; }
+    if key.include_ninja { vec.push(paths, resources.ninja()); }
     for path in paths {
         put_string(bytes, file_digest(cache, path));
     }
     cache.fingerprint = hash_bytes(bytes); return cache;
 }
 
-// The key binds the compiler, target, optimization and LLVM tools.
+pub func configure(directory string, optimization string, target string,
+                   debug_info bool) Context throws os.Error {
+    return configure_build(BuildKey(directory: directory, mode: "wz-package-build/1",
+        optimization: optimization, target: target, debug_info: debug_info,
+        objects_only: false, include_ninja: true));
+}
+
+// The key binds the compiler, target, optimization, debug flag and LLVM tools.
 // Executable builds also include the runtime and link tools.
 pub func configure_source_make(directory string, optimization string,
-                               target string, objects_only bool) Context throws os.Error {
-    if directory == "" { return context("", ""); }
-    var cache = context(directory, "");
-    let bytes = vec.empty[u8](); put_string(bytes, "wz-source-make-build/1");
-    put_string(bytes, optimization); put_string(bytes, target);
-    let root = resources.directory();
-    let tools = resources.llvm_bin(root);
-    var paths Vec[string] = [];
-    if target == DARWIN_OBJECT_TARGET {
-        paths = darwin_object_inputs(root, tools, objects_only);
-    } else { paths = [os.executable_path(), root + "/runtime/liblang_native_runtime.a",
-        root + "/runtime/liblang_hosted_runtime.a", tools + "/opt",
-        tools + "/llc", tools + "/clang", tools + "/ld.lld"]; }
-    for path in paths {
-        put_string(bytes, file_digest(cache, path));
-    }
-    cache.fingerprint = hash_bytes(bytes); return cache;
+                               target string, objects_only bool,
+                               debug_info bool) Context throws os.Error {
+    return configure_build(BuildKey(directory: directory, mode: "wz-source-make-build/1",
+        optimization: optimization, target: target, debug_info: debug_info,
+        objects_only: objects_only, include_ninja: false));
 }
 pub func source_object_key(cache Context, package_key string) string {
     let bytes = vec.empty[u8](); put_string(bytes, "wz-source-package-object/1");

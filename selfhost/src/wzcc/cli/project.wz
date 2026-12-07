@@ -151,8 +151,8 @@ func project_command(input Options, manager inout source.Manager) i32 throws os.
         if darwin_default { cache_target = nativeemit.DARWIN_ARM64_TRIPLE; }
         if options.source_make {
             cache = frontcache.configure_source_make(options.cache_directory, options.opt,
-                cache_target, options.objects_only);
-        } else { cache = frontcache.configure(options.cache_directory, options.opt, cache_target); }
+                cache_target, options.objects_only, options.debug_info);
+        } else { cache = frontcache.configure(options.cache_directory, options.opt, cache_target, options.debug_info); }
         let snapshot = project.load_snapshot(project_options, inout manager, cache);
         let loaded = snapshot.result;
         if !render.succeeded(loaded.state, loaded.has_value, loaded.diagnostics) {
