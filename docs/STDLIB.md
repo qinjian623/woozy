@@ -2,7 +2,7 @@
 
 标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
 
-`std/algo`、`std/deque`、`std/heap`、`std/fmt`、`std/regex` 和 `std/csv` 有 Linux Native 用例。`std/csv_io` 和 `std/json_io` 提供 Linux Native 文件读写接口。
+`std/algo`、`std/deque`、`std/heap`、`std/fmt`、`std/regex` 和 `std/csv` 有 Linux Native 用例。`std/csv_io` 和 `std/json_io` 提供 Linux Native 文件读写接口。`std/ffi` 提供托管原生 C FFI 辅助接口，说明见 [FFI 文档](FFI.md)。
 
 下面先给出一个完整程序，后面的模块说明不再重复它的导入和 `main`。
 

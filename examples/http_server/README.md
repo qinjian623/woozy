@@ -73,6 +73,6 @@ gate.
   This example leaves `max_requests` unlimited; set a finite value when clients
   should reconnect periodically.
 - Call `stop`/`drain` for graceful shutdown, or `abort`/`close` to drop active
-  connections. `std/http_server/README.md` documents the exact lifecycle.
+  connections. `stdlib/http_server/README.md` documents the exact lifecycle.
 - The server caps request bodies with `http.Limits` and exposes counters
   through `stats`.
