@@ -2122,6 +2122,7 @@ class Emitter {
 #include "borrowed_index_receiver.inc"
 #include "borrowed_slice_receiver.inc"
 #include "borrowed_box_access.inc"
+#include "boxed_vec_loop.inc"
 #include "owned_vec_push.inc"
 #include "direct_await.inc"
 
@@ -2861,6 +2862,7 @@ class Emitter {
     identify_borrowed_slice_receivers(f);
     identify_borrowed_box_elements(f);
     identify_fused_box_reads(f);
+    const auto box_loops = identify_box_loops(f);
     auto drop_async_parameters = [&] {
       for (size_t s = f.slots.size(); s > 0; --s) {
         const auto &slot = f.slots[s - 1];
@@ -3281,7 +3283,10 @@ class Emitter {
         for (auto slot : restore->second) restore_text_pattern(slot);
       switch (t.kind) {
       case ir::Exit::branch:
-        builder.CreateBr(blocks[t.targets[0].value]);
+        if (auto loop = box_loops.find(b); loop != box_loops.end())
+          emit_box_loop(loop->second, blocks[loop->second.header]);
+        else
+          builder.CreateBr(blocks[t.targets[0].value]);
         break;
       case ir::Exit::conditional:
         builder.CreateCondBr(values.at(t.inputs[0]), blocks[t.targets[0].value],

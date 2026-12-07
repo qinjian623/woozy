@@ -27,7 +27,7 @@ ROOT = HERE.parents[2]
 DEFAULT_STAGE0 = ROOT / "build" / "woozy-stdlib-native" / "woozyc"
 DEFAULT_WORK = ROOT / "build" / "box-cell-wz-fixtures"
 DEFAULT_TIMEOUT = 7200.0
-POSITIVE = ("compact_values", "managed_fallback", "recursive_gc",
+POSITIVE = ("compact_values", "indexed_update", "managed_fallback", "recursive_gc",
             "weak_lifecycle", "empty_payload", "threaded", "foreign_fallback")
 NEGATIVE = {
     "private_type": "E_PRIVATE_ACCESS",
@@ -39,6 +39,7 @@ NEGATIVE = {
 SYMBOLS = {
     "compact_values": {"present": ("lang_box_cell_new_v1",),
                        "absent": ("lang_vec_at_v1", "lang_vec_set_v1")},
+    "indexed_update": {"present": ("lang_box_cell_new_v1",), "absent": ()},
     "managed_fallback": {"present": ("lang_box_cell_new_v1",
                                      "lang_vec_at_v1", "lang_vec_set_v1"),
                          "absent": ()},

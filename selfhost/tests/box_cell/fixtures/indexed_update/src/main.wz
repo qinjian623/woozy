@@ -1,0 +1,20 @@
+package app;
+
+import "std/box" as box;
+
+func update(start usize, stop usize) bool {
+    let shared = box.new[usize](10);
+    let left = box.new[usize](11);
+    let right = box.new[usize](13);
+    let cells = [shared,left,shared,right,shared];
+    for var index usize = start; index < stop; index += 1 {
+        let prior = box.get(cells[index]);
+        box.set(cells[index],prior + 5 + index);
+    }
+    return box.get(shared) == 26 && box.get(left) == 17 && box.get(right) == 21;
+}
+
+func main() i32 {
+    if !update(1,5) { return 1; }
+    return 0;
+}

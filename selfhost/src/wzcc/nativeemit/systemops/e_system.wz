@@ -3374,7 +3374,7 @@ func e_box_compact_layout(element usize,
     return layout;
 }
 
-func e_box_payload(cell emitcore.Value,
+pub func e_box_payload(cell emitcore.Value,
                    state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     return emitcore.result("ptr", "getelementptr i8, ptr " + cell.reference +
         ", i64 " + emitcore.number(BOX_PAYLOAD_OFFSET), inout state);

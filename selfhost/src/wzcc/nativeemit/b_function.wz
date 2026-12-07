@@ -495,6 +495,7 @@ func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option
     identify_borrowed_getter_calls(function, inout state);
     // A text-pattern restore may insert a retain between otherwise passive IR instructions.
     if vec.len(text_restores) == 0 { identify_immediate_fixed_cell_reads(function, inout state); }
+    let box_loops = identify_box_loops(function, inout state);
     let hf = emitcore.find_hir_function(state, function.symbol);
     identify_borrowed_index_receivers(function, hf, inout state);
     identify_borrowed_slice_receivers(function, inout state);
@@ -674,6 +675,18 @@ func emit_function_body(source emitcore.SourceFunction, forced_arc option.Option
         }
         if vec.len(block_restores) != 0 { b_restore_text_at(block_restores, ordinal, inout state); }
         let terminator = function.blocks[block_index].terminator;
+        switch box_loops {
+            case option.Option.Some(plans): {
+                switch map.get(plans, block_index) {
+                    case option.Option.Some(plan): {
+                        emit_box_loop(plan, inout state);
+                        continue;
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            case option.Option.None: {}
+        }
         emit_terminator(terminator, block_index, inout state);
     }
     if is_async {

@@ -1,0 +1,521 @@
+package nativeemit;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/nativeemit/core" as emitcore;
+import "app/wzcc/nativeemit/systemops" as systemops;
+import "app/wzcc/nativeemit/values" as emitvalues;
+import "app/wzcc/nativeir" as ir;
+import "std/map" as map;
+import "std/option" as option;
+import "std/vec" as vec;
+
+// Layout of a verified C-style for loop whose complete range can be
+// checked before the first body iteration. The original header remains
+// the destination for both fallback and completion.
+struct BoxLoopShape {
+    entry usize;
+    header usize;
+    body usize;
+    step usize;
+    induction usize;
+    limit ir.Instruction;
+}
+
+func box_loop_branch(block ir.BasicBlock, target usize) bool {
+    let branch = block.terminator;
+    switch branch.kind {
+        case ir.Exit.Branch: {
+            return vec.len(branch.inputs) == 0 && vec.len(branch.targets) == 1 &&
+                branch.targets[0] == target;
+        }
+        default: return false;
+    }
+}
+
+func box_loop_marker_suffix(row Vec[ir.Instruction], start usize) bool {
+    for var at = start; at < vec.len(row); at += 1 {
+        if !fixed_cell_wrapper_marker(row[at].op) { return false; }
+    }
+    return true;
+}
+
+func box_loop_induction_step(step ir.BasicBlock, slot usize, type_id usize) bool {
+    let row = step.instructions;
+    if vec.len(row) < 5 || !box_loop_marker_suffix(row, 5) ||
+       !read_op(row[0].op, ir.Op.Address) || row[0].slot != slot ||
+       !read_op(row[1].op, ir.Op.LoadIndirect) ||
+       !read_op(row[2].op, ir.Op.Constant) || row[2].bits != 1 ||
+       !read_op(row[3].op, ir.Op.Binary) ||
+       !read_op(row[4].op, ir.Op.StoreIndirect) ||
+       option.is_none(row[0].result) || option.is_none(row[1].result) ||
+       option.is_none(row[2].result) || option.is_none(row[3].result) ||
+       vec.len(row[1].inputs) != 1 || vec.len(row[3].inputs) != 2 ||
+       vec.len(row[4].inputs) != 2 {
+        return false;
+    }
+    switch row[3].binary {
+        case hir.BinaryOp.Add: {}
+        default: return false;
+    }
+    for var at usize = 0; at < 4; at += 1 {
+        if row[at].type_id != type_id { return false; }
+    }
+    let address = read_id(row[0].result);
+    return row[1].inputs[0] == address &&
+        row[3].inputs[0] == read_id(row[1].result) &&
+        row[3].inputs[1] == read_id(row[2].result) &&
+        row[4].inputs[0] == address &&
+        row[4].inputs[1] == read_id(row[3].result);
+}
+
+// Every possible entry into the test, body or step must participate in
+// the proof. Reuse the ordinary step and header if prechecking declines.
+func box_loop_shape(function ir.Function, predecessors Vec[Vec[usize]], header usize,
+                    state emitcore.Emitter) option.Option[BoxLoopShape]
+    throws emitcore.Error {
+    let none = option.Option[BoxLoopShape].None;
+    let head = function.blocks[header];
+    let test = head.terminator;
+    switch test.kind {
+        case ir.Exit.Conditional: {}
+        default: return none;
+    }
+    if vec.len(head.parameters) != 0 || vec.len(test.targets) != 2 ||
+       vec.len(test.inputs) != 1 || vec.len(predecessors[header]) != 2 {
+        return none;
+    }
+    let body = test.targets[0];
+    let exit = test.targets[1];
+    let body_block = function.blocks[body];
+    if body == header || exit == header || exit == body ||
+       vec.len(body_block.parameters) != 0 || vec.len(predecessors[body]) != 1 ||
+       predecessors[body][0] != header || vec.len(body_block.terminator.targets) != 1 {
+        return none;
+    }
+    let step = body_block.terminator.targets[0];
+    let step_block = function.blocks[step];
+    if step == header || step == body || step == exit ||
+       vec.len(step_block.parameters) != 0 || vec.len(predecessors[step]) != 1 ||
+       predecessors[step][0] != body || !box_loop_branch(body_block, step) ||
+       !box_loop_branch(step_block, header) {
+        return none;
+    }
+    let entries = predecessors[header];
+    var entry = entries[0];
+    if entry == step {
+        entry = entries[1];
+    } else if entries[1] != step {
+        return none;
+    }
+    if entry == step || entry == header || entry == body || entry == exit ||
+       !box_loop_branch(function.blocks[entry], header) {
+        return none;
+    }
+
+    let row = head.instructions;
+    if vec.len(row) < 3 || !box_loop_marker_suffix(row, 3) || !read_op(row[0].op, ir.Op.Load) ||
+       !read_op(row[2].op, ir.Op.Binary) ||
+       option.is_none(row[0].result) || option.is_none(row[1].result) ||
+       option.is_none(row[2].result) ||
+       vec.len(row[2].inputs) != 2 || row[2].inputs[0] != read_id(row[0].result) ||
+       row[2].inputs[1] != read_id(row[1].result) ||
+       read_id(row[2].result) != test.inputs[0] ||
+       !emitcore.b_kind_is(emitcore.type_of(state, row[0].type_id).kind, model.TypeKind.Usize) ||
+       row[1].type_id != row[0].type_id {
+        return none;
+    }
+    switch row[2].binary {
+        case hir.BinaryOp.Less: {}
+        default: return none;
+    }
+    let index = row[0].slot;
+    if function.slots[index].is_inout { return none; }
+    let limit = row[1];
+    switch limit.op {
+        case ir.Op.Constant: {}
+        case ir.Op.Load: {
+            if limit.slot == index || function.slots[limit.slot].is_inout { return none; }
+        }
+        default: return none;
+    }
+    if !box_loop_induction_step(step_block, index, row[0].type_id) { return none; }
+    return option.Option[BoxLoopShape].Some(BoxLoopShape(
+        entry: entry, header: header, body: body, step: step, induction: index,
+        limit: limit));
+}
+
+func box_loop_predecessors(function ir.Function) Vec[Vec[usize]] {
+    let predecessors = vec.empty[Vec[usize]]();
+    for block in function.blocks { vec.push(predecessors, vec.empty[usize]()); }
+    for var from usize = 0; from < vec.len(function.blocks); from += 1 {
+        for target in function.blocks[from].terminator.targets {
+            vec.push(predecessors[target], from);
+        }
+    }
+    return predecessors;
+}
+
+struct BoxLoopPlan {
+    header usize;
+    induction usize;
+    limit ir.Instruction;
+    root usize;
+    box_type usize;
+    payload_type usize;
+    effects Vec[ir.Instruction];
+}
+
+// Only inputs produced earlier in the fast body can feed a computation.
+// Loads and stores of non-inout scalar slots retain their original order.
+func box_loop_scalar(instruction ir.Instruction, function ir.Function,
+                     shape BoxLoopShape, available map.Map[usize, bool],
+                     state emitcore.Emitter) bool throws emitcore.Error {
+    switch instruction.op {
+        case ir.Op.Constant: {
+            if !fixed_cell_index_integer(instruction.type_id, state) { return false; }
+        }
+        case ir.Op.Load: {
+            let slot = function.slots[instruction.slot];
+            if slot.is_inout || !fixed_cell_index_integer(slot.type_id, state) { return false; }
+        }
+        case ir.Op.Store: {
+            let slot = function.slots[instruction.slot];
+            if slot.is_inout || !fixed_cell_index_integer(slot.type_id, state) ||
+               instruction.slot == shape.induction ||
+               (read_op(shape.limit.op, ir.Op.Load) && instruction.slot == shape.limit.slot) {
+                return false;
+            }
+        }
+        case ir.Op.Binary: {
+            if !fixed_cell_index_integer(instruction.type_id, state) { return false; }
+            switch instruction.binary {
+                case hir.BinaryOp.Add: {}
+                case hir.BinaryOp.Subtract: {}
+                case hir.BinaryOp.Multiply: {}
+                default: return false;
+            }
+        }
+        default: return false;
+    }
+    for input in instruction.inputs {
+        if !map.contains(available, input) { return false; }
+    }
+    return true;
+}
+
+func box_loop_accessor_call(instruction ir.Instruction, callees map.Map[usize, usize],
+                            accessors map.Map[usize, usize], box_type usize,
+                            state emitcore.Emitter) bool throws emitcore.Error {
+    if option.is_none(instruction.origin) || option.is_none(instruction.result) ||
+       (vec.len(instruction.inputs) != 2 && vec.len(instruction.inputs) != 3) {
+        return false;
+    }
+    let origin = b_call_origin(state, instruction.origin, instruction.source);
+    switch origin.kind {
+        case hir.CalleeKind.Direct: {}
+        default: return false;
+    }
+    let source = map.remove(callees, instruction.inputs[0]);
+    switch source {
+        case option.Option.Some(symbol): {
+            if !b_option_equal(origin.direct_symbol, symbol) { return false; }
+            return b_option_equal(map.get(accessors, symbol), box_type);
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func match_box_loop_body(function ir.Function, shape BoxLoopShape, fused map.Map[usize, usize],
+                        accessors map.Map[usize, usize], state emitcore.Emitter)
+    option.Option[BoxLoopPlan] throws emitcore.Error {
+    let none = option.Option[BoxLoopPlan].None;
+    let row = function.blocks[shape.body].instructions;
+    let reads = vec.empty[usize]();
+    for var at usize = 0; at < vec.len(row); at += 1 {
+        if read_op(row[at].op, ir.Op.VecRead) { vec.push(reads, at); }
+    }
+    if vec.len(reads) != 2 { return none; }
+    let first = reads[0];
+    let second = reads[1];
+    let getter = row[first];
+    let setter = row[second];
+    if first < 3 || second < first + 5 || second + 1 >= vec.len(row) ||
+       option.is_none(getter.result) || option.is_none(setter.result) {
+        return none;
+    }
+    let get_value = read_id(getter.result);
+    let set_value = read_id(setter.result);
+    if !b_option_equal(map.get(fused, set_value), get_value) { return none; }
+    var root_slot usize = 0;
+    switch fixed_cell_read_operands(function, row, first, state) {
+        case option.Option.Some(operands): {
+            if operands.index != shape.induction { return none; }
+            root_slot = operands.root;
+        }
+        case option.Option.None: return none;
+    }
+    let box_type = getter.type_id;
+    let payload = emitcore.type_of(state, box_type).type_args[0];
+    if !fixed_cell_index_integer(payload, state) { return none; }
+    let read_temp = row[first + 1].slot;
+    let write_temp = row[second + 1].slot;
+    let effects = vec.empty[ir.Instruction]();
+    let available = map.new[usize, bool]();
+    let callees = map.new[usize, usize]();
+    var read_seen = false;
+    var write_seen = false;
+    for var at usize = 0; at < vec.len(row); at += 1 {
+        if at == first - 3 { at = first + 1; continue; }
+        if at == second - 3 { at = second + 1; continue; }
+        let instruction = row[at];
+        if fixed_cell_wrapper_marker(instruction.op) { continue; }
+        if read_op(instruction.op, ir.Op.Destroy) &&
+           (instruction.slot == read_temp || instruction.slot == write_temp) {
+            continue;
+        }
+        if read_op(instruction.op, ir.Op.Function) && option.is_some(instruction.result) &&
+           vec.len(instruction.inputs) == 0 {
+            map.insert(callees, read_id(instruction.result), instruction.function);
+            continue;
+        }
+
+        if read_op(instruction.op, ir.Op.Call) {
+            if !box_loop_accessor_call(instruction, callees, accessors, box_type, state) {
+                return none;
+            }
+            if !read_seen && vec.len(instruction.inputs) == 2 &&
+               instruction.inputs[1] == get_value {
+                read_seen = true;
+            } else if read_seen && !write_seen && vec.len(instruction.inputs) == 3 &&
+                      instruction.inputs[1] == set_value &&
+                      map.contains(available, instruction.inputs[2]) {
+                write_seen = true;
+            } else {
+                return none;
+            }
+        } else if !box_loop_scalar(instruction, function, shape, available, state) {
+            return none;
+        }
+        vec.push(effects, instruction);
+        if option.is_some(instruction.result) {
+            map.insert(available, read_id(instruction.result), true);
+        }
+    }
+    if !read_seen || !write_seen || map.len(callees) != 0 { return none; }
+    return option.Option[BoxLoopPlan].Some(BoxLoopPlan(header: shape.header,
+        induction: shape.induction, limit: shape.limit, root: root_slot,
+        box_type: box_type, payload_type: payload, effects: effects));
+}
+
+func identify_box_loops(function ir.Function, state inout emitcore.Emitter)
+    option.Option[map.Map[usize, BoxLoopPlan]] throws emitcore.Error {
+    let none = option.Option[map.Map[usize, BoxLoopPlan]].None;
+    if !state.c.single_thread_vec_refs || vec.len(state.frame.borrowed_text_patterns) != 0 {
+        return none;
+    }
+    switch state.frame.fused_fixed_cell_reads {
+        case option.Option.Some(fused): {
+            let plans = map.new[usize, BoxLoopPlan]();
+            let predecessors = box_loop_predecessors(function);
+            let getters = fixed_cell_getters(inout state);
+            for var header usize = 1; header < vec.len(function.blocks); header += 1 {
+                switch box_loop_shape(function, predecessors, header, state) {
+                    case option.Option.Some(shape): {
+                        switch match_box_loop_body(function, shape, fused, getters, state) {
+                            case option.Option.Some(plan): map.insert(plans, shape.entry, plan);
+                            case option.Option.None: {}
+                        }
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            if map.len(plans) != 0 {
+                return option.Option[map.Map[usize, BoxLoopPlan]].Some(plans);
+            }
+        }
+        case option.Option.None: {}
+    }
+    return none;
+}
+
+func box_loop_value(scalar map.Map[usize, emitcore.Value], id usize)
+    emitcore.Value throws emitcore.Error {
+    switch map.get(scalar, id) {
+        case option.Option.Some(value): return value;
+        case option.Option.None: throw emitcore.invalid("missing value in checked compact Box loop");
+    }
+}
+
+func box_loop_constant(instruction ir.Instruction, state inout emitcore.Emitter)
+    emitcore.Value throws emitcore.Error {
+    let layout = emitcore.lower_type(instruction.type_id, inout state);
+    let width = emitcore.b_integer_width(state, instruction.type_id);
+    return emitcore.Value(type_name: layout,
+        reference: emitcore.b_integer_literal(instruction.bits, width));
+}
+
+func emit_box_loop_update(plan BoxLoopPlan, index emitcore.Value, owner emitcore.Value,
+                          state inout emitcore.Emitter) throws emitcore.Error {
+    let address = systemops.e_box_payload(owner, inout state);
+    let payload_layout = emitcore.lower_type(plan.payload_type, inout state);
+    let values = map.new[usize, emitcore.Value]();
+    for instruction in plan.effects {
+        var result = option.Option[emitcore.Value].None;
+        switch instruction.op {
+            case ir.Op.Call: {
+                if vec.len(instruction.inputs) == 2 {
+                    result = option.Option[emitcore.Value].Some(
+                        emitvalues.c_load_tagged(payload_layout, address, inout state));
+                } else {
+                    let stored = box_loop_value(values, instruction.inputs[2]);
+                    emitvalues.c_store_tagged(stored, address, inout state);
+                }
+            }
+            case ir.Op.Constant: {
+                result = option.Option[emitcore.Value].Some(
+                    box_loop_constant(instruction, inout state));
+            }
+            case ir.Op.Load: {
+                if instruction.slot == plan.induction {
+                    result = option.Option[emitcore.Value].Some(index);
+                } else {
+                    let layout = emitcore.lower_type(instruction.type_id, inout state);
+                    let local = b_slot(state, instruction.slot).address;
+                    result = option.Option[emitcore.Value].Some(
+                        emitvalues.c_load(layout, local, inout state));
+                }
+            }
+            case ir.Op.Store: {
+                let local = b_slot(state, instruction.slot).address;
+                let stored = box_loop_value(values, instruction.inputs[0]);
+                emitvalues.c_store(stored, local, inout state);
+            }
+            case ir.Op.Binary: {
+                var opcode = "";
+                switch instruction.binary {
+                    case hir.BinaryOp.Add: opcode = "add";
+                    case hir.BinaryOp.Subtract: opcode = "sub";
+                    case hir.BinaryOp.Multiply: opcode = "mul";
+                    default: throw emitcore.invalid("unexpected binary operation in checked compact Box loop");
+                }
+                let lhs = box_loop_value(values, instruction.inputs[0]);
+                let rhs = box_loop_value(values, instruction.inputs[1]);
+                result = option.Option[emitcore.Value].Some(emitvalues.c_binop(
+                    opcode, lhs.type_name, lhs.reference, rhs.reference, inout state));
+            }
+            default: throw emitcore.invalid("unexpected operation in checked compact Box loop");
+        }
+        switch result {
+            case option.Option.Some(value): map.insert(values, read_id(instruction.result), value);
+            case option.Option.None: {}
+        }
+    }
+}
+
+func emit_box_loop(plan BoxLoopPlan, state inout emitcore.Emitter)
+    throws emitcore.Error {
+    let original = state.frame.blocks[plan.header];
+    let fn = original.function_index;
+    let check = emitcore.new_block(fn, "box.loop.check", inout state);
+    let bounds = emitcore.new_block(fn, "box.loop.bounds", inout state);
+    let ready = emitcore.new_block(fn, "box.loop.ready", inout state);
+    let next = emitcore.new_block(fn, "box.loop.next", inout state);
+    let inspect = emitcore.new_block(fn, "box.loop.inspect", inout state);
+    let update = emitcore.new_block(fn, "box.loop.update", inout state);
+    let resume = emitcore.new_block(fn, "box.loop.resume", inout state);
+
+    let index_slot = b_slot(state, plan.induction).address;
+    let root_slot = b_slot(state, plan.root).address;
+    let start = emitvalues.c_load("i64", index_slot, inout state);
+    var stop = emitvalues.e_zero("i64");
+    switch plan.limit.op {
+        case ir.Op.Constant: stop = box_loop_constant(plan.limit, inout state);
+        case ir.Op.Load: {
+            let limit_slot = b_slot(state, plan.limit.slot).address;
+            stop = emitvalues.c_load("i64", limit_slot, inout state);
+        }
+        default: throw emitcore.invalid("invalid upper limit in checked compact Box loop");
+    }
+    let nonempty = emitvalues.c_icmp("ult", "i64", start.reference, stop.reference, inout state);
+    emitvalues.c_cond_branch(nonempty, check, original, inout state);
+    emitcore.position(check, inout state);
+    let receiver = emitvalues.c_load("ptr", root_slot, inout state);
+    // This global is finalized only after the whole closed program has been
+    // emitted. A local no-observer proof alone cannot skip loop safepoints.
+    state.d.gc_free_vec_move = true;
+    let gc_free = emitcore.result("i1", "load i1, ptr " +
+        emitcore.global_reference(emitcore.GC_FREE_VEC_MOVE), inout state);
+    let runtime_rc = emitvalues.vec_rc_requires_runtime(inout state);
+    let inline_vec = emitvalues.c_binop("xor", "i1", runtime_rc.reference, "true", inout state);
+    let marker = emitvalues.c_owner_marker(true, inout state);
+    let inline_box = emitvalues.c_icmp("ne", "ptr", marker.reference, "null", inout state);
+    let nonnull = emitvalues.c_icmp("ne", "ptr", receiver.reference, "null", inout state);
+    var enabled = gc_free;
+    for condition in [inline_vec, inline_box, nonnull] {
+        enabled = emitvalues.c_binop("and", "i1", enabled.reference, condition.reference, inout state);
+    }
+    emitvalues.c_cond_branch(enabled, bounds, original, inout state);
+
+    emitcore.position(bounds, inout state);
+    let length = emitcore.vec_field(receiver, 1, "i64", inout state);
+    let initialized = emitcore.vec_field(receiver, 2, "i64", inout state);
+    let stride = emitcore.vec_field(receiver, 3, "i64", inout state);
+    let data = emitcore.vec_field(receiver, 5, "ptr", inout state);
+    let actual_copy = emitcore.vec_field(receiver, 6, "ptr", inout state);
+    let actual_drop = emitcore.vec_field(receiver, 7, "ptr", inout state);
+    let expected_stride = emitcore.stride(plan.box_type, inout state);
+    let expected_copy = emitvalues.value_op(plan.box_type, true, inout state);
+    let expected_drop = emitvalues.value_op(plan.box_type, false, inout state);
+    let in_length = emitvalues.c_icmp("ule", "i64", stop.reference, length.reference, inout state);
+    let in_prefix = emitvalues.c_icmp("ule", "i64", stop.reference, initialized.reference, inout state);
+    let have_data = emitvalues.c_icmp("ne", "ptr", data.reference, "null", inout state);
+    // The verified Box wrapper has one pointer and closed native code here
+    // is x86_64. Bound the last byte offset by signed pointer range.
+    const POINTER_STRIDE usize = 8;
+    const EXCLUSIVE_GEP_LIMIT usize = 9223372036854775807 / POINTER_STRIDE + 1;
+    let address_ok = emitvalues.c_icmp("ule", "i64", stop.reference,
+        emitcore.number(EXCLUSIVE_GEP_LIMIT), inout state);
+    let stride_ok = emitvalues.c_icmp("eq", "i64", stride.reference, expected_stride.reference, inout state);
+    let copy_ok = emitvalues.c_icmp("eq", "ptr", actual_copy.reference, expected_copy.reference, inout state);
+    let drop_ok = emitvalues.c_icmp("eq", "ptr", actual_drop.reference, expected_drop.reference, inout state);
+    var safe = in_length;
+    for condition in [in_prefix, have_data, address_ok, stride_ok, copy_ok, drop_ok] {
+        safe = emitvalues.c_binop("and", "i1", safe.reference, condition.reference, inout state);
+    }
+    emitvalues.c_cond_branch(safe, ready, original, inout state);
+    emitcore.position(ready, inout state);
+    emitvalues.c_branch(next, inout state);
+
+    emitcore.position(next, inout state);
+    let index = emitvalues.c_phi_begin("i64", inout state);
+    let layout = emitcore.lower_type(plan.box_type, inout state);
+    let slot = emitcore.result("ptr", "getelementptr " + layout + ", ptr " +
+        data.reference + ", i64 " + index.value.reference, inout state);
+    let owner = emitvalues.c_load_tagged("ptr", slot, inout state);
+    let have_owner = emitvalues.c_icmp("ne", "ptr", owner.reference, "null", inout state);
+    emitvalues.c_cond_branch(have_owner, inspect, resume, inout state);
+
+    emitcore.position(inspect, inout state);
+    let refs = emitvalues.c_load("i64", owner, inout state);
+    let incremented = emitvalues.c_binop("add", "i64", refs.reference, "1", inout state);
+    let room = emitvalues.c_icmp("uge", "i64", incremented.reference, "2", inout state);
+    emitvalues.c_cond_branch(room, update, resume, inout state);
+
+    emitcore.position(update, inout state);
+    emit_box_loop_update(plan, index.value, owner, inout state);
+    let after = emitvalues.c_binop("add", "i64", index.value.reference, "1", inout state);
+    let more = emitvalues.c_icmp("ult", "i64", after.reference, stop.reference, inout state);
+    emitvalues.c_cond_branch(more, next, resume, inout state);
+    emitvalues.c_phi_set(index, [emitvalues.CPhiIncoming(value: start, block: ready),
+        emitvalues.CPhiIncoming(value: after, block: update)], inout state);
+
+    emitcore.position(resume, inout state);
+    let at = emitvalues.c_phi_begin("i64", inout state);
+    emitvalues.c_phi_set(at, [emitvalues.CPhiIncoming(value: index.value, block: next),
+        emitvalues.CPhiIncoming(value: index.value, block: inspect),
+        emitvalues.CPhiIncoming(value: after, block: update)], inout state);
+    emitvalues.c_store(at.value, index_slot, inout state);
+    // Do not recheck the fast path after starting the original loop.
+    emitvalues.c_branch(original, inout state);
+}
