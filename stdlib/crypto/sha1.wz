@@ -1,0 +1,197 @@
+// SHA-1 as specified by FIPS 180-4 and RFC 3174.
+//
+// SHA-1 is LEGACY. It is provided only for protocols that still define it as
+// a wire format, most notably the RFC 6455 WebSocket handshake, where
+// Sec-WebSocket-Accept is SHA-1 over the client key and the fixed GUID. It is
+// NOT collision resistant: chosen-prefix collisions are practical. Do not use
+// it for signatures, certificates, password storage, message authentication
+// or any new design; use sha256/sha512 from the sibling files instead.
+//
+// sha1_update streams input through a 64-byte block buffer and keeps the
+// message length in bits as a (len_hi, len_lo) pair, so the 64-bit length that
+// FIPS 180-4 encodes is never built by an overflow-prone multiply of the whole
+// input. sha1_finalize returns the 20-byte digest and leaves the caller's
+// state untouched: padding is applied to a private copy of the buffer and
+// chaining values, so a caller may finalize repeatedly or keep updating.
+//
+// This file is pure Woozy and lives beside crypto.wz/ext.wz in package crypto;
+// its private helpers use sha1_-prefixed names so they cannot collide with the
+// existing right-rotation/BLOCK_SIZE/sha256/sha512 declarations.
+package crypto;
+
+import "std/hex" as hex;
+import "std/vec" as vec;
+
+const SHA1_BLOCK_SIZE usize = 64;
+const SHA1_OUTPUT_SIZE usize = 20;
+// The 64-bit message length occupies the final eight bytes of the block.
+const SHA1_LENGTH_OFFSET usize = SHA1_BLOCK_SIZE - 8;
+
+pub struct Sha1 {
+    pub h Vec[u32];
+    pub buffer Vec[u8];
+    pub buffer_len usize;
+    // len_lo is the low 64 bits of the message length in bits, which is
+    // exactly the value FIPS 180-4 writes into the final eight block bytes.
+    // len_hi carries every overflow of len_lo, so the running count never
+    // silently restarts at zero even if the low half wraps.
+    pub len_hi u64;
+    pub len_lo u64;
+}
+
+pub func sha1_new() Sha1 {
+    return Sha1(
+        h: [
+            0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0,
+        ],
+        buffer: vec.make[u8](SHA1_BLOCK_SIZE,0),
+        buffer_len: 0,
+        len_hi: 0,
+        len_lo: 0);
+}
+
+// SHA-1 rotates left; this is not the right-rotation helper used by
+// SHA-256/SHA-512 in the sibling files.
+func sha1_rotl(value u32, count u32) u32 {
+    return (value << count) | (value >> (32 - count));
+}
+
+// sha1_compress processes the complete 64-byte block held in state.buffer.
+// The caller resets buffer_len afterwards.
+func sha1_compress(state inout Sha1) {
+    var schedule = vec.make[u32](80,0);
+    for var index usize = 0; index < 16; index += 1 {
+        let base = index * 4;
+        schedule[index] = (u32(state.buffer[base]) << 24) |
+                          (u32(state.buffer[base + 1]) << 16) |
+                          (u32(state.buffer[base + 2]) << 8) |
+                          u32(state.buffer[base + 3]);
+    }
+    for var index usize = 16; index < 80; index += 1 {
+        schedule[index] = sha1_rotl(
+            schedule[index - 3] ^ schedule[index - 8] ^
+            schedule[index - 14] ^ schedule[index - 16], 1);
+    }
+
+    var a = state.h[0];
+    var b = state.h[1];
+    var c = state.h[2];
+    var d = state.h[3];
+    var e = state.h[4];
+    for var index usize = 0; index < 80; index += 1 {
+        var f u32 = 0;
+        var k u32 = 0;
+        if index < 20 {
+            f = (b & c) | ((~b) & d);
+            k = 0x5a827999;
+        } else if index < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1;
+        } else if index < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdc;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6;
+        }
+        let temp = sha1_rotl(a,5) + f + e + k + schedule[index];
+        e = d;
+        d = c;
+        c = sha1_rotl(b,30);
+        b = a;
+        a = temp;
+    }
+    state.h[0] += a;
+    state.h[1] += b;
+    state.h[2] += c;
+    state.h[3] += d;
+    state.h[4] += e;
+}
+
+pub func sha1_update(state inout Sha1, data Vec[u8]) {
+    let length = vec.len(data);
+    // len_hi += length >> 61 accounts for the bits that a 64-bit multiply by
+    // eight would discard; the carry addition then accounts for len_lo
+    // wrapping. Both updates are plain wrapping unsigned arithmetic.
+    let bits = u64(length) * 8;
+    let high_bits = u64(length) >> 61;
+    let previous = state.len_lo;
+    state.len_lo += bits;
+    var carry u64 = 0;
+    if state.len_lo < previous { carry = 1; }
+    state.len_hi += high_bits + carry;
+
+    var index usize = 0;
+    for index < length {
+        var take = length - index;
+        let space = SHA1_BLOCK_SIZE - state.buffer_len;
+        if take > space { take = space; }
+        for var offset usize = 0; offset < take; offset += 1 {
+            state.buffer[state.buffer_len + offset] = data[index + offset];
+        }
+        state.buffer_len += take;
+        index += take;
+        if state.buffer_len == SHA1_BLOCK_SIZE {
+            sha1_compress(inout state);
+            state.buffer_len = 0;
+        }
+    }
+}
+
+// sha1_finalize returns the 20-byte digest without changing `state`.
+pub func sha1_finalize(state Sha1) Vec[u8] {
+    var copy = Sha1(
+        h: vec.make[u32](5,0),
+        buffer: vec.make[u8](SHA1_BLOCK_SIZE,0),
+        buffer_len: state.buffer_len,
+        len_hi: state.len_hi,
+        len_lo: state.len_lo);
+    for var index usize = 0; index < 5; index += 1 {
+        copy.h[index] = state.h[index];
+    }
+    for var index usize = 0; index < SHA1_BLOCK_SIZE; index += 1 {
+        copy.buffer[index] = state.buffer[index];
+    }
+
+    let used = copy.buffer_len;
+    copy.buffer[used] = 0x80;
+    let index = used + 1;
+    if index > SHA1_LENGTH_OFFSET {
+        for var offset usize = index; offset < SHA1_BLOCK_SIZE; offset += 1 {
+            copy.buffer[offset] = 0;
+        }
+        sha1_compress(inout copy);
+        for var offset usize = 0; offset < SHA1_BLOCK_SIZE; offset += 1 {
+            copy.buffer[offset] = 0;
+        }
+    } else {
+        for var offset usize = index; offset < SHA1_LENGTH_OFFSET; offset += 1 {
+            copy.buffer[offset] = 0;
+        }
+    }
+    for var byte_index usize = 0; byte_index < 8; byte_index += 1 {
+        let shift = u64(7 - byte_index) * 8;
+        copy.buffer[SHA1_LENGTH_OFFSET + byte_index] = u8((copy.len_lo >> shift) & 0xff);
+    }
+    sha1_compress(inout copy);
+
+    var output = vec.make[u8](SHA1_OUTPUT_SIZE,0);
+    for var word usize = 0; word < 5; word += 1 {
+        let value = copy.h[word];
+        output[word * 4] = u8((value >> 24) & 0xff);
+        output[word * 4 + 1] = u8((value >> 16) & 0xff);
+        output[word * 4 + 2] = u8((value >> 8) & 0xff);
+        output[word * 4 + 3] = u8(value & 0xff);
+    }
+    return output;
+}
+
+pub func sha1(data Vec[u8]) Vec[u8] {
+    var state = sha1_new();
+    sha1_update(inout state,data);
+    return sha1_finalize(state);
+}
+
+pub func sha1_hex(data Vec[u8]) string {
+    return hex.encode(sha1(data));
+}

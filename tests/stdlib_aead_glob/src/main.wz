@@ -1,0 +1,581 @@
+// Behaviour checks for std/crypto ChaCha20, Poly1305 and AEAD
+// ChaCha20-Poly1305 (RFC 8439), and for std/glob path matching and walk.
+//
+// The crypto vectors are the RFC 8439 test vectors from sections 2.3.2, 2.4.2,
+// 2.5.2 and 2.8.2. Additional empty, empty-AAD and multi-block AEAD vectors
+// were cross-checked against an independent reference implementation. The
+// tamper checks flip every bit of one ciphertext byte, tag byte, AAD byte, key
+// byte and nonce byte and require AuthenticationFailed.
+//
+// The glob checks cover *, ?, **, classes, escaping, brace expansion, the
+// ReDoS-shaped pattern *a*a*...*b, invalid patterns and a real filesystem tree
+// under /tmp. main returns 0 only when every check passes.
+package app;
+
+import "std/crypto" as crypto;
+import "std/fs" as fs;
+import "std/glob" as glob;
+import "std/hex" as hex;
+import "std/io" as io;
+import "std/os" as os;
+import "std/text" as text;
+import "std/time" as time;
+import "std/vec" as vec;
+
+func hb(value string) Vec[u8] {
+    try { return hex.decode(value); }
+    catch error hex.Error { return vec.make[u8](0,0); }
+}
+
+func bytes_equal(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func bytes_hex(value Vec[u8]) string {
+    return hex.encode(value);
+}
+
+func repeated(value u8, count usize) Vec[u8] {
+    return vec.make[u8](count,value);
+}
+
+func sequence(count usize) Vec[u8] {
+    let out = vec.make[u8](count,0);
+    for var index usize = 0; index < count; index += 1 {
+        out[index] = u8(index & 0xff);
+    }
+    return out;
+}
+
+func flip_bit(value Vec[u8], index usize, bit u32) Vec[u8] {
+    let out = vec.make[u8](vec.len(value),0);
+    for var offset usize = 0; offset < vec.len(value); offset += 1 {
+        out[offset] = value[offset];
+    }
+    out[index] ^= u8(u32(1) << bit);
+    return out;
+}
+
+func aead_error_kind(value crypto.AeadError) i32 {
+    switch value {
+        case crypto.AeadError.InvalidKeyLength: return 1;
+        case crypto.AeadError.InvalidNonceLength: return 2;
+        case crypto.AeadError.InvalidCiphertext: return 3;
+        case crypto.AeadError.AuthenticationFailed: return 4;
+        case crypto.AeadError.MessageTooLarge: return 5;
+    }
+}
+
+func block_error_kind(key Vec[u8], counter u32, nonce Vec[u8]) i32 {
+    try {
+        let block = crypto.chacha20_block(key,counter,nonce);
+        return 0;
+    } catch error crypto.AeadError {
+        return aead_error_kind(error);
+    }
+}
+
+func xor_error_kind(key Vec[u8], counter u32, nonce Vec[u8], data Vec[u8]) i32 {
+    try {
+        let output = crypto.chacha20_xor(key,counter,nonce,data);
+        return 0;
+    } catch error crypto.AeadError {
+        return aead_error_kind(error);
+    }
+}
+
+func poly_error_kind(key Vec[u8], data Vec[u8]) i32 {
+    try {
+        let tag = crypto.poly1305_mac(key,data);
+        return 0;
+    } catch error crypto.AeadError {
+        return aead_error_kind(error);
+    }
+}
+
+func seal_error_kind(key Vec[u8], nonce Vec[u8], aad Vec[u8], plaintext Vec[u8]) i32 {
+    try {
+        let sealed = crypto.chacha20_poly1305_seal(key,nonce,aad,plaintext);
+        return 0;
+    } catch error crypto.AeadError {
+        return aead_error_kind(error);
+    }
+}
+
+func open_error_kind(key Vec[u8], nonce Vec[u8], aad Vec[u8],
+                     ciphertext_and_tag Vec[u8]) i32 {
+    try {
+        let opened = crypto.chacha20_poly1305_open(key,nonce,aad,ciphertext_and_tag);
+        return 0;
+    } catch error crypto.AeadError {
+        return aead_error_kind(error);
+    }
+}
+
+// test_rfc8439 checks the four official RFC 8439 vectors byte for byte.
+func test_rfc8439() i32 {
+    let key = hb("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    try {
+        let block_nonce = hb("000000090000004a00000000");
+        let block = crypto.chacha20_block(key,1,block_nonce);
+        let expected_block =
+            "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e" +
+            "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e";
+        if bytes_hex(block) != expected_block { return 1; }
+
+        let nonce = hb("000000000000004a00000000");
+        let plaintext = text.bytes("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+        let ciphertext = crypto.chacha20_xor(key,1,nonce,plaintext);
+        let expected_ciphertext =
+            "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b" +
+            "f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8" +
+            "07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736" +
+            "5af90bbf74a35be6b40b8eedf2785e42874d";
+        if bytes_hex(ciphertext) != expected_ciphertext { return 2; }
+
+        let poly_key = hb("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
+        let poly_message = text.bytes("Cryptographic Forum Research Group");
+        let tag = crypto.poly1305_mac(poly_key,poly_message);
+        if bytes_hex(tag) != "a8061dc1305136c6c22b8baf0c0127a9" { return 3; }
+
+        let aead_key = hb("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        let aead_nonce = hb("070000004041424344454647");
+        let aad = hb("50515253c0c1c2c3c4c5c6c7");
+        let sealed = crypto.chacha20_poly1305_seal(aead_key,aead_nonce,aad,plaintext);
+        let expected_sealed =
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6" +
+            "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36" +
+            "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc" +
+            "3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691";
+        if bytes_hex(sealed) != expected_sealed { return 4; }
+
+        let opened = crypto.chacha20_poly1305_open(aead_key,aead_nonce,aad,sealed);
+        if !bytes_equal(opened,plaintext) { return 5; }
+    } catch error crypto.AeadError {
+        return 6;
+    }
+    return 0;
+}
+
+func test_aead_vectors() i32 {
+    let key = sequence(32);
+    let nonce = hb("070000004041424344454647");
+    let aad = hb("50515253c0c1c2c3c4c5c6c7");
+    try {
+        let empty_empty = crypto.chacha20_poly1305_seal(key,nonce,vec.empty[u8](),vec.empty[u8]());
+        if bytes_hex(empty_empty) != "db38ec2af4840ef0bef1aaea2d64a908" { return 20; }
+        let open_empty = crypto.chacha20_poly1305_open(key,nonce,vec.empty[u8](),empty_empty);
+        if vec.len(open_empty) != 0 { return 21; }
+
+        let empty_aad = crypto.chacha20_poly1305_seal(key,nonce,aad,vec.empty[u8]());
+        if bytes_hex(empty_aad) != "c8db7565fe3c660457529698b69e8d9e" { return 22; }
+        let open_empty_aad = crypto.chacha20_poly1305_open(key,nonce,aad,empty_aad);
+        if vec.len(open_empty_aad) != 0 { return 23; }
+
+        let poly_empty = crypto.poly1305_mac(key,vec.empty[u8]());
+        if bytes_hex(poly_empty) != "101112131415161718191a1b1c1d1e1f" { return 24; }
+
+        let multi_plaintext = sequence(200);
+        let multi_sealed = crypto.chacha20_poly1305_seal(key,nonce,aad,multi_plaintext);
+        let expected_multi =
+            "49ed732115446ac791e0473c7a7f43a085f8afc42ced3cdd0071e27b4b3eb2e5" +
+            "e28ea840ad507ae432b1fc837369963b62ef4d8507d3a8827dc48ee1e3ec4f7d" +
+            "026cfae37fb959b2b440b504d0520b81b90cee6e19556da619c5fc44ba15923c" +
+            "7bd4c3c7b995e6ee2285ef4788286344f68d224ff7cbd48fb77ae1e4acbca6c1" +
+            "4ea719a859a20ca167cffc22dc591a169854bdae13f0dc7baf5df7246cf02eb3" +
+            "bd62f77285d658515e78faa1d17cf2ec873ed840d7e68c12b085d09f6f79783c" +
+            "947a65ad23b7aaeb47d2e4f94310744204b18b7c27f7f51a";
+        if bytes_hex(multi_sealed) != expected_multi { return 25; }
+        let multi_opened = crypto.chacha20_poly1305_open(key,nonce,aad,multi_sealed);
+        if !bytes_equal(multi_opened,multi_plaintext) { return 26; }
+
+        let short_aad = hb("616164");
+        let many_a = repeated(0x41,73);
+        let short_sealed = crypto.chacha20_poly1305_seal(key,nonce,short_aad,many_a);
+        let expected_short =
+            "08ad306350002d81d8a80c7637330ceed4a8fc9679b96b8b5929b9211662edbb" +
+            "83eecb22c8341d825bd997e91e05f955139f3ef772a7dff404bcf59b9e903003" +
+            "036cf9e17abd5eb4bd579c42729308b912bff0d65522c43dcb";
+        if bytes_hex(short_sealed) != expected_short { return 27; }
+        let short_opened = crypto.chacha20_poly1305_open(key,nonce,short_aad,short_sealed);
+        if !bytes_equal(short_opened,many_a) { return 28; }
+    } catch error crypto.AeadError {
+        return 29;
+    }
+    return 0;
+}
+
+func test_aead_tamper() i32 {
+    let key = sequence(32);
+    let nonce = hb("070000004041424344454647");
+    let aad = hb("101112131415161718191a1b1c1d1e1f");
+    let plaintext = text.bytes("sixteen-byte? not quite; this message spans several ChaCha20 blocks for tamper coverage.");
+    try {
+        let sealed = crypto.chacha20_poly1305_seal(key,nonce,aad,plaintext);
+        if vec.len(sealed) != vec.len(plaintext) + 16 { return 30; }
+        for var bit u32 = 0; bit < 8; bit += 1 {
+            let tampered = flip_bit(sealed,0,bit);
+            if open_error_kind(key,nonce,aad,tampered) != 4 { return 31; }
+        }
+        let tag_start = vec.len(sealed) - 16;
+        for var bit u32 = 0; bit < 8; bit += 1 {
+            let tampered = flip_bit(sealed,tag_start + 15,bit);
+            if open_error_kind(key,nonce,aad,tampered) != 4 { return 32; }
+        }
+        for var bit u32 = 0; bit < 8; bit += 1 {
+            let tampered = flip_bit(aad,0,bit);
+            if open_error_kind(key,nonce,tampered,sealed) != 4 { return 33; }
+        }
+        for var bit u32 = 0; bit < 8; bit += 1 {
+            let tampered = flip_bit(key,0,bit);
+            if open_error_kind(tampered,nonce,aad,sealed) != 4 { return 34; }
+        }
+        for var bit u32 = 0; bit < 8; bit += 1 {
+            let tampered = flip_bit(nonce,11,bit);
+            if open_error_kind(key,tampered,aad,sealed) != 4 { return 35; }
+        }
+        let short = sealed[0:15];
+        if open_error_kind(key,nonce,aad,short) != 3 { return 36; }
+        if open_error_kind(key,nonce,aad,vec.empty[u8]()) != 3 { return 37; }
+    } catch error crypto.AeadError {
+        return 38;
+    }
+    return 0;
+}
+
+func test_aead_errors() i32 {
+    let key = sequence(32);
+    let nonce = hb("070000004041424344454647");
+    let short_key = sequence(31);
+    let long_key = sequence(33);
+    let short_nonce = sequence(11);
+    let long_nonce = sequence(13);
+
+    if block_error_kind(short_key,0,nonce) != 1 { return 60; }
+    if block_error_kind(long_key,0,nonce) != 1 { return 61; }
+    if block_error_kind(key,0,short_nonce) != 2 { return 62; }
+    if block_error_kind(key,0,long_nonce) != 2 { return 63; }
+    if xor_error_kind(short_key,0,nonce,repeated(0,1)) != 1 { return 64; }
+    if xor_error_kind(key,0,short_nonce,repeated(0,1)) != 2 { return 65; }
+    if poly_error_kind(short_key,repeated(0,1)) != 1 { return 66; }
+    if poly_error_kind(long_key,repeated(0,1)) != 1 { return 67; }
+    if seal_error_kind(short_key,nonce,vec.empty[u8](),repeated(0,1)) != 1 { return 68; }
+    if seal_error_kind(key,short_nonce,vec.empty[u8](),repeated(0,1)) != 2 { return 69; }
+    if open_error_kind(short_key,nonce,vec.empty[u8](),repeated(0,16)) != 1 { return 70; }
+    if open_error_kind(key,short_nonce,vec.empty[u8](),repeated(0,16)) != 2 { return 71; }
+
+    if xor_error_kind(key,4294967295,nonce,repeated(0,64)) != 0 { return 72; }
+    if xor_error_kind(key,4294967295,nonce,repeated(0,65)) != 5 { return 73; }
+    if xor_error_kind(key,4294967294,nonce,repeated(0,128)) != 0 { return 74; }
+    if xor_error_kind(key,4294967294,nonce,repeated(0,129)) != 5 { return 75; }
+    if xor_error_kind(key,0,nonce,vec.empty[u8]()) != 0 { return 76; }
+    return 0;
+}
+
+func glob_match(pattern string, path_value string) bool {
+    try {
+        return glob.match_pattern(pattern,path_value);
+    } catch error glob.Error {
+        return false;
+    }
+}
+
+func glob_compile_kind(pattern string) i32 {
+    try {
+        let compiled = glob.compile(pattern);
+        return 0;
+    } catch error glob.Error {
+        switch error {
+            case glob.Error.InvalidPattern(message): return 1;
+            case glob.Error.TooComplex(message): return 2;
+            case glob.Error.Io(inner): return 3;
+        }
+    }
+}
+
+func glob_walk_io_error(base string, pattern string) bool {
+    try {
+        let found = glob.walk(base,pattern);
+        return false;
+    } catch error glob.Error {
+        switch error {
+            case glob.Error.InvalidPattern(message): return false;
+            case glob.Error.TooComplex(message): return false;
+            case glob.Error.Io(inner): return true;
+        }
+    }
+}
+
+func walk_expect(base string, pattern string) Vec[string] throws os.Error {
+    try {
+        return glob.walk(base,pattern);
+    } catch error glob.Error {
+        switch error {
+            case glob.Error.InvalidPattern(message): throw os.Error.System(5,0);
+            case glob.Error.TooComplex(message): throw os.Error.System(5,0);
+            case glob.Error.Io(inner): throw inner;
+        }
+    }
+}
+
+func test_glob_basic() i32 {
+    if !glob_match("*.wz","a.wz") { return 100; }
+    if glob_match("*.wz","src/a.wz") { return 101; }
+    if !glob_match("*","anything") { return 102; }
+    if !glob_match("a*c","abc") { return 103; }
+    if !glob_match("a*c","ac") { return 104; }
+    if !glob_match("a*c","aXXc") { return 105; }
+    if glob_match("a*c","aXXd") { return 106; }
+    if !glob_match("?","文") { return 107; }
+    if !glob_match("?","🙂") { return 108; }
+    if glob_match("?","文文") { return 109; }
+    if !glob_match("?.wz","文.wz") { return 110; }
+    if !glob_match("?.wz","🙂.wz") { return 111; }
+    if glob_match("??.wz","🙂.wz") { return 112; }
+    if glob_match("?.wz","ab.wz") { return 113; }
+    if glob_match("a?c","a/c") { return 114; }
+    if glob_match("*","a/b") { return 115; }
+    if !glob_match("a*b*c","aXbYc") { return 116; }
+    return 0;
+}
+
+func test_glob_globstar() i32 {
+    if !glob_match("**/*.wz","main.wz") { return 120; }
+    if !glob_match("**/*.wz","src/main.wz") { return 121; }
+    if !glob_match("**/*.wz","a/b/c.wz") { return 122; }
+    if glob_match("**/*.wz","a/b/c.txt") { return 123; }
+    if !glob_match("a/**/b","a/b") { return 124; }
+    if !glob_match("a/**/b","a/x/b") { return 125; }
+    if !glob_match("a/**/b","a/x/y/b") { return 126; }
+    if glob_match("a/**/b","a/x/y/c") { return 127; }
+    if !glob_match("src/**","src") { return 128; }
+    if !glob_match("src/**","src/a") { return 129; }
+    if !glob_match("src/**","src/a/b") { return 130; }
+    if !glob_match("**","") { return 131; }
+    if !glob_match("**","a") { return 132; }
+    if !glob_match("**","a/b/c") { return 133; }
+    if !glob_match("**/**","") { return 134; }
+    if !glob_match("**/**","a") { return 135; }
+    if !glob_match("**/**","a/b/c") { return 136; }
+    if !glob_match("src/**/test/*.wz","src/test/a.wz") { return 137; }
+    if !glob_match("src/**/test/*.wz","src/x/y/test/a.wz") { return 138; }
+    if glob_match("src/**/test/*.wz","src/x/y/test/a.txt") { return 139; }
+    return 0;
+}
+
+func test_glob_classes() i32 {
+    if !glob_match("[abc]","b") { return 140; }
+    if glob_match("[abc]","d") { return 141; }
+    if !glob_match("[a-z]","q") { return 142; }
+    if glob_match("[a-z]","Q") { return 143; }
+    if !glob_match("[!0-9]","a") { return 144; }
+    if glob_match("[!0-9]","5") { return 145; }
+    if !glob_match("[^a-z]","A") { return 146; }
+    if glob_match("[^a-z]","a") { return 147; }
+    if !glob_match("[a-cx-z]","y") { return 148; }
+    if glob_match("[a-cx-z]","d") { return 149; }
+    if !glob_match("[a/]","a") { return 150; }
+    if glob_match("[a/]","a/b") { return 151; }
+    if !glob_match("[[]","[") { return 152; }
+    if !glob_match("[]]","]") { return 153; }
+    if !glob_match("[\\]]","]") { return 154; }
+    if !glob_match("x[0-9][0-9]","x42") { return 155; }
+    if glob_match("x[0-9][0-9]","x4a") { return 156; }
+    return 0;
+}
+
+func test_glob_escape_braces() i32 {
+    if !glob_match("\\*","*") { return 160; }
+    if glob_match("\\*","abc") { return 161; }
+    if !glob_match("\\?","?") { return 162; }
+    if glob_match("\\?","a") { return 163; }
+    if !glob_match("\\[","[") { return 164; }
+    if !glob_match("\\\\","\\") { return 165; }
+    if !glob_match("a\\*b","a*b") { return 166; }
+    if glob_match("a\\*b","axb") { return 167; }
+    if !glob_match("*.{wz,toml}","a.wz") { return 168; }
+    if !glob_match("*.{wz,toml}","a.toml") { return 169; }
+    if glob_match("*.{wz,toml}","a.rs") { return 170; }
+    if !glob_match("{a,{b,c}}","a") { return 171; }
+    if !glob_match("{a,{b,c}}","b") { return 172; }
+    if !glob_match("{a,{b,c}}","c") { return 173; }
+    if glob_match("{a,{b,c}}","d") { return 174; }
+    if !glob_match("{a,b}{c,d}","ad") { return 175; }
+    if !glob_match("src/{a,b}/x","src/a/x") { return 176; }
+    if !glob_match("src/{a,b}/x","src/b/x") { return 177; }
+    if glob_match("src/{a,b}/x","src/c/x") { return 178; }
+    if glob_compile_kind(text.repeat("{a,b}",7)) != 0 { return 179; }
+    if glob_compile_kind(text.repeat("{a,b}",8)) != 2 { return 180; }
+    if !glob_match("\\{a,b\\}","{a,b}") { return 181; }
+    if glob_match("\\{a,b\\}","a") { return 182; }
+    if !glob_match("{src,docs}/a.wz","docs/a.wz") { return 183; }
+    if !glob_match("[{]","{") { return 184; }
+    if !glob_match("[}]","}") { return 185; }
+    if !glob_match("{[a,b],c}","a") { return 186; }
+    if !glob_match("{[a,b],c}","b") { return 187; }
+    if !glob_match("{[a,b],c}","c") { return 188; }
+    if !glob_match("{[a,b],c}",",") { return 189; }
+    if !glob_match("[{a,b}]","{") { return 300; }
+    if !glob_match("[{a,b}]","a") { return 301; }
+    if glob_match("[{a,b}]","c") { return 302; }
+    return 0;
+}
+
+func test_glob_invalid() i32 {
+    if glob_compile_kind("[abc") != 1 { return 190; }
+    if glob_compile_kind("[z-a]") != 1 { return 191; }
+    if glob_compile_kind("{a,b") != 1 { return 192; }
+    if glob_compile_kind("a\\") != 1 { return 193; }
+    if glob_compile_kind("a}b") != 1 { return 194; }
+    if glob_compile_kind("[") != 1 { return 195; }
+    if glob_compile_kind("[!") != 1 { return 196; }
+    if glob_compile_kind("{a,{b,c}") != 1 { return 197; }
+    if glob_match("[abc","a") { return 198; }
+    if glob_match("{a,b","a") { return 199; }
+    return 0;
+}
+
+func test_glob_redos() i32 throws os.Error {
+    let pattern = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+    let value = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let start = time.monotonic();
+    let matched = glob_match(pattern,value);
+    let end = time.monotonic();
+    if matched { return 200; }
+    if end.seconds - start.seconds > 2 { return 201; }
+    let matching_pattern = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*";
+    if !glob_match(matching_pattern,value) { return 202; }
+    return 0;
+}
+
+func same_strings(actual Vec[string], expected Vec[string]) bool {
+    if vec.len(actual) != vec.len(expected) { return false; }
+    for var index usize = 0; index < vec.len(actual); index += 1 {
+        if actual[index] != expected[index] { return false; }
+    }
+    return true;
+}
+
+func test_glob_walk() i32 throws os.Error {
+    let base = fs.create_temp_dir(fs.temp_dir(),"aeadglobs");
+    var denied = "";
+    defer {
+        if text.len(denied) != 0 {
+            try { os.chmod(denied,0o700); }
+            catch error os.Error {}
+        }
+        try { fs.remove_dir_all(base); }
+        catch error os.Error {}
+    }
+
+    fs.write_text(base+"/main.wz","main",0o600);
+    fs.write_text(base+"/README.toml","readme",0o600);
+    fs.create_dir_all(base+"/src/x/y/test",0o700);
+    fs.write_text(base+"/src/a.wz","a",0o600);
+    fs.write_text(base+"/src/b.toml","b",0o600);
+    fs.write_text(base+"/src/x/y/test/c.wz","c",0o600);
+    fs.write_text(base+"/src/x/y/test/d.txt","d",0o600);
+    fs.create_dir_all(base+"/empty",0o700);
+    os.symlink(".",base+"/src/loop");
+
+    let wz = walk_expect(base,"**/*.wz");
+    let expected_wz Vec[string] = ["main.wz","src/a.wz","src/x/y/test/c.wz"];
+    if !same_strings(wz,expected_wz) { return 220; }
+
+    let configuration = walk_expect(base,"*.{wz,toml}");
+    let expected_configuration Vec[string] = ["README.toml","main.wz"];
+    if !same_strings(configuration,expected_configuration) { return 221; }
+
+    let under_src = walk_expect(base,"src/**");
+    let expected_src Vec[string] = [
+        "src",
+        "src/a.wz",
+        "src/b.toml",
+        "src/loop",
+        "src/x",
+        "src/x/y",
+        "src/x/y/test",
+        "src/x/y/test/c.wz",
+        "src/x/y/test/d.txt",
+    ];
+    if !same_strings(under_src,expected_src) { return 222; }
+
+    let deep = walk_expect(base,"src/**/test/*.wz");
+    let expected_deep Vec[string] = ["src/x/y/test/c.wz"];
+    if !same_strings(deep,expected_deep) { return 223; }
+
+    let top = walk_expect(base,"*");
+    let expected_top Vec[string] = ["README.toml","empty","main.wz","src"];
+    if !same_strings(top,expected_top) { return 224; }
+
+    let everything = walk_expect(base,"**");
+    let expected_everything Vec[string] = [
+        "README.toml",
+        "empty",
+        "main.wz",
+        "src",
+        "src/a.wz",
+        "src/b.toml",
+        "src/loop",
+        "src/x",
+        "src/x/y",
+        "src/x/y/test",
+        "src/x/y/test/c.wz",
+        "src/x/y/test/d.txt",
+    ];
+    if !same_strings(everything,expected_everything) { return 225; }
+
+    let file_walk = walk_expect(base+"/main.wz","**");
+    if vec.len(file_walk) != 0 { return 226; }
+    if !glob_walk_io_error(base+"/missing-dir","**") { return 227; }
+
+    denied = base+"/denied";
+    fs.create_dir_all(denied,0o700);
+    fs.write_text(denied+"/hidden.wz","hidden",0o600);
+    os.chmod(denied,0);
+    var readable = true;
+    try { let probe = fs.read_dir(denied); }
+    catch error os.Error { readable = false; }
+    if readable {
+        os.chmod(denied,0o700);
+        denied = "";
+        io.println("stdlib_aead_glob: skipped unreadable-directory check");
+    } else {
+        if !glob_walk_io_error(base,"**") { return 228; }
+        if !glob_walk_io_error(denied,"**") { return 229; }
+        os.chmod(denied,0o700);
+        denied = "";
+    }
+    return 0;
+}
+
+func main() i32 throws os.Error {
+    var failure = test_rfc8439();
+    if failure != 0 { return failure; }
+    failure = test_aead_vectors();
+    if failure != 0 { return failure; }
+    failure = test_aead_tamper();
+    if failure != 0 { return failure; }
+    failure = test_aead_errors();
+    if failure != 0 { return failure; }
+    failure = test_glob_basic();
+    if failure != 0 { return failure; }
+    failure = test_glob_globstar();
+    if failure != 0 { return failure; }
+    failure = test_glob_classes();
+    if failure != 0 { return failure; }
+    failure = test_glob_escape_braces();
+    if failure != 0 { return failure; }
+    failure = test_glob_invalid();
+    if failure != 0 { return failure; }
+    failure = test_glob_redos();
+    if failure != 0 { return failure; }
+    failure = test_glob_walk();
+    if failure != 0 { return failure; }
+    io.println("stdlib_aead_glob: ok");
+    return 0;
+}

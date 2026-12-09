@@ -1,0 +1,1312 @@
+// Conformance tests for std/websocket and the legacy SHA-1 used by it.
+//
+// main returns 0 when every group passes. A non-zero return identifies the
+// first failing group and, inside a group, the first failing check.
+//
+// Groups:
+//   100  SHA-1 FIPS 180-4 vectors, streaming, non-destructive finalize
+//   200  Sec-WebSocket-Accept / client key generation
+//   300  frame codec round-trips (0, 125, 126, 65536 bytes; masked/unmasked)
+//   400  frame codec rejections (RSV, opcodes, control rules, lengths, close,
+//        UTF-8, bounds)
+//   500  close status code matrix
+//   600  message assembly, fragmentation and interleaved control frames
+//   700  handshake formatting and validation
+//   800  real descriptor round-trip with a pipelined frame (socketpair)
+//   850  send refusal and failure marking (receive failure, write failure)
+//   900  live loopback TCP client/server
+package app;
+
+import "std/base64" as base64;
+import "std/crypto" as crypto;
+import "std/hex" as hex;
+import "std/io" as io;
+import "std/net" as net;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/thread" as thread;
+import "std/vec" as vec;
+import "std/websocket" as websocket;
+
+const RFC_KEY string = "dGhlIHNhbXBsZSBub25jZQ==";
+const RFC_ACCEPT string = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func bytes_of(value string) Vec[u8] {
+    return text.bytes(value);
+}
+
+func copy_bytes(value Vec[u8]) Vec[u8] {
+    let out = vec.make[u8](vec.len(value),0);
+    for var index usize = 0; index < vec.len(value); index += 1 {
+        out[index] = value[index];
+    }
+    return out;
+}
+
+func pattern(size usize) Vec[u8] {
+    let out = vec.make[u8](size,0);
+    for var index usize = 0; index < size; index += 1 {
+        out[index] = u8((index * 31 + 7) & 0xff);
+    }
+    return out;
+}
+
+func repeated(byte u8, count usize) Vec[u8] {
+    return vec.make[u8](count,byte);
+}
+
+func concat(parts Vec[Vec[u8]]) Vec[u8] {
+    let out = vec.empty[u8]();
+    for part in parts {
+        vec.extend(out,part);
+    }
+    return out;
+}
+
+func limits_of(frame usize, message usize, handshake usize) websocket.Limits {
+    return websocket.Limits(
+        max_frame_size:frame,
+        max_message_size:message,
+        max_handshake_bytes:handshake);
+}
+
+func error_code(error websocket.Error) i32 {
+    switch error {
+        case websocket.Error.Io(value): return 1;
+        case websocket.Error.Protocol(message): return 2;
+        case websocket.Error.Handshake(message): return 3;
+        case websocket.Error.InvalidUtf8: return 4;
+        case websocket.Error.InvalidCloseCode(code): return 5;
+        case websocket.Error.MessageTooLarge: return 6;
+        case websocket.Error.Closed: return 7;
+    }
+}
+
+func frame_error_code(data Vec[u8], limits websocket.Limits) i32 {
+    try {
+        let frame = websocket.decode_frame(data,limits);
+        let ignored = frame;
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func encode_error_code(frame websocket.Frame, limits websocket.Limits) i32 {
+    try {
+        let data = websocket.encode_frame(frame,limits);
+        let ignored = data;
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func receive_error_code(conn inout websocket.Connection) i32 {
+    try {
+        let message = websocket.receive(inout conn);
+        let ignored = message;
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func send_text_error_code(conn inout websocket.Connection, value string) i32 {
+    try {
+        websocket.send_text(inout conn,value);
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func send_binary_error_code(conn inout websocket.Connection,
+    payload Vec[u8]) i32 {
+    try {
+        websocket.send_binary(inout conn,payload);
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func send_ping_error_code(conn inout websocket.Connection,
+    payload Vec[u8]) i32 {
+    try {
+        websocket.send_ping(inout conn,payload);
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func request_error_code(head Vec[u8]) i32 {
+    try {
+        let key = websocket.validate_client_request(head);
+        let ignored = key;
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func response_error_code(head Vec[u8], key string) i32 {
+    try {
+        websocket.validate_server_response(head,key);
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+// Builders used by the tests. A builder failure would mean the test fixture is
+// wrong, so it yields an empty Vec and the succeeding decode reports Protocol.
+func masked_frame(fin bool, opcode websocket.Opcode, payload Vec[u8],
+    limits websocket.Limits) Vec[u8] {
+    try {
+        return websocket.encode_frame(websocket.Frame(
+            fin:fin,
+            opcode:opcode,
+            masked:true,
+            mask_key:[1,2,3,4],
+            payload:payload),limits);
+    } catch caught websocket.Error {
+        return vec.empty[u8]();
+    }
+}
+
+func plain_frame(fin bool, opcode websocket.Opcode, payload Vec[u8],
+    limits websocket.Limits) Vec[u8] {
+    try {
+        return websocket.encode_frame(websocket.Frame(
+            fin:fin,
+            opcode:opcode,
+            masked:false,
+            mask_key:vec.empty[u8](),
+            payload:payload),limits);
+    } catch caught websocket.Error {
+        return vec.empty[u8]();
+    }
+}
+
+func server_input(data Vec[u8], limits websocket.Limits) websocket.Connection {
+    var conn = websocket.connection(-1,websocket.Role.Server,limits);
+    websocket.feed(inout conn,data);
+    return conn;
+}
+
+func client_input(data Vec[u8], limits websocket.Limits) websocket.Connection {
+    var conn = websocket.connection(-1,websocket.Role.Client,limits);
+    websocket.feed(inout conn,data);
+    return conn;
+}
+
+func be16(data Vec[u8], offset usize) usize {
+    return usize(data[offset]) * 256 + usize(data[offset + 1]);
+}
+
+func be64(data Vec[u8], offset usize) u64 {
+    var value u64 = 0;
+    for var index usize = 0; index < 8; index += 1 {
+        value = (value << 8) | u64(data[offset + index]);
+    }
+    return value;
+}
+
+// ---------------------------------------------------------------------------
+// 100: SHA-1
+// ---------------------------------------------------------------------------
+
+func check_sha1() i32 {
+    if crypto.sha1_hex(bytes_of("")) !=
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709" { return 1; }
+    if crypto.sha1_hex(bytes_of("abc")) !=
+        "a9993e364706816aba3e25717850c26c9cd0d89d" { return 2; }
+    let fips_long = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    if crypto.sha1_hex(bytes_of(fips_long)) !=
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1" { return 3; }
+    if vec.len(crypto.sha1(bytes_of("abc"))) != 20 { return 4; }
+
+    // Chunked input must equal the one-shot digest, including a chunk that
+    // crosses the 64-byte block boundary.
+    let fox = "The quick brown fox jumps over the lazy dog";
+    let pieces Vec[string] = [
+        "The quick ", "brown fox ", "jumps over ", "the lazy dog",
+    ];
+    var state = crypto.sha1_new();
+    for piece in pieces {
+        crypto.sha1_update(inout state,bytes_of(piece));
+    }
+    let first = crypto.sha1_finalize(state);
+    let second = crypto.sha1_finalize(state);
+    if !same_bytes(first,second) { return 5; }
+    let fox_hex = hex.encode(first);
+    if fox_hex != "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12" { return 6; }
+    if fox_hex != crypto.sha1_hex(bytes_of(fox)) { return 7; }
+    // Finalize must not consume the state: updating after it continues the
+    // same stream.
+    crypto.sha1_update(inout state,bytes_of("!"));
+    if hex.encode(crypto.sha1_finalize(state)) !=
+        crypto.sha1_hex(bytes_of(fox + "!")) { return 8; }
+
+    // FIPS 180-4 long message: one million 'a'.
+    var million = crypto.sha1_new();
+    let chunk = repeated(0x61,1000);
+    for var index usize = 0; index < 1000; index += 1 {
+        crypto.sha1_update(inout million,chunk);
+    }
+    if hex.encode(crypto.sha1_finalize(million)) !=
+        "34aa973cd4c4daa4f61eeb2bdbad27316534016f" { return 9; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 200: accept key and client key
+// ---------------------------------------------------------------------------
+
+func check_accept() i32 {
+    if websocket.compute_accept_key(RFC_KEY) != RFC_ACCEPT { return 1; }
+    let other = "AQIDBAUGBwgJCgsMDQ4PEA==";
+    let other_accept = websocket.compute_accept_key(other);
+    if other_accept != crypto_sha1_base64(other + websocket_accept_guid()) {
+        return 2;
+    }
+    try {
+        let first = websocket.generate_client_key();
+        let second = websocket.generate_client_key();
+        if text.byte_len(first) != 24 { return 3; }
+        if !text.ends_with(first,"==") { return 4; }
+        if first == second { return 5; }
+        let decoded = base64.decode(first);
+        if vec.len(decoded) != 16 { return 6; }
+        let accept = websocket.compute_accept_key(first);
+        let accept_bytes = base64.decode(accept);
+        if vec.len(accept_bytes) != 20 { return 7; }
+    } catch caught os.Error {
+        return 8;
+    } catch caught base64.Error {
+        return 9;
+    }
+    return 0;
+}
+
+// The GUID is not exported by the module; this helper only exists to build an
+// independent expected value without duplicating the production code path.
+func websocket_accept_guid() string {
+    return "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+}
+
+func crypto_sha1_base64(value string) string {
+    return base64.encode(crypto.sha1(bytes_of(value)));
+}
+
+// ---------------------------------------------------------------------------
+// 300: frame round-trips
+// ---------------------------------------------------------------------------
+
+func check_frame_lengths(wire Vec[u8], size usize) i32 {
+    if size <= 125 {
+        if (wire[1] & 0x7f) != u8(size) { return 1; }
+    } else if size <= 65535 {
+        if (wire[1] & 0x7f) != 126 { return 2; }
+        if be16(wire,2) != size { return 3; }
+    } else {
+        if (wire[1] & 0x7f) != 127 { return 4; }
+        if be64(wire,2) != u64(size) { return 5; }
+    }
+    return 0;
+}
+
+func check_frame_roundtrips() i32 {
+    try {
+    let limits = websocket.default_limits();
+    let sizes Vec[usize] = [0,125,126,65535,65536];
+    for size in sizes {
+        let payload = pattern(size);
+        for var masked_index usize = 0; masked_index < 2; masked_index += 1 {
+            var masked = false;
+            if masked_index == 1 { masked = true; }
+            var wire = vec.empty[u8]();
+            if masked {
+                wire = masked_frame(true,websocket.Opcode.Binary,payload,limits);
+            } else {
+                wire = plain_frame(true,websocket.Opcode.Binary,payload,limits);
+            }
+            let prefix = check_frame_lengths(wire,size);
+            if prefix != 0 { return 10 + prefix; }
+            let frame = websocket.decode_frame(wire,limits);
+            if !frame.fin { return 20; }
+            if frame.masked != masked { return 21; }
+            if !same_bytes(frame.payload,payload) { return 22; }
+            if masked && !same_bytes(frame.mask_key,[1,2,3,4]) { return 23; }
+            if !masked && vec.len(frame.mask_key) != 0 { return 24; }
+            switch frame.opcode {
+                case websocket.Opcode.Binary: {}
+                default: { return 25; }
+            }
+        }
+    }
+
+    // ASCII Text, control frames, and a non-final fragment.
+    let hello = bytes_of("hello websocket");
+    let text_wire = masked_frame(true,websocket.Opcode.Text,hello,limits);
+    switch websocket.decode_frame(text_wire,limits).opcode {
+        case websocket.Opcode.Text: {}
+        default: { return 30; }
+    }
+    let ping_wire = plain_frame(true,websocket.Opcode.Ping,pattern(125),limits);
+    let ping = websocket.decode_frame(ping_wire,limits);
+    if !same_bytes(ping.payload,pattern(125)) { return 31; }
+    let pong_wire = masked_frame(true,websocket.Opcode.Pong,
+        bytes_of("pong"),limits);
+    switch websocket.decode_frame(pong_wire,limits).opcode {
+        case websocket.Opcode.Pong: {}
+        default: { return 32; }
+    }
+    let fragment_wire = plain_frame(false,websocket.Opcode.Text,
+        bytes_of("frag"),limits);
+    let fragment = websocket.decode_frame(fragment_wire,limits);
+    if fragment.fin { return 33; }
+    let empty_close = plain_frame(true,websocket.Opcode.Close,
+        vec.empty[u8](),limits);
+    switch websocket.decode_frame(empty_close,limits).opcode {
+        case websocket.Opcode.Close: {}
+        default: { return 34; }
+    }
+    return 0;
+    } catch caught websocket.Error {
+        return 200 + error_code(caught);
+    }
+    return 201;
+}
+
+// ---------------------------------------------------------------------------
+// 400: frame rejections
+// ---------------------------------------------------------------------------
+
+func raw_close(payload Vec[u8]) Vec[u8] {
+    let out = vec.make[u8](2 + vec.len(payload),0);
+    out[0] = 0x88;
+    out[1] = u8(vec.len(payload));
+    for var index usize = 0; index < vec.len(payload); index += 1 {
+        out[2 + index] = payload[index];
+    }
+    return out;
+}
+
+func check_frame_rejections() i32 {
+    let limits = websocket.default_limits();
+    let data = masked_frame(true,websocket.Opcode.Text,bytes_of("abc"),limits);
+    if vec.len(data) == 0 { return 1; }
+
+    // Non-zero RSV bits.
+    var rsv = copy_bytes(data);
+    rsv[0] = rsv[0] | 0x40;
+    if frame_error_code(rsv,limits) != 2 { return 2; }
+    rsv = copy_bytes(data);
+    rsv[0] = rsv[0] | 0x20;
+    if frame_error_code(rsv,limits) != 2 { return 3; }
+    rsv = copy_bytes(data);
+    rsv[0] = rsv[0] | 0x10;
+    if frame_error_code(rsv,limits) != 2 { return 4; }
+
+    // Reserved opcodes 3..7 and 11..15.
+    let reserved Vec[u8] = [3,4,5,6,7,11,12,13,14,15];
+    for code in reserved {
+        var bad = copy_bytes(data);
+        bad[0] = (bad[0] & 0xf0) | code;
+        if frame_error_code(bad,limits) != 2 { return 5; }
+    }
+
+    // Fragmented control frames.
+    let fragmented_ping Vec[u8] = [0x09,0x00];
+    if frame_error_code(fragmented_ping,limits) != 2 { return 6; }
+    let fragmented_close Vec[u8] = [0x08,0x00];
+    if frame_error_code(fragmented_close,limits) != 2 { return 7; }
+    let encoded_fragmented = websocket.Frame(
+        fin:false,
+        opcode:websocket.Opcode.Ping,
+        masked:false,
+        mask_key:vec.empty[u8](),
+        payload:vec.empty[u8]());
+    if encode_error_code(encoded_fragmented,limits) != 2 { return 8; }
+
+    // Control payload above 125 bytes.
+    let big_ping Vec[u8] = [0x89,126,0x00,0x7e];
+    if frame_error_code(big_ping,limits) != 2 { return 9; }
+    let encoded_big = websocket.Frame(
+        fin:true,
+        opcode:websocket.Opcode.Ping,
+        masked:false,
+        mask_key:vec.empty[u8](),
+        payload:pattern(126));
+    if encode_error_code(encoded_big,limits) != 2 { return 10; }
+
+    // A close payload of exactly one byte is a protocol error.
+    let one_byte = raw_close([3]);
+    if frame_error_code(one_byte,limits) != 2 { return 11; }
+    let encoded_one = websocket.Frame(
+        fin:true,
+        opcode:websocket.Opcode.Close,
+        masked:false,
+        mask_key:vec.empty[u8](),
+        payload:[3]);
+    if encode_error_code(encoded_one,limits) != 2 { return 12; }
+
+    // Invalid close status codes from both directions.
+    let invalid_codes Vec[u16] = [
+        0,999,1004,1005,1006,1012,1013,1014,1015,1016,2999,5000,65535,
+    ];
+    for code in invalid_codes {
+        if frame_error_code(raw_close(close_payload(code)),limits) != 5 {
+            return 13;
+        }
+        let frame = websocket.Frame(
+            fin:true,
+            opcode:websocket.Opcode.Close,
+            masked:false,
+            mask_key:vec.empty[u8](),
+            payload:close_payload(code));
+        if encode_error_code(frame,limits) != 5 { return 14; }
+    }
+
+    // Invalid UTF-8 in Text and in a Close reason.
+    let bad_text = raw_text([0x61,0xf0,0x28,0x8c,0xbc]);
+    if frame_error_code(bad_text,limits) != 4 { return 15; }
+    if frame_error_code(raw_close([0x03,0xe8,0x61,0xff]),limits) != 4 {
+        return 16;
+    }
+    // A non-final Text fragment may end mid-scalar; only the complete message
+    // must be valid UTF-8.
+    let split_text = plain_frame(false,websocket.Opcode.Text,[0xf0,0x9f],limits);
+    if frame_error_code(split_text,limits) != 0 { return 17; }
+
+    // max_frame_size is enforced before payload allocation.
+    let small = limits_of(8,64,1024);
+    let nine = plain_frame(true,websocket.Opcode.Binary,pattern(9),
+        websocket.default_limits());
+    if frame_error_code(nine,small) != 6 { return 18; }
+    let nine_frame = websocket.Frame(
+        fin:true,
+        opcode:websocket.Opcode.Binary,
+        masked:false,
+        mask_key:vec.empty[u8](),
+        payload:pattern(9));
+    if encode_error_code(nine_frame,small) != 6 { return 19; }
+
+    // 64-bit length with the most significant bit set.
+    let msb Vec[u8] = [0x82,0x7f,0x80,0,0,0,0,0,0,0];
+    if frame_error_code(msb,limits) != 2 { return 20; }
+    // A legal but enormous 64-bit length must be rejected by the bound, not
+    // by trying to allocate it.
+    let enormous Vec[u8] = [0x82,0x7f,0x7f,0xff,0xff,0xff,0xff,0xff,0xff,0xff];
+    if frame_error_code(enormous,limits) != 6 { return 21; }
+
+    // Non-minimal length encodings.
+    let short16 Vec[u8] = [0x82,126,0x00,0x05];
+    if frame_error_code(short16,limits) != 2 { return 22; }
+    let short64 Vec[u8] = [0x82,127,0,0,0,0,0,0,0,100];
+    if frame_error_code(short64,limits) != 2 { return 23; }
+
+    // Truncated frames and trailing bytes.
+    let truncated_header Vec[u8] = [0x82];
+    if frame_error_code(truncated_header,limits) != 2 { return 24; }
+    let truncated_payload Vec[u8] = [0x82,0x05,1,2];
+    if frame_error_code(truncated_payload,limits) != 2 { return 25; }
+    let frame_bytes = plain_frame(true,websocket.Opcode.Binary,
+        bytes_of("abcd"),limits);
+    let trailing = vec.make[u8](vec.len(frame_bytes) + 1,0);
+    for var index usize = 0; index < vec.len(frame_bytes); index += 1 {
+        trailing[index] = frame_bytes[index];
+    }
+    trailing[vec.len(frame_bytes)] = 0;
+    if frame_error_code(trailing,limits) != 2 { return 26; }
+
+    // Mask key shape.
+    let short_key = websocket.Frame(
+        fin:true,
+        opcode:websocket.Opcode.Binary,
+        masked:true,
+        mask_key:[1,2],
+        payload:vec.empty[u8]());
+    if encode_error_code(short_key,limits) != 2 { return 27; }
+    let stray_key = websocket.Frame(
+        fin:true,
+        opcode:websocket.Opcode.Binary,
+        masked:false,
+        mask_key:[1,2,3,4],
+        payload:vec.empty[u8]());
+    if encode_error_code(stray_key,limits) != 2 { return 28; }
+
+    // A masked frame header whose mask key runs past the buffer.
+    let short_mask Vec[u8] = [0x82,0x81,0x01,0x02];
+    if frame_error_code(short_mask,limits) != 2 { return 29; }
+    return 0;
+}
+
+// raw_masked_text builds a masked Text frame without the encoder's UTF-8
+// check, so the receive path can be tested with invalid UTF-8.
+func raw_masked_text(payload Vec[u8]) Vec[u8] {
+    let key Vec[u8] = [1,2,3,4];
+    let out = vec.make[u8](6 + vec.len(payload),0);
+    out[0] = 0x81;
+    out[1] = 0x80 | u8(vec.len(payload));
+    out[2] = key[0];
+    out[3] = key[1];
+    out[4] = key[2];
+    out[5] = key[3];
+    for var index usize = 0; index < vec.len(payload); index += 1 {
+        out[6 + index] = payload[index] ^ key[index % 4];
+    }
+    return out;
+}
+
+func raw_text(payload Vec[u8]) Vec[u8] {
+    let out = vec.make[u8](2 + vec.len(payload),0);
+    out[0] = 0x81;
+    out[1] = u8(vec.len(payload));
+    for var index usize = 0; index < vec.len(payload); index += 1 {
+        out[2 + index] = payload[index];
+    }
+    return out;
+}
+
+func close_payload(code u16) Vec[u8] {
+    let out = vec.make[u8](2,0);
+    out[0] = u8((code >> 8) & 0xff);
+    out[1] = u8(code & 0xff);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 500: close status code matrix
+// ---------------------------------------------------------------------------
+
+func check_close_codes() i32 {
+    try {
+    let limits = websocket.default_limits();
+    let allowed Vec[u16] = [
+        1000,1001,1002,1003,1007,1008,1009,1010,1011,3000,3999,4999,
+    ];
+    for code in allowed {
+        let wire = raw_close(close_payload(code));
+        if frame_error_code(wire,limits) != 0 { return 1; }
+        let encoded = plain_frame(true,websocket.Opcode.Close,
+            close_payload(code),limits);
+        if vec.len(encoded) == 0 { return 2; }
+        let decoded = websocket.decode_frame(encoded,limits);
+        switch decoded.opcode {
+            case websocket.Opcode.Close: {}
+            default: { return 3; }
+        }
+    }
+    let denied Vec[u16] = [
+        0,1,999,1004,1005,1006,1012,1013,1014,1015,1016,2999,5000,65535,
+    ];
+    for code in denied {
+        if frame_error_code(raw_close(close_payload(code)),limits) != 5 {
+            return 4;
+        }
+    }
+    // A Close with a status code and a UTF-8 reason is accepted.
+    let with_reason = raw_close(concat([
+        close_payload(1000),bytes_of("normal closure"),
+    ]));
+    if frame_error_code(with_reason,limits) != 0 { return 5; }
+    return 0;
+    } catch caught websocket.Error {
+        return 200 + error_code(caught);
+    }
+    return 201;
+}
+
+// ---------------------------------------------------------------------------
+// 600: message assembly
+// ---------------------------------------------------------------------------
+
+func check_messages() i32 {
+    let limits = websocket.default_limits();
+
+    // Plain text and binary, including NUL and non-UTF-8 bytes.
+    var text_conn = server_input(masked_frame(true,websocket.Opcode.Text,
+        bytes_of("hello"),limits),limits);
+    try {
+        switch websocket.receive(inout text_conn) {
+            case websocket.Message.Text(value): {
+                if value != "hello" { return 1; }
+            }
+            default: { return 2; }
+        }
+    } catch caught websocket.Error { return 100 + error_code(caught); }
+
+    let binary_payload Vec[u8] = [0,255,254,1,2,128];
+    var binary_conn = server_input(masked_frame(true,websocket.Opcode.Binary,
+        binary_payload,limits),limits);
+    try {
+        switch websocket.receive(inout binary_conn) {
+            case websocket.Message.Binary(data): {
+                if !same_bytes(data,binary_payload) { return 3; }
+            }
+            default: { return 4; }
+        }
+    } catch caught websocket.Error { return 110 + error_code(caught); }
+
+    // A client must accept an unmasked server frame and reject a masked one;
+    // a server is the mirror image.
+    var client_ok = client_input(plain_frame(true,websocket.Opcode.Text,
+        bytes_of("from server"),limits),limits);
+    if receive_error_code(inout client_ok) != 0 { return 5; }
+    var client_bad = client_input(masked_frame(true,websocket.Opcode.Text,
+        bytes_of("masked server"),limits),limits);
+    if receive_error_code(inout client_bad) != 2 { return 6; }
+    var server_bad = server_input(plain_frame(true,websocket.Opcode.Text,
+        bytes_of("unmasked client"),limits),limits);
+    if receive_error_code(inout server_bad) != 2 { return 7; }
+    // The failed connection must stay closed.
+    if receive_error_code(inout server_bad) != 7 { return 8; }
+
+    // Fragmented Text with an interleaved Ping: the control frame is
+    // delivered first and the partial message survives across receive calls.
+    let fragmented = concat([
+        masked_frame(false,websocket.Opcode.Text,bytes_of("he"),limits),
+        masked_frame(true,websocket.Opcode.Ping,bytes_of("ping"),limits),
+        masked_frame(true,websocket.Opcode.Continuation,bytes_of("llo"),limits),
+    ]);
+    var fragment_conn = server_input(fragmented,limits);
+    try {
+        switch websocket.receive(inout fragment_conn) {
+            case websocket.Message.Ping(data): {
+                if !same_bytes(data,bytes_of("ping")) { return 9; }
+            }
+            default: { return 10; }
+        }
+        switch websocket.receive(inout fragment_conn) {
+            case websocket.Message.Text(value): {
+                if value != "hello" { return 11; }
+            }
+            default: { return 12; }
+        }
+    } catch caught websocket.Error { return 120 + error_code(caught); }
+
+    // Same for Binary with an interleaved Pong.
+    let binary_fragments = concat([
+        masked_frame(false,websocket.Opcode.Binary,[0,1,2],limits),
+        masked_frame(true,websocket.Opcode.Pong,bytes_of("pong"),limits),
+        masked_frame(false,websocket.Opcode.Continuation,[3,4],limits),
+        masked_frame(true,websocket.Opcode.Continuation,[255,0],limits),
+    ]);
+    var binary_frag_conn = server_input(binary_fragments,limits);
+    try {
+        switch websocket.receive(inout binary_frag_conn) {
+            case websocket.Message.Pong(data): {
+                if !same_bytes(data,bytes_of("pong")) { return 13; }
+            }
+            default: { return 14; }
+        }
+        switch websocket.receive(inout binary_frag_conn) {
+            case websocket.Message.Binary(data): {
+                if !same_bytes(data,[0,1,2,3,4,255,0]) { return 15; }
+            }
+            default: { return 16; }
+        }
+    } catch caught websocket.Error { return 130 + error_code(caught); }
+
+    // Fragmented UTF-8 whose code point is split across a fragment boundary.
+    let split_utf8 = concat([
+        masked_frame(false,websocket.Opcode.Text,[0xf0,0x9f],limits),
+        masked_frame(true,websocket.Opcode.Continuation,
+            [0x9a,0x80],limits),
+    ]);
+    var split_conn = server_input(split_utf8,limits);
+    try {
+        switch websocket.receive(inout split_conn) {
+            case websocket.Message.Text(value): {
+                if text.byte_len(value) != 4 { return 17; }
+            }
+            default: { return 18; }
+        }
+    } catch caught websocket.Error { return 140 + error_code(caught); }
+
+    // Unexpected continuation and a new data frame inside a fragmented
+    // message are protocol errors.
+    var unexpected = server_input(masked_frame(true,
+        websocket.Opcode.Continuation,bytes_of("x"),limits),limits);
+    if receive_error_code(inout unexpected) != 2 { return 19; }
+    let nested = concat([
+        masked_frame(false,websocket.Opcode.Text,bytes_of("a"),limits),
+        masked_frame(true,websocket.Opcode.Text,bytes_of("b"),limits),
+    ]);
+    var nested_conn = server_input(nested,limits);
+    if receive_error_code(inout nested_conn) != 2 { return 20; }
+
+    // max_message_size across fragments and for a single frame.
+    let tight = limits_of(1024,10,1024);
+    let oversized_fragments = concat([
+        masked_frame(false,websocket.Opcode.Text,bytes_of("123456"),tight),
+        masked_frame(false,websocket.Opcode.Continuation,bytes_of("78"),tight),
+        masked_frame(true,websocket.Opcode.Continuation,bytes_of("901"),tight),
+    ]);
+    var big_conn = server_input(oversized_fragments,tight);
+    if receive_error_code(inout big_conn) != 6 { return 21; }
+    if receive_error_code(inout big_conn) != 7 { return 22; }
+    let single_big = limits_of(1024,4,1024);
+    var single_conn = server_input(masked_frame(true,websocket.Opcode.Text,
+        bytes_of("hello"),single_big),single_big);
+    if receive_error_code(inout single_conn) != 6 { return 23; }
+    // The streaming reader rejects an over-limit frame from its header before
+    // it tries to read or allocate the payload (none is supplied here).
+    let stream_limit = limits_of(8,1024,1024);
+    let wide = masked_frame(true,websocket.Opcode.Binary,pattern(9),
+        limits);
+    var stream_conn = server_input(wide,stream_limit);
+    if receive_error_code(inout stream_conn) != 6 { return 35; }
+    // A connection with no descriptor and no buffered bytes is already EOF.
+    var empty_conn = server_input(vec.empty[u8](),limits);
+    if receive_error_code(inout empty_conn) != 7 { return 36; }
+
+    // Invalid UTF-8 in a complete Text message.
+    var bad_utf8 = server_input(raw_masked_text([0xff,0xfe]),limits);
+    if receive_error_code(inout bad_utf8) != 4 { return 24; }
+    if receive_error_code(inout bad_utf8) != 7 { return 25; }
+
+    // Close messages: explicit code/reason and the empty "no status" form.
+    var close_conn = server_input(masked_frame(true,websocket.Opcode.Close,
+        concat([close_payload(1000),bytes_of("bye")]),limits),limits);
+    try {
+        switch websocket.receive(inout close_conn) {
+            case websocket.Message.Close(code, reason): {
+                if code != 1000 { return 26; }
+                if reason != "bye" { return 27; }
+            }
+            default: { return 28; }
+        }
+    } catch caught websocket.Error { return 150 + error_code(caught); }
+    var empty_close = server_input(masked_frame(true,websocket.Opcode.Close,
+        vec.empty[u8](),limits),limits);
+    try {
+        switch websocket.receive(inout empty_close) {
+            case websocket.Message.Close(code, reason): {
+                if code != 1005 { return 29; }
+                if reason != "" { return 30; }
+            }
+            default: { return 31; }
+        }
+    } catch caught websocket.Error { return 160 + error_code(caught); }
+
+    // Close during a fragmented message discards the partial message.
+    let close_mid = concat([
+        masked_frame(false,websocket.Opcode.Text,bytes_of("he"),limits),
+        masked_frame(true,websocket.Opcode.Close,
+            close_payload(1001),limits),
+        masked_frame(true,websocket.Opcode.Continuation,bytes_of("llo"),limits),
+    ]);
+    var close_mid_conn = server_input(close_mid,limits);
+    try {
+        switch websocket.receive(inout close_mid_conn) {
+            case websocket.Message.Close(code, reason): {
+                if code != 1001 { return 32; }
+            }
+            default: { return 33; }
+        }
+    } catch caught websocket.Error { return 170 + error_code(caught); }
+    if receive_error_code(inout close_mid_conn) != 2 { return 34; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 700: handshake formatting and validation
+// ---------------------------------------------------------------------------
+
+func check_handshake() i32 {
+    try {
+    let request = websocket.client_request("example.com:8080","/chat?room=1",
+        RFC_KEY);
+    if !text.starts_with(request,"GET /chat?room=1 HTTP/1.1\r\n") { return 1; }
+    if !text.contains(request,"\r\nHost: example.com:8080\r\n") { return 2; }
+    if !text.contains(request,"\r\nUpgrade: websocket\r\n") { return 3; }
+    if !text.contains(request,"\r\nConnection: Upgrade\r\n") { return 4; }
+    if !text.contains(request,"\r\nSec-WebSocket-Key: " + RFC_KEY + "\r\n") {
+        return 5;
+    }
+    if !text.contains(request,"\r\nSec-WebSocket-Version: 13\r\n") { return 6; }
+    if !text.ends_with(request,"\r\n\r\n") { return 7; }
+    if request_error_code(bytes_of(request)) != 0 { return 8; }
+    try {
+        if websocket.validate_client_request(bytes_of(request)) != RFC_KEY {
+            return 9;
+        }
+    } catch caught websocket.Error { return 10; }
+
+    let response = websocket.server_response(RFC_ACCEPT);
+    if !text.starts_with(response,"HTTP/1.1 101 Switching Protocols\r\n") {
+        return 11;
+    }
+    if !text.contains(response,"\r\nSec-WebSocket-Accept: " + RFC_ACCEPT +
+        "\r\n") { return 12; }
+    if response_error_code(bytes_of(response),RFC_KEY) != 0 { return 13; }
+
+    // Header names are case-insensitive and Connection/Upgrade are token
+    // lists, so an ordinary browser-style request is accepted.
+    let mixed = "GET /x HTTP/1.1\r\n" +
+        "host: example.com\r\n" +
+        "upgrade: WebSocket\r\n" +
+        "connection: keep-alive, Upgrade\r\n" +
+        "sec-websocket-key: " + RFC_KEY + "\r\n" +
+        "sec-websocket-version: 13\r\n\r\n";
+    if request_error_code(bytes_of(mixed)) != 0 { return 14; }
+
+    // Missing/duplicated/wrong fields.
+    let no_host = "GET /x HTTP/1.1\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(no_host)) != 3 { return 15; }
+    let duplicate_host = "GET /x HTTP/1.1\r\n" +
+        "Host: a\r\nHost: b\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(duplicate_host)) != 3 { return 16; }
+    let duplicate_key = "GET /x HTTP/1.1\r\nHost: a\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(duplicate_key)) != 3 { return 17; }
+    // Sec-WebSocket-Version must be exactly "13" after OWS trimming; a comma
+    // list or a suffixed value is not a valid single version.
+    let bad_versions Vec[string] = ["8", "8, 13", ", 13", "13, ", "13x", ""];
+    for bad in bad_versions {
+        let request = "GET /x HTTP/1.1\r\nHost: a\r\n" +
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+            "Sec-WebSocket-Version: " + bad + "\r\n\r\n";
+        if request_error_code(bytes_of(request)) != 3 { return 18; }
+    }
+    let padded_version = "GET /x HTTP/1.1\r\nHost: a\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version:   13  \r\n\r\n";
+    if request_error_code(bytes_of(padded_version)) != 0 { return 33; }
+    let no_upgrade = "GET /x HTTP/1.1\r\nHost: a\r\n" +
+        "Upgrade: h2c\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(no_upgrade)) != 3 { return 19; }
+    let no_connection = "GET /x HTTP/1.1\r\nHost: a\r\n" +
+        "Upgrade: websocket\r\nConnection: keep-alive\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(no_connection)) != 3 { return 20; }
+    let post = "POST /x HTTP/1.1\r\nHost: a\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(post)) != 3 { return 21; }
+    let old_http = "GET /x HTTP/1.0\r\nHost: a\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + RFC_KEY + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(old_http)) != 3 { return 22; }
+
+    // The key must decode to exactly 16 bytes.
+    let short_key = base64.encode(pattern(15));
+    let short_request = "GET /x HTTP/1.1\r\nHost: a\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + short_key + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(short_request)) != 3 { return 23; }
+    let bad_key = "GET /x HTTP/1.1\r\nHost: a\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: not base64!\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if request_error_code(bytes_of(bad_key)) != 3 { return 24; }
+
+    // Header injection is refused by the formatter.
+    if format_error_code("evil\r\nX: y","/","") != 3 { return 25; }
+    if format_error_code("ok","x","") != 3 { return 26; }
+    if format_target_error_code("ok","/a\r\nHost: b",RFC_KEY) != 3 {
+        return 27;
+    }
+
+    // Response-side validation.
+    if response_error_code(bytes_of(
+        websocket.server_response(base64.encode(pattern(20)))),RFC_KEY) != 3 {
+        return 28;
+    }
+    let wrong_status = "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\n" +
+        "Connection: Upgrade\r\nSec-WebSocket-Accept: " + RFC_ACCEPT +
+        "\r\n\r\n";
+    if response_error_code(bytes_of(wrong_status),RFC_KEY) != 3 { return 29; }
+    let missing_accept = "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+    if response_error_code(bytes_of(missing_accept),RFC_KEY) != 3 { return 30; }
+    let with_extension = "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + RFC_ACCEPT + "\r\n" +
+        "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+    if response_error_code(bytes_of(with_extension),RFC_KEY) != 3 { return 31; }
+    if response_error_code(bytes_of(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+        "connection: upgrade\r\nsec-websocket-accept: " + RFC_ACCEPT +
+        "\r\n\r\n"),RFC_KEY) != 0 { return 32; }
+    return 0;
+    } catch caught websocket.Error {
+        return 300 + error_code(caught);
+    }
+    return 301;
+}
+
+func format_error_code(host string, target string, key string) i32 {
+    try {
+        let request = websocket.client_request(host,target,key);
+        let ignored = request;
+        return 0;
+    } catch caught websocket.Error {
+        return error_code(caught);
+    }
+}
+
+func format_target_error_code(host string, target string, key string) i32 {
+    return format_error_code(host,target,key);
+}
+
+// ---------------------------------------------------------------------------
+// 850: send refusal and failure marking
+// ---------------------------------------------------------------------------
+
+func check_send_state() i32 {
+    let limits = websocket.default_limits();
+
+    // A protocol failure from receive marks the connection failed; later sends
+    // must report Closed instead of writing to a stream whose framing is now
+    // unknown. A real socketpair makes this discriminating: the descriptor is
+    // writable, so only the failed flag can stop the send.
+    try {
+        let pair = net.socketpair(net.AF_UNIX,net.SOCK_STREAM,0);
+        var broken = websocket.connection(net.fd(pair.second),
+            websocket.Role.Server,limits);
+        websocket.feed(inout broken,plain_frame(true,websocket.Opcode.Text,
+            bytes_of("unmasked"),limits));
+        let recv_code = receive_error_code(inout broken);
+        let text_code = send_text_error_code(inout broken,"after failure");
+        let ping_code = send_ping_error_code(inout broken,[1,2,3]);
+        websocket.close_fd(inout broken);
+        net.close(pair.first);
+        if recv_code != 2 { return 1; }
+        if text_code != 7 { return 2; }
+        if ping_code != 7 { return 3; }
+    } catch caught os.Error {
+        return 10;
+    }
+
+    // A write failure marks the connection failed too. A descriptor opened
+    // read-only rejects write(2) with EBADF deterministically, avoiding the
+    // SIGPIPE/EPIPE timing of a TCP peer that closed.
+    try {
+        let file = os.open("/dev/null",os.O_RDONLY,0);
+        var conn = websocket.connection(os.fd(file),websocket.Role.Client,
+            limits);
+        if send_text_error_code(inout conn,"first write") != 1 { return 4; }
+        if send_text_error_code(inout conn,"second write") != 7 { return 5; }
+        if send_binary_error_code(inout conn,pattern(4)) != 7 { return 6; }
+        websocket.close_fd(inout conn);
+    } catch caught os.Error {
+        return 7;
+    }
+
+    // A closed/never-open descriptor refuses sends with Closed both before
+    // and after close_fd.
+    var missing = websocket.connection(-1,websocket.Role.Client,limits);
+    if send_text_error_code(inout missing,"x") != 7 { return 8; }
+    websocket.close_fd(inout missing);
+    if send_text_error_code(inout missing,"x") != 7 { return 9; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 800: real descriptor handshake with a pipelined frame
+// ---------------------------------------------------------------------------
+
+func write_bytes(fd i32, data Vec[u8]) throws os.Error {
+    os.write_all(os.from_fd(fd),data);
+}
+
+func read_head_fd(fd i32) Vec[u8] throws os.Error {
+    let out = vec.empty[u8]();
+    let one = vec.make[u8](1,0);
+    for true {
+        let count = os.read(os.from_fd(fd),one,1);
+        if count == 0 { return out; }
+        vec.push(out,one[0]);
+        let length = vec.len(out);
+        if length >= 4 && out[length - 4] == 13 && out[length - 3] == 10 &&
+           out[length - 2] == 13 && out[length - 1] == 10 {
+            return out;
+        }
+    }
+    return out;
+}
+
+func check_socketpair() i32 {
+    try {
+        let pair = net.socketpair(net.AF_UNIX,net.SOCK_STREAM,0);
+        let limits = websocket.default_limits();
+        let request = websocket.client_request("localhost","/pipe",RFC_KEY);
+        let first_frame = masked_frame(true,websocket.Opcode.Text,
+            bytes_of("pipelined"),limits);
+        let combined = concat([bytes_of(request),first_frame]);
+        write_bytes(net.fd(pair.first),combined);
+
+        var server = websocket.server_handshake(net.fd(pair.second),limits);
+        let response = read_head_fd(net.fd(pair.first));
+        if response_error_code(response,RFC_KEY) != 0 {
+            websocket.close_fd(inout server);
+            net.close(pair.first);
+            return 1;
+        }
+        try {
+            switch websocket.receive(inout server) {
+                case websocket.Message.Text(value): {
+                    if value != "pipelined" { return 2; }
+                }
+                default: { return 3; }
+            }
+        } catch caught websocket.Error {
+            websocket.close_fd(inout server);
+            net.close(pair.first);
+            return 4;
+        }
+        websocket.close_fd(inout server);
+        net.close(pair.first);
+    } catch caught os.Error {
+        return 5;
+    } catch caught websocket.Error {
+        return 6;
+    }
+
+    // max_handshake_bytes is enforced on a real stream.
+    try {
+        let pair = net.socketpair(net.AF_UNIX,net.SOCK_STREAM,0);
+        let request = websocket.client_request("localhost","/too-long",RFC_KEY);
+        write_bytes(net.fd(pair.first),bytes_of(request));
+        let tiny = limits_of(1024,1024,32);
+        var kind i32 = 0;
+        try {
+            let server = websocket.server_handshake(net.fd(pair.second),tiny);
+            let ignored = server;
+        } catch caught websocket.Error {
+            kind = error_code(caught);
+        }
+        net.close(pair.first);
+        net.close(pair.second);
+        if kind != 3 { return 7; }
+    } catch caught os.Error {
+        return 8;
+    } catch caught websocket.Error {
+        return 9;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 900: live loopback TCP client/server
+// ---------------------------------------------------------------------------
+
+struct LiveArgs {
+    listener net.Socket;
+    port u16;
+}
+
+func live_error(caught websocket.Error) i64 {
+    return 1000 + i64(error_code(caught));
+}
+
+func live_server(args LiveArgs) i64 {
+    defer {
+        try { net.close(args.listener); }
+        catch caught os.Error {}
+    }
+    try {
+        let accepted = net.accept(args.listener,0);
+        var server = websocket.server_handshake(net.fd(accepted.socket),
+            websocket.default_limits());
+
+        switch websocket.receive(inout server) {
+            case websocket.Message.Text(value): {
+                if value != "hello server" { return 1; }
+            }
+            default: { return 2; }
+        }
+        websocket.send_text(inout server,"echo:hello server");
+
+        switch websocket.receive(inout server) {
+            case websocket.Message.Text(value): {
+                if value != "你好，世界 🚀" { return 3; }
+            }
+            default: { return 4; }
+        }
+        websocket.send_text(inout server,"ok-utf8");
+
+        switch websocket.receive(inout server) {
+            case websocket.Message.Binary(data): {
+                if vec.len(data) != 6 { return 5; }
+                if data[0] != 0 || data[1] != 255 || data[2] != 254 {
+                    return 6;
+                }
+                if data[5] != 128 { return 7; }
+                websocket.send_binary(inout server,data);
+            }
+            default: { return 8; }
+        }
+
+        switch websocket.receive(inout server) {
+            case websocket.Message.Text(value): {
+                if text.byte_len(value) != 70000 { return 9; }
+                websocket.send_text(inout server,value);
+            }
+            default: { return 10; }
+        }
+
+        switch websocket.receive(inout server) {
+            case websocket.Message.Ping(data): {
+                if !same_bytes(data,[112,105,110,103]) { return 11; }
+                websocket.send_pong(inout server,data);
+            }
+            default: { return 12; }
+        }
+
+        switch websocket.receive(inout server) {
+            case websocket.Message.Close(code, reason): {
+                if code != 1000 { return 13; }
+                if reason != "bye" { return 14; }
+                websocket.send_close(inout server,1000,"bye");
+            }
+            default: { return 15; }
+        }
+        websocket.close_fd(inout server);
+    } catch caught websocket.Error {
+        return live_error(caught);
+    } catch caught os.Error {
+        return 2000 + i64(1);
+    }
+    return 0;
+}
+
+func check_live() i32 {
+    var server_status i64 = -1;
+    try {
+        let listener = net.socket(net.AF_INET,net.SOCK_STREAM,0);
+        net.setsockopt_int(listener,net.SOL_SOCKET,net.SO_REUSEADDR,1);
+        net.bind(listener,net.ip("127.0.0.1",0));
+        net.listen(listener,1);
+        let local = net.getsockname(listener);
+        let port = local.port;
+        let worker = thread.spawn[LiveArgs](live_server, LiveArgs(
+            listener:listener,
+            port:port));
+
+        let client = net.socket(net.AF_INET,net.SOCK_STREAM,0);
+        let target = net.ip("127.0.0.1",port);
+        net.connect(client,target);
+        let host = "127.0.0.1:" + strconv.format_u64(u64(port));
+        var conn = websocket.client_handshake(net.fd(client),host,"/chat",
+            websocket.default_limits());
+
+        websocket.send_text(inout conn,"hello server");
+        switch websocket.receive(inout conn) {
+            case websocket.Message.Text(value): {
+                if value != "echo:hello server" { return 1; }
+            }
+            default: { return 2; }
+        }
+
+        websocket.send_text(inout conn,"你好，世界 🚀");
+        switch websocket.receive(inout conn) {
+            case websocket.Message.Text(value): {
+                if value != "ok-utf8" { return 3; }
+            }
+            default: { return 4; }
+        }
+
+        let binary_payload Vec[u8] = [0,255,254,1,2,128];
+        websocket.send_binary(inout conn,binary_payload);
+        switch websocket.receive(inout conn) {
+            case websocket.Message.Binary(data): {
+                if !same_bytes(data,binary_payload) { return 5; }
+            }
+            default: { return 6; }
+        }
+
+        let big = text.repeat("x",70000);
+        websocket.send_text(inout conn,big);
+        switch websocket.receive(inout conn) {
+            case websocket.Message.Text(value): {
+                if text.byte_len(value) != 70000 { return 7; }
+                if text.byte_at(value,0) != 120 { return 8; }
+                if text.byte_at(value,69999) != 120 { return 9; }
+            }
+            default: { return 10; }
+        }
+
+        websocket.send_ping(inout conn,[112,105,110,103]);
+        switch websocket.receive(inout conn) {
+            case websocket.Message.Pong(data): {
+                if !same_bytes(data,[112,105,110,103]) { return 11; }
+            }
+            default: { return 12; }
+        }
+
+        websocket.send_close(inout conn,1000,"bye");
+        switch websocket.receive(inout conn) {
+            case websocket.Message.Close(code, reason): {
+                if code != 1000 { return 13; }
+                if reason != "bye" { return 14; }
+            }
+            default: { return 15; }
+        }
+        websocket.close_fd(inout conn);
+        server_status = thread.join(worker);
+        if server_status != 0 { return 300 + i32(server_status % 100); }
+    } catch caught os.Error {
+        return 400;
+    } catch caught websocket.Error {
+        return 500 + error_code(caught);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+func main() i32 {
+    let sha = check_sha1();
+    if sha != 0 { return 100 + sha; }
+    let accept = check_accept();
+    if accept != 0 { return 200 + accept; }
+    let roundtrips = check_frame_roundtrips();
+    if roundtrips != 0 { return 300 + roundtrips; }
+    let rejections = check_frame_rejections();
+    if rejections != 0 { return 400 + rejections; }
+    let closes = check_close_codes();
+    if closes != 0 { return 500 + closes; }
+    let messages = check_messages();
+    if messages != 0 { return 600 + messages; }
+    let handshake = check_handshake();
+    if handshake != 0 { return 700 + handshake; }
+    let socketpair = check_socketpair();
+    if socketpair != 0 { return 800 + socketpair; }
+    let send_state = check_send_state();
+    if send_state != 0 { return 850 + send_state; }
+    let live = check_live();
+    if live != 0 { return 900 + live; }
+    return 0;
+}

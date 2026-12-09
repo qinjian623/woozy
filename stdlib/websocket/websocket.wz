@@ -1,0 +1,1241 @@
+// RFC 6455 WebSocket handshake, frame codec and streaming connection.
+//
+// Scope and limits:
+//   * This is a pure Woozy implementation over the std/os descriptor API. It
+//     does no TLS; run it over a stream that is already authenticated, or over
+//     std/tls when a secure transport is required.
+//   * Extensions (RSV1..3) and subprotocols are not negotiated. A handshake
+//     that proposes them is still accepted, but a server that selects one is
+//     rejected by the client, because this endpoint never offered it.
+//   * Fragmented Text/Binary messages are reassembled. Control frames may be
+//     interleaved inside a fragmented message (RFC 6455 section 5.4); receive
+//     returns each control message as it arrives and keeps the partial data
+//     message in the Connection so the next call continues reassembly.
+//   * All framing errors are typed Error values; malformed input never
+//     Panics. A Connection that hits a protocol or transport error is marked
+//     unusable and later calls report Closed.
+//
+// Descriptors: std/os models an open descriptor as os.File and std/net as
+// net.Socket; this module stores the raw i32 descriptor so it can accept
+// either (net.fd(socket) / os.fd(file)). The descriptor is owned by the
+// Connection once a handshake succeeds; close_fd releases it exactly once.
+package websocket;
+
+import "std/base64" as base64;
+import "std/crypto" as crypto;
+import "std/os" as os;
+import "std/random" as random;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// RFC 6455 section 1.3. SHA-1 is used here only because the wire format
+// requires it for Sec-WebSocket-Accept; it is not a security primitive.
+const ACCEPT_GUID string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+pub const DEFAULT_MAX_FRAME_SIZE usize = 1048576;
+pub const DEFAULT_MAX_MESSAGE_SIZE usize = 4194304;
+pub const DEFAULT_MAX_HANDSHAKE_BYTES usize = 16384;
+
+const READ_CHUNK usize = 65536;
+const MAX_CONTROL_PAYLOAD usize = 125;
+const MASK_KEY_BYTES usize = 4;
+const CLIENT_KEY_BYTES usize = 16;
+
+// Close status codes that may appear on the wire. 1005 (no status) is
+// synthesised for an empty Close payload and is never sent.
+pub const CLOSE_NORMAL u16 = 1000;
+pub const CLOSE_GOING_AWAY u16 = 1001;
+pub const CLOSE_PROTOCOL_ERROR u16 = 1002;
+pub const CLOSE_UNSUPPORTED_DATA u16 = 1003;
+pub const CLOSE_NO_STATUS u16 = 1005;
+pub const CLOSE_INVALID_PAYLOAD u16 = 1007;
+pub const CLOSE_POLICY u16 = 1008;
+pub const CLOSE_TOO_LARGE u16 = 1009;
+pub const CLOSE_MISSING_EXTENSION u16 = 1010;
+pub const CLOSE_INTERNAL_ERROR u16 = 1011;
+
+const FRAGMENT_NONE u8 = 0;
+const FRAGMENT_TEXT u8 = 1;
+const FRAGMENT_BINARY u8 = 2;
+
+pub enum Opcode { Continuation; Text; Binary; Close; Ping; Pong; }
+
+pub struct Frame {
+    pub fin bool;
+    pub opcode Opcode;
+    pub masked bool;
+    pub mask_key Vec[u8];
+    pub payload Vec[u8];
+}
+
+pub enum Message {
+    Text(text string);
+    Binary(data Vec[u8]);
+    Ping(data Vec[u8]);
+    Pong(data Vec[u8]);
+    Close(code u16, reason string);
+}
+
+pub struct Limits {
+    pub max_frame_size usize;
+    pub max_message_size usize;
+    pub max_handshake_bytes usize;
+}
+
+pub func default_limits() Limits {
+    return Limits(
+        max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+        max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+        max_handshake_bytes: DEFAULT_MAX_HANDSHAKE_BYTES);
+}
+
+pub enum Error {
+    Io(error os.Error);
+    Protocol(message string);
+    Handshake(message string);
+    InvalidUtf8;
+    InvalidCloseCode(code u16);
+    MessageTooLarge;
+    Closed;
+}
+
+pub enum Role { Client; Server; }
+
+pub struct Connection {
+    pub fd i32;
+    pub role Role;
+    pub limits Limits;
+    input Vec[u8];
+    partial Vec[u8];
+    partial_kind u8;
+    partial_size usize;
+    failed bool;
+}
+
+// ---------------------------------------------------------------------------
+// Handshake helpers
+// ---------------------------------------------------------------------------
+
+pub func compute_accept_key(client_key string) string {
+    let digest = crypto.sha1(text.bytes(client_key + ACCEPT_GUID));
+    return base64.encode(digest);
+}
+
+pub func generate_client_key() string throws os.Error {
+    return base64.encode(random.bytes(CLIENT_KEY_BYTES));
+}
+
+// client_request formats the HTTP/1.1 Upgrade request. It rejects a host,
+// target or key that could inject a header line or is otherwise not a visible
+// ASCII value, and requires the key to be canonical padded base64 of exactly
+// 16 bytes.
+pub func client_request(host string, target string, key string) string throws Error {
+    if !valid_host(host) { throw Error.Handshake("invalid Host value"); }
+    if !valid_target(target) { throw Error.Handshake("invalid request target"); }
+    if !valid_client_key(key) { throw Error.Handshake("invalid Sec-WebSocket-Key value"); }
+    var request = "";
+    request += "GET " + target + " HTTP/1.1\r\n";
+    request += "Host: " + host + "\r\n";
+    request += "Upgrade: websocket\r\n";
+    request += "Connection: Upgrade\r\n";
+    request += "Sec-WebSocket-Key: " + key + "\r\n";
+    request += "Sec-WebSocket-Version: 13\r\n";
+    request += "\r\n";
+    return request;
+}
+
+pub func server_response(accept string) string throws Error {
+    if !valid_accept(accept) { throw Error.Handshake("invalid Sec-WebSocket-Accept value"); }
+    var response = "";
+    response += "HTTP/1.1 101 Switching Protocols\r\n";
+    response += "Upgrade: websocket\r\n";
+    response += "Connection: Upgrade\r\n";
+    response += "Sec-WebSocket-Accept: " + accept + "\r\n";
+    response += "\r\n";
+    return response;
+}
+
+// validate_client_request parses a complete client handshake head (including
+// the final CRLF CRLF) and returns the Sec-WebSocket-Key value. Header names
+// are case-insensitive; Connection and Upgrade values are token lists, so
+// "keep-alive, Upgrade" is accepted.
+pub func validate_client_request(head Vec[u8]) string throws Error {
+    let parsed = parse_head(head);
+    let request = parse_request_line(parsed.start_line);
+    if request.method != "GET" {
+        throw Error.Handshake("WebSocket handshake must use GET");
+    }
+    if !valid_target(request.target) {
+        throw Error.Handshake("invalid WebSocket request target");
+    }
+    if request.version != "HTTP/1.1" {
+        throw Error.Handshake("WebSocket handshake requires HTTP/1.1");
+    }
+    if count_header(parsed,"Host") != 1 {
+        throw Error.Handshake("exactly one Host header is required");
+    }
+    if vec.len(header_value(parsed,"Host")) == 0 {
+        throw Error.Handshake("Host header is empty");
+    }
+    if count_header(parsed,"Sec-WebSocket-Key") != 1 {
+        throw Error.Handshake("exactly one Sec-WebSocket-Key header is required");
+    }
+    if count_header(parsed,"Sec-WebSocket-Version") != 1 {
+        throw Error.Handshake("exactly one Sec-WebSocket-Version header is required");
+    }
+    if !header_has_token(parsed,"Upgrade","websocket") {
+        throw Error.Handshake("Upgrade header must contain the websocket token");
+    }
+    if !header_has_token(parsed,"Connection","Upgrade") {
+        throw Error.Handshake("Connection header must contain the Upgrade token");
+    }
+    // Sec-WebSocket-Version is a single version, not a token list: the
+    // header value (already OWS-trimmed) must be exactly "13". Values such
+    // as "8, 13", ", 13" or "13, " advertise other versions and are
+    // rejected rather than silently accepting the 13 token.
+    let version = header_text(header_value(parsed,"Sec-WebSocket-Version"),
+        "Sec-WebSocket-Version is not valid text");
+    if version != "13" {
+        throw Error.Handshake("unsupported WebSocket version");
+    }
+    let key = header_text(header_value(parsed,"Sec-WebSocket-Key"),
+        "Sec-WebSocket-Key is not valid text");
+    validate_key_encoding(key);
+    return key;
+}
+
+// validate_server_response checks the 101 response against the key this
+// client generated. The Accept comparison is the constant-time comparison
+// from std/crypto; both values are public, but using it keeps the check
+// uniform with the rest of the crypto package.
+pub func validate_server_response(head Vec[u8], client_key string) throws Error {
+    let parsed = parse_head(head);
+    let status = parse_status_line(parsed.start_line);
+    if status.status != 101 {
+        throw Error.Handshake("server did not answer 101 Switching Protocols");
+    }
+    if !header_has_token(parsed,"Upgrade","websocket") {
+        throw Error.Handshake("Upgrade header must contain the websocket token");
+    }
+    if !header_has_token(parsed,"Connection","Upgrade") {
+        throw Error.Handshake("Connection header must contain the Upgrade token");
+    }
+    if count_header(parsed,"Sec-WebSocket-Accept") != 1 {
+        throw Error.Handshake("exactly one Sec-WebSocket-Accept header is required");
+    }
+    let accept = header_value(parsed,"Sec-WebSocket-Accept");
+    let expected = text.bytes(compute_accept_key(client_key));
+    if vec.len(accept) != vec.len(expected) {
+        throw Error.Handshake("Sec-WebSocket-Accept does not match");
+    }
+    if !crypto.constant_time_equal(accept,expected) {
+        throw Error.Handshake("Sec-WebSocket-Accept does not match");
+    }
+    if count_header(parsed,"Sec-WebSocket-Extensions") != 0 {
+        throw Error.Handshake("server selected an extension that was not requested");
+    }
+    if count_header(parsed,"Sec-WebSocket-Protocol") != 0 {
+        throw Error.Handshake("server selected a subprotocol that was not requested");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame codec
+// ---------------------------------------------------------------------------
+
+// encode_frame validates the frame shape and returns the wire bytes. The
+// caller decides the mask bit; a client sets masked=true with a fresh
+// 4-byte key, a server sets masked=false. Minimal length encoding is always
+// produced (7-bit up to 125, 16-bit up to 65535, then 64-bit).
+pub func encode_frame(frame Frame, limits Limits) Vec[u8] throws Error {
+    let payload_len = vec.len(frame.payload);
+    validate_frame_shape(frame.fin,frame.opcode,frame.masked,frame.mask_key,payload_len);
+    if payload_len > limits.max_frame_size { throw Error.MessageTooLarge; }
+    validate_opcode_payload(frame.fin,frame.opcode,frame.payload);
+
+    var out = vec.empty[u8]();
+    vec.reserve(out,payload_len + 14);
+    var first = opcode_code(frame.opcode);
+    if frame.fin { first |= 0x80; }
+    vec.push(out,first);
+    var mask_bit u8 = 0;
+    if frame.masked { mask_bit = 0x80; }
+    if payload_len <= 125 {
+        vec.push(out,mask_bit | u8(payload_len));
+    } else if payload_len <= 65535 {
+        vec.push(out,mask_bit | 126);
+        vec.push(out,u8((payload_len >> 8) & 0xff));
+        vec.push(out,u8(payload_len & 0xff));
+    } else {
+        vec.push(out,mask_bit | 127);
+        let length = u64(payload_len);
+        for var index usize = 0; index < 8; index += 1 {
+            let shift = u64(7 - index) * 8;
+            vec.push(out,u8((length >> shift) & 0xff));
+        }
+    }
+    if frame.masked {
+        for var index usize = 0; index < MASK_KEY_BYTES; index += 1 {
+            vec.push(out,frame.mask_key[index]);
+        }
+        for var index usize = 0; index < payload_len; index += 1 {
+            vec.push(out,frame.payload[index] ^ frame.mask_key[index % MASK_KEY_BYTES]);
+        }
+    } else {
+        for var index usize = 0; index < payload_len; index += 1 {
+            vec.push(out,frame.payload[index]);
+        }
+    }
+    return out;
+}
+
+// decode_frame decodes exactly one frame from a complete byte buffer and
+// returns its payload with masking removed. Trailing bytes are rejected, so a
+// larger stream must be split by the caller (Connection does this
+// incrementally). The header is fully validated before the payload buffer is
+// allocated, so an oversized length cannot force a large allocation.
+pub func decode_frame(data Vec[u8], limits Limits) Frame throws Error {
+    let total = vec.len(data);
+    if total < 2 { throw Error.Protocol("truncated frame header"); }
+    let first = data[0];
+    let second = data[1];
+    if (first & 0x70) != 0 {
+        throw Error.Protocol("reserved RSV bits must be zero");
+    }
+    let fin = (first & 0x80) != 0;
+    let opcode = opcode_by_code(first & 0x0f);
+    let masked = (second & 0x80) != 0;
+    let length_code = second & 0x7f;
+    var cursor usize = 2;
+    var payload_len u64 = u64(length_code);
+    if length_code == 126 {
+        if total - cursor < 2 { throw Error.Protocol("truncated 16-bit frame length"); }
+        payload_len = (u64(data[cursor]) << 8) | u64(data[cursor + 1]);
+        cursor += 2;
+        if payload_len < 126 {
+            throw Error.Protocol("frame length is not minimally encoded");
+        }
+    } else if length_code == 127 {
+        if total - cursor < 8 { throw Error.Protocol("truncated 64-bit frame length"); }
+        if (data[cursor] & 0x80) != 0 {
+            throw Error.Protocol("64-bit frame length has the high bit set");
+        }
+        var value u64 = 0;
+        for var index usize = 0; index < 8; index += 1 {
+            value = (value << 8) | u64(data[cursor + index]);
+        }
+        cursor += 8;
+        payload_len = value;
+        if payload_len < 65536 {
+            throw Error.Protocol("frame length is not minimally encoded");
+        }
+    }
+    if payload_len > u64(limits.max_frame_size) { throw Error.MessageTooLarge; }
+    if is_control(opcode) {
+        if !fin { throw Error.Protocol("control frames must not be fragmented"); }
+        if payload_len > u64(MAX_CONTROL_PAYLOAD) {
+            throw Error.Protocol("control frame payload exceeds 125 bytes");
+        }
+    }
+
+    var mask_key = vec.empty[u8]();
+    if masked {
+        if total - cursor < MASK_KEY_BYTES {
+            throw Error.Protocol("truncated masking key");
+        }
+        mask_key = vec.make[u8](MASK_KEY_BYTES,0);
+        for var index usize = 0; index < MASK_KEY_BYTES; index += 1 {
+            mask_key[index] = data[cursor + index];
+        }
+        cursor += MASK_KEY_BYTES;
+    }
+    if payload_len > u64(total - cursor) {
+        throw Error.Protocol("truncated frame payload");
+    }
+    let size = usize(payload_len);
+    if size != total - cursor {
+        throw Error.Protocol("trailing bytes after frame");
+    }
+
+    var payload = vec.make[u8](size,0);
+    for var index usize = 0; index < size; index += 1 {
+        var byte = data[cursor + index];
+        if masked { byte ^= mask_key[index % MASK_KEY_BYTES]; }
+        payload[index] = byte;
+    }
+    validate_opcode_payload(fin,opcode,payload);
+    return Frame(
+        fin:fin,
+        opcode:opcode,
+        masked:masked,
+        mask_key:mask_key,
+        payload:payload);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming connection
+// ---------------------------------------------------------------------------
+
+// connection wraps an already-established, already-upgraded stream. Use it
+// after a custom handshake, or with fd < 0 plus feed() to drive the codec
+// from an in-memory byte sequence without a socket.
+pub func connection(fd i32, role Role, limits Limits) Connection {
+    return Connection(
+        fd:fd,
+        role:role,
+        limits:limits,
+        input:vec.empty[u8](),
+        partial:vec.empty[u8](),
+        partial_kind:FRAGMENT_NONE,
+        partial_size:0,
+        failed:false);
+}
+
+// feed appends bytes that were already received from the transport. Bytes fed
+// here are consumed before any further read on the descriptor, which is how a
+// pipelined first frame survives a handshake and how the codec can be tested
+// without sockets.
+pub func feed(conn inout Connection, data Vec[u8]) {
+    vec.extend(conn.input,data);
+}
+
+pub func is_closed(conn Connection) bool {
+    return conn.fd < 0;
+}
+
+// close_fd closes the transport once. A descriptor already closed (or one
+// that was never a real descriptor) is left alone. Closing errors are not
+// reported because there is no recovery and the connection is done either way.
+pub func close_fd(conn inout Connection) {
+    if conn.fd >= 0 {
+        let descriptor = conn.fd;
+        conn.fd = -1;
+        try { os.close(os.from_fd(descriptor)); }
+        catch caught os.Error {}
+    }
+    conn.failed = true;
+}
+
+pub func client_handshake(fd i32, host string, target string, limits Limits)
+    Connection throws Error {
+    var conn = connection(fd,Role.Client,limits);
+    var key = "";
+    try { key = generate_client_key(); }
+    catch caught os.Error { throw Error.Io(caught); }
+    let request = client_request(host,target,key);
+    write_all(inout conn,text.bytes(request));
+    let head = read_handshake(inout conn);
+    validate_server_response(head,key);
+    return conn;
+}
+
+pub func server_handshake(fd i32, limits Limits) Connection throws Error {
+    var conn = connection(fd,Role.Server,limits);
+    let head = read_handshake(inout conn);
+    let key = validate_client_request(head);
+    let accept = compute_accept_key(key);
+    let response = server_response(accept);
+    write_all(inout conn,text.bytes(response));
+    return conn;
+}
+
+pub func send_text(conn inout Connection, payload string) throws Error {
+    let frame = data_frame(conn,Opcode.Text,text.bytes(payload),true);
+    send_frame(inout conn,frame);
+}
+
+pub func send_binary(conn inout Connection, payload Vec[u8]) throws Error {
+    let frame = data_frame(conn,Opcode.Binary,payload,true);
+    send_frame(inout conn,frame);
+}
+
+pub func send_ping(conn inout Connection, payload Vec[u8]) throws Error {
+    let frame = data_frame(conn,Opcode.Ping,payload,true);
+    send_frame(inout conn,frame);
+}
+
+pub func send_pong(conn inout Connection, payload Vec[u8]) throws Error {
+    let frame = data_frame(conn,Opcode.Pong,payload,true);
+    send_frame(inout conn,frame);
+}
+
+pub func send_close(conn inout Connection, code u16, reason string) throws Error {
+    let reason_bytes = text.bytes(reason);
+    let payload = vec.make[u8](2 + vec.len(reason_bytes),0);
+    payload[0] = u8((code >> 8) & 0xff);
+    payload[1] = u8(code & 0xff);
+    for var index usize = 0; index < vec.len(reason_bytes); index += 1 {
+        payload[2 + index] = reason_bytes[index];
+    }
+    let frame = data_frame(conn,Opcode.Close,payload,true);
+    send_frame(inout conn,frame);
+}
+
+// send_frame writes one already-built frame. send_text/send_binary/... set the
+// mask direction from the connection role; send_frame lets a caller emit a
+// custom fragmentation sequence and leaves the mask bit under its control.
+// A connection that already failed (protocol error, closed descriptor or a
+// previous write error) refuses further frames: after a partial write the
+// peer's byte stream is no longer trustworthy.
+pub func send_frame(conn inout Connection, frame Frame) throws Error {
+    if conn.failed { throw Error.Closed; }
+    let data = encode_frame(frame,conn.limits);
+    write_all(inout conn,data);
+}
+
+// receive returns the next complete Text/Binary message or the next control
+// message. Fragmented data messages are reassembled in the Connection; a
+// control frame that arrives mid-fragment is returned immediately and the
+// partial data message is preserved for the next call.
+pub func receive(conn inout Connection) Message throws Error {
+    if conn.failed { throw Error.Closed; }
+    let message_limit = conn.limits.max_message_size;
+    for true {
+        var frame = Frame(
+            fin:false,
+            opcode:Opcode.Continuation,
+            masked:false,
+            mask_key:vec.empty[u8](),
+            payload:vec.empty[u8]());
+        try { frame = read_frame(inout conn); }
+        catch caught Error {
+            conn.failed = true;
+            throw caught;
+        }
+        if !direction_ok(conn.role,frame.masked) {
+            conn.failed = true;
+            throw Error.Protocol("peer used the wrong masking direction");
+        }
+
+        switch frame.opcode {
+            case Opcode.Close: {
+                let info = close_info(frame.payload);
+                clear_partial(inout conn);
+                return Message.Close(info.code,info.reason);
+            }
+            case Opcode.Ping: {
+                return Message.Ping(frame.payload);
+            }
+            case Opcode.Pong: {
+                return Message.Pong(frame.payload);
+            }
+            case Opcode.Text: {
+                if conn.partial_kind != FRAGMENT_NONE {
+                    conn.failed = true;
+                    throw Error.Protocol("new data frame while a fragmented message is open");
+                }
+                if frame.fin {
+                    if vec.len(frame.payload) > message_limit {
+                        conn.failed = true;
+                        throw Error.MessageTooLarge;
+                    }
+                    let value = message_text(inout conn,frame.payload);
+                    return Message.Text(value);
+                }
+                start_fragment(inout conn,FRAGMENT_TEXT,frame.payload);
+            }
+            case Opcode.Binary: {
+                if conn.partial_kind != FRAGMENT_NONE {
+                    conn.failed = true;
+                    throw Error.Protocol("new data frame while a fragmented message is open");
+                }
+                if frame.fin {
+                    if vec.len(frame.payload) > message_limit {
+                        conn.failed = true;
+                        throw Error.MessageTooLarge;
+                    }
+                    return Message.Binary(frame.payload);
+                }
+                start_fragment(inout conn,FRAGMENT_BINARY,frame.payload);
+            }
+            case Opcode.Continuation: {
+                if conn.partial_kind == FRAGMENT_NONE {
+                    conn.failed = true;
+                    throw Error.Protocol("unexpected continuation frame");
+                }
+                append_fragment(inout conn,frame.payload);
+                if frame.fin {
+                    let kind = conn.partial_kind;
+                    let payload = conn.partial;
+                    clear_partial(inout conn);
+                    if kind == FRAGMENT_TEXT {
+                        let value = message_text(inout conn,payload);
+                        return Message.Text(value);
+                    }
+                    return Message.Binary(payload);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buffered reading
+// ---------------------------------------------------------------------------
+
+func read_handshake(conn inout Connection) Vec[u8] throws Error {
+    let limit = conn.limits.max_handshake_bytes;
+    for true {
+        if vec.len(conn.input) >= 4 {
+            let end = find_head_end(conn.input);
+            if end != 0 {
+                if end > limit {
+                    conn.failed = true;
+                    throw Error.Handshake("handshake exceeds max_handshake_bytes");
+                }
+                return read_exact(inout conn,end);
+            }
+        }
+        if vec.len(conn.input) > limit {
+            conn.failed = true;
+            throw Error.Handshake("handshake exceeds max_handshake_bytes");
+        }
+        let needed = vec.len(conn.input) + 1;
+        fill(inout conn,needed);
+    }
+    return vec.empty[u8]();
+}
+
+func read_frame(conn inout Connection) Frame throws Error {
+    let head = read_exact(inout conn,2);
+    let first = head[0];
+    let second = head[1];
+    if (first & 0x70) != 0 {
+        throw Error.Protocol("reserved RSV bits must be zero");
+    }
+    let length_code = second & 0x7f;
+    var raw = vec.make[u8](2,0);
+    raw[0] = first;
+    raw[1] = second;
+    var payload_len u64 = u64(length_code);
+    if length_code == 126 {
+        let extended = read_exact(inout conn,2);
+        vec.extend(raw,extended);
+        payload_len = (u64(extended[0]) << 8) | u64(extended[1]);
+        if payload_len < 126 {
+            throw Error.Protocol("frame length is not minimally encoded");
+        }
+    } else if length_code == 127 {
+        let extended = read_exact(inout conn,8);
+        vec.extend(raw,extended);
+        if (extended[0] & 0x80) != 0 {
+            throw Error.Protocol("64-bit frame length has the high bit set");
+        }
+        var value u64 = 0;
+        for var index usize = 0; index < 8; index += 1 {
+            value = (value << 8) | u64(extended[index]);
+        }
+        payload_len = value;
+        if payload_len < 65536 {
+            throw Error.Protocol("frame length is not minimally encoded");
+        }
+    }
+    // Reject before buffering the payload so a large length cannot make the
+    // connection allocate beyond its configured bound.
+    if payload_len > u64(conn.limits.max_frame_size) {
+        throw Error.MessageTooLarge;
+    }
+
+    let fin = (first & 0x80) != 0;
+    let opcode = opcode_by_code(first & 0x0f);
+    let masked = (second & 0x80) != 0;
+    if is_control(opcode) {
+        if !fin { throw Error.Protocol("control frames must not be fragmented"); }
+        if payload_len > u64(MAX_CONTROL_PAYLOAD) {
+            throw Error.Protocol("control frame payload exceeds 125 bytes");
+        }
+    }
+
+    if masked {
+        let key = read_exact(inout conn,MASK_KEY_BYTES);
+        vec.extend(raw,key);
+    }
+    let size = usize(payload_len);
+    if size != 0 {
+        let payload = read_exact(inout conn,size);
+        vec.extend(raw,payload);
+    }
+    return decode_frame(raw,conn.limits);
+}
+
+func fill(conn inout Connection, needed usize) throws Error {
+    for vec.len(conn.input) < needed {
+        if conn.fd < 0 { throw Error.Closed; }
+        var want = needed - vec.len(conn.input);
+        if want < READ_CHUNK { want = READ_CHUNK; }
+        let temporary = vec.make[u8](want,0);
+        var received usize = 0;
+        var again = true;
+        for again {
+            try {
+                received = os.read(os.from_fd(conn.fd),temporary,want);
+                again = false;
+            } catch caught os.Error {
+                switch caught {
+                    case os.Error.Interrupted(code,completed): continue;
+                    default: throw Error.Io(caught);
+                }
+            }
+        }
+        if received == 0 { throw Error.Closed; }
+        vec.extend(conn.input,temporary[0:received]);
+    }
+}
+
+func read_exact(conn inout Connection, count usize) Vec[u8] throws Error {
+    if vec.len(conn.input) < count {
+        fill(inout conn,count);
+    }
+    let out = vec.make[u8](count,0);
+    for var index usize = 0; index < count; index += 1 {
+        out[index] = conn.input[index];
+    }
+    if count == vec.len(conn.input) {
+        conn.input = vec.empty[u8]();
+    } else {
+        conn.input = conn.input[count:];
+    }
+    return out;
+}
+
+func write_all(conn inout Connection, data Vec[u8]) throws Error {
+    if conn.failed { throw Error.Closed; }
+    if conn.fd < 0 {
+        conn.failed = true;
+        throw Error.Closed;
+    }
+    let length = vec.len(data);
+    var completed usize = 0;
+    for completed < length {
+        try {
+            let written = os.write(os.from_fd(conn.fd),data[completed:],
+                length - completed);
+            if written == 0 {
+                conn.failed = true;
+                throw Error.Io(os.Error.NoProgress(completed));
+            }
+            completed += written;
+        } catch caught os.Error {
+            switch caught {
+                case os.Error.Interrupted(code,ignored): continue;
+                case os.Error.WouldBlock(code,ignored):
+                    conn.failed = true;
+                    throw Error.Io(os.Error.WouldBlock(code,completed));
+                case os.Error.System(code,ignored):
+                    conn.failed = true;
+                    throw Error.Io(os.Error.System(code,completed));
+                case os.Error.NoProgress(ignored):
+                    conn.failed = true;
+                    throw Error.Io(os.Error.NoProgress(completed));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame helpers
+// ---------------------------------------------------------------------------
+
+func opcode_code(opcode Opcode) u8 {
+    switch opcode {
+        case Opcode.Continuation: return 0;
+        case Opcode.Text: return 1;
+        case Opcode.Binary: return 2;
+        case Opcode.Close: return 8;
+        case Opcode.Ping: return 9;
+        case Opcode.Pong: return 10;
+    }
+}
+
+func opcode_by_code(code u8) Opcode throws Error {
+    if code == 0 { return Opcode.Continuation; }
+    if code == 1 { return Opcode.Text; }
+    if code == 2 { return Opcode.Binary; }
+    if code == 8 { return Opcode.Close; }
+    if code == 9 { return Opcode.Ping; }
+    if code == 10 { return Opcode.Pong; }
+    throw Error.Protocol("reserved or unknown opcode");
+}
+
+func is_control(opcode Opcode) bool {
+    switch opcode {
+        case Opcode.Close: return true;
+        case Opcode.Ping: return true;
+        case Opcode.Pong: return true;
+        default: return false;
+    }
+}
+
+func is_close(opcode Opcode) bool {
+    switch opcode {
+        case Opcode.Close: return true;
+        default: return false;
+    }
+}
+
+func is_text(opcode Opcode) bool {
+    switch opcode {
+        case Opcode.Text: return true;
+        default: return false;
+    }
+}
+
+func direction_ok(role Role, masked bool) bool {
+    switch role {
+        case Role.Client: return !masked;
+        case Role.Server: return masked;
+    }
+}
+
+func outbound_masked(role Role) bool {
+    switch role {
+        case Role.Client: return true;
+        case Role.Server: return false;
+    }
+}
+
+func data_frame(conn Connection, opcode Opcode, payload Vec[u8], fin bool)
+    Frame throws Error {
+    var frame = Frame(
+        fin:fin,
+        opcode:opcode,
+        masked:false,
+        mask_key:vec.empty[u8](),
+        payload:payload);
+    if outbound_masked(conn.role) {
+        frame.masked = true;
+        try { frame.mask_key = random.bytes(MASK_KEY_BYTES); }
+        catch caught os.Error { throw Error.Io(caught); }
+    }
+    return frame;
+}
+
+func validate_frame_shape(fin bool, opcode Opcode, masked bool,
+    mask_key Vec[u8], payload_len usize) throws Error {
+    if masked {
+        if vec.len(mask_key) != MASK_KEY_BYTES {
+            throw Error.Protocol("a masked frame needs a four-byte mask key");
+        }
+    } else if vec.len(mask_key) != 0 {
+        throw Error.Protocol("a mask key requires the mask bit");
+    }
+    if is_control(opcode) {
+        if !fin { throw Error.Protocol("control frames must not be fragmented"); }
+        if payload_len > MAX_CONTROL_PAYLOAD {
+            throw Error.Protocol("control frame payload exceeds 125 bytes");
+        }
+    }
+}
+
+func validate_opcode_payload(fin bool, opcode Opcode, payload Vec[u8])
+    throws Error {
+    if is_close(opcode) {
+        let info = close_info(payload);
+        let ignored = info;
+    } else if is_text(opcode) && fin {
+        if !valid_utf8(payload) { throw Error.InvalidUtf8; }
+    }
+}
+
+func valid_close_code(code u16) bool {
+    if code >= 3000 && code <= 4999 { return true; }
+    if code >= 1000 && code <= 1003 { return true; }
+    if code >= 1007 && code <= 1011 { return true; }
+    return false;
+}
+
+func close_info(payload Vec[u8]) CloseInfo throws Error {
+    let length = vec.len(payload);
+    if length == 0 {
+        return CloseInfo(code:CLOSE_NO_STATUS,reason:"");
+    }
+    if length == 1 {
+        throw Error.Protocol("a close payload of one byte is invalid");
+    }
+    let code = (u16(payload[0]) << 8) | u16(payload[1]);
+    if !valid_close_code(code) { throw Error.InvalidCloseCode(code); }
+    if length == 2 {
+        return CloseInfo(code:code,reason:"");
+    }
+    var reason = "";
+    try { reason = text.from_bytes(payload[2:]); }
+    catch caught text.Error { throw Error.InvalidUtf8; }
+    return CloseInfo(code:code,reason:reason);
+}
+
+func valid_utf8(payload Vec[u8]) bool {
+    try {
+        let decoded = text.from_bytes(payload);
+        let ignored = decoded;
+        return true;
+    } catch caught text.Error {
+        return false;
+    }
+}
+
+func clear_partial(conn inout Connection) {
+    conn.partial = vec.empty[u8]();
+    conn.partial_kind = FRAGMENT_NONE;
+    conn.partial_size = 0;
+}
+
+func start_fragment(conn inout Connection, kind u8, payload Vec[u8])
+    throws Error {
+    if vec.len(payload) > conn.limits.max_message_size {
+        conn.failed = true;
+        throw Error.MessageTooLarge;
+    }
+    conn.partial_kind = kind;
+    conn.partial_size = vec.len(payload);
+    conn.partial = payload;
+}
+
+func append_fragment(conn inout Connection, payload Vec[u8]) throws Error {
+    let available = conn.limits.max_message_size - conn.partial_size;
+    if vec.len(payload) > available {
+        conn.failed = true;
+        throw Error.MessageTooLarge;
+    }
+    vec.extend(conn.partial,payload);
+    conn.partial_size += vec.len(payload);
+}
+
+func message_text(conn inout Connection, payload Vec[u8]) string throws Error {
+    try { return text.from_bytes(payload); }
+    catch caught text.Error {
+        conn.failed = true;
+        throw Error.InvalidUtf8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake parsing
+// ---------------------------------------------------------------------------
+
+struct Found { found bool; index usize; }
+struct HeaderLine { name Vec[u8]; value Vec[u8]; }
+struct Head { start_line Vec[u8]; lines Vec[HeaderLine]; }
+struct RequestLine { method string; target string; version string; }
+struct StatusLine { version string; status i32; reason Vec[u8]; }
+struct CloseInfo { code u16; reason string; }
+
+func find_head_end(data Vec[u8]) usize {
+    let length = vec.len(data);
+    if length < 4 { return 0; }
+    let last = length - 3;
+    var index usize = 0;
+    for index < last {
+        if data[index] == 13 && data[index + 1] == 10 &&
+           data[index + 2] == 13 && data[index + 3] == 10 {
+            return index + 4;
+        }
+        index += 1;
+    }
+    return 0;
+}
+
+func find_crlf(data Vec[u8], start usize) Found {
+    let length = vec.len(data);
+    var index = start;
+    for index + 1 < length {
+        if data[index] == 13 && data[index + 1] == 10 {
+            return Found(found:true,index:index);
+        }
+        index += 1;
+    }
+    return Found(found:false,index:0);
+}
+
+func is_token_byte(byte u8) bool {
+    if byte >= 48 && byte <= 57 { return true; }
+    if byte >= 65 && byte <= 90 { return true; }
+    if byte >= 97 && byte <= 122 { return true; }
+    if byte == 33 || byte == 35 || byte == 36 || byte == 37 || byte == 38 ||
+       byte == 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46 ||
+       byte == 94 || byte == 95 || byte == 96 || byte == 124 || byte == 126 {
+        return true;
+    }
+    return false;
+}
+
+func is_ows(byte u8) bool { return byte == 32 || byte == 9; }
+
+func ascii_fold(byte u8) u8 {
+    if byte >= 65 && byte <= 90 { return byte + 32; }
+    return byte;
+}
+
+func parse_head(head Vec[u8]) Head throws Error {
+    let length = vec.len(head);
+    if length < 4 {
+        throw Error.Handshake("handshake head is too short");
+    }
+    if head[length - 4] != 13 || head[length - 3] != 10 ||
+       head[length - 2] != 13 || head[length - 1] != 10 {
+        throw Error.Handshake("handshake head does not end with CRLF CRLF");
+    }
+    let first = find_crlf(head,0);
+    if !first.found || first.index == 0 {
+        throw Error.Handshake("handshake has no start line");
+    }
+    let lines = vec.empty[HeaderLine]();
+    let body_end = length - 2;
+    var cursor = first.index + 2;
+    for cursor < body_end {
+        let line = find_crlf(head,cursor);
+        if !line.found || line.index >= body_end {
+            throw Error.Handshake("malformed header line");
+        }
+        if line.index == cursor {
+            throw Error.Handshake("unexpected empty header line");
+        }
+        vec.push(lines,parse_header_line(head,cursor,line.index));
+        cursor = line.index + 2;
+    }
+    if cursor != body_end {
+        throw Error.Handshake("malformed header block");
+    }
+    return Head(start_line:head[0:first.index],lines:lines);
+}
+
+func parse_header_line(data Vec[u8], start usize, end usize)
+    HeaderLine throws Error {
+    let first = data[start];
+    if is_ows(first) {
+        throw Error.Handshake("obsolete header line folding is not allowed");
+    }
+    var colon = start;
+    for colon < end && data[colon] != 58 {
+        if !is_token_byte(data[colon]) {
+            throw Error.Handshake("invalid header name");
+        }
+        colon += 1;
+    }
+    if colon == end || colon == start {
+        throw Error.Handshake("invalid header name");
+    }
+    var value_start = colon + 1;
+    for value_start < end && is_ows(data[value_start]) {
+        value_start += 1;
+    }
+    var value_end = end;
+    for value_end > value_start && is_ows(data[value_end - 1]) {
+        value_end -= 1;
+    }
+    for var index usize = value_start; index < value_end; index += 1 {
+        let byte = data[index];
+        if byte == 9 { continue; }
+        if byte < 32 || byte == 127 {
+            throw Error.Handshake("invalid header value");
+        }
+    }
+    return HeaderLine(
+        name:data[start:colon],
+        value:data[value_start:value_end]);
+}
+
+func start_line_text(data Vec[u8], start usize, end usize) string throws Error {
+    try { return text.from_bytes(data[start:end]); }
+    catch caught text.Error {
+        throw Error.Handshake("start line is not valid UTF-8");
+    }
+}
+
+func parse_request_line(line Vec[u8]) RequestLine throws Error {
+    let length = vec.len(line);
+    var first usize = length;
+    var second usize = length;
+    for var index usize = 0; index < length; index += 1 {
+        if line[index] != 32 { continue; }
+        if first == length {
+            first = index;
+        } else if second == length {
+            second = index;
+        } else {
+            throw Error.Handshake("too many spaces in request line");
+        }
+    }
+    if first == length || second == length {
+        throw Error.Handshake("malformed request line");
+    }
+    if first == 0 || second <= first + 1 || second + 1 >= length {
+        throw Error.Handshake("malformed request line");
+    }
+    return RequestLine(
+        method:start_line_text(line,0,first),
+        target:start_line_text(line,first + 1,second),
+        version:start_line_text(line,second + 1,length));
+}
+
+func digit_value(byte u8) i32 {
+    if byte >= 48 && byte <= 57 { return i32(byte - 48); }
+    return -1;
+}
+
+func parse_status_line(line Vec[u8]) StatusLine throws Error {
+    let length = vec.len(line);
+    var space usize = length;
+    for var index usize = 0; index < length; index += 1 {
+        if line[index] == 32 { space = index; break; }
+    }
+    if space == length || space == 0 {
+        throw Error.Handshake("malformed status line");
+    }
+    let version = start_line_text(line,0,space);
+    if version != "HTTP/1.1" {
+        throw Error.Handshake("server response is not HTTP/1.1");
+    }
+    let rest = space + 1;
+    if rest + 3 > length {
+        throw Error.Handshake("malformed status code");
+    }
+    let hundreds = digit_value(line[rest]);
+    let tens = digit_value(line[rest + 1]);
+    let ones = digit_value(line[rest + 2]);
+    if hundreds < 0 || tens < 0 || ones < 0 {
+        throw Error.Handshake("malformed status code");
+    }
+    var reason = vec.empty[u8]();
+    if rest + 3 < length {
+        if line[rest + 3] != 32 {
+            throw Error.Handshake("malformed status line");
+        }
+        for var index usize = rest + 4; index < length; index += 1 {
+            let byte = line[index];
+            if byte == 9 { continue; }
+            if byte < 32 || byte == 127 {
+                throw Error.Handshake("invalid reason phrase");
+            }
+        }
+        reason = line[rest + 4:];
+    }
+    return StatusLine(
+        version:version,
+        status:hundreds * 100 + tens * 10 + ones,
+        reason:reason);
+}
+
+func range_equals_ascii_ci(data Vec[u8], start usize, end usize,
+    expected Vec[u8]) bool {
+    if end - start != vec.len(expected) { return false; }
+    for var index usize = 0; index < vec.len(expected); index += 1 {
+        if ascii_fold(data[start + index]) != ascii_fold(expected[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func header_name_equals(name Vec[u8], expected string) bool {
+    let expected_bytes = text.bytes(expected);
+    if vec.len(name) != vec.len(expected_bytes) { return false; }
+    for var index usize = 0; index < vec.len(name); index += 1 {
+        if ascii_fold(name[index]) != ascii_fold(expected_bytes[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func value_has_token(value Vec[u8], token string) bool {
+    let expected = text.bytes(token);
+    let length = vec.len(value);
+    var start usize = 0;
+    for true {
+        var end = start;
+        for end < length && value[end] != 44 { end += 1; }
+        var first = start;
+        var last = end;
+        for first < last && is_ows(value[first]) { first += 1; }
+        for last > first && is_ows(value[last - 1]) { last -= 1; }
+        if first < last && range_equals_ascii_ci(value,first,last,expected) {
+            return true;
+        }
+        if end >= length { break; }
+        start = end + 1;
+    }
+    return false;
+}
+
+func count_header(head Head, name string) usize {
+    var count usize = 0;
+    for line in head.lines {
+        if header_name_equals(line.name,name) { count += 1; }
+    }
+    return count;
+}
+
+// header_value returns the first value for name, or an empty Vec when the
+// header is absent. Callers that need to distinguish absent from present use
+// count_header first.
+func header_value(head Head, name string) Vec[u8] {
+    for line in head.lines {
+        if header_name_equals(line.name,name) { return line.value; }
+    }
+    return vec.empty[u8]();
+}
+
+func header_has_token(head Head, name string, token string) bool {
+    for line in head.lines {
+        if !header_name_equals(line.name,name) { continue; }
+        if value_has_token(line.value,token) { return true; }
+    }
+    return false;
+}
+
+func header_text(value Vec[u8], message string) string throws Error {
+    try { return text.from_bytes(value); }
+    catch caught text.Error { throw Error.Handshake(message); }
+}
+
+func valid_host(host string) bool {
+    let bytes = text.bytes(host);
+    if vec.len(bytes) == 0 { return false; }
+    for byte in bytes {
+        if byte < 33 || byte > 126 { return false; }
+    }
+    return true;
+}
+
+func valid_target(target string) bool {
+    let bytes = text.bytes(target);
+    if vec.len(bytes) == 0 { return false; }
+    if bytes[0] != 47 { return false; }
+    for byte in bytes {
+        if byte < 33 || byte > 126 { return false; }
+    }
+    return true;
+}
+
+func valid_client_key(key string) bool {
+    let bytes = text.bytes(key);
+    if vec.len(bytes) == 0 { return false; }
+    for byte in bytes {
+        if byte < 33 || byte > 126 { return false; }
+    }
+    return key_decodes_to_16(key);
+}
+
+func validate_key_encoding(key string) throws Error {
+    if !key_decodes_to_16(key) {
+        throw Error.Handshake("Sec-WebSocket-Key must be base64 of 16 bytes");
+    }
+}
+
+func key_decodes_to_16(key string) bool {
+    try {
+        let decoded = base64.decode(key);
+        return vec.len(decoded) == CLIENT_KEY_BYTES;
+    } catch caught base64.Error {
+        return false;
+    }
+}
+
+func valid_accept(accept string) bool {
+    let bytes = text.bytes(accept);
+    if vec.len(bytes) == 0 { return false; }
+    for byte in bytes {
+        if byte < 33 || byte > 126 { return false; }
+    }
+    return true;
+}

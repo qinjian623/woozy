@@ -1,0 +1,542 @@
+// Glob-style path pattern matching and a deterministic filesystem walk.
+//
+// A pattern is first brace-expanded (with a hard expansion budget), then split
+// into path segments. A segment equal to exactly ** is a globstar and matches
+// zero or more complete path segments. Every other segment is a sequence of
+// literals, *, ?, escapes and character classes matched against one path
+// component with a two-row dynamic program, so matching is polynomial and
+// never backtracks exponentially on patterns such as *a*a*a*...*b.
+//
+// A class never matches '/', * never crosses '/', and ? consumes exactly one
+// Unicode scalar. Unclosed classes, inverted ranges, unmatched braces, a
+// trailing lone backslash and excessive brace expansion are reported as
+// typed errors.
+//
+// walk compiles the pattern, traverses base_dir with std/fs.read_dir and
+// os.lstat, does not follow symbolic links below the root, and returns sorted
+// relative '/' paths. Any read_dir or lstat failure is propagated as Error.Io.
+package glob;
+
+import "std/fs" as fs;
+import "std/os" as os;
+import "std/sort" as sort;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub enum Error {
+    InvalidPattern(message string);
+    TooComplex(message string);
+    Io(error os.Error);
+}
+
+const MAX_PATTERN_BYTES usize = 65536;
+const MAX_ALTERNATIVES usize = 128;
+const MAX_BRACE_DEPTH usize = 64;
+const SEGMENT_NORMAL u8 = 0;
+const SEGMENT_GLOBSTAR u8 = 1;
+const TOKEN_LITERAL u8 = 0;
+const TOKEN_STAR u8 = 1;
+const TOKEN_ONE u8 = 2;
+const TOKEN_CLASS u8 = 3;
+const SLASH u32 = 47;
+const BACKSLASH u32 = 92;
+const OPEN_BRACE u32 = 123;
+const CLOSE_BRACE u32 = 125;
+const COMMA u32 = 44;
+const OPEN_CLASS u32 = 91;
+const CLOSE_CLASS u32 = 93;
+const HYPHEN u32 = 45;
+const STAR u32 = 42;
+const QUESTION u32 = 63;
+
+struct ClassRange {
+    low u32;
+    high u32;
+}
+
+struct CharClass {
+    negated bool;
+    ranges Vec[ClassRange];
+}
+
+struct Token {
+    kind u8;
+    value u32;
+}
+
+struct Segment {
+    kind u8;
+    tokens Vec[Token];
+    classes Vec[CharClass];
+}
+
+struct Alternative {
+    segments Vec[Segment];
+}
+
+pub struct Pattern {
+    alternatives Vec[Alternative];
+}
+
+struct ClassParse {
+    next usize;
+    definition CharClass;
+}
+
+struct WalkState {
+    compiled Pattern;
+    results Vec[string];
+}
+
+func check_pattern_size(pattern string) throws Error {
+    if text.byte_len(pattern) > MAX_PATTERN_BYTES {
+        throw Error.TooComplex("pattern exceeds maximum length");
+    }
+}
+
+// class_scan_end returns the index just after the closing ']' of the class
+// whose '[' is at open, or length when the class is unclosed. It understands
+// backslash escapes, the optional '!'/'^' negation marker and a literal
+// leading ']' so brace scanning never treats class contents as syntax.
+func class_scan_end(value string, open usize) usize {
+    let length = text.len(value);
+    var index = open + 1;
+    if index < length {
+        let scalar = value[index];
+        if scalar == 33 || scalar == 94 { index += 1; }
+    }
+    if index < length && value[index] == CLOSE_CLASS {
+        index += 1;
+    }
+    for index < length {
+        let scalar = value[index];
+        if scalar == BACKSLASH {
+            if index + 1 >= length { return length; }
+            index += 2;
+        } else if scalar == CLOSE_CLASS {
+            return index + 1;
+        } else {
+            index += 1;
+        }
+    }
+    return length;
+}
+
+// expand_braces returns every brace-expanded alternative. The scan skips
+// escaped scalars, rejects unmatched braces and trailing backslashes, and
+// keeps the total number of alternatives within MAX_ALTERNATIVES.
+func expand_braces(pattern string, depth usize) Vec[string] throws Error {
+    if depth > MAX_BRACE_DEPTH {
+        throw Error.TooComplex("brace nesting too deep");
+    }
+    let length = text.len(pattern);
+    var open = length;
+    var index usize = 0;
+    for index < length {
+        let scalar = pattern[index];
+        if scalar == BACKSLASH {
+            if index + 1 >= length { throw Error.InvalidPattern("trailing backslash"); }
+            index += 2;
+        } else if scalar == OPEN_CLASS {
+            index = class_scan_end(pattern,index);
+        } else if scalar == CLOSE_BRACE {
+            throw Error.InvalidPattern("unmatched }");
+        } else if scalar == OPEN_BRACE {
+            open = index;
+            break;
+        } else {
+            index += 1;
+        }
+    }
+    if open == length {
+        var single = vec.empty[string]();
+        vec.push(single,pattern);
+        return single;
+    }
+
+    var cursor = open + 1;
+    var nesting usize = 1;
+    var close = length;
+    for cursor < length {
+        let scalar = pattern[cursor];
+        if scalar == BACKSLASH {
+            if cursor + 1 >= length { throw Error.InvalidPattern("trailing backslash"); }
+            cursor += 2;
+        } else if scalar == OPEN_CLASS {
+            cursor = class_scan_end(pattern,cursor);
+        } else if scalar == OPEN_BRACE {
+            nesting += 1;
+            if nesting > MAX_BRACE_DEPTH {
+                throw Error.TooComplex("brace nesting too deep");
+            }
+            cursor += 1;
+        } else if scalar == CLOSE_BRACE {
+            nesting -= 1;
+            if nesting == 0 {
+                close = cursor;
+                break;
+            }
+            cursor += 1;
+        } else {
+            cursor += 1;
+        }
+    }
+    if close == length { throw Error.InvalidPattern("unclosed {"); }
+
+    var pieces = vec.empty[string]();
+    var piece_start = open + 1;
+    var body_depth usize = 0;
+    var body_index = open + 1;
+    for body_index < close {
+        let scalar = pattern[body_index];
+        if scalar == BACKSLASH {
+            if body_index + 1 >= close { throw Error.InvalidPattern("trailing backslash"); }
+            body_index += 2;
+        } else if scalar == OPEN_CLASS {
+            body_index = class_scan_end(pattern,body_index);
+        } else if scalar == OPEN_BRACE {
+            body_depth += 1;
+            body_index += 1;
+        } else if scalar == CLOSE_BRACE {
+            if body_depth == 0 { throw Error.InvalidPattern("unmatched }"); }
+            body_depth -= 1;
+            body_index += 1;
+        } else if scalar == COMMA && body_depth == 0 {
+            vec.push(pieces,pattern[piece_start:body_index]);
+            body_index += 1;
+            piece_start = body_index;
+        } else {
+            body_index += 1;
+        }
+    }
+    vec.push(pieces,pattern[piece_start:close]);
+
+    let prefix = pattern[:open];
+    let suffix = pattern[close + 1:];
+    var expanded = vec.empty[string]();
+    for piece in pieces {
+        let combined = prefix + piece + suffix;
+        let branch = expand_braces(combined,depth + 1);
+        if vec.len(expanded) + vec.len(branch) > MAX_ALTERNATIVES {
+            throw Error.TooComplex("brace expansion exceeds 128 alternatives");
+        }
+        for item in branch {
+            vec.push(expanded,item);
+        }
+    }
+    return expanded;
+}
+
+func class_parse(value string, open usize) ClassParse throws Error {
+    let length = text.len(value);
+    var index = open + 1;
+    var negated = false;
+    if index < length {
+        let scalar = value[index];
+        if scalar == 33 || scalar == 94 {
+            negated = true;
+            index += 1;
+        }
+    }
+    var ranges = vec.empty[ClassRange]();
+    var first = true;
+    for true {
+        if index >= length { throw Error.InvalidPattern("unclosed ["); }
+        if value[index] == CLOSE_CLASS {
+            if !first {
+                break;
+            }
+            vec.push(ranges,ClassRange(low:CLOSE_CLASS,high:CLOSE_CLASS));
+            first = false;
+            index += 1;
+            continue;
+        }
+        var low u32 = 0;
+        if value[index] == BACKSLASH {
+            if index + 1 >= length { throw Error.InvalidPattern("trailing backslash"); }
+            low = value[index + 1];
+            index += 2;
+        } else {
+            low = value[index];
+            index += 1;
+        }
+        if index < length && value[index] == HYPHEN &&
+           index + 1 < length && value[index + 1] != CLOSE_CLASS {
+            index += 1;
+            var high u32 = 0;
+            if value[index] == BACKSLASH {
+                if index + 1 >= length { throw Error.InvalidPattern("trailing backslash"); }
+                high = value[index + 1];
+                index += 2;
+            } else {
+                high = value[index];
+                index += 1;
+            }
+            if high < low { throw Error.InvalidPattern("inverted character range"); }
+            vec.push(ranges,ClassRange(low:low,high:high));
+        } else {
+            vec.push(ranges,ClassRange(low:low,high:low));
+        }
+        first = false;
+    }
+    index += 1;
+    return ClassParse(next:index,
+        definition:CharClass(negated:negated,ranges:ranges));
+}
+
+func parse_segment(value string) Segment throws Error {
+    let length = text.len(value);
+    if length == 2 && value[0] == STAR && value[1] == STAR {
+        return Segment(kind:SEGMENT_GLOBSTAR,
+            tokens:vec.empty[Token](),
+            classes:vec.empty[CharClass]());
+    }
+    var tokens = vec.empty[Token]();
+    var classes = vec.empty[CharClass]();
+    var index usize = 0;
+    for index < length {
+        let scalar = value[index];
+        if scalar == BACKSLASH {
+            if index + 1 >= length { throw Error.InvalidPattern("trailing backslash"); }
+            vec.push(tokens,Token(kind:TOKEN_LITERAL,value:value[index + 1]));
+            index += 2;
+        } else if scalar == STAR {
+            vec.push(tokens,Token(kind:TOKEN_STAR,value:0));
+            index += 1;
+            for index < length && value[index] == STAR { index += 1; }
+        } else if scalar == QUESTION {
+            vec.push(tokens,Token(kind:TOKEN_ONE,value:0));
+            index += 1;
+        } else if scalar == OPEN_CLASS {
+            let parsed = class_parse(value,index);
+            let class_index = vec.len(classes);
+            vec.push(classes,parsed.definition);
+            vec.push(tokens,Token(kind:TOKEN_CLASS,value:u32(class_index)));
+            index = parsed.next;
+        } else {
+            vec.push(tokens,Token(kind:TOKEN_LITERAL,value:scalar));
+            index += 1;
+        }
+    }
+    return Segment(kind:SEGMENT_NORMAL,tokens:tokens,classes:classes);
+}
+
+// split_segments splits on unescaped '/' and drops empty components, so a
+// repeated or leading separator does not create a zero-length segment.
+func split_segments(value string) Vec[string] throws Error {
+    let length = text.len(value);
+    var out = vec.empty[string]();
+    var start usize = 0;
+    var index usize = 0;
+    for index < length {
+        let scalar = value[index];
+        if scalar == BACKSLASH {
+            if index + 1 >= length { throw Error.InvalidPattern("trailing backslash"); }
+            index += 2;
+        } else if scalar == OPEN_CLASS {
+            index = class_scan_end(value,index);
+        } else if scalar == SLASH {
+            if index > start { vec.push(out,value[start:index]); }
+            index += 1;
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    if start < length { vec.push(out,value[start:length]); }
+    return out;
+}
+
+func parse_alternative(value string) Alternative throws Error {
+    let raw_segments = split_segments(value);
+    var segments = vec.empty[Segment]();
+    for raw in raw_segments {
+        vec.push(segments,parse_segment(raw));
+    }
+    return Alternative(segments:segments);
+}
+
+pub func compile(pattern string) Pattern throws Error {
+    check_pattern_size(pattern);
+    let expanded = expand_braces(pattern,0);
+    var alternatives = vec.empty[Alternative]();
+    for value in expanded {
+        vec.push(alternatives,parse_alternative(value));
+    }
+    return Pattern(alternatives:alternatives);
+}
+
+func class_matches(definition CharClass, scalar u32) bool {
+    if scalar == SLASH { return false; }
+    var found = false;
+    for item in definition.ranges {
+        if scalar >= item.low && scalar <= item.high {
+            found = true;
+            break;
+        }
+    }
+    if definition.negated { return !found; }
+    return found;
+}
+
+// segment_matches runs a two-row dynamic program over the segment tokens and
+// the path component's scalars. Each token/position pair is visited once.
+func segment_matches(segment Segment, value string) bool {
+    let length = text.len(value);
+    var current = vec.make[bool](length + 1,false);
+    var next = vec.make[bool](length + 1,false);
+    current[0] = true;
+    for token in segment.tokens {
+        for var index usize = 0; index <= length; index += 1 {
+            next[index] = false;
+        }
+        if token.kind == TOKEN_STAR {
+            if current[0] { next[0] = true; }
+            for var index usize = 1; index <= length; index += 1 {
+                if current[index] || next[index - 1] { next[index] = true; }
+            }
+        } else {
+            for var index usize = 1; index <= length; index += 1 {
+                if current[index - 1] {
+                    let scalar = value[index - 1];
+                    if token.kind == TOKEN_ONE {
+                        if scalar != SLASH { next[index] = true; }
+                    } else if token.kind == TOKEN_LITERAL {
+                        if scalar == token.value { next[index] = true; }
+                    } else {
+                        if class_matches(segment.classes[usize(token.value)],scalar) {
+                            next[index] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let swap = current;
+        current = next;
+        next = swap;
+    }
+    return current[length];
+}
+
+// alternative_matches runs the path-level dynamic program. A globstar either
+// consumes no segment or extends a match by one more segment.
+func alternative_matches(alternative Alternative, parts Vec[string]) bool {
+    let path_count = vec.len(parts);
+    var current = vec.make[bool](path_count + 1,false);
+    var next = vec.make[bool](path_count + 1,false);
+    current[0] = true;
+    let segment_count = vec.len(alternative.segments);
+    for var segment_index usize = 0; segment_index < segment_count; segment_index += 1 {
+        let segment = alternative.segments[segment_index];
+        for var index usize = 0; index <= path_count; index += 1 {
+            next[index] = false;
+        }
+        if segment.kind == SEGMENT_GLOBSTAR {
+            // Every globstar, including a trailing one, matches zero or more
+            // complete path segments.
+            if current[0] { next[0] = true; }
+            for var index usize = 1; index <= path_count; index += 1 {
+                if current[index] || next[index - 1] { next[index] = true; }
+            }
+        } else {
+            for var index usize = 1; index <= path_count; index += 1 {
+                if current[index - 1] && segment_matches(segment,parts[index - 1]) {
+                    next[index] = true;
+                }
+            }
+        }
+        let swap = current;
+        current = next;
+        next = swap;
+    }
+    return current[path_count];
+}
+
+func split_path(value string) Vec[string] {
+    let length = text.len(value);
+    var out = vec.empty[string]();
+    var start usize = 0;
+    for var index usize = 0; index < length; index += 1 {
+        if value[index] == SLASH {
+            if index > start { vec.push(out,value[start:index]); }
+            start = index + 1;
+        }
+    }
+    if start < length { vec.push(out,value[start:length]); }
+    return out;
+}
+
+pub func matches(compiled Pattern, path string) bool {
+    let parts = split_path(path);
+    for alternative in compiled.alternatives {
+        if alternative_matches(alternative,parts) { return true; }
+    }
+    return false;
+}
+
+pub func match_pattern(pattern string, path string) bool throws Error {
+    let compiled = compile(pattern);
+    return matches(compiled,path);
+}
+
+func lstat_or_io(path string) os.FileInfo throws Error {
+    try { return os.lstat(path); }
+    catch error os.Error { throw Error.Io(error); }
+}
+
+func read_dir_or_io(path string) Vec[fs.DirEntry] throws Error {
+    try { return fs.read_dir(path); }
+    catch error os.Error { throw Error.Io(error); }
+}
+
+func name_text_or_io(entry fs.DirEntry) string throws Error {
+    try { return fs.name_text(entry); }
+    catch error os.Error { throw Error.Io(error); }
+}
+
+func join_child(directory string, name string) string {
+    let length = text.len(directory);
+    if length != 0 && directory[length - 1] == SLASH {
+        return directory + name;
+    }
+    return directory + "/" + name;
+}
+
+func join_relative(directory string, name string) string {
+    if text.len(directory) == 0 { return name; }
+    return directory + "/" + name;
+}
+
+func walk_directory(state inout WalkState, absolute string, relative string) throws Error {
+    let entries = read_dir_or_io(absolute);
+    for entry in entries {
+        let name = name_text_or_io(entry);
+        let child_absolute = join_child(absolute,name);
+        let child_relative = join_relative(relative,name);
+        let info = lstat_or_io(child_absolute);
+        if matches(state.compiled,child_relative) {
+            vec.push(state.results,child_relative);
+        }
+        let kind = info.mode & os.S_IFMT;
+        if kind == os.S_IFDIR {
+            walk_directory(inout state,child_absolute,child_relative);
+        }
+    }
+}
+
+func string_less(left string, right string) bool {
+    return left < right;
+}
+
+pub func walk(base_dir string, pattern string) Vec[string] throws Error {
+    let compiled = compile(pattern);
+    var results = vec.empty[string]();
+    let root_info = lstat_or_io(base_dir);
+    if (root_info.mode & os.S_IFMT) != os.S_IFDIR {
+        return results;
+    }
+    var state = WalkState(compiled:compiled,results:results);
+    walk_directory(inout state,base_dir,"");
+    sort.sort_by(state.results,string_less);
+    return state.results;
+}
