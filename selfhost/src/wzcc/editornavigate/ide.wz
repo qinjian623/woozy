@@ -1,0 +1,1541 @@
+// IDE engines that are not part of navigation proper: semantic tokens,
+// signature help and source-preserving code actions.
+//
+// Every entry point is deterministic and works on the real lexer/parser (and,
+// when it is available, the real resolver) result.  Semantic token spans are
+// emitted in LSP's relative UTF-16 encoding; multi-line tokens are split per
+// line so a single token never crosses a line boundary.
+package editornavigate;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/lexer" as lexer;
+import "app/wzcc/model" as model;
+import "app/wzcc/parser" as parser;
+import "app/wzcc/source" as source;
+import "app/wzcc/types" as types;
+import "std/option" as option;
+import "std/sort" as sort;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// LSP SemanticTokenTypes ordinals, frozen by the initialize legend below.
+pub const SEMANTIC_TOKEN_NAMESPACE u64 = 0;
+pub const SEMANTIC_TOKEN_TYPE u64 = 1;
+pub const SEMANTIC_TOKEN_STRUCT u64 = 2;
+pub const SEMANTIC_TOKEN_ENUM u64 = 3;
+pub const SEMANTIC_TOKEN_INTERFACE u64 = 4;
+pub const SEMANTIC_TOKEN_ENUM_MEMBER u64 = 5;
+pub const SEMANTIC_TOKEN_TYPE_PARAMETER u64 = 6;
+pub const SEMANTIC_TOKEN_FUNCTION u64 = 7;
+pub const SEMANTIC_TOKEN_METHOD u64 = 8;
+pub const SEMANTIC_TOKEN_PROPERTY u64 = 9;
+pub const SEMANTIC_TOKEN_PARAMETER u64 = 10;
+pub const SEMANTIC_TOKEN_VARIABLE u64 = 11;
+pub const SEMANTIC_TOKEN_KEYWORD u64 = 12;
+pub const SEMANTIC_TOKEN_COMMENT u64 = 13;
+pub const SEMANTIC_TOKEN_STRING u64 = 14;
+pub const SEMANTIC_TOKEN_NUMBER u64 = 15;
+pub const SEMANTIC_TOKEN_OPERATOR u64 = 16;
+
+// LSP SemanticTokenModifiers bit masks.
+pub const SEMANTIC_MODIFIER_DECLARATION u64 = 1;
+pub const SEMANTIC_MODIFIER_READONLY u64 = 2;
+pub const SEMANTIC_MODIFIER_STATIC u64 = 4;
+pub const SEMANTIC_MODIFIER_ASYNC u64 = 8;
+
+pub func semantic_token_types() Vec[string] {
+    return ["namespace", "type", "struct", "enum", "interface",
+        "enumMember", "typeParameter", "function", "method", "property",
+        "parameter", "variable", "keyword", "comment", "string", "number",
+        "operator"];
+}
+
+pub func semantic_token_modifiers() Vec[string] {
+    return ["declaration", "readonly", "static", "async"];
+}
+
+// Frozen AstKind and TokenKind ordinals used by this file.
+const IDE_AST_IMPORT u32 = 2;
+const IDE_AST_BINDING u32 = 3;
+const IDE_AST_FUNCTION u32 = 4;
+const IDE_AST_STRUCT u32 = 5;
+const IDE_AST_ENUM u32 = 6;
+const IDE_AST_TRAIT u32 = 7;
+const IDE_AST_IMPL u32 = 8;
+const IDE_AST_FIELD u32 = 9;
+const IDE_AST_VARIANT u32 = 10;
+const IDE_AST_GENERIC_PARAMETER u32 = 11;
+const IDE_AST_PARAMETER u32 = 12;
+const IDE_AST_NAME u32 = 34;
+const IDE_AST_NAMED_TYPE u32 = 15;
+const IDE_AST_FUNCTION_TYPE u32 = 16;
+const IDE_AST_PARENTHESIZED_TYPE u32 = 17;
+const IDE_AST_FORIN u32 = 23;
+const IDE_AST_CATCH u32 = 27;
+const IDE_AST_CALL u32 = 38;
+const IDE_AST_MEMBER u32 = 40;
+const IDE_AST_PARENTHESIZED u32 = 46;
+const IDE_AST_BIND_PATTERN u32 = 47;
+const IDE_AST_TRAIT_OBJECT_TYPE u32 = 51;
+
+const IDE_TK_END u32 = 0;
+const IDE_TK_IDENTIFIER u32 = 1;
+const IDE_TK_INTEGER u32 = 2;
+const IDE_TK_FLOATING u32 = 3;
+const IDE_TK_STRING_LITERAL u32 = 4;
+const IDE_TK_KEYWORD u32 = 5;
+const IDE_TK_PUNCTUATION u32 = 6;
+
+const IDE_TRIVIA_WHITESPACE u32 = 0;
+const IDE_TRIVIA_LINE_COMMENT u32 = 1;
+const IDE_TRIVIA_BLOCK_COMMENT u32 = 2;
+
+struct IdeSegment {
+    line u64;
+    start u64;
+    length u64;
+    token_type u64;
+    modifiers u64;
+}
+
+pub struct SignatureParameter {
+    pub label string;
+    pub start_utf16 u64;
+    pub end_utf16 u64;
+}
+
+pub struct SignatureInfo {
+    pub label string;
+    pub parameters Vec[SignatureParameter];
+    pub active_parameter u64;
+}
+
+pub struct SignatureHelpResult {
+    pub signatures Vec[SignatureInfo];
+    pub active_signature u64;
+    pub active_parameter u64;
+}
+
+pub struct TextSpanEdit {
+    pub span model.Span;
+    pub new_text string;
+}
+
+pub struct CodeActionItem {
+    pub title string;
+    pub kind string;
+    pub is_preferred bool;
+    pub edits Vec[TextSpanEdit];
+}
+
+struct IdeSignature {
+    label string;
+    parameters Vec[SignatureParameter];
+}
+
+struct IdeCall {
+    call_node usize;
+    callee_node usize;
+    open_index usize;
+    close_index usize;
+    active_parameter u64;
+}
+
+// ---------------------------------------------------------------------------
+// shared source helpers
+
+func ide_parse(snapshot model.Source) model.ParseResult {
+    let lexed = lexer.lex(snapshot);
+    return parser.parse(lexed);
+}
+
+func ide_source_slice(snapshot model.Source, begin u64, end u64) string {
+    if begin > end || end > u64(vec.len(snapshot.original)) {
+        return "";
+    }
+    var bytes = vec.empty[u8]();
+    for var index usize = usize(begin); index < usize(end); index += 1 {
+        vec.push(bytes, snapshot.original[index]);
+    }
+    try { return text.from_bytes(bytes); }
+    catch error text.Error { return ""; }
+}
+
+func ide_utf16_len(value string) u64 {
+    var total u64 = 0;
+    for rune in text.runes(value) {
+        if rune > 0xFFFF { total += 2; } else { total += 1; }
+    }
+    return total;
+}
+
+func ide_utf16_len_prefix(value string, end usize) u64 {
+    if end == 0 { return 0; }
+    if end >= text.len(value) { return ide_utf16_len(value); }
+    return ide_utf16_len(value[0:end]);
+}
+
+func ide_boundary_index(snapshot model.Source, byte u64) usize {
+    var low usize = 0;
+    var high = vec.len(snapshot.boundaries);
+    for low < high {
+        let middle = low + (high - low) / 2;
+        if snapshot.boundaries[middle].byte < byte {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+func ide_boundary_at(snapshot model.Source, byte u64) bool {
+    let index = ide_boundary_index(snapshot, byte);
+    return index < vec.len(snapshot.boundaries) &&
+        snapshot.boundaries[index].byte == byte;
+}
+
+func ide_same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+// The live buffer of an open document is a different snapshot identity from
+// the analysed copy, even when the text is unchanged.  Match that copy by
+// path and exact bytes so resolver identities stay available.
+func ide_find_location(resolved model.ResolvedProject, snapshot model.Source)
+    option.Option[Location] {
+    switch find_location(resolved, snapshot) {
+        case option.Option.Some(value):
+            return option.Option[Location].Some(value);
+        case option.Option.None: {}
+    }
+    if snapshot.path == "" { return option.Option[Location].None; }
+    let project = resolved.project;
+    for var module usize = 0; module < vec.len(project.modules);
+        module += 1 {
+        for var file usize = 0;
+            file < vec.len(project.modules[module].files); file += 1 {
+            let parse_index = project.modules[module].files[file];
+            if parse_index >= vec.len(project.files) { continue; }
+            let source = project.files[parse_index].lexed.source;
+            if source.path != snapshot.path { continue; }
+            if ide_same_bytes(source.original, snapshot.original) {
+                return option.Option[Location].Some(Location(module: module,
+                    file: file, parse: parse_index));
+            }
+        }
+    }
+    return option.Option[Location].None;
+}
+
+func ide_valid_span(snapshot model.Source, span model.Span) bool {
+    return span.snapshot == snapshot.id && span.begin_byte <= span.end_byte &&
+        span.end_byte <= u64(vec.len(snapshot.original)) &&
+        ide_boundary_at(snapshot, span.begin_byte) &&
+        ide_boundary_at(snapshot, span.end_byte);
+}
+
+// Push one or more single-line segments for a span.  A block comment or a
+// raw string may cross a line; LSP semantic tokens may not, so it is split at
+// the boundaries produced by the source snapshot (which already understand
+// CRLF and UTF-16 surrogate pairs).
+func ide_emit_segments(out Vec[IdeSegment], snapshot model.Source,
+                       span model.Span, token_type u64, modifiers u64) {
+    if !ide_valid_span(snapshot, span) || span.begin_byte == span.end_byte {
+        return;
+    }
+    let start = source.position(snapshot, span.begin_byte);
+    let finish = source.position(snapshot, span.end_byte);
+    if start.line == finish.line {
+        if finish.character > start.character {
+            vec.push(out, IdeSegment(line: start.line, start: start.character,
+                length: finish.character - start.character,
+                token_type: token_type, modifiers: modifiers));
+        }
+        return;
+    }
+    var index = ide_boundary_index(snapshot, span.begin_byte);
+    if index >= vec.len(snapshot.boundaries) ||
+       snapshot.boundaries[index].byte != span.begin_byte {
+        return;
+    }
+    var segment_start = span.begin_byte;
+    var segment_line = start.line;
+    var segment_character = start.character;
+    index += 1;
+    for index < vec.len(snapshot.boundaries) &&
+        snapshot.boundaries[index].byte <= span.end_byte {
+        let boundary = snapshot.boundaries[index];
+        if boundary.position.line != segment_line {
+            let previous = snapshot.boundaries[index - 1];
+            if previous.position.character > segment_character {
+                vec.push(out, IdeSegment(line: segment_line,
+                    start: segment_character,
+                    length: previous.position.character - segment_character,
+                    token_type: token_type, modifiers: modifiers));
+            }
+            segment_start = boundary.byte;
+            segment_line = boundary.position.line;
+            segment_character = 0;
+        }
+        index += 1;
+    }
+    if span.end_byte > segment_start &&
+       finish.character > segment_character {
+        vec.push(out, IdeSegment(line: segment_line, start: segment_character,
+            length: finish.character - segment_character,
+            token_type: token_type, modifiers: modifiers));
+    }
+}
+
+func ide_segment_less(left IdeSegment, right IdeSegment) bool {
+    if left.line != right.line { return left.line < right.line; }
+    return left.start < right.start;
+}
+
+func ide_encode(out Vec[u64], segments Vec[IdeSegment]) {
+    sort.sort_by(segments, func(left IdeSegment, right IdeSegment) bool {
+        return ide_segment_less(left, right);
+    });
+    var previous_line u64 = 0;
+    var previous_start u64 = 0;
+    var previous_length u64 = 0;
+    var first = true;
+    for segment in segments {
+        if segment.length == 0 { continue; }
+        if !first && segment.line == previous_line &&
+           segment.start < previous_start + previous_length {
+            continue;
+        }
+        var delta_line = segment.line;
+        if !first { delta_line = segment.line - previous_line; }
+        var delta_start = segment.start;
+        if !first && segment.line == previous_line {
+            delta_start = segment.start - previous_start;
+        }
+        vec.push(out, delta_line);
+        vec.push(out, delta_start);
+        vec.push(out, segment.length);
+        vec.push(out, segment.token_type);
+        vec.push(out, segment.modifiers);
+        previous_line = segment.line;
+        previous_start = segment.start;
+        previous_length = segment.length;
+        first = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// semantic token classification
+
+struct IdeHit {
+    has bool;
+    symbol usize;
+    declaration bool;
+}
+
+func ide_token_symbol(resolved model.ResolvedProject, location Location,
+                      parsed model.ParseResult, token_index usize,
+                      span model.Span) IdeHit {
+    let spelling = parsed.lexed.tokens[token_index].spelling;
+    let declared = declaration_symbol(resolved, span);
+    if option.is_some(declared) {
+        var id usize = 0;
+        switch declared {
+            case option.Option.Some(value): id = value;
+            case option.Option.None: {}
+        }
+        return IdeHit(has: true, symbol: id, declaration: true);
+    }
+    let imported = import_alias_symbol(resolved, span, spelling);
+    if option.is_some(imported) {
+        var id usize = 0;
+        switch imported {
+            case option.Option.Some(value): id = value;
+            case option.Option.None: {}
+        }
+        return IdeHit(has: true, symbol: id, declaration: true);
+    }
+    let occurrence = occurrence_symbol(resolved, location, span, spelling);
+    if option.is_some(occurrence) {
+        var id usize = 0;
+        switch occurrence {
+            case option.Option.Some(value): id = value;
+            case option.Option.None: {}
+        }
+        return IdeHit(has: true, symbol: id, declaration: false);
+    }
+    return IdeHit(has: false, symbol: 0, declaration: false);
+}
+
+func ide_definition_kind(resolved model.ResolvedProject,
+                         symbol usize) u32 {
+    if symbol >= vec.len(resolved.symbols) { return 0; }
+    switch resolved.symbols[symbol].definition {
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.Some(parsed): {
+                    if reference.node < vec.len(parsed.nodes) {
+                        return model.ast_kind_id(
+                            parsed.nodes[reference.node].kind);
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    return 0;
+}
+
+func ide_definition_node(resolved model.ResolvedProject,
+                         symbol usize) option.Option[model.NodeRef] {
+    if symbol >= vec.len(resolved.symbols) {
+        return option.Option[model.NodeRef].None;
+    }
+    return resolved.symbols[symbol].definition;
+}
+
+func ide_definition_parsed(resolved model.ResolvedProject,
+                           symbol usize)
+    option.Option[model.ParseResult] {
+    switch ide_definition_node(resolved, symbol) {
+        case option.Option.Some(reference):
+            return parse_of_ref(resolved, reference);
+        case option.Option.None:
+            return option.Option[model.ParseResult].None;
+    }
+}
+
+func ide_token_spelling(parsed model.ParseResult, index usize) string {
+    if index >= vec.len(parsed.lexed.tokens) { return ""; }
+    return parsed.lexed.tokens[index].spelling;
+}
+
+func ide_symbol_async(resolved model.ResolvedProject,
+                      symbol usize) bool {
+    switch ide_definition_node(resolved, symbol) {
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.Some(parsed): {
+                    if reference.node >= vec.len(parsed.nodes) {
+                        return false;
+                    }
+                    let node = parsed.nodes[reference.node];
+                    if model.ast_kind_id(node.kind) != IDE_AST_FUNCTION {
+                        return false;
+                    }
+                    var index = node.token_begin;
+                    if ide_token_spelling(parsed, index) == "pub" {
+                        index += 1;
+                    }
+                    return ide_token_spelling(parsed, index) == "async";
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    return false;
+}
+
+func ide_symbol_readonly(resolved model.ResolvedProject,
+                         symbol usize) bool {
+    if symbol >= vec.len(resolved.symbols) { return false; }
+    let declaration = resolved.symbols[symbol];
+    switch declaration.kind {
+        case model.SymbolKind.Constant: return true;
+        default: {}
+    }
+    switch ide_definition_node(resolved, symbol) {
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.Some(parsed): {
+                    if reference.node >= vec.len(parsed.nodes) {
+                        return false;
+                    }
+                    let node = parsed.nodes[reference.node];
+                    let kind = model.ast_kind_id(node.kind);
+                    if kind == IDE_AST_BINDING {
+                        var index = node.token_begin;
+                        if ide_token_spelling(parsed, index) == "pub" {
+                            index += 1;
+                        }
+                        let keyword = ide_token_spelling(parsed, index);
+                        return keyword == "let" || keyword == "const";
+                    }
+                    if kind == IDE_AST_FORIN || kind == IDE_AST_CATCH ||
+                       kind == IDE_AST_BIND_PATTERN {
+                        return true;
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    return false;
+}
+
+func ide_symbol_is_method(resolved model.ResolvedProject,
+                          symbol usize) bool {
+    switch ide_definition_node(resolved, symbol) {
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.Some(parsed): {
+                    if reference.node >= vec.len(parsed.nodes) {
+                        return false;
+                    }
+                    let inner = parsed.nodes[reference.node].span;
+                    for node in parsed.nodes {
+                        let kind = model.ast_kind_id(node.kind);
+                        if kind != IDE_AST_STRUCT && kind != IDE_AST_ENUM &&
+                           kind != IDE_AST_TRAIT && kind != IDE_AST_IMPL {
+                            continue;
+                        }
+                        if node.span.begin_byte <= inner.begin_byte &&
+                           inner.end_byte <= node.span.end_byte &&
+                           (node.span.begin_byte != inner.begin_byte ||
+                            node.span.end_byte != inner.end_byte) {
+                            return true;
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    return false;
+}
+
+func ide_symbol_class(resolved model.ResolvedProject, symbol usize,
+                      declaration bool) IdeSegment {
+    var token_type = SEMANTIC_TOKEN_VARIABLE;
+    var modifiers u64 = 0;
+    if declaration { modifiers |= SEMANTIC_MODIFIER_DECLARATION; }
+    if symbol < vec.len(resolved.symbols) {
+        let value = resolved.symbols[symbol];
+        switch value.kind {
+            case model.SymbolKind.Module:
+                token_type = SEMANTIC_TOKEN_NAMESPACE;
+            case model.SymbolKind.Type: {
+                let kind = ide_definition_kind(resolved, symbol);
+                if kind == IDE_AST_STRUCT {
+                    token_type = SEMANTIC_TOKEN_STRUCT;
+                } else if kind == IDE_AST_ENUM {
+                    token_type = SEMANTIC_TOKEN_ENUM;
+                } else if kind == IDE_AST_TRAIT {
+                    token_type = SEMANTIC_TOKEN_INTERFACE;
+                } else {
+                    token_type = SEMANTIC_TOKEN_TYPE;
+                }
+            }
+            case model.SymbolKind.Trait:
+                token_type = SEMANTIC_TOKEN_INTERFACE;
+            case model.SymbolKind.TypeParameter:
+                token_type = SEMANTIC_TOKEN_TYPE_PARAMETER;
+            case model.SymbolKind.Function: {
+                if ide_symbol_is_method(resolved, symbol) {
+                    token_type = SEMANTIC_TOKEN_METHOD;
+                } else {
+                    token_type = SEMANTIC_TOKEN_FUNCTION;
+                }
+                if ide_symbol_async(resolved, symbol) {
+                    modifiers |= SEMANTIC_MODIFIER_ASYNC;
+                }
+            }
+            case model.SymbolKind.Field:
+                token_type = SEMANTIC_TOKEN_PROPERTY;
+            case model.SymbolKind.Variant:
+                token_type = SEMANTIC_TOKEN_ENUM_MEMBER;
+            case model.SymbolKind.BuiltinType:
+                token_type = SEMANTIC_TOKEN_TYPE;
+            case model.SymbolKind.BuiltinFunction:
+                token_type = SEMANTIC_TOKEN_FUNCTION;
+            case model.SymbolKind.Value: {
+                if ide_definition_kind(resolved, symbol) == IDE_AST_PARAMETER {
+                    token_type = SEMANTIC_TOKEN_PARAMETER;
+                } else {
+                    token_type = SEMANTIC_TOKEN_VARIABLE;
+                }
+            }
+            case model.SymbolKind.Constant:
+                token_type = SEMANTIC_TOKEN_VARIABLE;
+        }
+    }
+    if ide_symbol_readonly(resolved, symbol) {
+        modifiers |= SEMANTIC_MODIFIER_READONLY;
+    }
+    return IdeSegment(line: 0, start: 0, length: 0,
+        token_type: token_type, modifiers: modifiers);
+}
+
+func ide_function_name_index(parsed model.ParseResult,
+                             node_index usize) option.Option[usize] {
+    if node_index >= vec.len(parsed.nodes) {
+        return option.Option[usize].None;
+    }
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    if ide_token_spelling(parsed, index) == "pub" { index += 1; }
+    if ide_token_spelling(parsed, index) == "async" { index += 1; }
+    if ide_token_spelling(parsed, index) != "func" {
+        return option.Option[usize].None;
+    }
+    index += 1;
+    if index < node.token_end {
+        return option.Option[usize].Some(index);
+    }
+    return option.Option[usize].None;
+}
+
+func ide_type_name_index(parsed model.ParseResult, node_index usize,
+                         keyword string) option.Option[usize] {
+    if node_index >= vec.len(parsed.nodes) {
+        return option.Option[usize].None;
+    }
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    if ide_token_spelling(parsed, index) == "pub" { index += 1; }
+    if ide_token_spelling(parsed, index) != keyword {
+        return option.Option[usize].None;
+    }
+    index += 1;
+    if index < node.token_end {
+        return option.Option[usize].Some(index);
+    }
+    return option.Option[usize].None;
+}
+
+func ide_declaration_name_index(parsed model.ParseResult,
+                                node_index usize) option.Option[usize] {
+    if node_index >= vec.len(parsed.nodes) {
+        return option.Option[usize].None;
+    }
+    let node = parsed.nodes[node_index];
+    let kind = model.ast_kind_id(node.kind);
+    if kind == IDE_AST_FUNCTION {
+        return ide_function_name_index(parsed, node_index);
+    }
+    if kind == IDE_AST_STRUCT {
+        return ide_type_name_index(parsed, node_index, "struct");
+    }
+    if kind == IDE_AST_ENUM {
+        return ide_type_name_index(parsed, node_index, "enum");
+    }
+    if kind == IDE_AST_TRAIT {
+        return ide_type_name_index(parsed, node_index, "trait");
+    }
+    if kind == IDE_AST_FIELD || kind == IDE_AST_VARIANT {
+        var index = node.token_begin;
+        if ide_token_spelling(parsed, index) == "pub" { index += 1; }
+        if index < node.token_end {
+            return option.Option[usize].Some(index);
+        }
+        return option.Option[usize].None;
+    }
+    if kind == IDE_AST_PARAMETER || kind == IDE_AST_GENERIC_PARAMETER ||
+       kind == IDE_AST_BIND_PATTERN {
+        if node.token_begin < node.token_end {
+            return option.Option[usize].Some(node.token_begin);
+        }
+        return option.Option[usize].None;
+    }
+    if kind == IDE_AST_BINDING {
+        var index = node.token_begin;
+        if ide_token_spelling(parsed, index) == "pub" { index += 1; }
+        index += 1;
+        if index < node.token_end {
+            return option.Option[usize].Some(index);
+        }
+        return option.Option[usize].None;
+    }
+    if kind == IDE_AST_FORIN || kind == IDE_AST_CATCH {
+        let index = node.token_begin + 1;
+        if index < node.token_end {
+            return option.Option[usize].Some(index);
+        }
+        return option.Option[usize].None;
+    }
+    return option.Option[usize].None;
+}
+
+func ide_node_inside_member(parsed model.ParseResult,
+                            node_index usize) bool {
+    if node_index >= vec.len(parsed.nodes) { return false; }
+    let inner = parsed.nodes[node_index].span;
+    for node in parsed.nodes {
+        let kind = model.ast_kind_id(node.kind);
+        if kind != IDE_AST_STRUCT && kind != IDE_AST_ENUM &&
+           kind != IDE_AST_TRAIT && kind != IDE_AST_IMPL {
+            continue;
+        }
+        if node.span.begin_byte <= inner.begin_byte &&
+           inner.end_byte <= node.span.end_byte &&
+           (node.span.begin_byte != inner.begin_byte ||
+            node.span.end_byte != inner.end_byte) {
+            return true;
+        }
+    }
+    return false;
+}
+
+func ide_fallback_class(parsed model.ParseResult,
+                        token_index usize) option.Option[IdeSegment] {
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        let name = ide_declaration_name_index(parsed, index);
+        if !option.is_some(name) { continue; }
+        var position usize = 0;
+        switch name {
+            case option.Option.Some(value): position = value;
+            case option.Option.None: {}
+        }
+        if position != token_index { continue; }
+        let kind = model.ast_kind_id(parsed.nodes[index].kind);
+        var token_type = SEMANTIC_TOKEN_VARIABLE;
+        var modifiers u64 = SEMANTIC_MODIFIER_DECLARATION;
+        if kind == IDE_AST_FUNCTION {
+            if ide_node_inside_member(parsed, index) {
+                token_type = SEMANTIC_TOKEN_METHOD;
+            } else {
+                token_type = SEMANTIC_TOKEN_FUNCTION;
+            }
+            var start = parsed.nodes[index].token_begin;
+            if ide_token_spelling(parsed, start) == "pub" { start += 1; }
+            if ide_token_spelling(parsed, start) == "async" {
+                modifiers |= SEMANTIC_MODIFIER_ASYNC;
+            }
+        } else if kind == IDE_AST_STRUCT {
+            token_type = SEMANTIC_TOKEN_STRUCT;
+        } else if kind == IDE_AST_ENUM {
+            token_type = SEMANTIC_TOKEN_ENUM;
+        } else if kind == IDE_AST_TRAIT {
+            token_type = SEMANTIC_TOKEN_INTERFACE;
+        } else if kind == IDE_AST_FIELD {
+            token_type = SEMANTIC_TOKEN_PROPERTY;
+        } else if kind == IDE_AST_VARIANT {
+            token_type = SEMANTIC_TOKEN_ENUM_MEMBER;
+        } else if kind == IDE_AST_PARAMETER {
+            token_type = SEMANTIC_TOKEN_PARAMETER;
+        } else if kind == IDE_AST_GENERIC_PARAMETER {
+            token_type = SEMANTIC_TOKEN_TYPE_PARAMETER;
+        } else if kind == IDE_AST_BINDING {
+            token_type = SEMANTIC_TOKEN_VARIABLE;
+            var start = parsed.nodes[index].token_begin;
+            if ide_token_spelling(parsed, start) == "pub" { start += 1; }
+            let keyword = ide_token_spelling(parsed, start);
+            if keyword == "let" || keyword == "const" {
+                modifiers |= SEMANTIC_MODIFIER_READONLY;
+            }
+        } else if kind == IDE_AST_FORIN || kind == IDE_AST_CATCH ||
+                  kind == IDE_AST_BIND_PATTERN {
+            token_type = SEMANTIC_TOKEN_VARIABLE;
+            modifiers |= SEMANTIC_MODIFIER_READONLY;
+        } else if kind == IDE_AST_IMPORT {
+            token_type = SEMANTIC_TOKEN_NAMESPACE;
+        } else {
+            continue;
+        }
+        return option.Option[IdeSegment].Some(IdeSegment(line: 0, start: 0,
+            length: 0, token_type: token_type, modifiers: modifiers));
+    }
+    return option.Option[IdeSegment].None;
+}
+
+func ide_keyword_type() u64 {
+    return SEMANTIC_TOKEN_KEYWORD;
+}
+
+pub func semantic_tokens(snapshot model.Source,
+                         resolved option.Option[model.ResolvedProject],
+                         typed option.Option[hir.HirModule]) Vec[u64] {
+    let ignored = typed;
+    let out = vec.empty[u64]();
+    if !snapshot.valid || vec.len(snapshot.original) == 0 {
+        return out;
+    }
+    var parsed = ide_parse(snapshot);
+    if !parsed.has_value { return out; }
+    var has_resolved = false;
+    var active_location = Location(module: 0, file: 0, parse: 0);
+    switch resolved {
+        case option.Option.Some(project): {
+            switch ide_find_location(project, snapshot) {
+                case option.Option.Some(value): {
+                    active_location = value;
+                    has_resolved = true;
+                    if value.parse < vec.len(project.project.files) {
+                        parsed = project.project.files[value.parse];
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    let segments = vec.empty[IdeSegment]();
+    let tokens = parsed.lexed.tokens;
+    for var index usize = 0; index < vec.len(tokens); index += 1 {
+        let token = tokens[index];
+        for trivia in token.leading_trivia {
+            let trivia_kind = model.trivia_kind_id(trivia.kind);
+            if trivia_kind == IDE_TRIVIA_WHITESPACE { continue; }
+            ide_emit_segments(segments, snapshot, trivia.span,
+                SEMANTIC_TOKEN_COMMENT, 0);
+        }
+        let kind = model.token_kind_id(token.kind);
+        if kind == IDE_TK_END { continue; }
+        var token_type = SEMANTIC_TOKEN_VARIABLE;
+        var modifiers u64 = 0;
+        if kind == IDE_TK_KEYWORD {
+            token_type = ide_keyword_type();
+        } else if kind == IDE_TK_INTEGER || kind == IDE_TK_FLOATING {
+            token_type = SEMANTIC_TOKEN_NUMBER;
+        } else if kind == IDE_TK_STRING_LITERAL {
+            token_type = SEMANTIC_TOKEN_STRING;
+        } else if kind == IDE_TK_PUNCTUATION {
+            token_type = SEMANTIC_TOKEN_OPERATOR;
+        } else if kind == IDE_TK_IDENTIFIER {
+            var classified = false;
+            if has_resolved {
+                switch resolved {
+                    case option.Option.Some(project): {
+                        let hit = ide_token_symbol(project, active_location,
+                            parsed, index, token.span);
+                        if hit.has {
+                            let found = ide_symbol_class(project, hit.symbol,
+                                hit.declaration);
+                            token_type = found.token_type;
+                            modifiers = found.modifiers;
+                            classified = true;
+                        }
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            if !classified {
+                switch ide_fallback_class(parsed, index) {
+                    case option.Option.Some(found): {
+                        token_type = found.token_type;
+                        modifiers = found.modifiers;
+                    }
+                    case option.Option.None: {}
+                }
+            }
+        }
+        ide_emit_segments(segments, snapshot, token.span, token_type,
+            modifiers);
+    }
+    ide_encode(out, segments);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// signature help
+
+func ide_type_token(kind u32) bool {
+    return kind == IDE_AST_NAMED_TYPE || kind == IDE_AST_FUNCTION_TYPE ||
+        kind == IDE_AST_PARENTHESIZED_TYPE ||
+        kind == IDE_AST_TRAIT_OBJECT_TYPE;
+}
+
+func ide_signature_ast(resolved model.ResolvedProject, symbol usize)
+    option.Option[IdeSignature] {
+    switch ide_definition_node(resolved, symbol) {
+        case option.Option.None:
+            return option.Option[IdeSignature].None;
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.None:
+                    return option.Option[IdeSignature].None;
+                case option.Option.Some(parsed): {
+                    if reference.node >= vec.len(parsed.nodes) {
+                        return option.Option[IdeSignature].None;
+                    }
+                    let node = parsed.nodes[reference.node];
+                    if model.ast_kind_id(node.kind) != IDE_AST_FUNCTION {
+                        return option.Option[IdeSignature].None;
+                    }
+                    var name = "";
+                    switch ide_function_name_index(parsed, reference.node) {
+                        case option.Option.Some(index): {
+                            name = parsed.lexed.tokens[index].spelling;
+                        }
+                        case option.Option.None: {}
+                    }
+                    let labels = vec.empty[string]();
+                    let parameter_nodes = vec.empty[usize]();
+                    for child in node.children {
+                        if model.ast_kind_id(parsed.nodes[child].kind) !=
+                           IDE_AST_PARAMETER {
+                            continue;
+                        }
+                        let label = header_text(parsed, child);
+                        vec.push(labels, label);
+                        vec.push(parameter_nodes, child);
+                    }
+                    var result_text = "";
+                    var throws_text = "";
+                    var type_count usize = 0;
+                    for child in node.children {
+                        if !ide_type_token(model.ast_kind_id(
+                            parsed.nodes[child].kind)) {
+                            continue;
+                        }
+                        if type_count == 0 {
+                            result_text = header_text(parsed, child);
+                        } else if type_count == 1 {
+                            throws_text = header_text(parsed, child);
+                        }
+                        type_count += 1;
+                    }
+                    var prefix = "";
+                    let start = node.token_begin;
+                    var after_pub = start;
+                    if ide_token_spelling(parsed, after_pub) == "pub" {
+                        after_pub += 1;
+                    }
+                    if ide_token_spelling(parsed, after_pub) == "async" {
+                        prefix = "async ";
+                    }
+                    var label = prefix + "func " + name + "(";
+                    var cursor = ide_utf16_len(label);
+                    let parameters = vec.empty[SignatureParameter]();
+                    for var index usize = 0; index < vec.len(labels);
+                        index += 1 {
+                        if index != 0 {
+                            label += ", ";
+                            cursor += 2;
+                        }
+                        let parameter_start = cursor;
+                        label += labels[index];
+                        cursor += ide_utf16_len(labels[index]);
+                        vec.push(parameters, SignatureParameter(
+                            label: labels[index],
+                            start_utf16: parameter_start,
+                            end_utf16: cursor));
+                    }
+                    label += ")";
+                    if result_text != "" { label += " " + result_text; }
+                    if throws_text != "" {
+                        label += " throws " + throws_text;
+                    }
+                    return option.Option[IdeSignature].Some(IdeSignature(
+                        label: label, parameters: parameters));
+                }
+            }
+        }
+    }
+}
+
+func ide_signature_typed(typed hir.HirModule, symbol usize)
+    option.Option[IdeSignature] {
+    let signature_id = function_signature(typed, symbol);
+    if !option.is_some(signature_id) {
+        return option.Option[IdeSignature].None;
+    }
+    var id usize = 0;
+    switch signature_id {
+        case option.Option.Some(value): id = value;
+        case option.Option.None: {}
+    }
+    switch types_find(typed, id) {
+        case option.Option.None: return option.Option[IdeSignature].None;
+        case option.Option.Some(signature): {
+            let parameters = vec.empty[SignatureParameter]();
+            let labels = vec.empty[string]();
+            let names = function_parameters(typed, symbol);
+            for var index usize = 0; index < vec.len(signature.parameters);
+                index += 1 {
+                var label = "";
+                if index < vec.len(names) {
+                    label = symbol_name(typed.resolved, names[index].symbol);
+                }
+                var spelling = type_spelling(typed,
+                    signature.parameters[index].type_id);
+                if label != "" && spelling != "" {
+                    label += " " + spelling;
+                } else if label == "" {
+                    label = spelling;
+                }
+                vec.push(labels, label);
+            }
+            var label = "func " +
+                symbol_name(typed.resolved, symbol) + "(";
+            var cursor = ide_utf16_len(label);
+            for var index usize = 0; index < vec.len(labels); index += 1 {
+                if index != 0 { label += ", "; cursor += 2; }
+                let parameter_start = cursor;
+                label += labels[index];
+                cursor += ide_utf16_len(labels[index]);
+                vec.push(parameters, SignatureParameter(label: labels[index],
+                    start_utf16: parameter_start, end_utf16: cursor));
+            }
+            label += ") " + type_spelling(typed, signature.result);
+            return option.Option[IdeSignature].Some(IdeSignature(label: label,
+                parameters: parameters));
+        }
+    }
+}
+
+// A tiny wrapper around types.find so this file does not import the whole
+// types package just for one lookup.
+func types_find(typed hir.HirModule, id usize) option.Option[model.Type] {
+    return types.find(typed.types, id);
+}
+
+func ide_typed_call_symbol(typed hir.HirModule, location Location,
+                           call_node usize) option.Option[usize] {
+    for node in typed.nodes {
+        if node.source.node.module != location.module ||
+           node.source.node.file != location.file ||
+           node.source.node.node != call_node {
+            continue;
+        }
+        return call_payload_symbol(typed, node.data);
+    }
+    return option.Option[usize].None;
+}
+
+func ide_callee_name_token(parsed model.ParseResult,
+                           node_index usize) option.Option[usize] {
+    if node_index >= vec.len(parsed.nodes) {
+        return option.Option[usize].None;
+    }
+    let node = parsed.nodes[node_index];
+    let kind = model.ast_kind_id(node.kind);
+    if kind == IDE_AST_MEMBER {
+        if node.token_end > node.token_begin {
+            return option.Option[usize].Some(node.token_end - 1);
+        }
+        return option.Option[usize].None;
+    }
+    if kind == IDE_AST_PARENTHESIZED && vec.len(node.children) != 0 {
+        return ide_callee_name_token(parsed, node.children[0]);
+    }
+    if kind == IDE_AST_NAME {
+        if node.token_begin < node.token_end {
+            return option.Option[usize].Some(node.token_begin);
+        }
+        return option.Option[usize].None;
+    }
+    if node.token_end > node.token_begin {
+        return option.Option[usize].Some(node.token_end - 1);
+    }
+    return option.Option[usize].None;
+}
+
+func ide_count_arguments(parsed model.ParseResult, open_index usize,
+                         close_index usize, byte u64) u64 {
+    var depth usize = 0;
+    var count u64 = 0;
+    var index = open_index + 1;
+    for index < close_index {
+        let token = parsed.lexed.tokens[index];
+        if token.span.begin_byte >= byte { break; }
+        let spelling = token.spelling;
+        if spelling == "(" || spelling == "[" || spelling == "{" {
+            depth += 1;
+        } else if spelling == ")" || spelling == "]" || spelling == "}" {
+            if depth != 0 { depth -= 1; }
+        } else if spelling == "," && depth == 0 &&
+                  token.span.end_byte <= byte {
+            count += 1;
+        }
+        index += 1;
+    }
+    return count;
+}
+
+func ide_call_at(parsed model.ParseResult, byte u64)
+    option.Option[IdeCall] {
+    var best = option.Option[IdeCall].None;
+    var best_length u64 = 0;
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        let node = parsed.nodes[index];
+        if model.ast_kind_id(node.kind) != IDE_AST_CALL ||
+           vec.len(node.children) == 0 || node.token_end <= node.token_begin {
+            continue;
+        }
+        let callee = node.children[0];
+        if callee >= vec.len(parsed.nodes) { continue; }
+        let open_index = parsed.nodes[callee].token_end;
+        let close_index = node.token_end - 1;
+        if open_index >= vec.len(parsed.lexed.tokens) ||
+           close_index >= vec.len(parsed.lexed.tokens) ||
+           close_index <= open_index {
+            continue;
+        }
+        if parsed.lexed.tokens[open_index].spelling != "(" ||
+           parsed.lexed.tokens[close_index].spelling != ")" {
+            continue;
+        }
+        let open_span = parsed.lexed.tokens[open_index].span;
+        let close_span = parsed.lexed.tokens[close_index].span;
+        if byte < open_span.end_byte || byte > close_span.begin_byte {
+            continue;
+        }
+        let length = node.span.end_byte - node.span.begin_byte;
+        if !option.is_some(best) || length < best_length {
+            let active = ide_count_arguments(parsed, open_index, close_index,
+                byte);
+            best = option.Option[IdeCall].Some(IdeCall(call_node: index,
+                callee_node: callee, open_index: open_index,
+                close_index: close_index, active_parameter: active));
+            best_length = length;
+        }
+    }
+    return best;
+}
+
+func ide_signature_for(resolved model.ResolvedProject,
+                       typed option.Option[hir.HirModule],
+                       hit IdeHit) option.Option[IdeSignature] {
+    if !hit.has { return option.Option[IdeSignature].None; }
+    var target = hit.symbol;
+    var has_typed = false;
+    var typed_value = hir.empty_module(resolved, 0,
+        model.CheckConfig(backend: model.Backend.Native, word_bits: 64));
+    switch typed {
+        case option.Option.Some(value): {
+            if typed_matches(resolved, value) {
+                typed_value = value;
+                has_typed = true;
+            }
+        }
+        case option.Option.None: {}
+    }
+    if has_typed { target = declaration_symbol_for(typed_value, target); }
+    switch ide_signature_ast(resolved, target) {
+        case option.Option.Some(value):
+            return option.Option[IdeSignature].Some(value);
+        case option.Option.None: {}
+    }
+    if has_typed {
+        return ide_signature_typed(typed_value, hit.symbol);
+    }
+    return option.Option[IdeSignature].None;
+}
+
+pub func signature_help(snapshot model.Source, byte u64,
+                        resolved model.ResolvedProject,
+                        typed option.Option[hir.HirModule])
+    option.Option[SignatureHelpResult] {
+    if !snapshot.valid || byte > u64(vec.len(snapshot.original)) {
+        return option.Option[SignatureHelpResult].None;
+    }
+    var parsed = ide_parse(snapshot);
+    var has_location = false;
+    var location = Location(module: 0, file: 0, parse: 0);
+    switch ide_find_location(resolved, snapshot) {
+        case option.Option.Some(value): {
+            location = value;
+            has_location = true;
+            if value.parse < vec.len(resolved.project.files) {
+                parsed = resolved.project.files[value.parse];
+            }
+        }
+        case option.Option.None: {}
+    }
+    if !parsed.has_value {
+        return option.Option[SignatureHelpResult].None;
+    }
+    let call_option = ide_call_at(parsed, byte);
+    if !option.is_some(call_option) {
+        return option.Option[SignatureHelpResult].None;
+    }
+    var call = IdeCall(call_node: 0, callee_node: 0, open_index: 0,
+        close_index: 0, active_parameter: 0);
+    switch call_option {
+        case option.Option.Some(value): call = value;
+        case option.Option.None: {}
+    }
+    var hit = IdeHit(has: false, symbol: 0, declaration: false);
+    switch ide_callee_name_token(parsed, call.callee_node) {
+        case option.Option.Some(token_index): {
+            let token = parsed.lexed.tokens[token_index];
+            if has_location {
+                hit = ide_token_symbol(resolved, location, parsed, token_index,
+                    token.span);
+            }
+        }
+        case option.Option.None: {}
+    }
+    if !hit.has {
+        switch typed {
+            case option.Option.Some(value): {
+                if has_location && typed_matches(resolved, value) {
+                    switch ide_typed_call_symbol(value, location,
+                        call.call_node) {
+                        case option.Option.Some(symbol): {
+                            hit = IdeHit(has: true, symbol: symbol,
+                                declaration: false);
+                        }
+                        case option.Option.None: {}
+                    }
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    if !hit.has {
+        return option.Option[SignatureHelpResult].None;
+    }
+    if hit.symbol < vec.len(resolved.symbols) {
+        let kind = model.symbol_kind_id(resolved.symbols[hit.symbol].kind);
+        if kind != model.symbol_kind_id(model.SymbolKind.Function) &&
+           kind != model.symbol_kind_id(model.SymbolKind.BuiltinFunction) {
+            return option.Option[SignatureHelpResult].None;
+        }
+    }
+    let signature_option = ide_signature_for(resolved, typed, hit);
+    if !option.is_some(signature_option) {
+        return option.Option[SignatureHelpResult].None;
+    }
+    var signature = IdeSignature(label: "", parameters: vec.empty[SignatureParameter]());
+    switch signature_option {
+        case option.Option.Some(value): signature = value;
+        case option.Option.None: {}
+    }
+    var active = call.active_parameter;
+    let parameter_count = vec.len(signature.parameters);
+    if parameter_count == 0 {
+        active = 0;
+    } else if active >= u64(parameter_count) {
+        active = u64(parameter_count - 1);
+    }
+    let info = SignatureInfo(label: signature.label,
+        parameters: signature.parameters, active_parameter: active);
+    return option.Option[SignatureHelpResult].Some(SignatureHelpResult(
+        signatures: [info], active_signature: 0, active_parameter: active));
+}
+
+// ---------------------------------------------------------------------------
+// code actions: organize imports and remove unused imports
+
+struct IdeImport {
+    node usize;
+    begin u64;
+    end u64;
+    path string;
+    alias string;
+    alias_begin u64;
+    alias_end u64;
+    text string;
+    order usize;
+}
+
+func ide_unquote(value string) string {
+    let size = text.len(value);
+    if size < 2 { return value; }
+    let first = value[0];
+    if (first == 34 || first == 96) && value[size - 1] == first {
+        return value[1:size - 1];
+    }
+    return value;
+}
+
+func ide_imports(parsed model.ParseResult,
+                 snapshot model.Source) Vec[IdeImport] {
+    let out = vec.empty[IdeImport]();
+    if parsed.root >= vec.len(parsed.nodes) { return out; }
+    for child in parsed.nodes[parsed.root].children {
+        if model.ast_kind_id(parsed.nodes[child].kind) != IDE_AST_IMPORT {
+            continue;
+        }
+        let node = parsed.nodes[child];
+        var path = "";
+        var alias = "";
+        var alias_begin u64 = 0;
+        var alias_end u64 = 0;
+        if node.token_begin + 1 < node.token_end {
+            path = ide_unquote(parsed.lexed.tokens[node.token_begin + 1].spelling);
+        }
+        for var index usize = node.token_begin + 1; index < node.token_end;
+            index += 1 {
+            if parsed.lexed.tokens[index].spelling != "as" ||
+               index + 1 >= node.token_end {
+                continue;
+            }
+            let token = parsed.lexed.tokens[index + 1];
+            alias = token.spelling;
+            alias_begin = token.span.begin_byte;
+            alias_end = token.span.end_byte;
+        }
+        vec.push(out, IdeImport(node: child, begin: node.span.begin_byte,
+            end: node.span.end_byte, path: path, alias: alias,
+            alias_begin: alias_begin, alias_end: alias_end,
+            text: ide_source_slice(snapshot, node.span.begin_byte,
+                node.span.end_byte), order: vec.len(out)));
+    }
+    return out;
+}
+
+func ide_import_less(left IdeImport, right IdeImport) bool {
+    if left.path != right.path { return left.path < right.path; }
+    if left.alias != right.alias { return left.alias < right.alias; }
+    return left.order < right.order;
+}
+
+func ide_import_same(left IdeImport, right IdeImport) bool {
+    return left.path == right.path && left.alias == right.alias;
+}
+
+func ide_comment_between(parsed model.ParseResult, begin u64,
+                         end u64) bool {
+    for token in parsed.lexed.tokens {
+        for trivia in token.leading_trivia {
+            let kind = model.trivia_kind_id(trivia.kind);
+            if kind == IDE_TRIVIA_WHITESPACE { continue; }
+            if begin <= trivia.span.begin_byte &&
+               trivia.span.end_byte <= end {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+func ide_line_bounds(snapshot model.Source, byte u64) model.Span {
+    if !snapshot.valid || byte > u64(vec.len(snapshot.original)) {
+        return model.Span(snapshot: snapshot.id, begin_byte: byte,
+            end_byte: byte);
+    }
+    if !ide_boundary_at(snapshot, byte) {
+        return model.Span(snapshot: snapshot.id, begin_byte: byte,
+            end_byte: byte);
+    }
+    let position = source.position(snapshot, byte);
+    let begin = source.byte_at(snapshot,
+        model.Position(line: position.line, character: 0));
+    var end = begin;
+    for true {
+        if end >= u64(vec.len(snapshot.original)) { break; }
+        if snapshot.original[usize(end)] == 10 { break; }
+        end += 1;
+    }
+    if end < u64(vec.len(snapshot.original)) { end += 1; }
+    return model.Span(snapshot: snapshot.id, begin_byte: begin, end_byte: end);
+}
+
+func ide_organize_imports(snapshot model.Source,
+                          parsed model.ParseResult)
+    option.Option[TextSpanEdit] {
+    let imports = ide_imports(parsed, snapshot);
+    if vec.len(imports) < 2 { return option.Option[TextSpanEdit].None; }
+    let first = imports[0].begin;
+    let last = imports[vec.len(imports) - 1].end;
+    if ide_comment_between(parsed, first, last) {
+        return option.Option[TextSpanEdit].None;
+    }
+    let sorted = vec.empty[IdeImport]();
+    for item in imports { vec.push(sorted, item); }
+    sort.sort_by(sorted, func(left IdeImport, right IdeImport) bool {
+        return ide_import_less(left, right);
+    });
+    let unique = vec.empty[IdeImport]();
+    for item in sorted {
+        var duplicate = false;
+        for existing in unique {
+            if ide_import_same(existing, item) {
+                duplicate = true;
+                break;
+            }
+        }
+        if !duplicate { vec.push(unique, item); }
+    }
+    var same = vec.len(unique) == vec.len(imports);
+    if same {
+        for var index usize = 0; index < vec.len(imports); index += 1 {
+            if !ide_import_same(unique[index], imports[index]) {
+                same = false;
+            }
+        }
+    }
+    if same { return option.Option[TextSpanEdit].None; }
+    var replacement = "";
+    for var index usize = 0; index < vec.len(unique); index += 1 {
+        if index != 0 { replacement += "\n"; }
+        replacement += unique[index].text;
+    }
+    return option.Option[TextSpanEdit].Some(TextSpanEdit(
+        span: model.Span(snapshot: snapshot.id, begin_byte: first,
+            end_byte: last),
+        new_text: replacement));
+}
+
+func ide_import_symbol(resolved model.ResolvedProject,
+                       item IdeImport, snapshot_id u64)
+    option.Option[usize] {
+    if item.alias == "" || item.alias == "_" {
+        return option.Option[usize].None;
+    }
+    for symbol in resolved.symbols {
+        if !symbol_is_module(symbol.kind) || symbol.name != item.alias {
+            continue;
+        }
+        switch symbol.declaration {
+            case option.Option.Some(declaration): {
+                // Two files can place an identical import at the same byte
+                // offset.  The snapshot identity is what keeps file 1's
+                // unused import from being reported against file 2.
+                if declaration.snapshot != snapshot_id { continue; }
+                if declaration.begin_byte <= item.alias_begin &&
+                   item.alias_end <= declaration.end_byte {
+                    return option.Option[usize].Some(symbol.id);
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func ide_symbol_used(resolved model.ResolvedProject, symbol usize) bool {
+    for occurrence in resolved.occurrences {
+        if occurrence.symbol == symbol { return true; }
+    }
+    return false;
+}
+
+func ide_range_touches(snapshot model.Source, item IdeImport,
+                       range_begin u64, range_end u64) bool {
+    if item.begin <= range_end && range_begin <= item.end { return true; }
+    let line = ide_line_bounds(snapshot, item.begin);
+    if range_begin == range_end {
+        return line.begin_byte <= range_begin && range_begin <= line.end_byte;
+    }
+    return line.begin_byte <= range_end && range_begin <= line.end_byte;
+}
+
+func ide_horizontal(byte u8) bool {
+    return byte == 32 || byte == 9;
+}
+
+func ide_prefix_whitespace(snapshot model.Source, begin u64, end u64) bool {
+    if end < begin || end > u64(vec.len(snapshot.original)) { return false; }
+    for var index usize = usize(begin); index < usize(end); index += 1 {
+        if !ide_horizontal(snapshot.original[index]) { return false; }
+    }
+    return true;
+}
+
+func ide_suffix_whitespace(snapshot model.Source, begin u64) bool {
+    var index = begin;
+    for index < u64(vec.len(snapshot.original)) {
+        let byte = snapshot.original[usize(index)];
+        if byte == 10 || byte == 13 { return true; }
+        if !ide_horizontal(byte) { return false; }
+        index += 1;
+    }
+    return true;
+}
+
+func ide_after_line_newline(snapshot model.Source, begin u64) u64 {
+    var index = begin;
+    let size = u64(vec.len(snapshot.original));
+    for index < size && ide_horizontal(snapshot.original[usize(index)]) {
+        index += 1;
+    }
+    if index < size && snapshot.original[usize(index)] == 13 &&
+       index + 1 < size && snapshot.original[usize(index + 1)] == 10 {
+        return index + 2;
+    }
+    if index < size && snapshot.original[usize(index)] == 10 {
+        return index + 1;
+    }
+    if index < size && snapshot.original[usize(index)] == 13 {
+        return index + 1;
+    }
+    return index;
+}
+
+// Removing an import must never truncate a multi-line import or delete code
+// and comments that share its line.  The whole line is removed only when the
+// import owns that line apart from horizontal whitespace.
+func ide_import_removal_span(snapshot model.Source,
+                             item IdeImport) model.Span {
+    let line = ide_line_bounds(snapshot, item.begin);
+    if ide_prefix_whitespace(snapshot, line.begin_byte, item.begin) &&
+       ide_suffix_whitespace(snapshot, item.end) {
+        return model.Span(snapshot: snapshot.id, begin_byte: line.begin_byte,
+            end_byte: ide_after_line_newline(snapshot, item.end));
+    }
+    return model.Span(snapshot: snapshot.id, begin_byte: item.begin,
+        end_byte: item.end);
+}
+
+func ide_unused_import_actions(snapshot model.Source,
+                               parsed model.ParseResult,
+                               resolved model.ResolvedProject,
+                               range_begin u64, range_end u64)
+    Vec[CodeActionItem] {
+    let out = vec.empty[CodeActionItem]();
+    for item in ide_imports(parsed, snapshot) {
+        if !ide_range_touches(snapshot, item, range_begin, range_end) {
+            continue;
+        }
+        let symbol = ide_import_symbol(resolved, item, snapshot.id);
+        if !option.is_some(symbol) { continue; }
+        var id usize = 0;
+        switch symbol {
+            case option.Option.Some(value): id = value;
+            case option.Option.None: {}
+        }
+        if ide_symbol_used(resolved, id) { continue; }
+        let removal = ide_import_removal_span(snapshot, item);
+        if removal.end_byte <= removal.begin_byte { continue; }
+        let edits = vec.empty[TextSpanEdit]();
+        vec.push(edits, TextSpanEdit(span: removal, new_text: ""));
+        vec.push(out, CodeActionItem(
+            title: "Remove unused import " + item.alias,
+            kind: "quickfix", is_preferred: true, edits: edits));
+    }
+    return out;
+}
+
+pub func code_actions(snapshot model.Source, range_begin u64, range_end u64,
+                      resolved option.Option[model.ResolvedProject])
+    Vec[CodeActionItem] {
+    let out = vec.empty[CodeActionItem]();
+    if !snapshot.valid || vec.len(snapshot.original) == 0 { return out; }
+    var parsed = ide_parse(snapshot);
+    if !parsed.has_value { return out; }
+    switch resolved {
+        case option.Option.Some(project): {
+            switch ide_find_location(project, snapshot) {
+                case option.Option.Some(value): {
+                    if value.parse < vec.len(project.project.files) {
+                        parsed = project.project.files[value.parse];
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    switch ide_organize_imports(snapshot, parsed) {
+        case option.Option.Some(edit): {
+            let edits = vec.empty[TextSpanEdit]();
+            vec.push(edits, edit);
+            vec.push(out, CodeActionItem(title: "Organize imports",
+                kind: "source.organizeImports", is_preferred: false,
+                edits: edits));
+        }
+        case option.Option.None: {}
+    }
+    switch resolved {
+        case option.Option.Some(project): {
+            let actions = ide_unused_import_actions(snapshot, parsed, project,
+                range_begin, range_end);
+            for action in actions { vec.push(out, action); }
+        }
+        case option.Option.None: {}
+    }
+    return out;
+}

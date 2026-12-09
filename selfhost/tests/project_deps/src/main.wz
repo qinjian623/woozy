@@ -1,0 +1,731 @@
+// Standalone tests for app/wzcc/projectdeps.
+//
+// Every case works on a real multi-package fixture workspace under /tmp:
+//
+//     root_probe -> dep_a -> dep_shared
+//                -> dep_b -> dep_shared
+//
+// so the graph is a genuine diamond. The cases cover the tree (root, transitive
+// children, deterministic order, `(*)` on the repeated diamond expansion),
+// --depth 0/1/2, --duplicates, --stdlib, --format json, and --check-lock for
+// the missing, in-sync and stale states (the last one is produced by rewriting
+// a dependency source after generating lang.lock with dependencylock.update).
+//
+// The argument parser is exercised through projectdeps.parse_arguments, which
+// is the exact parser cli/args.wz forwards to, so the duplicate/range/unknown
+// flag rejections are tested without linking the whole compiler driver.
+//
+// JSON documents are printed on stdout as `DEPS_JSON<TAB>label<TAB>document`
+// and exact text blocks as `DEPS_SECTION<TAB>label<TAB>BEGIN/END` pairs for
+// run.py to parse with the standard library.
+package app;
+
+import "compiler/wzcc/dependencylock" as dependencylock;
+import "compiler/wzcc/frontcache" as frontcache;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/project" as project;
+import "compiler/wzcc/projectdeps" as projectdeps;
+import "compiler/wzcc/source" as source;
+import "std/fs" as fs;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+struct Checks {
+    pub passed usize;
+    pub failed usize;
+}
+
+func check(state inout Checks, name string, condition bool) throws os.Error {
+    if condition {
+        state.passed += 1;
+    } else {
+        state.failed += 1;
+        io.println("FAIL\t" + name);
+    }
+}
+
+func check_text(state inout Checks, name string, actual string,
+                expected string) throws os.Error {
+    if actual == expected {
+        state.passed += 1;
+    } else {
+        state.failed += 1;
+        io.println("FAIL\t" + name);
+        io.println("  expected:");
+        io.println(expected);
+        io.println("  actual:");
+        io.println(actual);
+    }
+}
+
+func emit(text_value string) {
+    try {
+        let ignored = os.write_all_text(os.stdout(), text_value + "\n");
+    } catch problem os.Error {}
+}
+
+// A labeled block of text that run.py can compare exactly. The value is
+// written verbatim (it already ends with its own newline).
+func emit_section(label string, value string) {
+    emit("DEPS_SECTION\t" + label + "\tBEGIN");
+    try {
+        let ignored = os.write_all_text(os.stdout(), value);
+    } catch problem os.Error {}
+    emit("DEPS_SECTION\t" + label + "\tEND");
+}
+
+// ---- fixture ---------------------------------------------------------------
+
+func root_manifest() string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"root_probe\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n" +
+        "[dependencies.dep_a]\n" +
+        "kind = \"source\"\n" +
+        "path = \"deps/dep_a\"\n" +
+        "[dependencies.dep_b]\n" +
+        "kind = \"source\"\n" +
+        "path = \"deps/dep_b\"\n";
+}
+
+func leaf_manifest(name string) string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"" + name + "\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n";
+}
+
+func branching_manifest(name string) string {
+    return leaf_manifest(name) +
+        "[dependencies.dep_shared]\n" +
+        "kind = \"source\"\n" +
+        "path = \"../dep_shared\"\n";
+}
+
+func root_source() string {
+    return "package app;\n\n" +
+        "import \"dep_a\" as dep_a;\n" +
+        "import \"dep_b\" as dep_b;\n" +
+        "import \"std/io\" as io;\n\n" +
+        "pub func main() i32 throws os.Error {\n" +
+        "    io.println(dep_a.tag() + dep_b.tag());\n" +
+        "    return 0;\n" +
+        "}\n";
+}
+
+func first_source() string {
+    return "package dep_a;\n\n" +
+        "import \"dep_shared\" as shared;\n" +
+        "import \"std/vec\" as vec;\n\n" +
+        "pub func tag() string { return \"a\" + shared.tag(); }\n";
+}
+
+func second_source() string {
+    return "package dep_b;\n\n" +
+        "import \"dep_shared\" as shared;\n" +
+        "import \"std/io\" as io;\n" +
+        "import \"std/vec\" as vec;\n\n" +
+        "pub func tag() string { return \"b\" + shared.tag(); }\n";
+}
+
+func shared_source() string {
+    return "package dep_shared;\n\n" +
+        "import \"std/io\" as io;\n" +
+        "import \"std/vec\" as vec;\n\n" +
+        "pub func tag() string { return \"s\"; }\n";
+}
+
+// The stale-lock case changes this dependency module's digest.
+func shared_source_changed() string {
+    return "package dep_shared;\n\n" +
+        "// Changed after lang.lock was generated.\n" +
+        "import \"std/io\" as io;\n" +
+        "import \"std/vec\" as vec;\n\n" +
+        "pub func tag() string { return \"changed\"; }\n";
+}
+
+func remove_tree(name string) {
+    try {
+        let info = os.lstat(name);
+        if fs.is_dir(info) {
+            for entry in fs.read_dir(name) {
+                remove_tree(name + "/" + fs.name_text(entry));
+            }
+            os.rmdir(name);
+        } else {
+            os.unlink(name);
+        }
+    } catch problem os.Error {}
+}
+
+func make_workspace(root string) throws os.Error {
+    fs.create_dir_all(root + "/src", 0o777);
+    fs.write_text(root + "/lang.toml", root_manifest(), 0o644);
+    fs.write_text(root + "/src/main.wz", root_source(), 0o644);
+    fs.create_dir_all(root + "/deps/dep_a/src", 0o777);
+    fs.write_text(root + "/deps/dep_a/lang.toml", branching_manifest("dep_a"),
+        0o644);
+    fs.write_text(root + "/deps/dep_a/src/main.wz", first_source(), 0o644);
+    fs.create_dir_all(root + "/deps/dep_b/src", 0o777);
+    fs.write_text(root + "/deps/dep_b/lang.toml", branching_manifest("dep_b"),
+        0o644);
+    fs.write_text(root + "/deps/dep_b/src/main.wz", second_source(), 0o644);
+    fs.create_dir_all(root + "/deps/dep_shared/src", 0o777);
+    fs.write_text(root + "/deps/dep_shared/lang.toml", leaf_manifest("dep_shared"),
+        0o644);
+    fs.write_text(root + "/deps/dep_shared/src/main.wz", shared_source(), 0o644);
+}
+
+// ---- regression fixtures ----------------------------------------------------
+
+// A fixture package: manifest with optional dependency entries plus one entry
+// module. None of these fixtures imports its dependencies, which is exactly
+// the case project.load_snapshot leaves out of loaded.manifests.
+func dependency_entry(name string, location string) string {
+    return "[dependencies." + name + "]\n" +
+        "kind = \"source\"\n" +
+        "path = \"" + location + "\"\n";
+}
+
+func fixture_manifest(name string, dependencies string) string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"" + name + "\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n" + dependencies;
+}
+
+func write_package(directory string, name string,
+                   dependencies string) throws os.Error {
+    fs.create_dir_all(directory + "/src", 0o777);
+    fs.write_text(directory + "/lang.toml",
+        fixture_manifest(name, dependencies), 0o644);
+    fs.write_text(directory + "/src/main.wz", "package app;\n", 0o644);
+}
+
+// Root declares dep_a but never imports it; dep_a declares dep_b. The graph
+// must still contain both.
+func make_declared(root string) throws os.Error {
+    write_package(root, "declared_root", dependency_entry("dep_a", "deps/a"));
+    write_package(root + "/deps/a", "dep_a", dependency_entry("dep_b", "../b"));
+    write_package(root + "/deps/b", "dep_b", "");
+}
+
+// Two distinct directories both declare package.name = "shared".
+func make_names(root string) throws os.Error {
+    write_package(root, "names_root",
+        dependency_entry("dep_a", "deps/a") +
+        dependency_entry("dep_b", "deps/b"));
+    write_package(root + "/deps/a", "dep_a",
+        dependency_entry("shared_v1", "../shared_v1"));
+    write_package(root + "/deps/b", "dep_b",
+        dependency_entry("shared_v2", "../shared_v2"));
+    write_package(root + "/deps/shared_v1", "shared", "");
+    write_package(root + "/deps/shared_v2", "shared", "");
+}
+
+// root -> dep_a -> shared -> leaf and root -> shared -> leaf. At --depth 2 the
+// shared node first appears at the frontier under dep_a, then again as a direct
+// child of root where it must expand instead of being hidden behind `(*)`.
+func make_depth(root string) throws os.Error {
+    write_package(root, "depth_root",
+        dependency_entry("dep_a", "deps/a") +
+        dependency_entry("shared", "deps/shared"));
+    write_package(root + "/deps/a", "dep_a",
+        dependency_entry("shared", "../shared"));
+    write_package(root + "/deps/shared", "shared",
+        dependency_entry("leaf", "../leaf"));
+    write_package(root + "/deps/leaf", "leaf", "");
+}
+
+func make_broken(root string) throws os.Error {
+    write_package(root, "broken_root", dependency_entry("broken", "deps/broken"));
+    fs.create_dir_all(root + "/deps/broken/src", 0o777);
+    fs.write_text(root + "/deps/broken/lang.toml",
+        "schema_version = 1\n[package\n", 0o644);
+}
+
+// ---- options and loading ---------------------------------------------------
+
+func options(manifest string, has_depth bool, depth usize, duplicates bool,
+             stdlib bool, check_lock bool, json bool) projectdeps.DepsOptions {
+    return projectdeps.DepsOptions(project: manifest, has_max_depth: has_depth,
+        max_depth: depth, duplicates_only: duplicates, check_lock: check_lock,
+        show_stdlib: stdlib, json: json);
+}
+
+func inspect(manifest string, has_depth bool, depth usize, duplicates bool,
+             stdlib bool, check_lock bool, json bool) projectdeps.DepsResult {
+    var manager = source.manager();
+    return projectdeps.run(options(manifest, has_depth, depth, duplicates,
+        stdlib, check_lock, json), inout manager);
+}
+
+func load_project(manifest string,
+                  manager inout source.Manager) project.LoadSnapshot {
+    return project.load_snapshot(model.ProjectOptions(manifest: manifest,
+        std_source_root: option.Option[string].None,
+        std_binding_bundle: option.Option[string].None), inout manager,
+        frontcache.context("", ""));
+}
+
+func generate_lock(manifest string) bool {
+    var manager = source.manager();
+    let loaded = load_project(manifest, inout manager);
+    if !loaded.result.has_value {
+        return false;
+    }
+    try {
+        dependencylock.update(loaded, manager);
+        return true;
+    } catch problem dependencylock.Error {
+        return false;
+    }
+}
+
+// ---- expected text ---------------------------------------------------------
+
+func expected_tree(lock string) string {
+    return "root_probe (lang.toml)\n" +
+        "├── dep_a (deps/dep_a/lang.toml)\n" +
+        "│   └── dep_shared (deps/dep_shared/lang.toml)\n" +
+        "└── dep_b (deps/dep_b/lang.toml)\n" +
+        "    └── dep_shared (deps/dep_shared/lang.toml) (*)\n" +
+        "summary: packages 4, duplicates 1, lockfile: " + lock + "\n";
+}
+
+func expected_root_only(lock string) string {
+    return "root_probe (lang.toml)\n" +
+        "summary: packages 4, duplicates 1, lockfile: " + lock + "\n";
+}
+
+func expected_depth_one(lock string) string {
+    return "root_probe (lang.toml)\n" +
+        "├── dep_a (deps/dep_a/lang.toml)\n" +
+        "└── dep_b (deps/dep_b/lang.toml)\n" +
+        "summary: packages 4, duplicates 1, lockfile: " + lock + "\n";
+}
+
+// At --depth 2 the repeated dep_shared occurrences are both at the frontier:
+// neither subtree was expanded, so neither carries `(*)`.
+func expected_depth_two(lock string) string {
+    return "root_probe (lang.toml)\n" +
+        "├── dep_a (deps/dep_a/lang.toml)\n" +
+        "│   └── dep_shared (deps/dep_shared/lang.toml)\n" +
+        "└── dep_b (deps/dep_b/lang.toml)\n" +
+        "    └── dep_shared (deps/dep_shared/lang.toml)\n" +
+        "summary: packages 4, duplicates 1, lockfile: " + lock + "\n";
+}
+
+func expected_stdlib_tree(lock string) string {
+    return "root_probe (lang.toml)\n" +
+        "├── dep_a (deps/dep_a/lang.toml)\n" +
+        "│   ├── dep_shared (deps/dep_shared/lang.toml)\n" +
+        "│   │   ├── std/io\n" +
+        "│   │   └── std/vec\n" +
+        "│   └── std/vec\n" +
+        "├── dep_b (deps/dep_b/lang.toml)\n" +
+        "│   ├── dep_shared (deps/dep_shared/lang.toml) (*)\n" +
+        "│   ├── std/io\n" +
+        "│   └── std/vec\n" +
+        "└── std/io\n" +
+        "summary: packages 4, duplicates 1, lockfile: " + lock + "\n";
+}
+
+func expected_duplicates(lock string) string {
+    return "root_probe (lang.toml)\n" +
+        "duplicate dep_shared (deps/dep_shared/lang.toml) referenced by dep_a, dep_b\n" +
+        "summary: packages 4, duplicates 1, lockfile: " + lock + "\n";
+}
+
+// Root declares dep_a without importing it; dep_a declares dep_b, so both
+// must be discovered from the manifests alone.
+func expected_declared_tree() string {
+    return "declared_root (lang.toml)\n" +
+        "└── dep_a (deps/a/lang.toml)\n" +
+        "    └── dep_b (deps/b/lang.toml)\n" +
+        "summary: packages 3, duplicates 0, lockfile: missing\n";
+}
+
+// deps/shared_v1 and deps/shared_v2 both declare package.name = "shared" and
+// each has exactly one referrer.
+func expected_names_tree() string {
+    return "names_root (lang.toml)\n" +
+        "├── dep_a (deps/a/lang.toml)\n" +
+        "│   └── shared_v1 -> shared (deps/shared_v1/lang.toml)\n" +
+        "└── dep_b (deps/b/lang.toml)\n" +
+        "    └── shared_v2 -> shared (deps/shared_v2/lang.toml)\n" +
+        "summary: packages 5, duplicates 2, lockfile: missing\n";
+}
+
+func expected_names_duplicates() string {
+    return "names_root (lang.toml)\n" +
+        "duplicate shared (deps/shared_v1/lang.toml) referenced by dep_a\n" +
+        "duplicate shared (deps/shared_v2/lang.toml) referenced by dep_b\n" +
+        "summary: packages 5, duplicates 2, lockfile: missing\n";
+}
+
+// --depth 2: the shared node at the dep_a frontier printed no children, so the
+// later direct shared edge at depth 1 expands leaf instead of showing `(*)`.
+func expected_depth_truncated_tree() string {
+    return "depth_root (lang.toml)\n" +
+        "├── dep_a (deps/a/lang.toml)\n" +
+        "│   └── shared (deps/shared/lang.toml)\n" +
+        "└── shared (deps/shared/lang.toml)\n" +
+        "    └── leaf (deps/leaf/lang.toml)\n" +
+        "summary: packages 4, duplicates 1, lockfile: missing\n";
+}
+
+// Without --depth the first shared occurrence expands and the second is `(*)`.
+func expected_depth_full_tree() string {
+    return "depth_root (lang.toml)\n" +
+        "├── dep_a (deps/a/lang.toml)\n" +
+        "│   └── shared (deps/shared/lang.toml)\n" +
+        "│       └── leaf (deps/leaf/lang.toml)\n" +
+        "└── shared (deps/shared/lang.toml) (*)\n" +
+        "summary: packages 4, duplicates 1, lockfile: missing\n";
+}
+
+// ---- cases -----------------------------------------------------------------
+
+func tree_checks(state inout Checks, manifest string) throws os.Error {
+    let plain = inspect(manifest, false, 0, false, false, false, false);
+    check(inout state, "tree exit", plain.exit_code == 0);
+    check(inout state, "tree ok", plain.ok);
+    check(inout state, "tree stderr empty", plain.stderr == "");
+    check_text(inout state, "tree exact", plain.stdout, expected_tree("missing"));
+    check(inout state, "tree has no std without --stdlib",
+        !text.contains(plain.stdout, "std/"));
+
+    let root_only = inspect(manifest, true, 0, false, false, false, false);
+    check(inout state, "depth 0 exit", root_only.exit_code == 0);
+    check_text(inout state, "depth 0 root only", root_only.stdout,
+        expected_root_only("missing"));
+
+    let depth_one = inspect(manifest, true, 1, false, false, false, false);
+    check(inout state, "depth 1 exit", depth_one.exit_code == 0);
+    check_text(inout state, "depth 1 direct deps", depth_one.stdout,
+        expected_depth_one("missing"));
+
+    let depth_two = inspect(manifest, true, 2, false, false, false, false);
+    check_text(inout state, "depth 2 frontier", depth_two.stdout,
+        expected_depth_two("missing"));
+    let depth_three = inspect(manifest, true, 3, false, false, false, false);
+    check_text(inout state, "depth 3 expands diamond", depth_three.stdout,
+        expected_tree("missing"));
+
+    let many = inspect(manifest, true, 1000, false, false, false, false);
+    check_text(inout state, "depth bound accepted", many.stdout,
+        expected_tree("missing"));
+
+    let duplicates = inspect(manifest, false, 0, true, false, false, false);
+    check(inout state, "duplicates exit", duplicates.exit_code == 0);
+    check_text(inout state, "duplicates exact", duplicates.stdout,
+        expected_duplicates("missing"));
+
+    let stdlib = inspect(manifest, false, 0, false, true, false, false);
+    check(inout state, "stdlib exit", stdlib.exit_code == 0);
+    check_text(inout state, "stdlib exact", stdlib.stdout,
+        expected_stdlib_tree("missing"));
+
+    let shallow_stdlib = inspect(manifest, true, 1, false, true, false, false);
+    check(inout state, "stdlib depth 1 keeps std imports",
+        text.contains(shallow_stdlib.stdout, "std/io") &&
+        !text.contains(shallow_stdlib.stdout, "dep_shared"));
+
+    emit_section("main", plain.stdout);
+}
+
+func json_checks(state inout Checks, manifest string) throws os.Error {
+    let plain = inspect(manifest, false, 0, false, false, false, true);
+    check(inout state, "json exit", plain.exit_code == 0);
+    check(inout state, "json ok", plain.ok);
+    check(inout state, "json single line",
+        text.count(plain.stdout, "\n") == 1 &&
+        text.ends_with(plain.stdout, "\n"));
+    check(inout state, "json schema", text.contains(plain.stdout,
+        "\"schema_version\":1"));
+    check(inout state, "json root", text.contains(plain.stdout,
+        "\"root\":\"root_probe\""));
+    check(inout state, "json lock", text.contains(plain.stdout,
+        "\"lock_status\":\"missing\""));
+    check(inout state, "json ok field", text.contains(plain.stdout,
+        "\"ok\":true"));
+    emit("DEPS_JSON\tinspect\t" + text.trim(plain.stdout));
+
+    let missing = inspect(manifest, false, 0, false, false, true, true);
+    check(inout state, "json check missing exit", missing.exit_code == 1);
+    check(inout state, "json check missing ok", !missing.ok);
+    check(inout state, "json check missing keeps document",
+        text.contains(missing.stdout, "\"lock_status\":\"missing\"") &&
+        text.contains(missing.stdout, "\"ok\":false"));
+    check(inout state, "json check missing stderr", text.starts_with(
+        missing.stderr, "deps error: "));
+    emit("DEPS_JSON\tcheck_missing\t" + text.trim(missing.stdout));
+}
+
+func lock_checks(state inout Checks, manifest string) throws os.Error {
+    let missing = inspect(manifest, false, 0, false, false, true, false);
+    check(inout state, "check-lock missing exit", missing.exit_code == 1);
+    check(inout state, "check-lock missing ok", !missing.ok);
+    check(inout state, "check-lock missing message",
+        text.contains(missing.stderr, "lang.lock is missing"));
+    check(inout state, "check-lock missing still prints summary",
+        text.contains(missing.stdout, "lockfile: missing"));
+
+    // Without --check-lock a missing lockfile is reported but not an error.
+    let audit = inspect(manifest, false, 0, false, false, false, false);
+    check(inout state, "missing lock without check exits 0", audit.exit_code == 0);
+
+    check(inout state, "generate lock", generate_lock(manifest));
+
+    let synced = inspect(manifest, false, 0, false, false, true, false);
+    check(inout state, "check-lock in-sync exit", synced.exit_code == 0);
+    check(inout state, "check-lock in-sync ok", synced.ok);
+    check(inout state, "check-lock in-sync stderr empty", synced.stderr == "");
+    check_text(inout state, "check-lock in-sync tree", synced.stdout,
+        expected_tree("in-sync"));
+    let synced_json = inspect(manifest, false, 0, false, false, true, true);
+    check(inout state, "check-lock in-sync json exit",
+        synced_json.exit_code == 0);
+    check(inout state, "check-lock in-sync json fields",
+        text.contains(synced_json.stdout, "\"lock_status\":\"in-sync\"") &&
+        text.contains(synced_json.stdout, "\"ok\":true"));
+    emit("DEPS_JSON\tcheck_sync\t" + text.trim(synced_json.stdout));
+
+    fs.write_text(manifest_dir(manifest) + "/deps/dep_shared/src/main.wz",
+        shared_source_changed(), 0o644);
+    let stale = inspect(manifest, false, 0, false, false, true, false);
+    check(inout state, "check-lock stale exit", stale.exit_code == 1);
+    check(inout state, "check-lock stale ok", !stale.ok);
+    check(inout state, "check-lock stale message",
+        text.contains(stale.stderr, "differs"));
+    check_text(inout state, "check-lock stale tree", stale.stdout,
+        expected_tree("stale"));
+    let stale_json = inspect(manifest, false, 0, false, false, true, true);
+    check(inout state, "check-lock stale json exit", stale_json.exit_code == 1);
+    check(inout state, "check-lock stale json lock",
+        text.contains(stale_json.stdout, "\"lock_status\":\"stale\""));
+    emit("DEPS_JSON\tcheck_stale\t" + text.trim(stale_json.stdout));
+}
+
+func load_failure_checks(state inout Checks, root string) throws os.Error {
+    let missing = inspect(root + "/absent/lang.toml", false, 0, false, false,
+        false, false);
+    check(inout state, "load failure exit", missing.exit_code == 1);
+    check(inout state, "load failure ok", !missing.ok);
+    check(inout state, "load failure stderr",
+        text.starts_with(missing.stderr, "deps error: "));
+    check(inout state, "load failure no stdout", missing.stdout == "");
+
+    let missing_json = inspect(root + "/absent/lang.toml", false, 0, false,
+        false, false, true);
+    check(inout state, "load failure json exit", missing_json.exit_code == 1);
+    check(inout state, "load failure json ok field",
+        text.contains(missing_json.stdout, "\"ok\":false") &&
+        text.contains(missing_json.stdout, "\"error\":"));
+    check(inout state, "load failure json stderr",
+        text.starts_with(missing_json.stderr, "deps error: "));
+    emit("DEPS_JSON\tload_error\t" + text.trim(missing_json.stdout));
+}
+
+func manifest_dir(manifest string) string {
+    var slash i64 = -1;
+    for var index usize = 0; index < text.len(manifest); index += 1 {
+        if manifest[index] == 47 {
+            slash = i64(index);
+        }
+    }
+    if slash <= 0 {
+        return manifest;
+    }
+    return manifest[0:usize(slash)];
+}
+
+// ---- CLI argument parsing --------------------------------------------------
+
+func argv(parts Vec[string]) Vec[string] {
+    let out = ["woozyc", "deps"];
+    for part in parts {
+        vec.push(out, part);
+    }
+    return out;
+}
+
+func rejected(parts Vec[string]) bool {
+    let parsed = projectdeps.parse_arguments(argv(parts));
+    return !parsed.valid && text.starts_with(parsed.error, "E_DRIVER_ARGUMENT:");
+}
+
+func parse_checks(state inout Checks) throws os.Error {
+    let plain = projectdeps.parse_arguments(argv(["--project", "lang.toml"]));
+    check(inout state, "cli valid", plain.valid);
+    check(inout state, "cli project", plain.project == "lang.toml");
+    check(inout state, "cli defaults", !plain.has_max_depth &&
+        plain.max_depth == 0 && !plain.duplicates && !plain.stdlib &&
+        !plain.check_lock && !plain.json);
+
+    let full = projectdeps.parse_arguments(argv(["--project", "m", "--depth",
+        "1000", "--duplicates", "--stdlib", "--check-lock", "--format",
+        "json"]));
+    check(inout state, "cli full valid", full.valid);
+    check(inout state, "cli full depth", full.has_max_depth &&
+        full.max_depth == 1000);
+    check(inout state, "cli full flags", full.duplicates && full.stdlib &&
+        full.check_lock && full.json);
+
+    let zero = projectdeps.parse_arguments(argv(["--depth", "0", "--project",
+        "m"]));
+    check(inout state, "cli depth zero", zero.valid && zero.has_max_depth &&
+        zero.max_depth == 0);
+
+    check(inout state, "cli rejects depth 1001",
+        rejected(["--project", "m", "--depth", "1001"]));
+    check(inout state, "cli rejects depth overflow",
+        rejected(["--project", "m", "--depth", "18446744073709551616"]));
+    check(inout state, "cli rejects negative depth",
+        rejected(["--project", "m", "--depth", "-1"]));
+    check(inout state, "cli rejects non-decimal depth",
+        rejected(["--project", "m", "--depth", "two"]));
+    check(inout state, "cli rejects empty depth",
+        rejected(["--project", "m", "--depth"]));
+    check(inout state, "cli rejects duplicate depth",
+        rejected(["--project", "m", "--depth", "1", "--depth", "2"]));
+    check(inout state, "cli rejects duplicate project",
+        rejected(["--project", "a", "--project", "b"]));
+    check(inout state, "cli rejects duplicate duplicates flag",
+        rejected(["--project", "m", "--duplicates", "--duplicates"]));
+    check(inout state, "cli rejects duplicate format",
+        rejected(["--project", "m", "--format", "json", "--format", "json"]));
+    check(inout state, "cli rejects unknown flag",
+        rejected(["--project", "m", "--bogus"]));
+    check(inout state, "cli rejects positional",
+        rejected(["--project", "m", "extra"]));
+    check(inout state, "cli rejects missing project",
+        rejected(["--depth", "1"]));
+    check(inout state, "cli rejects no flags", rejected([]));
+    check(inout state, "cli rejects non-json format",
+        rejected(["--project", "m", "--format", "yaml"]));
+    check(inout state, "cli rejects flag as project",
+        rejected(["--project", "--depth", "1"]));
+    check(inout state, "cli rejects short args",
+        !projectdeps.parse_arguments(["woozyc"]).valid);
+}
+
+func graph_regression_checks(state inout Checks, root string) throws os.Error {
+    // 1. Declared-but-unimported dependency whose manifest declares another.
+    let declared_root = root + "/declared";
+    make_declared(declared_root);
+    let declared = inspect(declared_root + "/lang.toml", false, 0, false,
+        false, false, false);
+    check(inout state, "declared exit", declared.exit_code == 0);
+    check_text(inout state, "declared transitive tree", declared.stdout,
+        expected_declared_tree());
+    emit_section("declared", declared.stdout);
+    let declared_json = inspect(declared_root + "/lang.toml", false, 0, false,
+        false, false, true);
+    check(inout state, "declared json exit", declared_json.exit_code == 0);
+    check(inout state, "declared json has dep_b", text.contains(
+        declared_json.stdout, "\"name\":\"dep_b\""));
+    check(inout state, "declared json no duplicates", text.contains(
+        declared_json.stdout, "\"duplicates\":[]"));
+    emit("DEPS_JSON\tdeclared\t" + text.trim(declared_json.stdout));
+
+    // 2. Distinct directories that declare the same package.name.
+    let names_root = root + "/names";
+    make_names(names_root);
+    let names = inspect(names_root + "/lang.toml", false, 0, false, false,
+        false, false);
+    check(inout state, "same name tree exit", names.exit_code == 0);
+    check_text(inout state, "same name tree", names.stdout,
+        expected_names_tree());
+    emit_section("names", names.stdout);
+    let names_duplicates = inspect(names_root + "/lang.toml", false, 0, true,
+        false, false, false);
+    check_text(inout state, "same name duplicates", names_duplicates.stdout,
+        expected_names_duplicates());
+    emit_section("names_duplicates", names_duplicates.stdout);
+    let names_json = inspect(names_root + "/lang.toml", false, 0, false,
+        false, false, true);
+    check(inout state, "same name json exit", names_json.exit_code == 0);
+    check(inout state, "same name json keeps both paths",
+        text.contains(names_json.stdout,
+            "\"path\":\"deps/shared_v1/lang.toml\"") &&
+        text.contains(names_json.stdout,
+            "\"path\":\"deps/shared_v2/lang.toml\""));
+    emit("DEPS_JSON\tnames\t" + text.trim(names_json.stdout));
+
+    // 3. A shared node first seen at the --depth 2 frontier must still expand
+    // when it reappears at depth 1.
+    let depth_root = root + "/depth";
+    make_depth(depth_root);
+    let truncated = inspect(depth_root + "/lang.toml", true, 2, false, false,
+        false, false);
+    check(inout state, "depth frontier exit", truncated.exit_code == 0);
+    check_text(inout state, "depth frontier expands later",
+        truncated.stdout, expected_depth_truncated_tree());
+    check(inout state, "depth frontier has no star",
+        !text.contains(truncated.stdout, "(*)"));
+    emit_section("depth_truncated", truncated.stdout);
+    let full = inspect(depth_root + "/lang.toml", false, 0, false, false,
+        false, false);
+    check_text(inout state, "depth full diamond marker", full.stdout,
+        expected_depth_full_tree());
+    emit_section("depth_full", full.stdout);
+    let depth_json = inspect(depth_root + "/lang.toml", false, 0, false,
+        false, false, true);
+    emit("DEPS_JSON\tdepth\t" + text.trim(depth_json.stdout));
+
+    // 4. An unreadable/invalid manifest of a declared but unimported
+    // dependency is a clean load error, not a silent leaf.
+    let broken_root = root + "/broken";
+    make_broken(broken_root);
+    let broken = inspect(broken_root + "/lang.toml", false, 0, false, false,
+        false, false);
+    check(inout state, "broken manifest exit", broken.exit_code == 1);
+    check(inout state, "broken manifest ok", !broken.ok);
+    check(inout state, "broken manifest message", text.contains(
+        broken.stderr, "cannot load dependency manifest deps/broken/lang.toml"));
+    let broken_json = inspect(broken_root + "/lang.toml", false, 0, false,
+        false, false, true);
+    check(inout state, "broken manifest json", broken_json.exit_code == 1 &&
+        text.contains(broken_json.stdout, "\"ok\":false"));
+    emit("DEPS_JSON\tbroken\t" + text.trim(broken_json.stdout));
+}
+
+func main() i32 throws os.Error {
+    let root = fs.create_temp_dir("/tmp", "wz-deps-test");
+    defer { remove_tree(root); }
+    make_workspace(root);
+    let manifest = root + "/lang.toml";
+    var state = Checks(passed: 0, failed: 0);
+    parse_checks(inout state);
+    tree_checks(inout state, manifest);
+    json_checks(inout state, manifest);
+    lock_checks(inout state, manifest);
+    load_failure_checks(inout state, root);
+    graph_regression_checks(inout state, root);
+    io.println("PROJECT_DEPS passed=" +
+        strconv.format_i64(i64(state.passed)) + " failed=" +
+        strconv.format_i64(i64(state.failed)));
+    if state.failed != 0 {
+        return 1;
+    }
+    return 0;
+}

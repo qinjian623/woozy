@@ -556,3 +556,276 @@ func document_query(service Service, document Document, method string, line u64,
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// semantic tokens / signature help / code actions
+
+func semantic_tokens_query(service Service, id json.Value,
+                           params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let data = vec.empty[u64]();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let document = service.documents[index];
+            let snapshot = source_for_document(document);
+            var resolved = option.Option[model.ResolvedProject].None;
+            var typed = option.Option[hir.HirModule].None;
+            let slot = slot_index(service, work_key(document));
+            if slot < vec.len(service.slots) {
+                switch service.slots[slot].view {
+                    case option.Option.Some(view): {
+                        resolved = view.analysis.resolved;
+                        typed = view.analysis.typed;
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            let encoded = editornavigate.semantic_tokens(snapshot, resolved,
+                typed);
+            for value in encoded { vec.push(data, value); }
+        }
+    }
+    let values = vec.empty[json.Value]();
+    for var index usize = 0; index < vec.len(data); index += 1 {
+        vec.push(values, json_number(strconv.format_u64(data[index])));
+    }
+    return respond(service.output, id, "result",
+        json_object([member("data", json_array(values))]));
+}
+
+func signature_help_json(help editornavigate.SignatureHelpResult)
+    json.Value {
+    let signatures = vec.empty[json.Value]();
+    for signature in help.signatures {
+        let parameters = vec.empty[json.Value]();
+        for parameter in signature.parameters {
+            vec.push(parameters, json_object([
+                member("label", json_string(parameter.label))]));
+        }
+        vec.push(signatures, json_object([
+            member("label", json_string(signature.label)),
+            member("parameters", json_array(parameters))]));
+    }
+    return json_object([
+        member("signatures", json_array(signatures)),
+        member("activeSignature",
+            json_number(strconv.format_u64(help.active_signature))),
+        member("activeParameter",
+            json_number(strconv.format_u64(help.active_parameter)))]);
+}
+
+func signature_help_query(service Service, id json.Value,
+                          params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let position = field_or_null(params, "position");
+    let line = option.unwrap_or(field_integer(position, "line"), -1);
+    let character = option.unwrap_or(field_integer(position, "character"), -1);
+    if line < 0 || character < 0 {
+        return respond_error(service.output, id, -32602,
+            "Expected a valid position");
+    }
+    var result = json_null();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let document = service.documents[index];
+            let slot = slot_index(service, work_key(document));
+            var view = option.Option[View].None;
+            if slot < vec.len(service.slots) {
+                view = wait_for_view(service, slot);
+                if service.failed[0] {
+                    let ignored = respond_error(service.output, id, -32603,
+                        "Language server checks failed");
+                    return false;
+                }
+            }
+            var current = option.Option[model.Source].None;
+            var resolved = option.Option[model.ResolvedProject].None;
+            var typed = option.Option[hir.HirModule].None;
+            switch view {
+                case option.Option.Some(value): {
+                    if slot < vec.len(service.slots) &&
+                       value.generation ==
+                       service.slots[slot].work.generation {
+                        switch snapshot_for_path(value.analysis.sources,
+                                                 document.filename) {
+                            case option.Option.Some(snapshot): {
+                                current = option.Option[model.Source].Some(
+                                    snapshot);
+                                resolved = value.analysis.resolved;
+                                typed = value.analysis.typed;
+                            }
+                            case option.Option.None: {}
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+            let snapshot = query_snapshot(current, document);
+            switch position_byte(snapshot, u64(line), u64(character)) {
+                case option.Option.None: {}
+                case option.Option.Some(byte): {
+                    switch resolved {
+                        case option.Option.Some(project): {
+                            switch editornavigate.signature_help(snapshot,
+                                byte, project, typed) {
+                                case option.Option.None: {}
+                                case option.Option.Some(help): {
+                                    result = signature_help_json(help);
+                                }
+                            }
+                        }
+                        case option.Option.None: {}
+                    }
+                }
+            }
+        }
+    }
+    return respond(service.output, id, "result", result);
+}
+
+func code_action_kind_allowed(params json.Value, kind string) bool {
+    let context = field_or_null(params, "context");
+    let only = field_or_null(context, "only");
+    switch only {
+        case json.Value.Array(items): {
+            if vec.len(items) == 0 { return true; }
+            for item in items {
+                switch item {
+                    case json.Value.String(value): {
+                        if value == kind ||
+                           text.starts_with(kind, value + ".") {
+                            return true;
+                        }
+                    }
+                    case _: {}
+                }
+            }
+            return false;
+        }
+        case _: return true;
+    }
+}
+
+func code_action_json(service Service, uri string, snapshot model.Source,
+                      item editornavigate.CodeActionItem) json.Value {
+    let edits = vec.empty[json.Value]();
+    for edit in item.edits {
+        let range = span_range(snapshot, edit.span);
+        switch range {
+            case json.Value.Null: {}
+            case _: {
+                vec.push(edits, json_object([
+                    member("range", range),
+                    member("newText", json_string(edit.new_text))]));
+            }
+        }
+    }
+    var target = uri;
+    let from_snapshot = snapshot_uri(service, snapshot);
+    if from_snapshot != "" { target = from_snapshot; }
+    let changes = vec.empty[json.Member]();
+    if target != "" && vec.len(edits) != 0 {
+        vec.push(changes, member(target, json_array(edits)));
+    }
+    return json_object([
+        member("title", json_string(item.title)),
+        member("kind", json_string(item.kind)),
+        member("isPreferred", json_bool(item.is_preferred)),
+        member("edit", json_object([
+            member("changes", json_object(changes))]))]);
+}
+
+func code_action_query(service Service, id json.Value,
+                       params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let selection = field_or_null(params, "range");
+    let start = field_or_null(selection, "start");
+    let end = field_or_null(selection, "end");
+    let start_line = option.unwrap_or(field_integer(start, "line"), -1);
+    let start_character =
+        option.unwrap_or(field_integer(start, "character"), -1);
+    let end_line = option.unwrap_or(field_integer(end, "line"), -1);
+    let end_character = option.unwrap_or(field_integer(end, "character"), -1);
+    if start_line < 0 || start_character < 0 || end_line < 0 ||
+       end_character < 0 {
+        return respond_error(service.output, id, -32602,
+            "Expected a valid range");
+    }
+    let items = vec.empty[json.Value]();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let document = service.documents[index];
+            let slot = slot_index(service, work_key(document));
+            var view = option.Option[View].None;
+            if slot < vec.len(service.slots) {
+                view = wait_for_view(service, slot);
+                if service.failed[0] {
+                    let ignored = respond_error(service.output, id, -32603,
+                        "Language server checks failed");
+                    return false;
+                }
+            }
+            var current = option.Option[model.Source].None;
+            var resolved = option.Option[model.ResolvedProject].None;
+            switch view {
+                case option.Option.Some(value): {
+                    if slot < vec.len(service.slots) &&
+                       value.generation ==
+                       service.slots[slot].work.generation {
+                        switch snapshot_for_path(value.analysis.sources,
+                                                 document.filename) {
+                            case option.Option.Some(snapshot): {
+                                current = option.Option[model.Source].Some(
+                                    snapshot);
+                                resolved = value.analysis.resolved;
+                            }
+                            case option.Option.None: {}
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+            let snapshot = query_snapshot(current, document);
+            var range_begin = u64(0);
+            var range_end = u64(0);
+            switch position_byte(snapshot, u64(start_line),
+                                 u64(start_character)) {
+                case option.Option.Some(value): range_begin = value;
+                case option.Option.None: {}
+            }
+            switch position_byte(snapshot, u64(end_line),
+                                 u64(end_character)) {
+                case option.Option.Some(value): range_end = value;
+                case option.Option.None: {}
+            }
+            for action in editornavigate.code_actions(snapshot, range_begin,
+                range_end, resolved) {
+                if !code_action_kind_allowed(params, action.kind) { continue; }
+                vec.push(items, code_action_json(service, uri, snapshot,
+                    action));
+            }
+        }
+    }
+    return respond(service.output, id, "result", json_array(items));
+}

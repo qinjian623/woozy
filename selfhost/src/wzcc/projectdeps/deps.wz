@@ -1,0 +1,903 @@
+// Project dependency graph inspection and lockfile auditing.
+//
+// `woozyc deps` loads the main project front end exactly like the driver does
+// (no semantic analysis, no native code) and then walks the manifest graph,
+// loading every declared source dependency manifest with manifest.load. That
+// matters because project.load_snapshot only loads manifests of dependencies
+// that source code actually imports: a declared but never-imported dependency
+// still contributes its own declared dependencies to the report.
+//
+// The report contains:
+// * a normalized package graph built from the main manifest and every
+//   transitive manifest dependency, with paths normalized relative to the
+//   project root and dependencies sorted by (name, path),
+// * the distinct `std/*` imports of each package, collected from the parsed
+//   import nodes of the modules that belong to that package,
+// * shared/duplicate dependencies: packages reached through more than one
+//   parent, packages declared under more than one name, and distinct
+//   directories that declare the same `package.name`,
+// * the lang.lock status evaluated with dependencylock.check.
+//
+// Tree rendering marks packages that are already being expanded (cycle) or
+// were fully expanded earlier (diamond) as `(*)`, so the output is finite. A
+// package only counts as expanded after its children were printed, so a node
+// that first appears at a --depth frontier can still expand later at a
+// shallower depth. The JSON document is compact RFC 8259 and uses std/json for
+// string escaping.
+//
+// The argument parser lives here (instead of only in cli/args.wz) so the exact
+// rejections the CLI produces can be tested without linking the whole driver.
+package projectdeps;
+
+import "app/wzcc/dependencylock" as dependencylock;
+import "app/wzcc/frontcache" as frontcache;
+import "app/wzcc/manifest" as manifest;
+import "app/wzcc/model" as model;
+import "app/wzcc/paths" as paths;
+import "app/wzcc/project" as project;
+import "app/wzcc/render" as render;
+import "app/wzcc/source" as source;
+import "std/fs" as fs;
+import "std/json" as json;
+import "std/option" as option;
+import "std/os" as os;
+import "std/path" as path;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// --depth is capped so the recursive tree renderer cannot be driven into a
+// stack overflow by a single flag value.
+pub const MAX_DEPTH usize = 1000;
+
+const NONE usize = ~usize(0);
+
+const DEPS_USAGE string =
+    "E_DRIVER_ARGUMENT: use deps --project MANIFEST [--depth N] [--duplicates] [--stdlib] [--check-lock] [--format json]";
+
+pub struct DepsOptions {
+    // Manifest path, for example "lang.toml".
+    pub project string;
+    // has_max_depth distinguishes "no --depth" (unlimited) from --depth 0
+    // (root package only).
+    pub has_max_depth bool;
+    pub max_depth usize;
+    pub duplicates_only bool;
+    pub check_lock bool;
+    pub show_stdlib bool;
+    pub json bool;
+}
+
+pub struct DepsResult {
+    pub ok bool;
+    pub exit_code i32;
+    pub stdout string;
+    pub stderr string;
+}
+
+// Parsed form of the `deps` command line. cli/args.wz forwards these fields so
+// the CLI and the tests use one parser.
+pub struct CliOptions {
+    pub valid bool;
+    pub error string;
+    pub project string;
+    pub has_max_depth bool;
+    pub max_depth usize;
+    pub duplicates bool;
+    pub stdlib bool;
+    pub check_lock bool;
+    pub json bool;
+}
+
+pub func default_cli() CliOptions {
+    return CliOptions(valid: false, error: DEPS_USAGE, project: "",
+        has_max_depth: false, max_depth: 0, duplicates: false, stdlib: false,
+        check_lock: false, json: false);
+}
+
+func not_flag(value string) bool {
+    return text.len(value) > 0 && value[0] != 45;
+}
+
+// Unsigned decimal, including "0". A value that does not parse or that is
+// larger than MAX_DEPTH becomes None, so the parser rejects overflow and
+// out-of-range spellings identically.
+func parse_depth(value string) option.Option[usize] {
+    if value == "" {
+        return option.Option[usize].None;
+    }
+    for byte in text.bytes(value) {
+        if byte < 48 || byte > 57 {
+            return option.Option[usize].None;
+        }
+    }
+    var parsed u64 = 0;
+    try {
+        parsed = strconv.parse_u64(value);
+    } catch problem strconv.Error {
+        return option.Option[usize].None;
+    }
+    if parsed > u64(MAX_DEPTH) {
+        return option.Option[usize].None;
+    }
+    return option.Option[usize].Some(usize(parsed));
+}
+
+// args is the raw argv including the program name and the "deps" command.
+// Duplicate flags, negative or non-decimal --depth values, unknown flags and a
+// missing --project all leave valid false with an E_DRIVER_ARGUMENT message.
+pub func parse_arguments(args Vec[string]) CliOptions {
+    var options = default_cli();
+    if vec.len(args) <= 2 {
+        return options;
+    }
+    var index usize = 2;
+    for index < vec.len(args) {
+        let argument = args[index];
+        var next = "";
+        if index + 1 < vec.len(args) {
+            next = args[index + 1];
+        }
+        if argument == "--project" && options.project == "" && not_flag(next) {
+            options.project = next;
+            index += 1;
+        } else if argument == "--depth" && !options.has_max_depth {
+            switch parse_depth(next) {
+                case option.Option.Some(value): {
+                    options.has_max_depth = true;
+                    options.max_depth = value;
+                    index += 1;
+                }
+                case option.Option.None: {
+                    options.error = "E_DRIVER_ARGUMENT: deps --depth must be a decimal integer between 0 and " +
+                        strconv.format_u64(u64(MAX_DEPTH));
+                    return options;
+                }
+            }
+        } else if argument == "--duplicates" && !options.duplicates {
+            options.duplicates = true;
+        } else if argument == "--stdlib" && !options.stdlib {
+            options.stdlib = true;
+        } else if argument == "--check-lock" && !options.check_lock {
+            options.check_lock = true;
+        } else if argument == "--format" && next == "json" && !options.json {
+            options.json = true;
+            index += 1;
+        } else {
+            return options;
+        }
+        index += 1;
+    }
+    if options.project == "" {
+        return options;
+    }
+    options.valid = true;
+    return options;
+}
+
+// ---- graph model -----------------------------------------------------------
+
+struct DepEdge {
+    name string;
+    kind string;
+    path string;
+    target usize;
+}
+
+struct Package {
+    name string;
+    manifest string;
+    root_key string;
+    is_root bool;
+    deps Vec[DepEdge];
+    stdlib Vec[string];
+}
+
+struct Duplicate {
+    name string;
+    path string;
+    referrers Vec[string];
+}
+
+struct DepsGraph {
+    root usize;
+    packages Vec[Package];
+    duplicates Vec[Duplicate];
+}
+
+struct BuildState {
+    root string;
+    main_manifest string;
+    project_value model.Project;
+    // Seeded with the manifests project.load_snapshot already parsed; further
+    // declared dependency manifests are appended with manifest.load.
+    configs Vec[model.ManifestConfig];
+    package_index Vec[usize];
+    packages Vec[Package];
+    failed bool;
+    error string;
+}
+
+struct BuildOutcome {
+    graph DepsGraph;
+    ok bool;
+    error string;
+}
+
+struct TreeState {
+    out string;
+    // ancestors is the active recursion stack: a link back to it is a cycle.
+    ancestors Vec[bool];
+    // expanded is set only after a package's children were actually printed.
+    expanded Vec[bool];
+    has_max_depth bool;
+    max_depth usize;
+    with_stdlib bool;
+}
+
+struct TreeChild {
+    label string;
+    target usize;
+}
+
+// ---- small helpers ---------------------------------------------------------
+
+func canonical_or(value string) string {
+    try {
+        return paths.canonical(value);
+    } catch problem os.Error {
+        return path.clean(value);
+    }
+}
+
+func push_unique(values Vec[string], value string) {
+    for item in values {
+        if item == value {
+            return;
+        }
+    }
+    vec.push(values, value);
+}
+
+func push_unique_index(values Vec[usize], value usize) {
+    for item in values {
+        if item == value {
+            return;
+        }
+    }
+    vec.push(values, value);
+}
+
+func sort_strings(values Vec[string]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var next = index;
+        for next > 0 && value < values[next - 1] {
+            values[next] = values[next - 1];
+            next -= 1;
+        }
+        values[next] = value;
+    }
+}
+
+// Path of filename relative to root, matching the spelling dependencylock uses
+// for lang.lock rows.
+func relative(root string, filename string) string {
+    let base = text.split(root, "/");
+    let parts = text.split(filename, "/");
+    var common usize = 0;
+    for common < vec.len(base) && common < vec.len(parts) && base[common] == parts[common] {
+        common += 1;
+    }
+    return text.repeat("../", vec.len(base) - common) + text.join(parts[common:], "/");
+}
+
+func quote(value string) string {
+    try {
+        return json.serialize(json.Value.String(value));
+    } catch problem json.Error {
+        return "\"\"";
+    }
+}
+
+// ---- graph construction ----------------------------------------------------
+
+func dependency_before(left DepEdge, right DepEdge) bool {
+    if left.name != right.name {
+        return left.name < right.name;
+    }
+    return left.path < right.path;
+}
+
+func sort_dependencies(values Vec[DepEdge]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var next = index;
+        for next > 0 && dependency_before(value, values[next - 1]) {
+            values[next] = values[next - 1];
+            next -= 1;
+        }
+        values[next] = value;
+    }
+}
+
+func new_package(name string, manifest string, root_key string,
+                 is_root bool) Package {
+    return Package(name: name, manifest: manifest, root_key: root_key,
+        is_root: is_root, deps: vec.empty[DepEdge](),
+        stdlib: vec.empty[string]());
+}
+
+// Index of an already parsed manifest, or NONE. Manifests are canonicalized
+// exactly like project.wz does before they are compared.
+func config_index_of(configs Vec[model.ManifestConfig], manifest_path string) usize {
+    for var index usize = 0; index < vec.len(configs); index += 1 {
+        if configs[index].manifest == manifest_path {
+            return index;
+        }
+    }
+    return NONE;
+}
+
+// Parse one declared dependency manifest with the production manifest loader.
+// The config is appended before its own dependencies are walked, so a manifest
+// cycle terminates: an already parsed path is always found in the cache. A
+// manifest that is unreadable or invalid aborts the graph with a clean error.
+func load_config(state inout BuildState, manager inout source.Manager,
+                 manifest_path string) usize {
+    let known = config_index_of(state.configs, manifest_path);
+    if known != NONE {
+        return known;
+    }
+    let loaded = manifest.load(manifest_path, manifest_path == state.main_manifest,
+        inout manager);
+    if !render.succeeded(loaded.state, loaded.has_value, loaded.diagnostics) {
+        var message = "invalid dependency manifest";
+        if vec.len(loaded.diagnostics) != 0 {
+            message = loaded.diagnostics[0].message;
+        }
+        state.failed = true;
+        state.error = "cannot load dependency manifest " +
+            relative(state.root, manifest_path) + ": " + message;
+        return NONE;
+    }
+    let index = vec.len(state.configs);
+    vec.push(state.configs, loaded.value);
+    vec.push(state.package_index, NONE);
+    return index;
+}
+
+// A declared source dependency without a lang.toml is still a package (the
+// project loader treats its directory as the module root). Two aliases of the
+// same directory are merged by their canonical root.
+func find_fallback(state inout BuildState, key string) usize {
+    for var index usize = 0; index < vec.len(state.packages); index += 1 {
+        if state.packages[index].root_key == key {
+            return index;
+        }
+    }
+    return NONE;
+}
+
+// Config packages are created once and indexed before their dependencies are
+// walked, so a manifest cycle still terminates. Declared source dependencies
+// are loaded recursively even when no source file imports them, because
+// project.load_snapshot only parses manifests for imported dependencies.
+func package_for(state inout BuildState, manager inout source.Manager,
+                 config_index usize) usize {
+    if state.package_index[config_index] != NONE {
+        return state.package_index[config_index];
+    }
+    let config = state.configs[config_index];
+    let index = vec.len(state.packages);
+    state.package_index[config_index] = index;
+    vec.push(state.packages, new_package(config.package_name,
+        relative(state.root, config.manifest), canonical_or(config.root),
+        config_index == 0));
+    let dependencies = vec.empty[DepEdge]();
+    for dependency in config.dependencies {
+        if state.failed {
+            break;
+        }
+        let source = path.clean(dependency.source);
+        var display = source;
+        if dependency.kind != "source" && dependency.binding != "" {
+            display = path.clean(dependency.binding);
+        }
+        let dep_path = relative(state.root, display);
+        var target = NONE;
+        if dependency.kind == "source" {
+            let manifest_path = paths.join(source, "lang.toml");
+            var present = false;
+            try {
+                present = fs.exists(manifest_path);
+            } catch problem os.Error {
+                state.failed = true;
+                state.error = "cannot read dependency manifest " + dep_path +
+                    "/lang.toml";
+                break;
+            }
+            if present {
+                let candidate = canonical_or(manifest_path);
+                let other = load_config(inout state, inout manager, candidate);
+                if other == NONE {
+                    break;
+                }
+                target = package_for(inout state, inout manager, other);
+            } else {
+                target = find_fallback(inout state, canonical_or(source));
+            }
+        }
+        if state.failed {
+            break;
+        }
+        if target == NONE {
+            target = vec.len(state.packages);
+            var manifest_display = dep_path;
+            if dependency.kind == "source" {
+                manifest_display = dep_path + "/lang.toml";
+            }
+            vec.push(state.packages, new_package(dependency.name,
+                manifest_display, canonical_or(display), false));
+        }
+        vec.push(dependencies, DepEdge(name: dependency.name,
+            kind: dependency.kind, path: dep_path, target: target));
+    }
+    sort_dependencies(dependencies);
+    state.packages[index].deps = dependencies;
+    return index;
+}
+
+// The owning package is the one with the longest canonical source root that is
+// a path prefix of the module identity. Longest wins so a dependency nested
+// inside the project directory is not attributed to the root package.
+func owner_of(packages Vec[Package], identity string) usize {
+    var best = NONE;
+    var best_length usize = 0;
+    for var index usize = 0; index < vec.len(packages); index += 1 {
+        let key = packages[index].root_key;
+        if key == "" {
+            continue;
+        }
+        let prefix = "source:" + key;
+        var boundary = prefix + "/";
+        if text.ends_with(prefix, "/") {
+            boundary = prefix;
+        }
+        if identity == prefix || text.starts_with(identity, boundary) {
+            let length = text.byte_len(key);
+            if best == NONE || length > best_length {
+                best = index;
+                best_length = length;
+            }
+        }
+    }
+    return best;
+}
+
+func collect_stdlib(project_value model.Project, module model.Module,
+                    out Vec[string]) {
+    for file_index in module.files {
+        let parsed = project_value.files[file_index];
+        let file_node = parsed.nodes[parsed.root];
+        for node_id in file_node.children {
+            let node = parsed.nodes[node_id];
+            if model.ast_kind_id(node.kind) != model.ast_kind_id(model.AstKind.Import) {
+                continue;
+            }
+            let position = node.token_begin + 1;
+            if position >= vec.len(parsed.lexed.tokens) {
+                continue;
+            }
+            let token = parsed.lexed.tokens[position];
+            if !token.has_string_value {
+                continue;
+            }
+            if text.starts_with(token.string_value, "std/") {
+                push_unique(out, token.string_value);
+            }
+        }
+    }
+}
+
+func assign_stdlib(state inout BuildState) {
+    for module in state.project_value.modules {
+        if vec.len(module.files) == 0 {
+            continue;
+        }
+        let owner = owner_of(state.packages, module.identity);
+        if owner == NONE {
+            continue;
+        }
+        collect_stdlib(state.project_value, module, state.packages[owner].stdlib);
+    }
+    for var index usize = 0; index < vec.len(state.packages); index += 1 {
+        sort_strings(state.packages[index].stdlib);
+    }
+}
+
+func find_duplicates(packages Vec[Package]) Vec[Duplicate] {
+    let targets = vec.empty[usize]();
+    let parents = vec.empty[Vec[usize]]();
+    let names = vec.empty[Vec[string]]();
+    for var parent usize = 0; parent < vec.len(packages); parent += 1 {
+        for dependency in packages[parent].deps {
+            var slot = NONE;
+            for var index usize = 0; index < vec.len(targets); index += 1 {
+                if targets[index] == dependency.target {
+                    slot = index;
+                    break;
+                }
+            }
+            if slot == NONE {
+                slot = vec.len(targets);
+                vec.push(targets, dependency.target);
+                vec.push(parents, vec.empty[usize]());
+                vec.push(names, vec.empty[string]());
+            }
+            push_unique_index(parents[slot], parent);
+            push_unique(names[slot], dependency.name);
+        }
+    }
+    let duplicates = vec.empty[Duplicate]();
+    let flagged = vec.make[bool](vec.len(targets), false);
+    for var index usize = 0; index < vec.len(targets); index += 1 {
+        if vec.len(parents[index]) > 1 || vec.len(names[index]) > 1 {
+            flagged[index] = true;
+        }
+    }
+    // Distinct directories that declare the same package.name are duplicates
+    // even when each one has a single referrer. Grouping by target alone would
+    // miss deps/x and deps/y both declaring package.name = "shared".
+    let name_keys = vec.empty[string]();
+    let name_targets = vec.empty[Vec[usize]]();
+    for var index usize = 0; index < vec.len(targets); index += 1 {
+        let name = packages[targets[index]].name;
+        var slot = NONE;
+        for var other usize = 0; other < vec.len(name_keys); other += 1 {
+            if name_keys[other] == name {
+                slot = other;
+                break;
+            }
+        }
+        if slot == NONE {
+            slot = vec.len(name_keys);
+            vec.push(name_keys, name);
+            vec.push(name_targets, vec.empty[usize]());
+        }
+        push_unique_index(name_targets[slot], targets[index]);
+    }
+    for var slot usize = 0; slot < vec.len(name_keys); slot += 1 {
+        if vec.len(name_targets[slot]) <= 1 {
+            continue;
+        }
+        for target in name_targets[slot] {
+            for var index usize = 0; index < vec.len(targets); index += 1 {
+                if targets[index] == target {
+                    flagged[index] = true;
+                }
+            }
+        }
+    }
+    for var index usize = 0; index < vec.len(targets); index += 1 {
+        if !flagged[index] {
+            continue;
+        }
+        let referrers = vec.empty[string]();
+        for parent in parents[index] {
+            push_unique(referrers, packages[parent].name);
+        }
+        sort_strings(referrers);
+        let target = packages[targets[index]];
+        vec.push(duplicates, Duplicate(name: target.name, path: target.manifest,
+            referrers: referrers));
+    }
+    for var position usize = 1; position < vec.len(duplicates); position += 1 {
+        let value = duplicates[position];
+        var next = position;
+        for next > 0 && duplicate_before(value, duplicates[next - 1]) {
+            duplicates[next] = duplicates[next - 1];
+            next -= 1;
+        }
+        duplicates[next] = value;
+    }
+    return duplicates;
+}
+
+func duplicate_before(left Duplicate, right Duplicate) bool {
+    if left.name != right.name {
+        return left.name < right.name;
+    }
+    return left.path < right.path;
+}
+
+func build(loaded project.LoadSnapshot,
+           manager inout source.Manager) BuildOutcome {
+    let project_value = loaded.result.value;
+    var main_manifest = "";
+    if vec.len(loaded.manifests) != 0 {
+        main_manifest = loaded.manifests[0].manifest;
+    }
+    var state = BuildState(root: project_value.root, main_manifest: main_manifest,
+        project_value: project_value, configs: loaded.manifests,
+        package_index: vec.make[usize](vec.len(loaded.manifests), NONE),
+        packages: vec.empty[Package](), failed: false, error: "");
+    let empty = vec.empty[Duplicate]();
+    if vec.len(loaded.manifests) == 0 {
+        return BuildOutcome(graph: DepsGraph(root: 0, packages: state.packages,
+            duplicates: empty), ok: true, error: "");
+    }
+    let root = package_for(inout state, inout manager, 0);
+    if state.failed {
+        return BuildOutcome(graph: DepsGraph(root: 0, packages: state.packages,
+            duplicates: empty), ok: false, error: state.error);
+    }
+    assign_stdlib(inout state);
+    return BuildOutcome(graph: DepsGraph(root: root, packages: state.packages,
+        duplicates: find_duplicates(state.packages)), ok: true, error: "");
+}
+
+// ---- tree rendering --------------------------------------------------------
+
+func tree_children(packages Vec[Package], index usize,
+                   with_stdlib bool) Vec[TreeChild] {
+    let out = vec.empty[TreeChild]();
+    for dependency in packages[index].deps {
+        let target = packages[dependency.target];
+        var label = target.name + " (" + target.manifest + ")";
+        if dependency.name != target.name {
+            label = dependency.name + " -> " + label;
+        }
+        vec.push(out, TreeChild(label: label, target: dependency.target));
+    }
+    if with_stdlib {
+        for name in packages[index].stdlib {
+            vec.push(out, TreeChild(label: name, target: NONE));
+        }
+    }
+    return out;
+}
+
+func tree_visit(state inout TreeState, packages Vec[Package], index usize,
+                prefix string, depth usize) {
+    if state.has_max_depth && depth >= state.max_depth {
+        return;
+    }
+    // This node is not truncated, so its subtree is complete: a later repeat is
+    // a diamond/cycle and gets `(*)`. A node at the --depth frontier returns
+    // above and is deliberately NOT marked, so it can still expand if it
+    // reappears at a shallower depth.
+    state.expanded[index] = true;
+    let children = tree_children(packages, index, state.with_stdlib);
+    if vec.len(children) == 0 {
+        return;
+    }
+    for var position usize = 0; position < vec.len(children); position += 1 {
+        let child = children[position];
+        let last = position + 1 == vec.len(children);
+        var connector = "├── ";
+        if last {
+            connector = "└── ";
+        }
+        var suffix = "";
+        var recurse = false;
+        if child.target != NONE {
+            if state.ancestors[child.target] || state.expanded[child.target] {
+                suffix = " (*)";
+            } else {
+                recurse = true;
+            }
+        }
+        state.out = state.out + prefix + connector + child.label + suffix + "\n";
+        if recurse {
+            state.ancestors[child.target] = true;
+            var next_prefix = prefix + "│   ";
+            if last {
+                next_prefix = prefix + "    ";
+            }
+            tree_visit(inout state, packages, child.target, next_prefix,
+                depth + 1);
+            state.ancestors[child.target] = false;
+        }
+    }
+}
+
+func summary_line(graph DepsGraph, lock_status string) string {
+    return "summary: packages " + strconv.format_u64(u64(vec.len(graph.packages))) +
+        ", duplicates " + strconv.format_u64(u64(vec.len(graph.duplicates))) +
+        ", lockfile: " + lock_status;
+}
+
+func text_document(graph DepsGraph, lock_status string,
+                   options DepsOptions) string {
+    if vec.len(graph.packages) == 0 {
+        return summary_line(graph, lock_status);
+    }
+    let root = graph.packages[graph.root];
+    var out = root.name + " (" + root.manifest + ")\n";
+    if options.duplicates_only {
+        if vec.len(graph.duplicates) == 0 {
+            out += "duplicates: none\n";
+        }
+        for duplicate in graph.duplicates {
+            out += "duplicate " + duplicate.name + " (" + duplicate.path +
+                ") referenced by " + text.join(duplicate.referrers, ", ") + "\n";
+        }
+    } else {
+        var tree = TreeState(out: "",
+            ancestors: vec.make[bool](vec.len(graph.packages), false),
+            expanded: vec.make[bool](vec.len(graph.packages), false),
+            has_max_depth: options.has_max_depth,
+            max_depth: options.max_depth, with_stdlib: options.show_stdlib);
+        tree.ancestors[graph.root] = true;
+        tree_visit(inout tree, graph.packages, graph.root, "", 0);
+        out += tree.out;
+    }
+    return out + summary_line(graph, lock_status);
+}
+
+// ---- JSON rendering --------------------------------------------------------
+
+func string_array(values Vec[string]) string {
+    var out = "[";
+    for var index usize = 0; index < vec.len(values); index += 1 {
+        if index != 0 {
+            out += ",";
+        }
+        out += quote(values[index]);
+    }
+    return out + "]";
+}
+
+func bool_text(value bool) string {
+    if value {
+        return "true";
+    }
+    return "false";
+}
+
+func package_json(package_value Package) string {
+    var out = "{\"name\":" + quote(package_value.name) + ",\"manifest\":" +
+        quote(package_value.manifest) + ",\"is_root\":" +
+        bool_text(package_value.is_root) + ",\"dependencies\":[";
+    for var index usize = 0; index < vec.len(package_value.deps); index += 1 {
+        if index != 0 {
+            out += ",";
+        }
+        let dependency = package_value.deps[index];
+        out += "{\"name\":" + quote(dependency.name) + ",\"kind\":" +
+            quote(dependency.kind) + ",\"path\":" + quote(dependency.path) + "}";
+    }
+    return out + "],\"stdlib_imports\":" + string_array(package_value.stdlib) + "}";
+}
+
+func package_before(left Package, right Package) bool {
+    if left.name != right.name {
+        return left.name < right.name;
+    }
+    return left.manifest < right.manifest;
+}
+
+func package_order(packages Vec[Package]) Vec[usize] {
+    let order = vec.empty[usize]();
+    for var index usize = 0; index < vec.len(packages); index += 1 {
+        vec.push(order, index);
+    }
+    for var position usize = 1; position < vec.len(order); position += 1 {
+        let value = order[position];
+        var next = position;
+        for next > 0 && package_before(packages[value], packages[order[next - 1]]) {
+            order[next] = order[next - 1];
+            next -= 1;
+        }
+        order[next] = value;
+    }
+    return order;
+}
+
+func json_document(graph DepsGraph, lock_status string, ok bool) string {
+    var root_name = "";
+    if vec.len(graph.packages) != 0 {
+        root_name = graph.packages[graph.root].name;
+    }
+    var out = "{\"schema_version\":1,\"root\":" + quote(root_name) +
+        ",\"lock_status\":" + quote(lock_status) + ",\"packages\":[";
+    let order = package_order(graph.packages);
+    for var position usize = 0; position < vec.len(order); position += 1 {
+        if position != 0 {
+            out += ",";
+        }
+        out += package_json(graph.packages[order[position]]);
+    }
+    out += "],\"duplicates\":[";
+    for var index usize = 0; index < vec.len(graph.duplicates); index += 1 {
+        if index != 0 {
+            out += ",";
+        }
+        let duplicate = graph.duplicates[index];
+        out += "{\"name\":" + quote(duplicate.name) + ",\"path\":" +
+            quote(duplicate.path) + ",\"referrers\":" +
+            string_array(duplicate.referrers) + "}";
+    }
+    return out + "],\"ok\":" + bool_text(ok) + "}";
+}
+
+// ---- lockfile analysis -----------------------------------------------------
+
+func lock_status(loaded project.LoadSnapshot, manager source.Manager) string {
+    try {
+        dependencylock.check(loaded, manager, true);
+        return "in-sync";
+    } catch problem dependencylock.Error {
+        switch problem {
+            case dependencylock.Error.Missing: return "missing";
+            case dependencylock.Error.Changed: return "stale";
+            case dependencylock.Error.Unsupported: return "unsupported";
+            case dependencylock.Error.Io: return "error";
+        }
+    }
+}
+
+func lock_message(lock string) string {
+    switch lock {
+        case "missing": return "deps error: lang.lock is missing; run woozyc lock --project MANIFEST";
+        case "stale": return "deps error: lang.lock differs from the dependency snapshot; run woozyc lock --project MANIFEST";
+        case "unsupported": return "deps error: lang.lock cannot pin native or binding dependencies";
+        default: return "deps error: cannot read or compare lang.lock";
+    }
+}
+
+// ---- entry point -----------------------------------------------------------
+
+func failure_result(options DepsOptions, message string) DepsResult {
+    var result = DepsResult(ok: false, exit_code: 1, stdout: "",
+        stderr: "deps error: " + message);
+    if options.json {
+        result.stdout = "{\"schema_version\":1,\"root\":\"\",\"lock_status\":\"error\"," +
+            "\"packages\":[],\"duplicates\":[],\"ok\":false,\"error\":" +
+            quote(message) + "}\n";
+    }
+    return result;
+}
+
+func load_failure(options DepsOptions, loaded project.LoadSnapshot) DepsResult {
+    var message = "cannot load project manifest";
+    if vec.len(loaded.result.diagnostics) != 0 {
+        message = loaded.result.diagnostics[0].message;
+    }
+    return failure_result(options, message);
+}
+
+pub func run(input DepsOptions, manager inout source.Manager) DepsResult {
+    var options = input;
+    if options.has_max_depth && options.max_depth > MAX_DEPTH {
+        options.max_depth = MAX_DEPTH;
+    }
+    let project_options = model.ProjectOptions(manifest: options.project,
+        std_source_root: option.Option[string].None,
+        std_binding_bundle: option.Option[string].None);
+    let loaded = project.load_snapshot(project_options, inout manager,
+        frontcache.context("", ""));
+    if !loaded.result.has_value {
+        return load_failure(options, loaded);
+    }
+    let outcome = build(loaded, inout manager);
+    if !outcome.ok {
+        return failure_result(options, outcome.error);
+    }
+    let graph = outcome.graph;
+    let lock = lock_status(loaded, manager);
+    let checked = options.check_lock && lock != "in-sync";
+    let ok = !checked;
+    var result = DepsResult(ok: ok, exit_code: 0, stdout: "", stderr: "");
+    if checked {
+        result.exit_code = 1;
+        result.stderr = lock_message(lock);
+    }
+    if options.json {
+        result.stdout = json_document(graph, lock, ok) + "\n";
+    } else {
+        result.stdout = text_document(graph, lock, options) + "\n";
+    }
+    return result;
+}

@@ -203,6 +203,8 @@ if(BUILD_TESTING)
   lang_add_stdlib_fixture(crypto_uuid_semver stdlib_crypto_uuid_semver)
   lang_add_stdlib_fixture(websocket stdlib_websocket)
   lang_add_stdlib_fixture(aead_glob stdlib_aead_glob)
+  lang_add_stdlib_fixture(ed25519_x25519 stdlib_ed25519_x25519)
+  lang_add_stdlib_fixture(cbor_tar stdlib_cbor_tar)
   if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
     foreach(mode IN ITEMS native-o0 native-o2)
       add_test(NAME selfhost.render_human.${mode} COMMAND "${LANG_TEST_PYTHON}" -B
@@ -223,6 +225,11 @@ if(BUILD_TESTING)
         --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
         --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(selfhost.editor_lsp_rename.native-o${opt} PROPERTIES TIMEOUT 240)
+      add_test(NAME selfhost.editor_lsp_ide.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_ide/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.editor_lsp_ide.native-o${opt} PROPERTIES TIMEOUT 240)
     endforeach()
     add_test(NAME selfhost.project_test_runner.native COMMAND "${LANG_TEST_PYTHON}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_test_runner/run.py"
@@ -232,6 +239,10 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_bench/run.py"
       --woozyc "${LANG_TEST_COMPILER}")
     set_tests_properties(selfhost.project_bench.native PROPERTIES TIMEOUT 600)
+    add_test(NAME selfhost.project_deps.native COMMAND "${LANG_TEST_PYTHON}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_deps/run.py"
+      --woozyc "${LANG_TEST_COMPILER}")
+    set_tests_properties(selfhost.project_deps.native PROPERTIES TIMEOUT 3600)
     foreach(opt IN ITEMS 0 2)
       add_test(NAME selfhost.docgen.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/docgen/run.py"

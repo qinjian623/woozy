@@ -1,0 +1,23 @@
+// CLI wrapper for the project dependency graph inspector and lockfile
+// auditor. Loading, graph construction, tree/JSON rendering and the lang.lock
+// status all live in the lightweight app/wzcc/projectdeps module; this package
+// only forwards the parsed options and prints the rendered result, so the
+// driver keeps the wiring and nothing else.
+package cli;
+
+import "app/wzcc/projectdeps" as projectdeps;
+import "app/wzcc/source" as source;
+import "std/io" as io;
+import "std/os" as os;
+
+func project_deps_command(options Options,
+                          manager inout source.Manager) i32 throws os.Error {
+    let result = projectdeps.run(projectdeps.DepsOptions(
+        project: options.project, has_max_depth: options.depth_seen,
+        max_depth: options.depth, duplicates_only: options.duplicates,
+        check_lock: options.check_lock, show_stdlib: options.stdlib,
+        json: options.json), inout manager);
+    if result.stdout != "" { io.print(result.stdout); }
+    if result.stderr != "" { io.eprintln(result.stderr); }
+    return result.exit_code;
+}

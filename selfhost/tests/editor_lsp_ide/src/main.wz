@@ -1,0 +1,915 @@
+package app;
+
+// Acceptance tests for semantic tokens, signature help and code actions.
+// Every source goes through the real lexer, parser and resolver.
+import "compiler/wzcc/editornavigate" as editornavigate;
+import "compiler/wzcc/hir" as hir;
+import "compiler/wzcc/lexer" as lexer;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/parser" as parser;
+import "compiler/wzcc/resolve" as resolve;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const AST_IMPORT u32 = 2;
+const TK_IDENTIFIER u32 = 1;
+const TK_INTEGER u32 = 2;
+const TK_STRING_LITERAL u32 = 4;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+struct Builder {
+    files Vec[model.ParseResult];
+    next_snapshot u64;
+}
+
+struct Decoded {
+    line u64;
+    start u64;
+    length u64;
+    kind u64;
+    modifiers u64;
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func parse_text(id u64, path string,
+                contents string) model.ParseResult {
+    let input = source.snapshot(id, id, id, path, text.bytes(contents));
+    let lexed = lexer.lex(input);
+    return parser.parse(lexed);
+}
+
+func add_source(state inout Builder, path string,
+                contents string) usize {
+    let snapshot_id = state.next_snapshot;
+    state.next_snapshot += 1;
+    let parsed = parse_text(snapshot_id, path, contents);
+    let index = vec.len(state.files);
+    vec.push(state.files, parsed);
+    return index;
+}
+
+func build(modules Vec[Vec[string]]) model.Project {
+    var state = Builder(files: vec.empty[model.ParseResult](),
+        next_snapshot: 1);
+    var result = model.empty_project();
+    result.entry = 0;
+    for var module_index usize = 0; module_index < vec.len(modules);
+        module_index += 1 {
+        let logical = "module" + strconv.format_u64(u64(module_index));
+        var module = model.Module(id: module_index, logical_path: logical,
+            identity: logical, package_name: "p",
+            files: vec.empty[usize](), imports: vec.empty[model.Import](),
+            foreign_exports: vec.empty[model.ForeignExport](),
+            binding: option.Option[model.BindingModuleRef].None,
+            c_binding: option.Option[usize].None);
+        for var file_index usize = 0;
+            file_index < vec.len(modules[module_index]); file_index += 1 {
+            let path = logical + "/" +
+                strconv.format_u64(u64(file_index)) + ".wz";
+            let index = add_source(inout state, path,
+                modules[module_index][file_index]);
+            vec.push(module.files, index);
+        }
+        vec.push(result.modules, module);
+    }
+    result.files = state.files;
+    return result;
+}
+
+func wire_import(project inout model.Project, module_index usize,
+                 file_index usize, target usize, alias string) {
+    let parse_index = project.modules[module_index].files[file_index];
+    let parsed = project.files[parse_index];
+    for id in parsed.nodes[parsed.root].children {
+        if model.ast_kind_id(parsed.nodes[id].kind) != AST_IMPORT {
+            continue;
+        }
+        vec.push(project.modules[module_index].imports,
+            model.Import(file: file_index, node: id, target: target,
+                alias: alias, span: parsed.nodes[id].span));
+    }
+}
+
+func resolved_none() option.Option[model.ResolvedProject] {
+    return option.Option[model.ResolvedProject].None;
+}
+
+func no_typed() option.Option[hir.HirModule] {
+    return option.Option[hir.HirModule].None;
+}
+
+func error_diagnostics(result model.ResolveResult) usize {
+    var count usize = 0;
+    for diagnostic in result.diagnostics {
+        if diagnostic.severity == "error" { count += 1; }
+    }
+    return count;
+}
+
+func token_index(parsed model.ParseResult, spelling string,
+                 occurrence usize) option.Option[usize] {
+    var seen usize = 0;
+    for var index usize = 0; index < vec.len(parsed.lexed.tokens);
+        index += 1 {
+        if parsed.lexed.tokens[index].spelling != spelling { continue; }
+        if seen == occurrence { return option.Option[usize].Some(index); }
+        seen += 1;
+    }
+    return option.Option[usize].None;
+}
+
+func token_index_kind(parsed model.ParseResult, kind u32,
+                      occurrence usize) option.Option[usize] {
+    var seen usize = 0;
+    for var index usize = 0; index < vec.len(parsed.lexed.tokens);
+        index += 1 {
+        if model.token_kind_id(parsed.lexed.tokens[index].kind) != kind {
+            continue;
+        }
+        if seen == occurrence { return option.Option[usize].Some(index); }
+        seen += 1;
+    }
+    return option.Option[usize].None;
+}
+
+func decode(data Vec[u64]) Vec[Decoded] {
+    let out = vec.empty[Decoded]();
+    var line u64 = 0;
+    var start u64 = 0;
+    var index usize = 0;
+    for index + 4 < vec.len(data) {
+        let delta_line = data[index];
+        let delta_start = data[index + 1];
+        if delta_line == 0 {
+            start += delta_start;
+        } else {
+            line += delta_line;
+            start = delta_start;
+        }
+        vec.push(out, Decoded(line: line, start: start,
+            length: data[index + 2], kind: data[index + 3],
+            modifiers: data[index + 4]));
+        index += 5;
+    }
+    return out;
+}
+
+func find_decoded(tokens Vec[Decoded], line u64,
+                  start u64) option.Option[Decoded] {
+    for token in tokens {
+        if token.line == line && token.start == start {
+            return option.Option[Decoded].Some(token);
+        }
+    }
+    return option.Option[Decoded].None;
+}
+
+func decoded_for(parsed model.ParseResult, tokens Vec[Decoded],
+                 index usize) option.Option[Decoded] {
+    let snapshot = parsed.lexed.source;
+    let span = parsed.lexed.tokens[index].span;
+    let position = source.position(snapshot, span.begin_byte);
+    return find_decoded(tokens, position.line, position.character);
+}
+
+func check_token(t inout Test, parsed model.ParseResult,
+                 tokens Vec[Decoded], spelling string, occurrence usize,
+                 kind u64, modifiers u64, label string) {
+    let index = token_index(parsed, spelling, occurrence);
+    if !option.is_some(index) {
+        check(inout t, false, label + ": token missing");
+        return;
+    }
+    var position usize = 0;
+    switch index {
+        case option.Option.Some(value): position = value;
+        case option.Option.None: {}
+    }
+    switch decoded_for(parsed, tokens, position) {
+        case option.Option.None: {
+            check(inout t, false, label + ": token not encoded");
+        }
+        case option.Option.Some(found): {
+            check(inout t, found.kind == kind, label + ": type");
+            check(inout t, found.modifiers == modifiers, label + ": modifiers");
+        }
+    }
+}
+
+func check_token_kind(t inout Test, parsed model.ParseResult,
+                      tokens Vec[Decoded], kind_id u32, occurrence usize,
+                      expected u64, label string) {
+    let index = token_index_kind(parsed, kind_id, occurrence);
+    if !option.is_some(index) {
+        check(inout t, false, label + ": token missing");
+        return;
+    }
+    var position usize = 0;
+    switch index {
+        case option.Option.Some(value): position = value;
+        case option.Option.None: {}
+    }
+    switch decoded_for(parsed, tokens, position) {
+        case option.Option.None: {
+            check(inout t, false, label + ": token not encoded");
+        }
+        case option.Option.Some(found): {
+            check(inout t, found.kind == expected, label + ": type");
+        }
+    }
+}
+
+func decoded_ordered(tokens Vec[Decoded]) bool {
+    for var index usize = 1; index < vec.len(tokens); index += 1 {
+        let previous = tokens[index - 1];
+        let current = tokens[index];
+        if current.line < previous.line { return false; }
+        if current.line == previous.line &&
+           current.start < previous.start { return false; }
+        if current.line == previous.line &&
+           current.start < previous.start + previous.length {
+            return false;
+        }
+    }
+    return true;
+}
+
+func test_semantic_tokens(t inout Test) {
+    let contents = "package p;\n\n" +
+        "/* block\n   comment */\n" +
+        "// a line comment\n" +
+        "struct Point { x i32; y i32; }\n" +
+        "enum Color { Red; Green(r i32); }\n" +
+        "trait Shape { func area() i32; }\n" +
+        "impl Point { func length() i32 { return 1; } }\n" +
+        "const LIMIT i32 = 3;\n" +
+        "async func fetch(a i32, b i32) i32 {\n" +
+        "    let total = a + b;\n" +
+        "    var note = \"汉字😀\";\n" +
+        "    return total + LIMIT;\n" +
+        "}\n" +
+        "func use(a i32, b i32) i32 { return fetch(a, b); }\n";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "semantic: resolved project");
+    check(inout t, error_diagnostics(resolved) == 0,
+        "semantic: resolve has no errors");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let data = editornavigate.semantic_tokens(snapshot,
+        option.Option[model.ResolvedProject].Some(resolved.value), no_typed());
+    check(inout t, vec.len(data) != 0, "semantic: data is not empty");
+    check(inout t, vec.len(data) % 5 == 0, "semantic: five values per token");
+    let tokens = decode(data);
+    check(inout t, decoded_ordered(tokens),
+        "semantic: sorted and non-overlapping");
+
+    check_token(inout t, parsed, tokens, "Point", 0,
+        editornavigate.SEMANTIC_TOKEN_STRUCT,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: struct declaration");
+    check_token(inout t, parsed, tokens, "x", 0,
+        editornavigate.SEMANTIC_TOKEN_PROPERTY,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: field declaration");
+    check_token(inout t, parsed, tokens, "Color", 0,
+        editornavigate.SEMANTIC_TOKEN_ENUM,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: enum declaration");
+    check_token(inout t, parsed, tokens, "Red", 0,
+        editornavigate.SEMANTIC_TOKEN_ENUM_MEMBER,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: enum variant declaration");
+    check_token(inout t, parsed, tokens, "Shape", 0,
+        editornavigate.SEMANTIC_TOKEN_INTERFACE,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: trait declaration");
+    check_token(inout t, parsed, tokens, "area", 0,
+        editornavigate.SEMANTIC_TOKEN_METHOD,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: trait method declaration");
+    check_token(inout t, parsed, tokens, "LIMIT", 0,
+        editornavigate.SEMANTIC_TOKEN_VARIABLE,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION |
+            editornavigate.SEMANTIC_MODIFIER_READONLY,
+        "semantic: constant declaration");
+    check_token(inout t, parsed, tokens, "fetch", 0,
+        editornavigate.SEMANTIC_TOKEN_FUNCTION,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION |
+            editornavigate.SEMANTIC_MODIFIER_ASYNC,
+        "semantic: async function declaration");
+    check_token(inout t, parsed, tokens, "a", 0,
+        editornavigate.SEMANTIC_TOKEN_PARAMETER,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: parameter declaration");
+    check_token(inout t, parsed, tokens, "total", 0,
+        editornavigate.SEMANTIC_TOKEN_VARIABLE,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION |
+            editornavigate.SEMANTIC_MODIFIER_READONLY,
+        "semantic: let declaration");
+    check_token(inout t, parsed, tokens, "note", 0,
+        editornavigate.SEMANTIC_TOKEN_VARIABLE,
+        editornavigate.SEMANTIC_MODIFIER_DECLARATION,
+        "semantic: var declaration");
+    check_token(inout t, parsed, tokens, "impl", 0,
+        editornavigate.SEMANTIC_TOKEN_KEYWORD, 0,
+        "semantic: keyword");
+    check_token(inout t, parsed, tokens, "+", 0,
+        editornavigate.SEMANTIC_TOKEN_OPERATOR, 0,
+        "semantic: operator");
+    check_token_kind(inout t, parsed, tokens, TK_INTEGER, 0,
+        editornavigate.SEMANTIC_TOKEN_NUMBER, "semantic: number");
+    check_token_kind(inout t, parsed, tokens, TK_STRING_LITERAL, 0,
+        editornavigate.SEMANTIC_TOKEN_STRING, "semantic: string");
+
+    // A reference keeps the symbol's type but not the declaration modifier.
+    let reference_index = token_index(parsed, "fetch", 1);
+    if option.is_some(reference_index) {
+        var position usize = 0;
+        switch reference_index {
+            case option.Option.Some(value): position = value;
+            case option.Option.None: {}
+        }
+        switch decoded_for(parsed, tokens, position) {
+            case option.Option.None: {
+                check(inout t, false, "semantic: function reference encoded");
+            }
+            case option.Option.Some(found): {
+                check(inout t,
+                    found.kind == editornavigate.SEMANTIC_TOKEN_FUNCTION,
+                    "semantic: function reference type");
+                check(inout t,
+                    (found.modifiers &
+                     editornavigate.SEMANTIC_MODIFIER_DECLARATION) == 0,
+                    "semantic: function reference is not a declaration");
+            }
+        }
+    } else {
+        check(inout t, false, "semantic: function reference token missing");
+    }
+    let limit_reference = token_index(parsed, "LIMIT", 1);
+    if option.is_some(limit_reference) {
+        var position usize = 0;
+        switch limit_reference {
+            case option.Option.Some(value): position = value;
+            case option.Option.None: {}
+        }
+        switch decoded_for(parsed, tokens, position) {
+            case option.Option.None: {
+                check(inout t, false, "semantic: constant reference encoded");
+            }
+            case option.Option.Some(found): {
+                check(inout t,
+                    (found.modifiers &
+                     editornavigate.SEMANTIC_MODIFIER_READONLY) != 0,
+                    "semantic: constant reference stays readonly");
+            }
+        }
+    } else {
+        check(inout t, false, "semantic: constant reference token missing");
+    }
+
+    // The string literal carries CJK (one UTF-16 unit each) and an emoji
+    // (a surrogate pair): its token length must be six UTF-16 units including
+    // the two quotes.
+    let string_index = token_index_kind(parsed, TK_STRING_LITERAL, 0);
+    if option.is_some(string_index) {
+        var position usize = 0;
+        switch string_index {
+            case option.Option.Some(value): position = value;
+            case option.Option.None: {}
+        }
+        switch decoded_for(parsed, tokens, position) {
+            case option.Option.None: {
+                check(inout t, false, "semantic: string token encoded");
+            }
+            case option.Option.Some(found): {
+                check(inout t, found.length == 6,
+                    "semantic: UTF-16 string length with surrogate pair");
+            }
+        }
+    } else {
+        check(inout t, false, "semantic: string token missing");
+    }
+
+    // Multi-line block comments are split into single-line tokens.
+    var comment_count usize = 0;
+    for token in tokens {
+        if token.kind == editornavigate.SEMANTIC_TOKEN_COMMENT {
+            comment_count += 1;
+        }
+    }
+    check(inout t, comment_count >= 3,
+        "semantic: line and split block comments");
+
+    // With no resolved project the lexer/AST fallback still emits tokens.
+    let fallback = editornavigate.semantic_tokens(snapshot, resolved_none(),
+        no_typed());
+    check(inout t, vec.len(fallback) != 0,
+        "semantic: unresolve fallback emits tokens");
+
+    let empty = parse_text(40, "empty.wz", "");
+    check(inout t, vec.len(editornavigate.semantic_tokens(empty.lexed.source,
+        resolved_none(), no_typed())) == 0,
+        "semantic: empty snapshot");
+    let invalid_bytes = vec.empty[u8]();
+    vec.push(invalid_bytes, 0x70);
+    vec.push(invalid_bytes, 0);
+    let invalid = source.snapshot(41, 41, 41, "invalid.wz", invalid_bytes);
+    check(inout t, !invalid.valid, "semantic: invalid snapshot");
+    check(inout t, vec.len(editornavigate.semantic_tokens(invalid,
+        resolved_none(), no_typed())) == 0,
+        "semantic: invalid snapshot emits nothing");
+}
+
+// Byte offset just after the first occurrence of marker (the cursor position
+// used by the signature-help tests), plus an optional extra byte offset.
+func marker_byte(contents string, marker string, extra u64) u64 {
+    switch text.find(contents, marker) {
+        case option.Option.Some(index): {
+            return u64(text.byte_len(contents[0:index])) +
+                u64(text.byte_len(marker)) + extra;
+        }
+        case option.Option.None: return 0;
+    }
+}
+
+func signature_at(snapshot model.Source, byte u64,
+                  resolved model.ResolvedProject)
+    option.Option[editornavigate.SignatureHelpResult] {
+    return editornavigate.signature_help(snapshot, byte, resolved, no_typed());
+}
+
+func test_signature_help(t inout Test) {
+    let contents = "package p;\n" +
+        "func inner(a i32, b i32) i32 { return a + b; }\n" +
+        "func outer(x i32, y i32, z i32) i32 { return x; }\n" +
+        "func echo(s string, n i32) i32 { return n; }\n" +
+        "func sum(a i32, b i32, c i32) i32 { return a; }\n" +
+        "func main() i32 {\n" +
+        "    let t = outer(inner(1, 2), 3, 4);\n" +
+        "    let u = echo(\"a,b\", 2);\n" +
+        "    let v = sum((1 + 2), (3 + 4), 5);\n" +
+        "    return t + u + v;\n" +
+        "}\n";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "signature: resolved project");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+
+    let inner_byte = marker_byte(contents, "inner(1, ", 0);
+    switch signature_at(snapshot, inner_byte, resolved.value) {
+        case option.Option.None: {
+            check(inout t, false, "signature: inner call found");
+        }
+        case option.Option.Some(help): {
+            check(inout t, vec.len(help.signatures) == 1,
+                "signature: inner one signature");
+            check(inout t, text.contains(help.signatures[0].label, "inner"),
+                "signature: inner label");
+            check(inout t, vec.len(help.signatures[0].parameters) == 2,
+                "signature: inner parameter count");
+            check(inout t, help.active_parameter == 1,
+                "signature: inner second parameter");
+        }
+    }
+
+    let outer_byte = marker_byte(contents, "inner(1, 2), ", 0);
+    switch signature_at(snapshot, outer_byte, resolved.value) {
+        case option.Option.None: {
+            check(inout t, false, "signature: outer call found");
+        }
+        case option.Option.Some(help): {
+            check(inout t, text.contains(help.signatures[0].label, "outer"),
+                "signature: outer label after nested call");
+            check(inout t, help.active_parameter == 1,
+                "signature: outer second parameter");
+            check(inout t, vec.len(help.signatures[0].parameters) == 3,
+                "signature: outer parameter count");
+        }
+    }
+
+    let string_comma_byte = marker_byte(contents, "echo(\"a,b\", ", 0);
+    switch signature_at(snapshot, string_comma_byte, resolved.value) {
+        case option.Option.None: {
+            check(inout t, false, "signature: string comma call found");
+        }
+        case option.Option.Some(help): {
+            check(inout t, help.active_parameter == 1,
+                "signature: comma inside string does not advance");
+        }
+    }
+
+    let nested_byte = marker_byte(contents, "sum((1 + 2), (3 + 4), ", 0);
+    switch signature_at(snapshot, nested_byte, resolved.value) {
+        case option.Option.None: {
+            check(inout t, false, "signature: nested parens call found");
+        }
+        case option.Option.Some(help): {
+            check(inout t, help.active_parameter == 2,
+                "signature: nested parens comma count");
+        }
+    }
+
+    check(inout t,
+        !option.is_some(signature_at(snapshot, 0, resolved.value)),
+        "signature: outside a call returns none");
+    let function_byte = marker_byte(contents, "func inner", 0);
+    check(inout t,
+        !option.is_some(signature_at(snapshot, function_byte, resolved.value)),
+        "signature: declaration is not a call");
+
+    // Module-qualified calls resolve through the imported module symbol.
+    let remote0 = "package p; pub func remote(a i32, b i32) i32 { return a; }";
+    let remote1 = "package q; import \"module0\" as m; " +
+        "func call() i32 { return m.remote(1, 2); }";
+    var multi = build([[remote0], [remote1]]);
+    wire_import(inout multi, 1, 0, 0, "m");
+    let multi_resolved = resolve.resolve_project(multi);
+    check(inout t, multi_resolved.has_value,
+        "signature: module-qualified project resolved");
+    let parsed1 = multi.files[1];
+    let snapshot1 = parsed1.lexed.source;
+    let qualified = marker_byte(remote1, "m.remote(1, ", 0);
+    switch signature_at(snapshot1, qualified, multi_resolved.value) {
+        case option.Option.None: {
+            check(inout t, false, "signature: module-qualified call found");
+        }
+        case option.Option.Some(help): {
+            check(inout t, text.contains(help.signatures[0].label, "remote"),
+                "signature: module-qualified label");
+            check(inout t, help.active_parameter == 1,
+                "signature: module-qualified parameter");
+        }
+    }
+}
+
+func find_action(actions Vec[editornavigate.CodeActionItem],
+                 kind string) option.Option[editornavigate.CodeActionItem] {
+    for action in actions {
+        if action.kind == kind {
+            return option.Option[editornavigate.CodeActionItem].Some(action);
+        }
+    }
+    return option.Option[editornavigate.CodeActionItem].None;
+}
+
+func action_with_title(actions Vec[editornavigate.CodeActionItem],
+                       needle string)
+    option.Option[editornavigate.CodeActionItem] {
+    for action in actions {
+        if text.contains(action.title, needle) {
+            return option.Option[editornavigate.CodeActionItem].Some(action);
+        }
+    }
+    return option.Option[editornavigate.CodeActionItem].None;
+}
+
+func apply_action(snapshot model.Source,
+                  action editornavigate.CodeActionItem) string {
+    let out = vec.empty[u8]();
+    var cursor usize = 0;
+    for edit in action.edits {
+        let begin = usize(edit.span.begin_byte);
+        let end = usize(edit.span.end_byte);
+        if begin < cursor || end < begin ||
+           end > vec.len(snapshot.original) {
+            return "";
+        }
+        for var index usize = cursor; index < begin; index += 1 {
+            vec.push(out, snapshot.original[index]);
+        }
+        for byte in text.bytes(edit.new_text) { vec.push(out, byte); }
+        cursor = end;
+    }
+    for var index usize = cursor; index < vec.len(snapshot.original);
+        index += 1 {
+        vec.push(out, snapshot.original[index]);
+    }
+    try { return text.from_bytes(out); }
+    catch error text.Error { return ""; }
+}
+
+func action_parses(contents string) bool {
+    if contents == "" { return false; }
+    let parsed = parse_text(70, "edited.wz", contents);
+    return parsed.has_value;
+}
+
+func test_code_actions(t inout Test) {
+    let unsorted = "package p;\n" +
+        "import \"z\" as z;\n" +
+        "import \"a\" as a;\n" +
+        "func f() i32 { return 1; }\n";
+    let unsorted_parsed = parse_text(50, "unsorted.wz", unsorted);
+    let unsorted_snapshot = unsorted_parsed.lexed.source;
+    let actions = editornavigate.code_actions(unsorted_snapshot, 0, 0,
+        resolved_none());
+    let organize = find_action(actions, "source.organizeImports");
+    check(inout t, option.is_some(organize),
+        "actions: unsorted imports offer organizeImports");
+    var sorted_text = unsorted;
+    switch organize {
+        case option.Option.Some(action): {
+            sorted_text = apply_action(unsorted_snapshot, action);
+        }
+        case option.Option.None: {}
+    }
+    check(inout t, text.contains(sorted_text,
+        "import \"a\" as a;\nimport \"z\" as z;"),
+        "actions: organize imports sorts by path");
+    check(inout t, action_parses(sorted_text),
+        "actions: organized imports parse");
+    let sorted_parsed = parse_text(51, "sorted.wz", sorted_text);
+    let again = editornavigate.code_actions(sorted_parsed.lexed.source, 0, 0,
+        resolved_none());
+    check(inout t, !option.is_some(find_action(again,
+        "source.organizeImports")),
+        "actions: organize imports is idempotent");
+
+    let duplicate = "package p;\n" +
+        "import \"a\" as a;\n" +
+        "import \"a\" as a;\n" +
+        "func f() i32 { return 1; }\n";
+    let duplicate_parsed = parse_text(52, "duplicate.wz", duplicate);
+    let duplicate_snapshot = duplicate_parsed.lexed.source;
+    let duplicate_actions = editornavigate.code_actions(duplicate_snapshot,
+        0, 0, resolved_none());
+    let duplicate_action = find_action(duplicate_actions,
+        "source.organizeImports");
+    check(inout t, option.is_some(duplicate_action),
+        "actions: duplicate imports offer organizeImports");
+    var deduplicated = duplicate;
+    switch duplicate_action {
+        case option.Option.Some(action): {
+            deduplicated = apply_action(duplicate_snapshot, action);
+        }
+        case option.Option.None: {}
+    }
+    check(inout t, text.count(deduplicated, "import \"a\" as a;") == 1,
+        "actions: duplicate imports are deduplicated");
+    check(inout t, action_parses(deduplicated),
+        "actions: deduplicated imports parse");
+
+    let commented = "package p;\n" +
+        "import \"z\" as z;\n" +
+        "// keep me\n" +
+        "import \"a\" as a;\n" +
+        "func f() i32 { return 1; }\n";
+    let commented_parsed = parse_text(53, "commented.wz", commented);
+    let commented_snapshot = commented_parsed.lexed.source;
+    let commented_actions = editornavigate.code_actions(commented_snapshot,
+        0, 0, resolved_none());
+    var commented_text = commented;
+    for action in commented_actions {
+        if action.kind == "source.organizeImports" {
+            commented_text = apply_action(commented_snapshot, action);
+        }
+    }
+    check(inout t, text.contains(commented_text, "// keep me"),
+        "actions: comments between imports are never lost");
+
+    let module0 = "package p; pub func used() i32 { return 1; }";
+    let module1 = "package q;\n" +
+        "import \"module0\" as m;\n" +
+        "func f() i32 { return 1; }\n";
+    var unused_project = build([[module0], [module1]]);
+    wire_import(inout unused_project, 1, 0, 0, "m");
+    let unused_resolved = resolve.resolve_project(unused_project);
+    check(inout t, unused_resolved.has_value,
+        "actions: unused import project resolved");
+    let unused_parsed = unused_project.files[1];
+    let unused_snapshot = unused_parsed.lexed.source;
+    let import_byte = marker_byte(module1, "import", 0);
+    let unused_actions = editornavigate.code_actions(unused_snapshot,
+        import_byte, import_byte,
+        option.Option[model.ResolvedProject].Some(unused_resolved.value));
+    let unused_action = find_action(unused_actions, "quickfix");
+    check(inout t, option.is_some(unused_action),
+        "actions: unused import offers quickfix");
+    var removed_text = module1;
+    switch unused_action {
+        case option.Option.Some(action): {
+            check(inout t, text.contains(action.title, "Remove unused import"),
+                "actions: unused import title");
+            check(inout t, text.contains(action.title, "m"),
+                "actions: unused import names its alias");
+            removed_text = apply_action(unused_snapshot, action);
+        }
+        case option.Option.None: {}
+    }
+    check(inout t, !text.contains(removed_text, "import"),
+        "actions: unused import line removed");
+    check(inout t, action_parses(removed_text),
+        "actions: unused import removal parses");
+    let re_resolved = resolve.resolve_project(build([[module0],
+        [removed_text]]));
+    check(inout t, re_resolved.has_value && error_diagnostics(re_resolved) == 0,
+        "actions: unused import removal re-resolves cleanly");
+
+    let used_module1 = "package q;\n" +
+        "import \"module0\" as m;\n" +
+        "func f() i32 { return m.used(); }\n";
+    var used_project = build([[module0], [used_module1]]);
+    wire_import(inout used_project, 1, 0, 0, "m");
+    let used_resolved = resolve.resolve_project(used_project);
+    check(inout t, used_resolved.has_value,
+        "actions: used import project resolved");
+    let used_parsed = used_project.files[1];
+    let used_snapshot = used_parsed.lexed.source;
+    let used_import_byte = marker_byte(used_module1, "import", 0);
+    let used_actions = editornavigate.code_actions(used_snapshot,
+        used_import_byte, used_import_byte,
+        option.Option[model.ResolvedProject].Some(used_resolved.value));
+    check(inout t, !option.is_some(action_with_title(used_actions,
+        "Remove unused import")),
+        "actions: used import is not flagged as unused");
+}
+
+
+func test_unused_import_regressions(t inout Test) {
+    let dep = "package p; pub func f() i32 { return 1; }";
+
+    // Same-line code: expanding to the whole line would delete the file.
+    let same_line = "package q; import \"dep\" as m; " +
+        "func f() i32 { return 1; }";
+    var same_project = build([[dep], [same_line]]);
+    wire_import(inout same_project, 1, 0, 0, "m");
+    let same_resolved = resolve.resolve_project(same_project);
+    check(inout t, same_resolved.has_value,
+        "actions: same-line unused import resolved");
+    let same_parsed = same_project.files[1];
+    let same_snapshot = same_parsed.lexed.source;
+    let same_byte = marker_byte(same_line, "import", 0);
+    let same_actions = editornavigate.code_actions(same_snapshot, same_byte,
+        same_byte, option.Option[model.ResolvedProject].Some(
+            same_resolved.value));
+    let same_action = find_action(same_actions, "quickfix");
+    check(inout t, option.is_some(same_action),
+        "actions: same-line unused import quickfix");
+    var same_removed = same_line;
+    switch same_action {
+        case option.Option.Some(action): {
+            same_removed = apply_action(same_snapshot, action);
+        }
+        case option.Option.None: {}
+    }
+    check(inout t, text.contains(same_removed, "package q;"),
+        "actions: same-line removal keeps package");
+    check(inout t, text.contains(same_removed,
+        "func f() i32 { return 1; }"),
+        "actions: same-line removal keeps following code");
+    check(inout t, !text.contains(same_removed, "import"),
+        "actions: same-line removal removes only the import span");
+    check(inout t, action_parses(same_removed),
+        "actions: same-line removal parses");
+    let same_again = resolve.resolve_project(build([[dep], [same_removed]]));
+    check(inout t, same_again.has_value &&
+        error_diagnostics(same_again) == 0,
+        "actions: same-line removal re-resolves cleanly");
+
+    // A trailing comment sharing the import line must survive.
+    let trailing = "package q;\n" +
+        "import \"dep\" as m; // keep me\n" +
+        "func f() i32 { return 1; }\n";
+    var trailing_project = build([[dep], [trailing]]);
+    wire_import(inout trailing_project, 1, 0, 0, "m");
+    let trailing_resolved = resolve.resolve_project(trailing_project);
+    check(inout t, trailing_resolved.has_value,
+        "actions: trailing comment import resolved");
+    let trailing_parsed = trailing_project.files[1];
+    let trailing_snapshot = trailing_parsed.lexed.source;
+    let trailing_byte = marker_byte(trailing, "import", 0);
+    let trailing_actions = editornavigate.code_actions(trailing_snapshot,
+        trailing_byte, trailing_byte,
+        option.Option[model.ResolvedProject].Some(trailing_resolved.value));
+    let trailing_action = find_action(trailing_actions, "quickfix");
+    check(inout t, option.is_some(trailing_action),
+        "actions: trailing comment unused import quickfix");
+    var trailing_removed = trailing;
+    switch trailing_action {
+        case option.Option.Some(action): {
+            trailing_removed = apply_action(trailing_snapshot, action);
+        }
+        case option.Option.None: {}
+    }
+    check(inout t, text.contains(trailing_removed, "// keep me"),
+        "actions: trailing comment is preserved");
+    check(inout t, !text.contains(trailing_removed, "import"),
+        "actions: trailing comment import is removed");
+    check(inout t, action_parses(trailing_removed),
+        "actions: trailing comment removal parses");
+    let trailing_again = resolve.resolve_project(build([[dep],
+        [trailing_removed]]));
+    check(inout t, trailing_again.has_value &&
+        error_diagnostics(trailing_again) == 0,
+        "actions: trailing comment removal re-resolves cleanly");
+
+    // A multi-line import is one AST span; the whole declaration must go.
+    let multiline = "package q;\n" +
+        "import \"dep\"\n" +
+        "    as m;\n" +
+        "func f() i32 { return 1; }\n";
+    var multiline_project = build([[dep], [multiline]]);
+    wire_import(inout multiline_project, 1, 0, 0, "m");
+    let multiline_resolved = resolve.resolve_project(multiline_project);
+    check(inout t, multiline_resolved.has_value,
+        "actions: multi-line import resolved");
+    let multiline_parsed = multiline_project.files[1];
+    let multiline_snapshot = multiline_parsed.lexed.source;
+    let multiline_byte = marker_byte(multiline, "import", 0);
+    let multiline_actions = editornavigate.code_actions(multiline_snapshot,
+        multiline_byte, multiline_byte,
+        option.Option[model.ResolvedProject].Some(multiline_resolved.value));
+    let multiline_action = find_action(multiline_actions, "quickfix");
+    check(inout t, option.is_some(multiline_action),
+        "actions: multi-line unused import quickfix");
+    var multiline_removed = multiline;
+    switch multiline_action {
+        case option.Option.Some(action): {
+            multiline_removed = apply_action(multiline_snapshot, action);
+        }
+        case option.Option.None: {}
+    }
+    check(inout t, !text.contains(multiline_removed, "import") &&
+        !text.contains(multiline_removed, "as m;"),
+        "actions: multi-line import removal is complete");
+    check(inout t, text.contains(multiline_removed,
+        "func f() i32 { return 1; }"),
+        "actions: multi-line removal keeps following code");
+    check(inout t, action_parses(multiline_removed),
+        "actions: multi-line import removal parses");
+    let multiline_again = resolve.resolve_project(build([[dep],
+        [multiline_removed]]));
+    check(inout t, multiline_again.has_value &&
+        error_diagnostics(multiline_again) == 0,
+        "actions: multi-line import removal re-resolves cleanly");
+
+    // Identical import offsets in two files must not share identities.
+    let unused_file = "package q;\n" +
+        "import \"dep\" as m;\n" +
+        "func f() i32 { return 1; }\n";
+    let used_file = "package q;\n" +
+        "import \"dep\" as m;\n" +
+        "func g() i32 { return m.f(); }\n";
+    var offset_project = build([[dep], [unused_file], [used_file]]);
+    wire_import(inout offset_project, 1, 0, 0, "m");
+    wire_import(inout offset_project, 2, 0, 0, "m");
+    let offset_resolved = resolve.resolve_project(offset_project);
+    check(inout t, offset_resolved.has_value,
+        "actions: identical-offset project resolved");
+    let unused_offset_parsed = offset_project.files[1];
+    let used_offset_parsed = offset_project.files[2];
+    let unused_offset_byte = marker_byte(unused_file, "import", 0);
+    let used_offset_byte = marker_byte(used_file, "import", 0);
+    check(inout t, unused_offset_byte == used_offset_byte,
+        "actions: cross-file imports share byte offset");
+    let unused_offset_actions = editornavigate.code_actions(
+        unused_offset_parsed.lexed.source, unused_offset_byte,
+        unused_offset_byte, option.Option[model.ResolvedProject].Some(
+            offset_resolved.value));
+    let used_offset_actions = editornavigate.code_actions(
+        used_offset_parsed.lexed.source, used_offset_byte,
+        used_offset_byte, option.Option[model.ResolvedProject].Some(
+            offset_resolved.value));
+    check(inout t, option.is_some(find_action(unused_offset_actions,
+        "quickfix")),
+        "actions: unused import in file 1 gets quickfix");
+    check(inout t, !option.is_some(action_with_title(used_offset_actions,
+        "Remove unused import")),
+        "actions: used import in file 2 is not misattributed");
+}
+
+func main() i32 throws os.Error {
+    var test = Test(checks: 0, failures: 0, failed: vec.empty[string]());
+    test_semantic_tokens(inout test);
+    test_signature_help(inout test);
+    test_code_actions(inout test);
+    test_unused_import_regressions(inout test);
+    for label in test.failed {
+        io.eprintln("editor-lsp-ide-test FAIL: " + label);
+    }
+    io.println("editor-lsp-ide-test checks");
+    io.println(test.checks);
+    io.println("editor-lsp-ide-test failures");
+    io.println(test.failures);
+    return i32(test.failures);
+}

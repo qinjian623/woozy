@@ -5,6 +5,7 @@
 package editorlsp;
 
 import "app/wzcc/editorformat" as editorformat;
+import "app/wzcc/editornavigate" as editornavigate;
 import "app/wzcc/editorsync" as editorsync;
 import "app/wzcc/lexer" as lexer;
 import "app/wzcc/model" as model;
@@ -69,6 +70,29 @@ func initialize_result() json.Value {
     vec.push(capabilities, member("workspaceSymbolProvider", json_bool(true)));
     vec.push(capabilities, member("completionProvider",
         json_object([member("triggerCharacters", json_array([json_string(".")]))])));
+    let token_types = vec.empty[json.Value]();
+    for token_type in editornavigate.semantic_token_types() {
+        vec.push(token_types, json_string(token_type));
+    }
+    let token_modifiers = vec.empty[json.Value]();
+    for modifier in editornavigate.semantic_token_modifiers() {
+        vec.push(token_modifiers, json_string(modifier));
+    }
+    let legend = vec.empty[json.Member]();
+    vec.push(legend, member("tokenTypes", json_array(token_types)));
+    vec.push(legend, member("tokenModifiers", json_array(token_modifiers)));
+    let semantic = vec.empty[json.Member]();
+    vec.push(semantic, member("legend", json_object(legend)));
+    vec.push(semantic, member("full", json_bool(true)));
+    vec.push(capabilities, member("semanticTokensProvider",
+        json_object(semantic)));
+    vec.push(capabilities, member("signatureHelpProvider",
+        json_object([member("triggerCharacters",
+            json_array([json_string("("), json_string(",")]))])));
+    vec.push(capabilities, member("codeActionProvider",
+        json_object([member("codeActionKinds",
+            json_array([json_string("quickfix"),
+                json_string("source.organizeImports")]))])));
 
     let info = vec.empty[json.Member]();
     vec.push(info, member("name", json_string(SERVER_NAME)));
@@ -484,6 +508,23 @@ func handle_message(service Service,
                           method == "textDocument/references" ||
                           method == "textDocument/documentSymbol" {
                     if !query_document(service, id, method, field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "textDocument/semanticTokens/full" {
+                    if !semantic_tokens_query(service, id,
+                                              field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                } else if method == "textDocument/signatureHelp" {
+                    if !signature_help_query(service, id,
+                                             field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "textDocument/codeAction" {
+                    if !code_action_query(service, id,
+                                          field_or_null(message, "params")) {
                         return terminate(state, 1);
                     }
                     if service.failed[0] { return terminate(state, 1); }

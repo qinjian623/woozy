@@ -64,6 +64,7 @@ func help_text() string {
         "       woozyc lsp [--stdio]\n" +
         "       woozyc test --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--format json]\n" +
         "       woozyc bench --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--samples N] [--warmup-ms N] [--measure-ms N] [--format json]\n" +
+        "       woozyc deps --project MANIFEST [--depth N] [--duplicates] [--stdlib] [--check-lock] [--format json]\n" +
         "       woozyc lock --project MANIFEST [--check] [--format json]\n" +
         "       woozyc check --project MANIFEST [--backend native] [--format json]\n" +
         "       woozyc build --project MANIFEST --out-dir DIR [--backend native] [--format json]\n" +
@@ -146,6 +147,7 @@ pub func run(args Vec[string]) i32 throws os.Error {
     if options.command == "fmt" { return format_command(options); }
     if options.command == "test" { return project_test_command(options, inout manager); }
     if options.command == "bench" { return project_bench_command(options, inout manager); }
+    if options.command == "deps" { return project_deps_command(options, inout manager); }
     if options.syntax { return syntax_command(options, inout manager); }
     return project_command(options, inout manager);
 }

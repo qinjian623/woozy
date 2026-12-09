@@ -1,5 +1,6 @@
 package cli;
 import "app/wzcc/projectbench" as projectbench;
+import "app/wzcc/projectdeps" as projectdeps;
 import "std/strconv" as strconv;
 import "std/text" as text;
 import "std/vec" as vec;
@@ -33,6 +34,10 @@ pub struct Options {
     pub measure_ms u64;
     pub init_name string;
     pub init_lib bool;
+    pub depth usize;
+    pub depth_seen bool;
+    pub duplicates bool;
+    pub stdlib bool;
 }
 
 func not_flag(value string) bool { return text.len(value) > 0 && value[0] != 45; }
@@ -59,12 +64,13 @@ func decimal(value string) bool {
 
 pub func arguments(args Vec[string]) Options {
     var options = Options(valid: false,
-        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, bench, lock, fmt, doc, init, lsp or capabilities",
+        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, bench, deps, lock, fmt, doc, init, lsp or capabilities",
         command: "", syntax: false, format_check: false, format_write: false, lock_check: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
         cache_directory: "", json: false,
         path: "", paths: vec.empty[string](), project: "", output: "", opt: "", debug_info: false, target: "", backend: "",
         filter: "", list_only: false, samples: 0, warmup_ms: 0, measure_ms: 0,
-        init_name: "", init_lib: false);
+        init_name: "", init_lib: false,
+        depth: 0, depth_seen: false, duplicates: false, stdlib: false);
     if vec.len(args) < 2 { return options; }
     options.command = args[1];
     if options.command == "--help" || options.command == "--version" {
@@ -87,6 +93,23 @@ pub func arguments(args Vec[string]) Options {
             options.json = true;
             options.valid = true;
         }
+        return options;
+    }
+    if options.command == "deps" {
+        // The dependency inspector parser lives in app/wzcc/projectdeps so the
+        // exact duplicate/range/unknown-flag rejections are testable without
+        // linking the whole driver.
+        let parsed = projectdeps.parse_arguments(args);
+        options.error = parsed.error;
+        if !parsed.valid { return options; }
+        options.project = parsed.project;
+        options.depth = parsed.max_depth;
+        options.depth_seen = parsed.has_max_depth;
+        options.duplicates = parsed.duplicates;
+        options.stdlib = parsed.stdlib;
+        options.check_lock = parsed.check_lock;
+        options.json = parsed.json;
+        options.valid = true;
         return options;
     }
     if options.command == "fmt" {
