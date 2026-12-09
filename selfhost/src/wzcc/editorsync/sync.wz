@@ -1,0 +1,252 @@
+// Incremental textDocument/didChange splicing.
+//
+// The LSP client sends UTF-16 line/character coordinates.  This package maps
+// them onto UTF-8 byte offsets in the current buffer, including a leading BOM,
+// LF and CRLF line endings, three-byte BMP scalars, and four-byte scalars that
+// occupy two UTF-16 units.  A change without "range" replaces the whole
+// buffer, so full synchronization clients keep working unchanged.
+package editorsync;
+
+import "std/json" as json;
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func as_non_negative(value json.Value) option.Option[usize] {
+    switch value {
+        case json.Value.Number(_): {
+            try {
+                let number = json.as_i64(value);
+                if number < 0 {
+                    return option.Option[usize].None;
+                }
+                return option.Option[usize].Some(usize(number));
+            } catch error json.Error {
+                return option.Option[usize].None;
+            }
+        }
+        case _: return option.Option[usize].None;
+    }
+}
+
+func field_non_negative(value json.Value,
+                        name string) option.Option[usize] {
+    switch json.field(value, name) {
+        case option.Option.Some(item): return as_non_negative(item);
+        case option.Option.None: return option.Option[usize].None;
+    }
+}
+
+// Decode one UTF-8 scalar.  ok is false for malformed input, which the caller
+// rejects instead of guessing a position.
+struct Decoded {
+    ok bool;
+    width usize;
+    code u32;
+}
+
+func decode(bytes Vec[u8], at usize) Decoded {
+    let lead = bytes[at];
+    var width usize = 0;
+    var code u32 = 0;
+    if lead < 0x80 {
+        width = 1;
+        code = u32(lead);
+    } else if lead >= 0xC2 && lead <= 0xDF {
+        width = 2;
+        code = u32(lead & 0x1F);
+    } else if lead >= 0xE0 && lead <= 0xEF {
+        width = 3;
+        code = u32(lead & 0x0F);
+    } else if lead >= 0xF0 && lead <= 0xF4 {
+        width = 4;
+        code = u32(lead & 0x07);
+    } else {
+        return Decoded(ok: false, width: 0, code: 0);
+    }
+    if width > vec.len(bytes) - at {
+        return Decoded(ok: false, width: 0, code: 0);
+    }
+    for var part usize = 1; part < width; part += 1 {
+        let next = bytes[at + part];
+        if (next & 0xC0) != 0x80 {
+            return Decoded(ok: false, width: 0, code: 0);
+        }
+        code = (code << 6) | u32(next & 0x3F);
+    }
+    return Decoded(ok: true, width: width, code: code);
+}
+
+func utf16_units(code u32) usize {
+    if code > 0xFFFF {
+        return 2;
+    }
+    return 1;
+}
+
+// Map one LSP position to a byte offset.  A leading UTF-8 BOM is an ordinary
+// one-unit scalar here, so (0, 0) addresses byte 0 (before the mark) and
+// (0, 1) addresses byte 3 (after it).  Positions inside a CRLF pair, between
+// surrogate halves, or past the end of a line are rejected.
+func position_to_byte(value string, line usize,
+                      character usize) option.Option[usize] {
+    let bytes = text.bytes(value);
+    var index usize = 0;
+    var current_line usize = 0;
+    var unit usize = 0;
+    for index < vec.len(bytes) {
+        if current_line == line && unit == character {
+            return option.Option[usize].Some(index);
+        }
+        let decoded = decode(bytes, index);
+        if !decoded.ok {
+            return option.Option[usize].None;
+        }
+        let width = decoded.width;
+        let code = decoded.code;
+        if code == 13 && index + 1 < vec.len(bytes) &&
+           bytes[index + 1] == 10 {
+            if current_line == line {
+                return option.Option[usize].None;
+            }
+            current_line += 1;
+            unit = 0;
+            index += 2;
+            continue;
+        }
+        if code == 10 || code == 13 {
+            if current_line == line {
+                return option.Option[usize].None;
+            }
+            current_line += 1;
+            unit = 0;
+            index += width;
+            continue;
+        }
+        let units = utf16_units(code);
+        if current_line == line && character < unit + units {
+            return option.Option[usize].None;
+        }
+        unit += units;
+        index += width;
+    }
+    if current_line == line && unit == character {
+        return option.Option[usize].Some(index);
+    }
+    return option.Option[usize].None;
+}
+
+func field_json(value json.Value, name string) json.Value {
+    switch json.field(value, name) {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return json.Value.Null;
+    }
+}
+
+func range_position(value string, range_value json.Value, name string)
+    option.Option[usize] {
+    let position = field_json(range_value, name);
+    let line = field_non_negative(position, "line");
+    if !option.is_some(line) {
+        return option.Option[usize].None;
+    }
+    let character = field_non_negative(position, "character");
+    if !option.is_some(character) {
+        return option.Option[usize].None;
+    }
+    return position_to_byte(value, option_usize_of(line),
+        option_usize_of(character));
+}
+
+func option_usize_of(value option.Option[usize]) usize {
+    switch value {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return 0;
+    }
+}
+
+func splice(current string, begin usize, end usize,
+            replacement string) option.Option[string] {
+    let bytes = text.bytes(current);
+    if begin > end || end > vec.len(bytes) {
+        return option.Option[string].None;
+    }
+    let out = vec.empty[u8]();
+    text.append_byte_range(out, current, 0, begin);
+    for byte in text.bytes(replacement) {
+        vec.push(out, byte);
+    }
+    text.append_byte_range(out, current, end, vec.len(bytes));
+    try {
+        return option.Option[string].Some(text.from_bytes(out));
+    } catch error text.Error {
+        return option.Option[string].None;
+    }
+}
+
+func apply_change(current string,
+                  change json.Value) option.Option[string] {
+    var replacement = "";
+    switch json.field(change, "text") {
+        case option.Option.Some(item): {
+            switch item {
+                case json.Value.String(value): replacement = value;
+                case _: return option.Option[string].None;
+            }
+        }
+        case option.Option.None: return option.Option[string].None;
+    }
+    switch json.field(change, "range") {
+        case option.Option.None: {
+            return option.Option[string].Some(replacement);
+        }
+        case option.Option.Some(range_value): {
+            switch range_value {
+                case json.Value.Null: {
+                    return option.Option[string].Some(replacement);
+                }
+                case _: {
+                    let begin = range_position(current, range_value, "start");
+                    if !option.is_some(begin) {
+                        return option.Option[string].None;
+                    }
+                    let end = range_position(current, range_value, "end");
+                    if !option.is_some(end) {
+                        return option.Option[string].None;
+                    }
+                    let first = option_usize_of(begin);
+                    let last = option_usize_of(end);
+                    if first > last {
+                        return option.Option[string].None;
+                    }
+                    return splice(current, first, last, replacement);
+                }
+            }
+        }
+    }
+}
+
+pub func apply_content_changes(current string,
+                               params json.Value)
+    option.Option[string] {
+    switch json.field(params, "contentChanges") {
+        case option.Option.None: return option.Option[string].None;
+        case option.Option.Some(changes_value): {
+            switch changes_value {
+                case json.Value.Array(changes): {
+                    var value = current;
+                    for change in changes {
+                        switch apply_change(value, change) {
+                            case option.Option.Some(next): value = next;
+                            case option.Option.None: {
+                                return option.Option[string].None;
+                            }
+                        }
+                    }
+                    return option.Option[string].Some(value);
+                }
+                case _: return option.Option[string].None;
+            }
+        }
+    }
+}

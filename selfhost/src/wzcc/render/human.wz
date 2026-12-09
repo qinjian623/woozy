@@ -1,0 +1,311 @@
+// Human-readable diagnostic rendering.
+//
+// The JSON document in render.wz is the stable machine interface. This module
+// only adds the terminal form: path:line:column headers, a source line, a
+// caret underline, notes, expected/actual types and related locations. Every
+// helper falls back to the old byte-range form when a snapshot or span cannot
+// be rendered, so malformed or stale diagnostics never panic here.
+package render;
+
+import "app/wzcc/model" as model;
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+struct Location {
+    found bool;
+    line u64;
+    column u64;
+    display_column u64;
+    line_start usize;
+    line_end usize;
+    begin usize;
+    caret_end usize;
+    caret_len u64;
+}
+
+func missing_location() Location {
+    return Location(found: false, line: 0, column: 0, display_column: 0,
+        line_start: 0, line_end: 0, begin: 0, caret_end: 0, caret_len: 0);
+}
+
+func find_source(sources Vec[model.Source], id u64) option.Option[model.Source] {
+    for source in sources {
+        if source.id == id { return option.Option[model.Source].Some(source); }
+    }
+    return option.Option[model.Source].None;
+}
+
+// A leading UTF-8 BOM is not part of the first line's text or coordinates.
+func content_start(source model.Source) usize {
+    if vec.len(source.original) >= 3 &&
+       source.original[0] == 0xEF && source.original[1] == 0xBB &&
+       source.original[2] == 0xBF {
+        return 3;
+    }
+    return 0;
+}
+
+func renderable(source model.Source, span model.Span) bool {
+    if !source.valid { return false; }
+    let count = u64(vec.len(source.original));
+    if span.begin_byte > span.end_byte || span.end_byte > count {
+        return false;
+    }
+    return span.begin_byte >= u64(content_start(source));
+}
+
+// Terminal display width. Combining marks and zero-width formatting scalars
+// occupy no columns; East Asian wide/fullwidth and common emoji occupy two.
+func scalar_width(code u32) u64 {
+    if code == 9 { return 1; }
+    if (code >= 0x0300 && code <= 0x036F) ||
+       (code >= 0x0483 && code <= 0x0489) ||
+       (code >= 0x1AB0 && code <= 0x1AFF) ||
+       (code >= 0x1DC0 && code <= 0x1DFF) ||
+       (code >= 0x200B && code <= 0x200F) ||
+       (code >= 0x2060 && code <= 0x2064) ||
+       (code >= 0x20D0 && code <= 0x20FF) ||
+       (code >= 0xFE00 && code <= 0xFE0F) ||
+       (code >= 0xFE20 && code <= 0xFE2F) ||
+       code == 0xFEFF ||
+       (code >= 0xE0100 && code <= 0xE01EF) {
+        return 0;
+    }
+    if (code >= 0x1100 && code <= 0x115F) ||
+       (code >= 0x2600 && code <= 0x27BF) ||
+       (code >= 0x2B00 && code <= 0x2BFF) ||
+       (code >= 0x2E80 && code <= 0x303E) ||
+       (code >= 0x3040 && code <= 0x33FF) ||
+       (code >= 0x3400 && code <= 0x4DBF) ||
+       (code >= 0x4E00 && code <= 0x9FFF) ||
+       (code >= 0xA000 && code <= 0xA4CF) ||
+       (code >= 0xA960 && code <= 0xA97F) ||
+       (code >= 0xAC00 && code <= 0xD7FF) ||
+       (code >= 0xF900 && code <= 0xFAFF) ||
+       (code >= 0xFE10 && code <= 0xFE19) ||
+       (code >= 0xFE30 && code <= 0xFE4F) ||
+       (code >= 0xFF00 && code <= 0xFF60) ||
+       (code >= 0xFFE0 && code <= 0xFFE6) ||
+       (code >= 0x1B000 && code <= 0x1B16F) ||
+       (code >= 0x1F000 && code <= 0x1F0FF) ||
+       (code >= 0x1F100 && code <= 0x1F2FF) ||
+       (code >= 0x1F300 && code <= 0x1F64F) ||
+       (code >= 0x1F680 && code <= 0x1FAFF) ||
+       (code >= 0x20000 && code <= 0x3FFFD) {
+        return 2;
+    }
+    return 1;
+}
+
+// Count terminal columns from start to end. Tabs are rendered as one space, so
+// they count as one column; combining marks count as zero and wide scalars as
+// two. Header line:column still comes from the snapshot's UTF-16 positions.
+func display_columns(source model.Source, start usize, end usize) u64 {
+    let count = vec.len(source.original);
+    var index = start;
+    var columns u64 = 0;
+    for index < end && index < count {
+        let byte = source.original[index];
+        var width usize = 1;
+        var code u32 = u32(byte);
+        if byte < 0x80 {
+            width = 1;
+        } else if byte >= 0xC2 && byte <= 0xDF {
+            width = 2;
+            code = u32(byte & 0x1F);
+        } else if byte >= 0xE0 && byte <= 0xEF {
+            width = 3;
+            code = u32(byte & 0x0F);
+        } else if byte >= 0xF0 && byte <= 0xF4 {
+            width = 4;
+            code = u32(byte & 0x07);
+        }
+        for var part usize = 1; part < width && index + part < count;
+            part += 1 {
+            code = (code << 6) | u32(source.original[index + part] & 0x3F);
+        }
+        if width > count - index { width = count - index; }
+        columns += scalar_width(code);
+        index += width;
+    }
+    return columns;
+}
+
+// boundary_position returns the snapshot's UTF-16 coordinate when byte is an
+// exact source boundary. Span bytes normally are boundaries; a stale interior
+// byte falls back to the display-column scan below.
+func boundary_position(source model.Source, byte u64)
+    option.Option[model.Position] {
+    var low usize = 0;
+    var high = vec.len(source.boundaries);
+    for low < high {
+        let middle = low + (high - low) / 2;
+        if source.boundaries[middle].byte < byte {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if low < vec.len(source.boundaries) &&
+       source.boundaries[low].byte == byte {
+        return option.Option[model.Position].Some(
+            source.boundaries[low].position);
+    }
+    return option.Option[model.Position].None;
+}
+
+// locate scans original bytes directly instead of source.position(). A stale
+// or hand-built span may name a byte that is not a boundary; this still yields
+// a useful first line rather than invoking the source module's panic path.
+func locate(source model.Source, begin u64, end u64) Location {
+    let count = vec.len(source.original);
+    let start = content_start(source);
+    let begin_index = usize(begin);
+    let end_index = usize(end);
+    if begin_index < start || begin_index > count {
+        return missing_location();
+    }
+    var line u64 = 1;
+    var line_start = start;
+    var index = start;
+    for index < begin_index && index < count {
+        if source.original[index] == 10 {
+            line += 1;
+            line_start = index + 1;
+        }
+        index += 1;
+    }
+    var line_end = line_start;
+    for line_end < count && source.original[line_end] != 10 {
+        line_end += 1;
+    }
+    if line_end > line_start && source.original[line_end - 1] == 13 {
+        line_end -= 1;
+    }
+    var column_byte = line_end;
+    if begin_index < line_end { column_byte = begin_index; }
+    let display_column = display_columns(source, line_start, column_byte) + 1;
+    var column = display_column;
+    switch boundary_position(source, begin) {
+        case option.Option.Some(position): {
+            line = position.line + 1;
+            column = position.character + 1;
+        }
+        case option.Option.None: {}
+    }
+    var caret_byte = line_end;
+    if end_index < line_end { caret_byte = end_index; }
+    var caret_end = begin_index;
+    if caret_byte > begin_index { caret_end = caret_byte; }
+    var caret_len = display_columns(source, begin_index, caret_end);
+    if caret_len == 0 { caret_len = 1; }
+    return Location(found: true, line: line, column: column,
+        display_column: display_column, line_start: line_start,
+        line_end: line_end, begin: begin_index, caret_end: caret_end,
+        caret_len: caret_len);
+}
+
+func source_line(source model.Source, location Location) string {
+    var body = "";
+    try {
+        body = text.replace(text.from_bytes_range(source.original,
+            location.line_start, location.line_end), "\t", " ");
+    } catch error text.Error {
+        body = "";
+    }
+    let number = strconv.format_u64(location.line);
+    return "  " + number + " | " + body;
+}
+
+func caret_line(location Location) string {
+    let number = strconv.format_u64(location.line);
+    let padding = text.repeat(" ", text.len(number));
+    let indent = text.repeat(" ", usize(location.display_column - 1));
+    let marks = text.repeat("^", usize(location.caret_len));
+    return "  " + padding + " | " + indent + marks;
+}
+
+// Return a trailing ": " location prefix. The bytes form is the graceful
+// fallback for invalid snapshots and out-of-range spans.
+func location_prefix(source model.Source, span model.Span) string {
+    if renderable(source, span) {
+        let location = locate(source, span.begin_byte, span.end_byte);
+        if location.found {
+            return source.path + ":" + strconv.format_u64(location.line) + ":" +
+                strconv.format_u64(location.column) + ": ";
+        }
+    }
+    return source.path + ":bytes[" + strconv.format_u64(span.begin_byte) + "," +
+        strconv.format_u64(span.end_byte) + "): ";
+}
+
+func header_for(sources Vec[model.Source], diagnostic model.Diagnostic) string {
+    let tail = diagnostic.severity + ": " + diagnostic.code + ": " +
+        diagnostic.message;
+    if !diagnostic.has_primary { return tail; }
+    switch find_source(sources, diagnostic.primary.snapshot) {
+        case option.Option.Some(source):
+            return location_prefix(source, diagnostic.primary) + tail;
+        case option.Option.None:
+            return tail;
+    }
+}
+
+func span_lines(sources Vec[model.Source], span model.Span) string {
+    switch find_source(sources, span.snapshot) {
+        case option.Option.Some(source): {
+            if !renderable(source, span) { return ""; }
+            let location = locate(source, span.begin_byte, span.end_byte);
+            if !location.found { return ""; }
+            return "\n" + source_line(source, location) + "\n" +
+                caret_line(location);
+        }
+        case option.Option.None:
+            return "";
+    }
+}
+
+func related_note(sources Vec[model.Source], related model.Related) string {
+    switch find_source(sources, related.span.snapshot) {
+        case option.Option.Some(source):
+            return "  note: " + location_prefix(source, related.span) +
+                related.message;
+        case option.Option.None:
+            return "  note: " + related.message;
+    }
+}
+
+pub func format_diagnostic(sources Vec[model.Source],
+                           diagnostic model.Diagnostic) string {
+    var output = header_for(sources, diagnostic);
+    if diagnostic.has_primary {
+        output += span_lines(sources, diagnostic.primary);
+    }
+    if diagnostic.has_expected_type {
+        output += "\n  expected: " + diagnostic.expected_type;
+    }
+    if diagnostic.has_actual_type {
+        output += "\n  actual: " + diagnostic.actual_type;
+    }
+    for note in diagnostic.notes {
+        output += "\n  note: " + note;
+    }
+    for related in diagnostic.related {
+        output += "\n" + related_note(sources, related);
+    }
+    return output;
+}
+
+pub func format_diagnostics(sources Vec[model.Source],
+                            diagnostics Vec[model.Diagnostic]) string {
+    var output = "";
+    var first = true;
+    for diagnostic in diagnostics {
+        if !first { output += "\n"; }
+        first = false;
+        output += format_diagnostic(sources, diagnostic);
+    }
+    return output;
+}

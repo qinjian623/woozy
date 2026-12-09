@@ -1,0 +1,649 @@
+// Document symbols and semantic references over the editor frontend.
+//
+// Both entry points stay inside the resolver/HIR identities: references never
+// compares spellings and never searches the buffer text, it only keeps spans
+// whose occurrence (or typed member/call payload) names the target symbol.
+package editornavigate;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/lexer" as lexer;
+import "app/wzcc/model" as model;
+import "app/wzcc/parser" as parser;
+import "std/option" as option;
+import "std/vec" as vec;
+
+// LSP SymbolKind ordinals used by textDocument/documentSymbol.
+const LSP_METHOD i32 = 6;
+const LSP_FIELD i32 = 8;
+const LSP_ENUM i32 = 10;
+const LSP_TRAIT i32 = 11;
+const LSP_FUNCTION i32 = 12;
+const LSP_VARIABLE i32 = 13;
+const LSP_CONSTANT i32 = 14;
+const LSP_ENUM_MEMBER i32 = 22;
+const LSP_OBJECT i32 = 19;
+const LSP_STRUCT i32 = 23;
+
+// Frozen AstKind ordinals used here (see app/wzcc/model).
+const AST_IMPL u32 = 8;
+const AST_NAME u32 = 35;
+
+pub struct DocumentSymbol {
+    pub name string;
+    pub kind i32;
+    pub range model.Span;
+    pub selection_range model.Span;
+    pub children Vec[DocumentSymbol];
+}
+
+func boundary_in(snapshot model.Source, byte u64) bool {
+    var low usize = 0;
+    var high = vec.len(snapshot.boundaries);
+    for low < high {
+        let middle = low + (high - low) / 2;
+        if snapshot.boundaries[middle].byte < byte {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low < vec.len(snapshot.boundaries) &&
+        snapshot.boundaries[low].byte == byte;
+}
+
+func usable_span(snapshot model.Source, span model.Span) bool {
+    return span.snapshot == snapshot.id && span.begin_byte <= span.end_byte &&
+        span.end_byte <= u64(vec.len(snapshot.original)) &&
+        boundary_in(snapshot, span.begin_byte) &&
+        boundary_in(snapshot, span.end_byte);
+}
+
+func token_text_at(parsed model.ParseResult, index usize) string {
+    if index >= vec.len(parsed.lexed.tokens) { return ""; }
+    return parsed.lexed.tokens[index].spelling;
+}
+
+// A binding node starts at an optional "pub" and then the keyword.  The
+// returned index points at the keyword; its successor is the declared name.
+func binding_keyword_index(parsed model.ParseResult,
+                           node_index usize) option.Option[usize] {
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    if token_text_at(parsed, index) == "pub" { index += 1; }
+    let spelling = token_text_at(parsed, index);
+    if spelling == "const" || spelling == "let" || spelling == "var" {
+        if index < node.token_end {
+            return option.Option[usize].Some(index);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func function_name_index(parsed model.ParseResult,
+                         node_index usize) option.Option[usize] {
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    if token_text_at(parsed, index) == "pub" { index += 1; }
+    if token_text_at(parsed, index) == "async" { index += 1; }
+    if token_text_at(parsed, index) != "func" { return option.Option[usize].None; }
+    index += 1;
+    if index < node.token_end && index < vec.len(parsed.lexed.tokens) {
+        return option.Option[usize].Some(index);
+    }
+    return option.Option[usize].None;
+}
+
+func type_name_index(parsed model.ParseResult, node_index usize,
+                     keyword string) option.Option[usize] {
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    if token_text_at(parsed, index) == "pub" { index += 1; }
+    if token_text_at(parsed, index) != keyword {
+        return option.Option[usize].None;
+    }
+    index += 1;
+    if index < node.token_end && index < vec.len(parsed.lexed.tokens) {
+        return option.Option[usize].Some(index);
+    }
+    return option.Option[usize].None;
+}
+
+// Fields and enum variants start at an optional "pub" followed by the name.
+func member_name_index(parsed model.ParseResult,
+                       node_index usize) option.Option[usize] {
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    if token_text_at(parsed, index) == "pub" { index += 1; }
+    if index < node.token_end && index < vec.len(parsed.lexed.tokens) {
+        return option.Option[usize].Some(index);
+    }
+    return option.Option[usize].None;
+}
+
+func make_header_symbol(snapshot model.Source, parsed model.ParseResult,
+                        node_index usize, kind i32, name string,
+                        selection_index usize,
+                        children Vec[DocumentSymbol])
+    option.Option[DocumentSymbol] {
+    if node_index >= vec.len(parsed.nodes) ||
+       selection_index >= vec.len(parsed.lexed.tokens) {
+        return option.Option[DocumentSymbol].None;
+    }
+    let node = parsed.nodes[node_index];
+    if selection_index >= node.token_end {
+        return option.Option[DocumentSymbol].None;
+    }
+    let selection = parsed.lexed.tokens[selection_index];
+    if name == "" || !usable_span(snapshot, node.span) ||
+       !usable_span(snapshot, selection.span) {
+        return option.Option[DocumentSymbol].None;
+    }
+    var range = node.span;
+    if selection.span.begin_byte < range.begin_byte ||
+       range.end_byte < selection.span.end_byte {
+        // Never publish a selection outside its own range.
+        range = selection.span;
+    }
+    return option.Option[DocumentSymbol].Some(DocumentSymbol(
+        name: name, kind: kind, range: range,
+        selection_range: selection.span, children: children));
+}
+
+func make_symbol(snapshot model.Source, parsed model.ParseResult,
+                 node_index usize, kind i32, name_index usize,
+                 children Vec[DocumentSymbol])
+    option.Option[DocumentSymbol] {
+    if node_index >= vec.len(parsed.nodes) ||
+       name_index >= vec.len(parsed.lexed.tokens) {
+        return option.Option[DocumentSymbol].None;
+    }
+    let node = parsed.nodes[node_index];
+    if name_index >= node.token_end {
+        return option.Option[DocumentSymbol].None;
+    }
+    return make_header_symbol(snapshot, parsed, node_index, kind,
+        parsed.lexed.tokens[name_index].spelling, name_index, children);
+}
+
+func field_symbols(snapshot model.Source,
+                   parsed model.ParseResult, parent usize)
+    Vec[DocumentSymbol] {
+    let out = vec.empty[DocumentSymbol]();
+    for child in parsed.nodes[parent].children {
+        if !kind_is(parsed.nodes[child].kind, AST_FIELD) { continue; }
+        switch member_name_index(parsed, child) {
+            case option.Option.Some(index): {
+                switch make_symbol(snapshot, parsed, child, LSP_FIELD,
+                                   index, vec.empty[DocumentSymbol]()) {
+                    case option.Option.Some(symbol): vec.push(out, symbol);
+                    case option.Option.None: {}
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return out;
+}
+
+func variant_symbols(snapshot model.Source,
+                     parsed model.ParseResult, parent usize)
+    Vec[DocumentSymbol] {
+    let out = vec.empty[DocumentSymbol]();
+    for child in parsed.nodes[parent].children {
+        if !kind_is(parsed.nodes[child].kind, AST_VARIANT) { continue; }
+        switch member_name_index(parsed, child) {
+            case option.Option.Some(index): {
+                switch make_symbol(snapshot, parsed, child, LSP_ENUM_MEMBER,
+                                   index, vec.empty[DocumentSymbol]()) {
+                    case option.Option.Some(symbol): vec.push(out, symbol);
+                    case option.Option.None: {}
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return out;
+}
+
+func method_symbols(snapshot model.Source,
+                    parsed model.ParseResult, parent usize)
+    Vec[DocumentSymbol] {
+    let out = vec.empty[DocumentSymbol]();
+    for child in parsed.nodes[parent].children {
+        if !kind_is(parsed.nodes[child].kind, AST_FUNCTION) { continue; }
+        switch function_name_index(parsed, child) {
+            case option.Option.Some(index): {
+                switch make_symbol(snapshot, parsed, child, LSP_METHOD,
+                                   index, vec.empty[DocumentSymbol]()) {
+                    case option.Option.Some(symbol): vec.push(out, symbol);
+                    case option.Option.None: {}
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return out;
+}
+
+// Impl parents are named from their declaration header ("impl Point",
+// "impl Display for Point", "impl Box[T]").  The selection range is the
+// primary type name after any leading generic parameters, or the impl keyword
+// when recovery leaves the header incomplete.
+func impl_selection_index(parsed model.ParseResult,
+                          node_index usize) option.Option[usize] {
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    for index < node.token_end {
+        let spelling = token_text_at(parsed, index);
+        if spelling == "pub" || spelling == "async" {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    if token_text_at(parsed, index) == "impl" {
+        let keyword = index;
+        index += 1;
+        if token_text_at(parsed, index) == "[" {
+            var depth usize = 0;
+            for index < node.token_end {
+                let spelling = token_text_at(parsed, index);
+                if spelling == "[" {
+                    depth += 1;
+                } else if spelling == "]" && depth != 0 {
+                    depth -= 1;
+                }
+                index += 1;
+                if depth == 0 { break; }
+            }
+        }
+        if index < node.token_end && index < vec.len(parsed.lexed.tokens) &&
+           token_text_at(parsed, index) != "{" {
+            return option.Option[usize].Some(index);
+        }
+        if keyword < node.token_end {
+            return option.Option[usize].Some(keyword);
+        }
+        return option.Option[usize].None;
+    }
+    if node.token_begin < node.token_end {
+        return option.Option[usize].Some(node.token_begin);
+    }
+    return option.Option[usize].None;
+}
+
+func document_symbols_parsed(snapshot model.Source,
+                             parsed model.ParseResult) Vec[DocumentSymbol] {
+    let out = vec.empty[DocumentSymbol]();
+    if parsed.root >= vec.len(parsed.nodes) { return out; }
+    for child in parsed.nodes[parsed.root].children {
+        let node = parsed.nodes[child];
+        let kind = model.ast_kind_id(node.kind);
+        if kind == AST_FUNCTION {
+            switch function_name_index(parsed, child) {
+                case option.Option.Some(index): {
+                    switch make_symbol(snapshot, parsed, child, LSP_FUNCTION,
+                                       index, vec.empty[DocumentSymbol]()) {
+                        case option.Option.Some(symbol): vec.push(out, symbol);
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
+        } else if kind == AST_STRUCT {
+            switch type_name_index(parsed, child, "struct") {
+                case option.Option.Some(index): {
+                    let children = field_symbols(snapshot, parsed, child);
+                    switch make_symbol(snapshot, parsed, child, LSP_STRUCT,
+                                       index, children) {
+                        case option.Option.Some(symbol): vec.push(out, symbol);
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
+        } else if kind == AST_ENUM {
+            switch type_name_index(parsed, child, "enum") {
+                case option.Option.Some(index): {
+                    let children = variant_symbols(snapshot, parsed, child);
+                    switch make_symbol(snapshot, parsed, child, LSP_ENUM,
+                                       index, children) {
+                        case option.Option.Some(symbol): vec.push(out, symbol);
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
+        } else if kind == AST_TRAIT {
+            switch type_name_index(parsed, child, "trait") {
+                case option.Option.Some(index): {
+                    let children = method_symbols(snapshot, parsed, child);
+                    switch make_symbol(snapshot, parsed, child, LSP_TRAIT,
+                                       index, children) {
+                        case option.Option.Some(symbol): vec.push(out, symbol);
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
+        } else if kind == AST_IMPL {
+            // One parent per impl block keeps methods grouped and preserves
+            // which target/trait a same-named method belongs to.  LSP Object
+            // (19) is used because an impl is an implementation entity rather
+            // than a class or a namespace.
+            let children = method_symbols(snapshot, parsed, child);
+            var name = header_text(parsed, child);
+            if name == "" { name = "impl"; }
+            switch impl_selection_index(parsed, child) {
+                case option.Option.Some(index): {
+                    switch make_header_symbol(snapshot, parsed, child,
+                                              LSP_OBJECT, name, index,
+                                              children) {
+                        case option.Option.Some(symbol): vec.push(out, symbol);
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
+        } else if kind == AST_BINDING {
+            switch binding_keyword_index(parsed, child) {
+                case option.Option.Some(index): {
+                    let keyword = token_text_at(parsed, index);
+                    var symbol_kind = LSP_VARIABLE;
+                    if keyword == "const" { symbol_kind = LSP_CONSTANT; }
+                    switch make_symbol(snapshot, parsed, child, symbol_kind,
+                                       index + 1, vec.empty[DocumentSymbol]()) {
+                        case option.Option.Some(symbol): vec.push(out, symbol);
+                        case option.Option.None: {}
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+    }
+    return out;
+}
+
+// Hierarchical symbols for textDocument/documentSymbol.  The snapshot is
+// parsed here so a request can answer without waiting for a project check;
+// invalid or value-less inputs simply produce no symbols.
+pub func document_symbols(snapshot model.Source) Vec[DocumentSymbol] {
+    let out = vec.empty[DocumentSymbol]();
+    if !snapshot.valid { return out; }
+    let lexed = lexer.lex(snapshot);
+    if !lexed.has_value { return out; }
+    let parsed = parser.parse(lexed);
+    if !parsed.has_value { return out; }
+    return document_symbols_parsed(snapshot, parsed);
+}
+
+func target_at(snapshot model.Source, byte u64,
+               resolved model.ResolvedProject,
+               typed_value option.Option[hir.HirModule])
+    option.Option[usize] {
+    let location_option = find_location(resolved, snapshot);
+    if !option.is_some(location_option) {
+        return option.Option[usize].None;
+    }
+    var location = Location(module: 0, file: 0, parse: 0);
+    switch location_option {
+        case option.Option.Some(value): location = value;
+        case option.Option.None: {}
+    }
+    let parsed = resolved.project.files[location.parse];
+    let token_option = token_at(parsed, byte);
+    if !option.is_some(token_option) {
+        return option.Option[usize].None;
+    }
+    let token = parsed.lexed.tokens[option_usize(token_option)];
+    var typed = hir.empty_module(resolved, 0,
+        model.CheckConfig(backend: model.Backend.Native, word_bits: 64));
+    var has_typed = false;
+    switch typed_value {
+        case option.Option.Some(value): {
+            if typed_matches(resolved, value) {
+                typed = value;
+                has_typed = true;
+            }
+        }
+        case option.Option.None: {}
+    }
+    let resolved_at = resolved_hit(resolved, location, parsed,
+        option_usize(token_option), token.span);
+    if option.is_some(resolved_at) {
+        var hit = Hit(has_symbol: false, symbol: 0, has_type: false,
+            type_id: 0);
+        switch resolved_at {
+            case option.Option.Some(value): hit = value;
+            case option.Option.None: {}
+        }
+        if hit.has_symbol {
+            var symbol = hit.symbol;
+            if has_typed {
+                symbol = declaration_symbol_for(typed, symbol);
+            }
+            return option.Option[usize].Some(symbol);
+        }
+        return option.Option[usize].None;
+    }
+    if !has_typed || !token_is_type_candidate(token.kind) {
+        return option.Option[usize].None;
+    }
+    let typed_member = typed_hit(typed, location, parsed, token.span);
+    if option.is_some(typed_member) {
+        var hit = Hit(has_symbol: false, symbol: 0, has_type: false,
+            type_id: 0);
+        switch typed_member {
+            case option.Option.Some(value): hit = value;
+            case option.Option.None: {}
+        }
+        if hit.has_symbol {
+            return option.Option[usize].Some(
+                declaration_symbol_for(typed, hit.symbol));
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func typed_payload_symbol(typed hir.HirModule,
+                          data hir.NodeData) option.Option[usize] {
+    switch data {
+        case hir.NodeData.FieldRead(value):
+            return option.Option[usize].Some(value.field);
+        case hir.NodeData.FieldPlace(value):
+            return option.Option[usize].Some(value.field);
+        case hir.NodeData.FunctionValue(value):
+            return option.Option[usize].Some(value.symbol);
+        case hir.NodeData.Read(value):
+            return option.Option[usize].Some(value.symbol);
+        case hir.NodeData.Place(value):
+            return option.Option[usize].Some(value.symbol);
+        case hir.NodeData.Call(_):
+            return call_payload_symbol(typed, data);
+        case hir.NodeData.TraitDispatch(value):
+            return option.Option[usize].Some(value.method);
+        case hir.NodeData.ConstraintCall(value):
+            return option.Option[usize].Some(value.method);
+        case hir.NodeData.EnumInit(value):
+            return option.Option[usize].Some(value.variant);
+        default:
+            return option.Option[usize].None;
+    }
+}
+
+func callee_member_span(parsed model.ParseResult,
+                        call_node usize) option.Option[model.Span] {
+    let call = parsed.nodes[call_node];
+    if vec.len(call.children) == 0 {
+        return option.Option[model.Span].None;
+    }
+    var callee = strip_callee(parsed, call.children[0]);
+    let first = parsed.nodes[callee];
+    if kind_is(first.kind, AST_NEUTRAL_BRACKET) &&
+       vec.len(first.children) != 0 {
+        callee = strip_callee(parsed, first.children[0]);
+    }
+    let member = parsed.nodes[callee];
+    if !kind_is(member.kind, AST_MEMBER) ||
+       member.token_end <= member.token_begin {
+        return option.Option[model.Span].None;
+    }
+    return option.Option[model.Span].Some(
+        parsed.lexed.tokens[member.token_end - 1].span);
+}
+
+// The span a typed node contributes to references: the member name for member
+// accesses and calls, the name token for plain reads, and nothing for shapes
+// whose syntax span covers more than the referenced name.
+func typed_payload_span(parsed model.ParseResult,
+                        node hir.HirNode) option.Option[model.Span] {
+    if node.source.node.node >= vec.len(parsed.nodes) {
+        return option.Option[model.Span].None;
+    }
+    let syntax = parsed.nodes[node.source.node.node];
+    let kind = model.ast_kind_id(syntax.kind);
+    if kind == AST_MEMBER {
+        if syntax.token_end <= syntax.token_begin {
+            return option.Option[model.Span].None;
+        }
+        return option.Option[model.Span].Some(
+            parsed.lexed.tokens[syntax.token_end - 1].span);
+    }
+    if kind == AST_CALL {
+        return callee_member_span(parsed, node.source.node.node);
+    }
+    if kind == AST_NAME {
+        return option.Option[model.Span].Some(syntax.span);
+    }
+    return option.Option[model.Span].None;
+}
+
+func typed_span_is_payload(node hir.HirNode) bool {
+    switch node.data {
+        case hir.NodeData.FieldRead(_): return true;
+        case hir.NodeData.FieldPlace(_): return true;
+        case hir.NodeData.FunctionValue(_): return true;
+        case hir.NodeData.Read(_): return true;
+        case hir.NodeData.Place(_): return true;
+        case hir.NodeData.Call(_): return true;
+        case hir.NodeData.TraitDispatch(_): return true;
+        case hir.NodeData.ConstraintCall(_): return true;
+        case hir.NodeData.EnumInit(_): return true;
+        default: return false;
+    }
+}
+
+func push_span(out Vec[model.Span], span model.Span) {
+    if span.end_byte < span.begin_byte { return; }
+    for existing in out {
+        if same_span(existing, span) { return; }
+    }
+    vec.push(out, span);
+}
+
+func span_before(left model.Span, right model.Span) bool {
+    if left.snapshot != right.snapshot { return left.snapshot < right.snapshot; }
+    if left.begin_byte != right.begin_byte {
+        return left.begin_byte < right.begin_byte;
+    }
+    return left.end_byte < right.end_byte;
+}
+
+func sort_spans(values Vec[model.Span]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && span_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+}
+
+func typed_reference_spans(typed hir.HirModule, target usize)
+    Vec[model.Span] {
+    let out = vec.empty[model.Span]();
+    for node in typed.nodes {
+        if !typed_span_is_payload(node) { continue; }
+        let symbol = typed_payload_symbol(typed, node.data);
+        if !option.is_some(symbol) { continue; }
+        if declaration_symbol_for(typed, option_usize(symbol)) != target {
+            continue;
+        }
+        switch parse_of_ref(typed.resolved, node.source.node) {
+            case option.Option.Some(parsed): {
+                let span = typed_payload_span(parsed, node);
+                if option.is_some(span) {
+                    push_span(out, option_span_get(span));
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return out;
+}
+
+// Semantic references for textDocument/references.  The target comes from the
+// resolver occurrence/declaration identity at (snapshot, byte); every reported
+// span is an occurrence (or typed member/call payload) of that same identity.
+// The declaration span is included only when include_declaration is true.
+pub func references(snapshot model.Source, byte u64, include_declaration bool,
+                    resolved_value option.Option[model.ResolvedProject],
+                    typed_value option.Option[hir.HirModule])
+    Vec[model.Span] {
+    let out = vec.empty[model.Span]();
+    if !snapshot.valid {
+        return out;
+    }
+    switch resolved_value {
+        case option.Option.None: return out;
+        case option.Option.Some(resolved): {
+            let target_option = target_at(snapshot, byte, resolved, typed_value);
+            if !option.is_some(target_option) {
+                return out;
+            }
+            let target = option_usize(target_option);
+            let declaration = definition_span(resolved, target);
+            if include_declaration && option.is_some(declaration) {
+                push_span(out, option_span_get(declaration));
+            }
+            var typed = hir.empty_module(resolved, 0,
+                model.CheckConfig(backend: model.Backend.Native,
+                    word_bits: 64));
+            var has_typed = false;
+            switch typed_value {
+                case option.Option.Some(value): {
+                    if typed_matches(resolved, value) {
+                        typed = value;
+                        has_typed = true;
+                    }
+                }
+                case option.Option.None: {}
+            }
+            for occurrence in resolved.occurrences {
+                var symbol = occurrence.symbol;
+                if has_typed {
+                    symbol = declaration_symbol_for(typed, symbol);
+                }
+                if symbol != target { continue; }
+                if !include_declaration && option.is_some(declaration) &&
+                   same_span(option_span_get(declaration), occurrence.span) {
+                    continue;
+                }
+                push_span(out, occurrence.span);
+            }
+            if has_typed {
+                for span in typed_reference_spans(typed, target) {
+                    if !include_declaration && option.is_some(declaration) &&
+                       same_span(option_span_get(declaration), span) {
+                        continue;
+                    }
+                    push_span(out, span);
+                }
+            }
+            sort_spans(out);
+            return out;
+        }
+    }
+}

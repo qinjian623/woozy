@@ -34,19 +34,8 @@ func finish(options Options, sources Vec[model.Source], state model.PhaseState,
         } else if options.syntax { io.println("syntax ok: " + options.path); }
         else if options.command == "lock" { io.println("lock ok: " + options.project); }
         else { io.println("check ok: " + options.project); }
-    } else {
-        for diagnostic in diagnostics {
-            var location = "";
-            if diagnostic.has_primary {
-                for item in sources {
-                    if item.id == diagnostic.primary.snapshot {
-                        location = item.path + ":bytes[" + strconv.format_u64(diagnostic.primary.begin_byte) + "," +
-                            strconv.format_u64(diagnostic.primary.end_byte) + "): ";
-                    }
-                }
-            }
-            io.eprintln(location + diagnostic.code + ": " + diagnostic.message);
-        }
+    } else if vec.len(diagnostics) > 0 {
+        io.eprintln(render.format_diagnostics(sources, diagnostics));
     }
     return render.exit_code(state, failure, has_value, diagnostics);
 }

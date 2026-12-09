@@ -1,0 +1,335 @@
+// Fast standalone tests for app/wzcc/projecttest.
+//
+// Every case creates a real temporary Woozy project under /tmp, so discovery
+// parses real files, filtering/list modes exercise the public entry point, and
+// execution builds one generated harness and runs each test in its own process.
+// The only dependency is the lightweight projecttest package (plus std/*); the
+// runner is not imported, so this project builds quickly at O0 and O2.
+//
+// argv[1] is the woozyc compiler used for the generated harness and the legacy
+// suites. Without it, discovery/list checks still run and execution is skipped.
+package app;
+
+import "compiler/wzcc/projecttest" as projecttest;
+import "compiler/wzcc/source" as source;
+import "std/fs" as fs;
+import "std/io" as io;
+import "std/os" as os;
+import "std/process" as process;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func discovery_source() string {
+    return "package app;\n" +
+        "\n" +
+        "pub func test_ok() {}\n" +
+        "\n" +
+        "func test_private() {}\n" +
+        "\n" +
+        "pub func helper() {}\n" +
+        "\n" +
+        "pub func test_with_arg(value i32) {}\n" +
+        "\n" +
+        "pub func test_ret() i32 { return 0; }\n" +
+        "\n" +
+        "pub func test_unit() Unit {}\n" +
+        "\n" +
+        "pub async func test_async() {}\n" +
+        "\n" +
+        "pub func test_generic[T]() {}\n" +
+        "\n" +
+        "pub func test_boom() {}\n";
+}
+
+func discovery_nested() string {
+    return "package app;\n" +
+        "\n" +
+        "pub func test_deep() {}\n";
+}
+
+func exec_source() string {
+    return "package app;\n" +
+        "\n" +
+        "import \"std/os\" as os;\n" +
+        "import \"app/support\" as support;\n" +
+        "\n" +
+        "pub func test_ok() {\n" +
+        "    let value = support.answer();\n" +
+        "    if value != 42 {\n" +
+        "        let values Vec[i32] = [];\n" +
+        "        let first = values[0];\n" +
+        "        if first == 0 { return; }\n" +
+        "    }\n" +
+        "}\n" +
+        "\n" +
+        "pub func test_throw() throws os.Error {\n" +
+        "    throw os.Error.System(5, 0);\n" +
+        "}\n" +
+        "\n" +
+        "pub func test_control() throws os.Error {\n" +
+        "    let noise Vec[u8] = [27, 7, 8, 12, 0, 1, 31];\n" +
+        "    os.write_all(os.stderr(), noise);\n" +
+        "    throw os.Error.System(5, 0);\n" +
+        "}\n" +
+        "\n" +
+        "pub func test_boom() {\n" +
+        "    let values Vec[i32] = [];\n" +
+        "    let first = values[0];\n" +
+        "    if first == 0 { return; }\n" +
+        "}\n";
+}
+
+func plain_source() string {
+    return "package app;\n\nfunc main() i32 { return 0; }\n";
+}
+
+struct Checks {
+    pub passed usize;
+    pub failed usize;
+}
+
+func check(state inout Checks, name string, condition bool) throws os.Error {
+    if condition {
+        state.passed += 1;
+    } else {
+        state.failed += 1;
+        io.println("FAIL\t" + name);
+    }
+}
+
+func manifest_text(name string) string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"" + name + "\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n";
+}
+
+func make_project(directory string, name string, source_text string) throws os.Error {
+    fs.create_dir_all(directory + "/src", 0o777);
+    fs.write_text(directory + "/lang.toml", manifest_text(name), 0o644);
+    fs.write_text(directory + "/src/main.wz", source_text, 0o644);
+}
+
+func make_suite(directory string, name string) throws os.Error {
+    make_project(directory, name, plain_source());
+}
+
+func remove_tree(name string) {
+    try {
+        let info = os.lstat(name);
+        if fs.is_dir(info) {
+            for entry in fs.read_dir(name) {
+                remove_tree(name + "/" + fs.name_text(entry));
+            }
+            os.rmdir(name);
+        } else {
+            os.unlink(name);
+        }
+    } catch problem os.Error {}
+}
+
+func has_test(tests Vec[projecttest.DiscoveredTest], full_name string) bool {
+    for test in tests {
+        if test.full_name == full_name { return true; }
+    }
+    return false;
+}
+
+func has_throws(tests Vec[projecttest.DiscoveredTest], full_name string,
+                expected bool) bool {
+    for test in tests {
+        if test.full_name == full_name { return test.throws_os == expected; }
+    }
+    return false;
+}
+
+func discovery_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/discovery";
+    make_project(directory, "discovery_probe", discovery_source());
+    fs.create_dir_all(directory + "/src/nested", 0o777);
+    fs.write_text(directory + "/src/nested/extra.wz", discovery_nested(), 0o644);
+    var manager = source.manager();
+    let manifest = directory + "/lang.toml";
+    let tests = projecttest.discover_tests(manifest, "", inout manager);
+    check(inout state, "discover count", vec.len(tests) == 4);
+    if vec.len(tests) == 4 {
+        check(inout state, "discover sorted nested",
+            tests[0].full_name == "discovery_probe/nested::test_deep");
+        check(inout state, "discover sorted boom",
+            tests[1].full_name == "discovery_probe::test_boom");
+        check(inout state, "discover sorted ok",
+            tests[2].full_name == "discovery_probe::test_ok");
+        check(inout state, "discover sorted unit",
+            tests[3].full_name == "discovery_probe::test_unit");
+        check(inout state, "discover root module",
+            tests[1].import_path == "discovery_probe");
+        check(inout state, "discover nested module",
+            tests[0].import_path == "discovery_probe/nested");
+        check(inout state, "discover non-throwing", !tests[2].throws_os);
+        check(inout state, "discover private ignored",
+            !has_test(tests, "discovery_probe::test_private"));
+        check(inout state, "discover helper ignored",
+            !has_test(tests, "discovery_probe::helper"));
+        check(inout state, "discover argument ignored",
+            !has_test(tests, "discovery_probe::test_with_arg"));
+        check(inout state, "discover result ignored",
+            !has_test(tests, "discovery_probe::test_ret"));
+        check(inout state, "discover async ignored",
+            !has_test(tests, "discovery_probe::test_async"));
+        check(inout state, "discover generic ignored",
+            !has_test(tests, "discovery_probe::test_generic"));
+    }
+    let filtered = projecttest.discover_tests(manifest, "boom", inout manager);
+    check(inout state, "filter boom",
+        vec.len(filtered) == 1 && filtered[0].func_name == "test_boom");
+    let module_filtered = projecttest.discover_tests(manifest, "nested",
+        inout manager);
+    check(inout state, "filter module",
+        vec.len(module_filtered) == 1 &&
+        module_filtered[0].func_name == "test_deep");
+    let none = projecttest.discover_tests(manifest, "missing", inout manager);
+    check(inout state, "filter no match", vec.len(none) == 0);
+    let suites = projecttest.discover_suites(directory, "");
+    check(inout state, "discover no suites", vec.len(suites) == 0);
+}
+
+func listing_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/discovery";
+    let manifest = directory + "/lang.toml";
+    var manager = source.manager();
+    let text_list = projecttest.TestOptions(project: manifest, json: false,
+        filter: "", list_only: true, opt: "", compiler: "");
+    check(inout state, "list text exit",
+        projecttest.run(text_list, inout manager) == 0);
+    let json_list = projecttest.TestOptions(project: manifest, json: true,
+        filter: "", list_only: true, opt: "", compiler: "");
+    check(inout state, "list json exit",
+        projecttest.run(json_list, inout manager) == 0);
+    let filtered_list = projecttest.TestOptions(project: manifest, json: true,
+        filter: "test_ok", list_only: true, opt: "", compiler: "");
+    check(inout state, "list filtered exit",
+        projecttest.run(filtered_list, inout manager) == 0);
+
+    let empty_directory = root + "/empty";
+    make_project(empty_directory, "empty_probe",
+        "package app;\n\npub func helper() {}\n");
+    var empty_manager = source.manager();
+    let empty_manifest = empty_directory + "/lang.toml";
+    let empty_run = projecttest.TestOptions(project: empty_manifest,
+        json: false, filter: "", list_only: false, opt: "", compiler: "");
+    check(inout state, "no tests exit 2",
+        projecttest.run(empty_run, inout empty_manager) == 2);
+    let empty_list = projecttest.TestOptions(project: empty_manifest,
+        json: false, filter: "", list_only: true, opt: "", compiler: "");
+    check(inout state, "no tests list exit 0",
+        projecttest.run(empty_list, inout empty_manager) == 0);
+    let empty_json = projecttest.TestOptions(project: empty_manifest,
+        json: true, filter: "", list_only: true, opt: "", compiler: "");
+    check(inout state, "no tests json list exit 0",
+        projecttest.run(empty_json, inout empty_manager) == 0);
+}
+
+func suite_checks(state inout Checks, root string, compiler string) throws os.Error {
+    let directory = root + "/suites";
+    make_project(directory, "suite_root", plain_source());
+    make_suite(directory + "/tests/alpha", "alpha_suite");
+    make_suite(directory + "/tests/beta", "beta_suite");
+    make_suite(directory + "/tests/gamma", "gamma_suite");
+    let suites = projecttest.discover_suites(directory, "");
+    check(inout state, "suite count",
+        vec.len(suites) == 3 && suites[0] == "alpha" && suites[1] == "beta" &&
+        suites[2] == "gamma");
+    let filtered = projecttest.discover_suites(directory, "be");
+    check(inout state, "suite filter",
+        vec.len(filtered) == 1 && filtered[0] == "beta");
+    let none = projecttest.discover_suites(directory, "missing");
+    check(inout state, "suite filter no match", vec.len(none) == 0);
+    if compiler == "" { return; }
+    let manifest = directory + "/lang.toml";
+    var manager = source.manager();
+    let all = projecttest.TestOptions(project: manifest, json: false,
+        filter: "", list_only: false, opt: "0", compiler: compiler);
+    check(inout state, "suite run all",
+        projecttest.run(all, inout manager) == 0);
+    let selected = projecttest.TestOptions(project: manifest, json: true,
+        filter: "beta", list_only: false, opt: "2", compiler: compiler);
+    check(inout state, "suite run filtered",
+        projecttest.run(selected, inout manager) == 0);
+}
+
+func escaping_checks(state inout Checks) throws os.Error {
+    let value = "a\n\t\"\\\u{1b}\u{7}\u{8}\u{c}\0\u{1}\u{1f}\u{7f}b";
+    let expected = "\"a\\n\\t\\\"\\\\\\u001b\\u0007\\b\\f\\u0000\\u0001\\u001f\u{7f}b\"";
+    let escaped = projecttest.json_string(value);
+    check(inout state, "json exact escaping", escaped == expected);
+    var raw_control = false;
+    for byte in text.bytes(escaped) {
+        if byte < 32 { raw_control = true; }
+    }
+    check(inout state, "json has no raw controls", !raw_control);
+    check(inout state, "json plain names",
+        projecttest.json_string("app/wzcc/x::test_a") ==
+        "\"app/wzcc/x::test_a\"");
+}
+
+func execution_checks(state inout Checks, root string,
+                      compiler string) throws os.Error {
+    let directory = root + "/execute";
+    make_project(directory, "exec_probe", exec_source());
+    fs.create_dir_all(directory + "/src/support", 0o777);
+    fs.write_text(directory + "/src/support/support.wz",
+        "package support;\n\npub func answer() i32 { return 42; }\n", 0o644);
+    let manifest = directory + "/lang.toml";
+    var manager = source.manager();
+    let discovered = projecttest.discover_tests(manifest, "", inout manager);
+    check(inout state, "execution throws flag",
+        has_throws(discovered, "exec_probe::test_throw", true));
+    check(inout state, "execution no-throws flag",
+        has_throws(discovered, "exec_probe::test_ok", false));
+    check(inout state, "execution control throws flag",
+        has_throws(discovered, "exec_probe::test_control", true));
+    let all = projecttest.TestOptions(project: manifest, json: false,
+        filter: "", list_only: false, opt: "0", compiler: compiler);
+    check(inout state, "panic isolated exit 1",
+        projecttest.run(all, inout manager) == 1);
+    let passing = projecttest.TestOptions(project: manifest, json: true,
+        filter: "test_ok", list_only: false, opt: "2", compiler: compiler);
+    check(inout state, "passing filter exit 0",
+        projecttest.run(passing, inout manager) == 0);
+    let control = projecttest.TestOptions(project: manifest, json: true,
+        filter: "test_control", list_only: false, opt: "0", compiler: compiler);
+    check(inout state, "json control output exit 1",
+        projecttest.run(control, inout manager) == 1);
+    let none = projecttest.TestOptions(project: manifest, json: false,
+        filter: "missing", list_only: false, opt: "0", compiler: compiler);
+    check(inout state, "execution filter no match exit 0",
+        projecttest.run(none, inout manager) == 0);
+}
+
+func main() i32 throws os.Error {
+    let arguments = process.args();
+    var compiler = "";
+    if vec.len(arguments) >= 2 { compiler = arguments[1]; }
+    let root = fs.create_temp_dir("/tmp", "wzptest");
+    defer { remove_tree(root); }
+    var state = Checks(passed: 0, failed: 0);
+    discovery_checks(inout state, root);
+    listing_checks(inout state, root);
+    escaping_checks(inout state);
+    suite_checks(inout state, root, compiler);
+    if compiler == "" {
+        io.println("SKIP\texecution checks (pass a woozyc path as argv[1])");
+    } else {
+        execution_checks(inout state, root, compiler);
+    }
+    io.println("PROJECT_TEST_RUNNER passed=" +
+        strconv.format_i64(i64(state.passed)) + " failed=" +
+        strconv.format_i64(i64(state.failed)));
+    if state.failed != 0 { return 1; }
+    return 0;
+}

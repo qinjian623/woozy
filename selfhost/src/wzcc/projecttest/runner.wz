@@ -1,0 +1,625 @@
+// Convention-based project test discovery and execution.
+//
+// Two kinds of tests live side by side:
+// * legacy suite projects at tests/<suite>/lang.toml, each an independent
+//   executable project, and
+// * function tests: top-level `pub func test_*()` declarations with no value
+//   parameters, no generic parameters, not `async`, returning Unit (omitted or
+//   explicit), and either not throwing or throwing os.Error.
+//
+// Function tests are discovered by parsing the project modules with the shared
+// lexer/parser. They run through one generated harness project that imports the
+// target project as a source dependency and dispatches on argv[1], so every
+// test is a separate process: a Panic in one test cannot skip the next one.
+//
+// This module is deliberately lightweight (manifest/paths/source/toolio plus
+// the front end) so its own test project builds quickly. It never imports sema,
+// hir, nativeemit or the CLI package.
+package projecttest;
+
+import "app/wzcc/lexer" as lexer;
+import "app/wzcc/manifest" as manifest;
+import "app/wzcc/model" as model;
+import "app/wzcc/parser" as parser;
+import "app/wzcc/paths" as paths;
+import "app/wzcc/source" as source;
+import "app/wzcc/toolio" as toolio;
+import "std/fs" as fs;
+import "std/os" as os;
+import "std/sort" as sort;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Frozen AstKind ordinals published by app/wzcc/model.
+const AST_FUNCTION u32 = 4;
+const AST_GENERIC_PARAMETER u32 = 11;
+const AST_ASYNC u32 = 13;
+
+// The harness project declares this package name; the target dependency keeps
+// the target's own package name so its logical import path is stable.
+const HARNESS_PACKAGE string = "wztest_harness";
+
+pub struct TestOptions {
+    pub project string;
+    pub json bool;
+    pub filter string;
+    pub list_only bool;
+    pub opt string;
+    pub compiler string;
+}
+
+pub struct DiscoveredTest {
+    pub import_path string;
+    pub func_name string;
+    pub full_name string;
+    pub throws_os bool;
+}
+
+struct Outcome {
+    pub status string;
+    pub exit_code i32;
+    pub output string;
+}
+
+func os_text(problem os.Error) string {
+    switch problem {
+        case os.Error.Interrupted(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.WouldBlock(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.System(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.NoProgress(completed):
+            return "no progress";
+    }
+}
+
+func emit(value string) {
+    try { let ignored = os.write_all_text(os.stdout(), value + "\n"); }
+    catch problem os.Error {}
+}
+
+func emit_error(value string) {
+    try { let ignored = os.write_all_text(os.stderr(), value + "\n"); }
+    catch problem os.Error {}
+}
+
+// Hex digits for \u00XX escapes; the input is always 0..15.
+func push_hex_digit(out Vec[u8], value u8) {
+    vec.push(out, text.byte_at("0123456789abcdef", usize(value)));
+}
+
+func push_hex_byte(out Vec[u8], value u8) {
+    push_hex_digit(out, u8((value >> 4) & 15));
+    push_hex_digit(out, u8(value & 15));
+}
+
+func bytes_string(out Vec[u8]) string {
+    try { return text.from_bytes(out); }
+    catch problem text.Error { return "\"\""; }
+}
+
+func push_escape(out Vec[u8], byte u8) {
+    vec.push(out, 92);
+    vec.push(out, byte);
+}
+
+// RFC 8259 JSON string. Every byte below 0x20 is escaped; DEL and all UTF-8
+// bytes are legal unescaped, so subprocess output can be embedded verbatim.
+pub func json_string(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 { push_escape(out, 34); }
+        else if byte == 92 { push_escape(out, 92); }
+        else if byte == 8 { push_escape(out, 98); }
+        else if byte == 12 { push_escape(out, 102); }
+        else if byte == 10 { push_escape(out, 110); }
+        else if byte == 13 { push_escape(out, 114); }
+        else if byte == 9 { push_escape(out, 116); }
+        else if byte < 32 {
+            vec.push(out, 92); vec.push(out, 117);
+            vec.push(out, 48); vec.push(out, 48);
+            push_hex_byte(out, byte);
+        } else { vec.push(out, byte); }
+    }
+    vec.push(out, 34);
+    return bytes_string(out);
+}
+
+// TOML v1.0 basic string: the same short escapes plus \u00XX for the remaining
+// control bytes and DEL (0x7f), which TOML forbids literally.
+func quote_toml(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 { push_escape(out, 34); }
+        else if byte == 92 { push_escape(out, 92); }
+        else if byte == 8 { push_escape(out, 98); }
+        else if byte == 12 { push_escape(out, 102); }
+        else if byte == 10 { push_escape(out, 110); }
+        else if byte == 13 { push_escape(out, 114); }
+        else if byte == 9 { push_escape(out, 116); }
+        else if byte < 32 || byte == 127 {
+            vec.push(out, 92); vec.push(out, 117);
+            vec.push(out, 48); vec.push(out, 48);
+            push_hex_byte(out, byte);
+        } else { vec.push(out, byte); }
+    }
+    vec.push(out, 34);
+    return bytes_string(out);
+}
+
+// Woozy source string literal: \n, \r, \t, \0, \\, \" and \u{hex} are the
+// escapes the lexer accepts; every other byte below 0x20 and DEL uses \u{hex}.
+func quote_woozy(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 { push_escape(out, 34); }
+        else if byte == 92 { push_escape(out, 92); }
+        else if byte == 10 { push_escape(out, 110); }
+        else if byte == 13 { push_escape(out, 114); }
+        else if byte == 9 { push_escape(out, 116); }
+        else if byte == 0 { push_escape(out, 48); }
+        else if byte < 32 || byte == 127 {
+            vec.push(out, 92); vec.push(out, 117); vec.push(out, 123);
+            push_hex_byte(out, byte);
+            vec.push(out, 125);
+        } else { vec.push(out, byte); }
+    }
+    vec.push(out, 34);
+    return bytes_string(out);
+}
+
+func quoted_array(values Vec[string]) string {
+    var out = "[";
+    for var index usize = 0; index < vec.len(values); index += 1 {
+        if index != 0 { out += ","; }
+        out += json_string(values[index]);
+    }
+    return out + "]";
+}
+
+func decode(result toolio.ProcessResult) string {
+    try { return text.from_bytes(result.output); }
+    catch problem text.Error { return "(output is not UTF-8)"; }
+}
+
+func failed_run(status string, result toolio.ProcessResult) Outcome {
+    return Outcome(status: status, exit_code: result.exit_code,
+        output: decode(result));
+}
+
+func io_failed(problem os.Error) Outcome {
+    return Outcome(status: "io_failed", exit_code: 2, output: os_text(problem));
+}
+
+// A dependency name must be a manifest identifier; "std" and "app" are
+// reserved module heads, so a project named after them is prefixed.
+func dependency_name(package_name string) string {
+    if package_name == "" { return "wztest_target"; }
+    if package_name == "std" || package_name == "app" {
+        return "wztest_" + package_name;
+    }
+    return package_name;
+}
+
+func compiler_path(options TestOptions) string throws os.Error {
+    if options.compiler != "" { return options.compiler; }
+    return os.executable_path();
+}
+
+pub func discover_suites(project_dir string, filter string) Vec[string] throws os.Error {
+    let out = vec.empty[string]();
+    let root = project_dir + "/tests";
+    if fs.exists(root) {
+        for entry in fs.read_dir(root) {
+            let name = fs.name_text(entry);
+            let directory = root + "/" + name;
+            if fs.exists(directory + "/lang.toml") &&
+               fs.is_file(os.stat(directory + "/lang.toml")) {
+                if filter == "" || text.contains(name, filter) {
+                    vec.push(out, name);
+                }
+            }
+        }
+    }
+    sort.sort_by(out, func(left string, right string) bool { return left < right; });
+    return out;
+}
+
+// Collect .wz files below one source directory. Entries are sorted and only
+// real directories/files are followed; symlinks are skipped so a link cycle
+// cannot make discovery non-terminating.
+func collect_sources(directory string, suffix string, files Vec[string],
+                     suffixes Vec[string]) throws os.Error {
+    let names = vec.empty[string]();
+    for entry in fs.read_dir(directory) {
+        vec.push(names, fs.name_text(entry));
+    }
+    sort.sort_by(names, func(left string, right string) bool { return left < right; });
+    for name in names {
+        let candidate = directory + "/" + name;
+        let info = os.lstat(candidate);
+        if fs.is_dir(info) {
+            var child = name;
+            if suffix != "" { child = suffix + "/" + name; }
+            collect_sources(candidate, child, files, suffixes);
+        } else if fs.is_file(info) && text.ends_with(name, ".wz") {
+            vec.push(files, candidate);
+            vec.push(suffixes, suffix);
+        }
+    }
+}
+
+func is_public(tokens Vec[model.Token], node model.AstNode) bool {
+    if node.token_begin >= vec.len(tokens) { return false; }
+    return tokens[node.token_begin].spelling == "pub";
+}
+
+func has_kind(nodes Vec[model.AstNode], node model.AstNode, kind u32) bool {
+    for child in node.children {
+        if model.ast_kind_id(nodes[child].kind) == kind { return true; }
+    }
+    return false;
+}
+
+// The declaration grammar does not store the declared name as a child node;
+// the first `func` token inside the declaration is always the function keyword.
+func function_name(nodes Vec[model.AstNode], tokens Vec[model.Token],
+                   id usize) string {
+    let node = nodes[id];
+    var index = node.token_begin;
+    for index + 1 < node.token_end && index + 1 < vec.len(tokens) {
+        if tokens[index].spelling == "func" &&
+           model.token_kind_id(tokens[index + 1].kind) == 1 {
+            return tokens[index + 1].spelling;
+        }
+        index += 1;
+    }
+    return "";
+}
+
+// Type spelling from the declaration tokens, e.g. "Unit" or "os.Error".
+func type_text(nodes Vec[model.AstNode], tokens Vec[model.Token],
+               id usize) string {
+    let node = nodes[id];
+    var out = "";
+    var index = node.token_begin;
+    for index < node.token_end && index < vec.len(tokens) {
+        out += tokens[index].spelling;
+        index += 1;
+    }
+    return out;
+}
+
+func contains_test(tests Vec[DiscoveredTest], full_name string) bool {
+    for test in tests {
+        if test.full_name == full_name { return true; }
+    }
+    return false;
+}
+
+pub func discover_tests(manifest_path string, filter string,
+                        manager inout source.Manager)
+                        Vec[DiscoveredTest] throws os.Error {
+    let out = vec.empty[DiscoveredTest]();
+    let loaded = manifest.load(manifest_path, true, inout manager);
+    if !loaded.has_value { return out; }
+    let project = loaded.value;
+    let files = vec.empty[string]();
+    let suffixes = vec.empty[string]();
+    collect_sources(project.root, "", files, suffixes);
+    let dependency = dependency_name(project.package_name);
+    for var index usize = 0; index < vec.len(files); index += 1 {
+        let file = files[index];
+        let bytes = fs.read_file(file);
+        let file_id = source.add_file(inout manager, file);
+        let snapshot = source.update(inout manager, file_id, bytes);
+        let parsed = parser.parse(lexer.lex(snapshot));
+        if !parsed.has_value { continue; }
+        var import_path = dependency;
+        if suffixes[index] != "" {
+            import_path = dependency + "/" + suffixes[index];
+        }
+        for child in parsed.nodes[parsed.root].children {
+            let node = parsed.nodes[child];
+            if model.ast_kind_id(node.kind) != AST_FUNCTION { continue; }
+            let name = function_name(parsed.nodes, parsed.lexed.tokens, child);
+            if name == "" || !text.starts_with(name, "test_") { continue; }
+            if !is_public(parsed.lexed.tokens, node) { continue; }
+            if has_kind(parsed.nodes, node, AST_ASYNC) { continue; }
+            if has_kind(parsed.nodes, node, AST_GENERIC_PARAMETER) { continue; }
+            let signature = parser.split_signature(parsed.nodes,
+                parsed.lexed.tokens, child);
+            if !signature.valid || vec.len(signature.parameters) != 0 {
+                continue;
+            }
+            if signature.has_result &&
+               type_text(parsed.nodes, parsed.lexed.tokens, signature.result) != "Unit" {
+                continue;
+            }
+            var throws_os = false;
+            if signature.has_throws_type {
+                if type_text(parsed.nodes, parsed.lexed.tokens,
+                             signature.throws_type) != "os.Error" {
+                    continue;
+                }
+                throws_os = true;
+            }
+            let full_name = import_path + "::" + name;
+            if filter != "" && !text.contains(full_name, filter) { continue; }
+            if contains_test(out, full_name) { continue; }
+            vec.push(out, DiscoveredTest(import_path: import_path,
+                func_name: name, full_name: full_name, throws_os: throws_os));
+        }
+    }
+    sort.sort_by(out, func(left DiscoveredTest, right DiscoveredTest) bool {
+        return left.full_name < right.full_name;
+    });
+    return out;
+}
+
+func build_arguments(compiler string, manifest_path string, output string,
+                     opt string) Vec[string] {
+    let argv = [compiler, "build", "--project", manifest_path,
+        "--out-dir", output];
+    if opt != "" {
+        vec.push(argv, "--opt");
+        vec.push(argv, opt);
+    }
+    return argv;
+}
+
+func test_suite(directory string, compiler string, opt string) Outcome {
+    try {
+        let previous = os.getcwd();
+        os.chdir(directory);
+        defer { try { os.chdir(previous); } catch problem os.Error {} }
+        let stage = toolio.stage("/tmp", "test");
+        defer { toolio.cleanup(stage); }
+        let capture = stage.path + "/capture";
+        let built = toolio.run(build_arguments(compiler,
+            directory + "/lang.toml", stage.path, opt), capture);
+        if built.exit_code != 0 { return failed_run("build_failed", built); }
+        let ran = toolio.run([stage.path + "/program"], capture);
+        if ran.exit_code != 0 { return failed_run("run_failed", ran); }
+        return Outcome(status: "passed", exit_code: 0, output: "");
+    } catch problem toolio.Error {
+        switch problem {
+            case toolio.Error.System(error):
+                return io_failed(error);
+            case toolio.Error.Rollback(backup, error):
+                return io_failed(error);
+        }
+    } catch problem os.Error {
+        return io_failed(problem);
+    }
+}
+
+func run_suites(options TestOptions, root string, suites Vec[string],
+                rows Vec[string]) i32 throws os.Error {
+    let compiler = compiler_path(options);
+    var result i32 = 0;
+    for suite in suites {
+        let outcome = test_suite(root + "/" + suite, compiler, options.opt);
+        if outcome.status != "passed" { result = 1; }
+        if options.json {
+            vec.push(rows, "{\"suite\":" + json_string(suite) + ",\"status\":" +
+                json_string(outcome.status) + ",\"exit_code\":" +
+                strconv.format_i64(i64(outcome.exit_code)) + ",\"output\":" +
+                json_string(outcome.output) + "}");
+        } else {
+            emit(suite + ": " + outcome.status);
+            if outcome.output != "" { emit_error(outcome.output); }
+        }
+    }
+    return result;
+}
+
+func harness_manifest(dependency string, project_dir string) string {
+    var out = "schema_version = 1\n";
+    out += "[package]\n";
+    out += "name = \"" + HARNESS_PACKAGE + "\"\n";
+    out += "source_root = \"src\"\n";
+    out += "entry = \"app\"\n";
+    out += "[build]\n";
+    out += "backend = \"native\"\n";
+    out += "word_bits = 64\n";
+    out += "[dependencies]\n";
+    out += dependency + " = { kind = \"source\", path = " +
+        quote_toml(project_dir) + " }\n";
+    return out;
+}
+
+func alias_of(modules Vec[string], aliases Vec[string],
+              import_path string) string {
+    for var index usize = 0; index < vec.len(modules); index += 1 {
+        if modules[index] == import_path { return aliases[index]; }
+    }
+    return "";
+}
+
+// One harness project imports every distinct target module once and dispatches
+// on argv[1]. Throwing tests are caught so main can report a normal failure;
+// a Panic still terminates only that test's process.
+func harness_source(tests Vec[DiscoveredTest]) string {
+    let modules = vec.empty[string]();
+    let aliases = vec.empty[string]();
+    for test in tests {
+        if alias_of(modules, aliases, test.import_path) == "" {
+            vec.push(modules, test.import_path);
+            vec.push(aliases, "m" +
+                strconv.format_i64(i64(vec.len(modules) - 1)));
+        }
+    }
+    var out = "package app;\n";
+    for var index usize = 0; index < vec.len(modules); index += 1 {
+        out += "import " + quote_woozy(modules[index]) + " as " + aliases[index] + ";\n";
+    }
+    out += "import \"std/os\" as os;\n";
+    out += "import \"std/process\" as process;\n";
+    out += "import \"std/vec\" as vec;\n";
+    out += "\n";
+    out += "func main() i32 throws os.Error {\n";
+    out += "    let arguments = process.args();\n";
+    out += "    if vec.len(arguments) < 2 { return 2; }\n";
+    out += "    let requested = arguments[1];\n";
+    for test in tests {
+        let alias = alias_of(modules, aliases, test.import_path);
+        out += "    if requested == " + quote_woozy(test.full_name) + " {\n";
+        if test.throws_os {
+            out += "        try { " + alias + "." + test.func_name + "(); }\n";
+            out += "        catch problem os.Error { return 1; }\n";
+        } else {
+            out += "        " + alias + "." + test.func_name + "();\n";
+        }
+        out += "        return 0;\n";
+        out += "    }\n";
+    }
+    out += "    return 3;\n";
+    out += "}\n";
+    return out;
+}
+
+func push_test_row(options TestOptions, rows Vec[string], test DiscoveredTest,
+                   outcome Outcome) {
+    if options.json {
+        vec.push(rows, "{\"test\":" + json_string(test.full_name) + ",\"status\":" +
+            json_string(outcome.status) + ",\"exit_code\":" +
+            strconv.format_i64(i64(outcome.exit_code)) + ",\"output\":" +
+            json_string(outcome.output) + "}");
+    } else {
+        emit(test.full_name + ": " + outcome.status);
+        if outcome.output != "" { emit_error(outcome.output); }
+    }
+}
+
+func fail_all(options TestOptions, rows Vec[string],
+              tests Vec[DiscoveredTest], outcome Outcome) i32 {
+    for test in tests { push_test_row(options, rows, test, outcome); }
+    return 1;
+}
+
+func run_function_tests(options TestOptions, package_name string,
+                        project_dir string, tests Vec[DiscoveredTest],
+                        rows Vec[string]) i32 throws os.Error {
+    try {
+        let compiler = compiler_path(options);
+        let stage = toolio.stage("/tmp", "wztest");
+        defer { toolio.cleanup(stage); }
+        let project = stage.path + "/project";
+        fs.create_dir_all(project + "/src", 0o777);
+        fs.write_text(project + "/lang.toml",
+            harness_manifest(dependency_name(package_name), project_dir), 0o644);
+        fs.write_text(project + "/src/main.wz", harness_source(tests), 0o644);
+        let capture = stage.path + "/capture";
+        let built = toolio.run(build_arguments(compiler,
+            project + "/lang.toml", stage.path + "/out", options.opt), capture);
+        if built.exit_code != 0 {
+            return fail_all(options, rows, tests,
+                failed_run("build_failed", built));
+        }
+        let program = stage.path + "/out/program";
+        var result i32 = 0;
+        for test in tests {
+            let ran = toolio.run([program, test.full_name], capture);
+            var outcome = Outcome(status: "passed", exit_code: ran.exit_code,
+                output: "");
+            if ran.exit_code != 0 {
+                outcome = failed_run("run_failed", ran);
+                result = 1;
+            }
+            push_test_row(options, rows, test, outcome);
+        }
+        return result;
+    } catch problem toolio.Error {
+        switch problem {
+            case toolio.Error.System(error):
+                return fail_all(options, rows, tests, io_failed(error));
+            case toolio.Error.Rollback(backup, error):
+                return fail_all(options, rows, tests, io_failed(error));
+        }
+    } catch problem os.Error {
+        return fail_all(options, rows, tests, io_failed(problem));
+    }
+}
+
+func report(options TestOptions, suites Vec[string], tests Vec[string],
+            error string, code i32) i32 {
+    if options.json {
+        var body = "{\"suites\":[" + text.join(suites, ",") + "]";
+        if vec.len(tests) != 0 || options.list_only {
+            body += ",\"tests\":[" + text.join(tests, ",") + "]";
+        }
+        emit(body + ",\"error\":" + json_string(error) + "}");
+    } else if error != "" {
+        emit_error(error);
+    }
+    return code;
+}
+
+func list_result(options TestOptions, suites Vec[string],
+                 tests Vec[DiscoveredTest]) i32 {
+    if options.json {
+        let names = vec.empty[string]();
+        for test in tests { vec.push(names, test.full_name); }
+        emit("{\"suites\":" + quoted_array(suites) + ",\"tests\":" +
+            quoted_array(names) + ",\"error\":\"\"}");
+        return 0;
+    }
+    for suite in suites { emit("suite " + suite); }
+    for test in tests { emit("test " + test.full_name); }
+    return 0;
+}
+
+pub func run(options TestOptions, manager inout source.Manager) i32 throws os.Error {
+    let rows = vec.empty[string]();
+    let test_rows = vec.empty[string]();
+    try {
+        let main = paths.canonical(options.project);
+        let parent = manifest.load(main, true, inout manager);
+        if !parent.has_value {
+            var message = "invalid project manifest";
+            if vec.len(parent.diagnostics) != 0 {
+                message = parent.diagnostics[0].message;
+            }
+            return report(options, rows, test_rows, message, 2);
+        }
+        let project_dir = path_dir(main);
+        let suites = discover_suites(project_dir, options.filter);
+        let tests = discover_tests(main, options.filter, inout manager);
+        if options.list_only { return list_result(options, suites, tests); }
+        if options.filter == "" && vec.len(suites) == 0 && vec.len(tests) == 0 {
+            return report(options, rows, test_rows,
+                "no test projects found under tests/<suite>/lang.toml", 2);
+        }
+        var result i32 = 0;
+        if vec.len(suites) != 0 {
+            let failed = run_suites(options, project_dir + "/tests", suites, rows);
+            if failed != 0 { result = 1; }
+        }
+        if vec.len(tests) != 0 {
+            let failed = run_function_tests(options, parent.value.package_name,
+                project_dir, tests, test_rows);
+            if failed != 0 { result = 1; }
+        }
+        return report(options, rows, test_rows, "", result);
+    } catch problem os.Error {
+        return report(options, rows, test_rows, "project test: " + os_text(problem), 2);
+    }
+}
+
+// Lexical parent of an absolute path, matching std::filesystem::path::parent_path
+// for the canonical manifest spellings passed to run.
+func path_dir(value string) string {
+    var slash i64 = -1;
+    for var index usize = 0; index < text.len(value); index += 1 {
+        if value[index] == 47 { slash = i64(index); }
+    }
+    if slash < 0 { return value; }
+    if slash == 0 { return "/"; }
+    return value[0:usize(slash)];
+}

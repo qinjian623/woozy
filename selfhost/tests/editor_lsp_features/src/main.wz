@@ -1,0 +1,947 @@
+package app;
+
+// Acceptance tests for documentSymbol, semantic references and incremental
+// didChange splicing.  Sources are built through the real lexer/parser and the
+// real resolver; no spelling search and no stubbed project is used here.
+import "compiler/wzcc/editornavigate" as editornavigate;
+import "compiler/wzcc/editorsync" as editorsync;
+import "compiler/wzcc/hir" as hir;
+import "compiler/wzcc/lexer" as lexer;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/parser" as parser;
+import "compiler/wzcc/resolve" as resolve;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/json" as json;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const AST_IMPORT u32 = 2;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+struct Builder {
+    files Vec[model.ParseResult];
+    next_snapshot u64;
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func parse_text(id u64, path string,
+                contents string) model.ParseResult {
+    let input = source.snapshot(id, id, id, path, text.bytes(contents));
+    let lexed = lexer.lex(input);
+    return parser.parse(lexed);
+}
+
+func add_source(state inout Builder, path string,
+                contents string) usize {
+    let snapshot_id = state.next_snapshot;
+    state.next_snapshot += 1;
+    let parsed = parse_text(snapshot_id, path, contents);
+    let index = vec.len(state.files);
+    vec.push(state.files, parsed);
+    return index;
+}
+
+func build(modules Vec[Vec[string]]) model.Project {
+    var state = Builder(files: vec.empty[model.ParseResult](),
+        next_snapshot: 1);
+    var result = model.empty_project();
+    result.entry = 0;
+    for var module_index usize = 0; module_index < vec.len(modules);
+        module_index += 1 {
+        let logical = "module" + strconv.format_u64(u64(module_index));
+        var module = model.Module(id: module_index, logical_path: logical,
+            identity: logical, package_name: "p",
+            files: vec.empty[usize](), imports: vec.empty[model.Import](),
+            foreign_exports: vec.empty[model.ForeignExport](),
+            binding: option.Option[model.BindingModuleRef].None,
+            c_binding: option.Option[usize].None);
+        for var file_index usize = 0;
+            file_index < vec.len(modules[module_index]); file_index += 1 {
+            let path = logical + "/" +
+                strconv.format_u64(u64(file_index)) + ".wz";
+            let index = add_source(inout state, path,
+                modules[module_index][file_index]);
+            vec.push(module.files, index);
+        }
+        vec.push(result.modules, module);
+    }
+    result.files = state.files;
+    return result;
+}
+
+func source_of(project model.Project, module_index usize,
+               file_index usize) model.Source {
+    let parse_index = project.modules[module_index].files[file_index];
+    return project.files[parse_index].lexed.source;
+}
+
+func wire_import(project inout model.Project, module_index usize,
+                 file_index usize, target usize, alias string) {
+    let parse_index = project.modules[module_index].files[file_index];
+    let parsed = project.files[parse_index];
+    for id in parsed.nodes[parsed.root].children {
+        if model.ast_kind_id(parsed.nodes[id].kind) != AST_IMPORT {
+            continue;
+        }
+        vec.push(project.modules[module_index].imports,
+            model.Import(file: file_index, node: id, target: target,
+                alias: alias, span: parsed.nodes[id].span));
+    }
+}
+
+func span_text(value model.Span) string {
+    return strconv.format_u64(value.snapshot) + ":" +
+        strconv.format_u64(value.begin_byte) + ".." +
+        strconv.format_u64(value.end_byte);
+}
+
+func same_span(left model.Span, right model.Span) bool {
+    return left.snapshot == right.snapshot &&
+        left.begin_byte == right.begin_byte &&
+        left.end_byte == right.end_byte;
+}
+
+func token_span(parsed model.ParseResult, spelling string,
+                occurrence usize) option.Option[model.Span] {
+    var seen usize = 0;
+    for token in parsed.lexed.tokens {
+        if token.spelling != spelling { continue; }
+        if seen == occurrence {
+            return option.Option[model.Span].Some(token.span);
+        }
+        seen += 1;
+    }
+    return option.Option[model.Span].None;
+}
+
+func token_spans(parsed model.ParseResult,
+                 spelling string) Vec[model.Span] {
+    let out = vec.empty[model.Span]();
+    for token in parsed.lexed.tokens {
+        if token.spelling == spelling { vec.push(out, token.span); }
+    }
+    return out;
+}
+
+func option_span(value option.Option[model.Span]) model.Span {
+    switch value {
+        case option.Option.Some(item): return item;
+        case option.Option.None:
+            return model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    }
+}
+
+func spans_match(actual Vec[model.Span], expected Vec[model.Span]) bool {
+    if vec.len(actual) != vec.len(expected) { return false; }
+    for var index usize = 0; index < vec.len(actual); index += 1 {
+        if !same_span(actual[index], expected[index]) { return false; }
+    }
+    return true;
+}
+
+func span_list_text(values Vec[model.Span]) string {
+    var out = "";
+    for value in values {
+        if out != "" { out += ","; }
+        out += span_text(value);
+    }
+    return out;
+}
+
+func reference_spans(t inout Test, contents string, spelling string,
+                     occurrence usize, include bool, label string)
+    Vec[model.Span] {
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, label + ": resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let span = option_span(token_span(parsed, spelling, occurrence));
+    return editornavigate.references(snapshot, span.begin_byte, include,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].None);
+}
+
+// ---------------------------------------------------------------------------
+// documentSymbol
+
+func find_symbol(symbols Vec[editornavigate.DocumentSymbol], name string,
+                 kind i32) option.Option[editornavigate.DocumentSymbol] {
+    for symbol in symbols {
+        if symbol.name == name && symbol.kind == kind {
+            return option.Option[editornavigate.DocumentSymbol].Some(symbol);
+        }
+    }
+    return option.Option[editornavigate.DocumentSymbol].None;
+}
+
+func has_symbol(symbols Vec[editornavigate.DocumentSymbol], name string,
+                kind i32) bool {
+    return option.is_some(find_symbol(symbols, name, kind));
+}
+
+func child_count(symbols Vec[editornavigate.DocumentSymbol], name string,
+                 kind i32) i32 {
+    switch find_symbol(symbols, name, kind) {
+        case option.Option.Some(symbol): return i32(vec.len(symbol.children));
+        case option.Option.None: return -1;
+    }
+}
+
+func has_child(symbols Vec[editornavigate.DocumentSymbol], parent string,
+               parent_kind i32, child string, child_kind i32) bool {
+    switch find_symbol(symbols, parent, parent_kind) {
+        case option.Option.Some(symbol): {
+            return has_symbol(symbol.children, child, child_kind);
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func symbols_well_formed(snapshot model.Source,
+                         symbols Vec[editornavigate.DocumentSymbol]) bool {
+    for symbol in symbols {
+        if symbol.range.snapshot != snapshot.id ||
+           symbol.selection_range.snapshot != snapshot.id {
+            return false;
+        }
+        if symbol.range.begin_byte > symbol.selection_range.begin_byte ||
+           symbol.selection_range.end_byte > symbol.range.end_byte {
+            return false;
+        }
+        if !source.has_boundary(snapshot, symbol.range.begin_byte) ||
+           !source.has_boundary(snapshot, symbol.range.end_byte) ||
+           !source.has_boundary(snapshot, symbol.selection_range.begin_byte) ||
+           !source.has_boundary(snapshot, symbol.selection_range.end_byte) {
+            return false;
+        }
+        if !symbols_well_formed(snapshot, symbol.children) { return false; }
+    }
+    return true;
+}
+
+func ranges_contained(symbols Vec[editornavigate.DocumentSymbol]) bool {
+    for symbol in symbols {
+        for child in symbol.children {
+            if child.range.begin_byte < symbol.range.begin_byte ||
+               symbol.range.end_byte < child.range.end_byte {
+                return false;
+            }
+        }
+        if !ranges_contained(symbol.children) { return false; }
+    }
+    return true;
+}
+
+func count_symbols(symbols Vec[editornavigate.DocumentSymbol],
+                   name string, kind i32) i32 {
+    var count i32 = 0;
+    for symbol in symbols {
+        if symbol.name == name && symbol.kind == kind { count += 1; }
+    }
+    return count;
+}
+
+func selection_length(symbols Vec[editornavigate.DocumentSymbol],
+                      name string, kind i32) u64 {
+    switch find_symbol(symbols, name, kind) {
+        case option.Option.Some(symbol): {
+            return symbol.selection_range.end_byte -
+                symbol.selection_range.begin_byte;
+        }
+        case option.Option.None: return 0;
+    }
+}
+
+func test_document_symbols(t inout Test) {
+    let contents = "package p; const LIMIT i32 = 3; " +
+        "func add(a i32, b i32) i32 { return a + b; } " +
+        "struct Point { x i32; y i32; } " +
+        "enum Color { Red; Green(r i32); } " +
+        "trait Shape { func area(x i32) i32; } " +
+        "impl Point { func length(x i32) i32 { return x; } }";
+    let parsed = parse_text(1, "symbols.wz", contents);
+    check(inout t, parsed.has_value, "document_symbols: parse");
+    let snapshot = parsed.lexed.source;
+    let symbols = editornavigate.document_symbols(snapshot);
+    check(inout t, symbols_well_formed(snapshot, symbols),
+        "document_symbols: ranges valid and selection inside range");
+    check(inout t, has_symbol(symbols, "LIMIT", 14),
+        "document_symbols: constant");
+    check(inout t, !has_symbol(symbols, "LIMIT", 13),
+        "document_symbols: constant is not a variable");
+    check(inout t, has_symbol(symbols, "add", 12),
+        "document_symbols: function");
+    check(inout t, has_symbol(symbols, "Point", 23),
+        "document_symbols: struct");
+    check(inout t, has_symbol(symbols, "Color", 10),
+        "document_symbols: enum");
+    check(inout t, has_symbol(symbols, "Shape", 11),
+        "document_symbols: trait");
+    check(inout t, has_symbol(symbols, "impl Point", 19),
+        "document_symbols: impl parent");
+    check(inout t, has_symbol(symbols, "length", 6) == false,
+        "document_symbols: impl methods are not flattened");
+    check(inout t, child_count(symbols, "impl Point", 19) == 1,
+        "document_symbols: impl parent has its methods");
+    check(inout t, has_child(symbols, "impl Point", 19, "length", 6),
+        "document_symbols: impl method nested under parent");
+    check(inout t, ranges_contained(symbols),
+        "document_symbols: impl child ranges inside parent range");
+    check(inout t, child_count(symbols, "Point", 23) == 2,
+        "document_symbols: struct fields");
+    check(inout t, has_child(symbols, "Point", 23, "x", 8) &&
+        has_child(symbols, "Point", 23, "y", 8),
+        "document_symbols: field names and kind");
+    check(inout t, child_count(symbols, "Color", 10) == 2,
+        "document_symbols: enum members");
+    check(inout t, has_child(symbols, "Color", 10, "Red", 22) &&
+        has_child(symbols, "Color", 10, "Green", 22),
+        "document_symbols: variant names and kind");
+    check(inout t, child_count(symbols, "Shape", 11) == 1,
+        "document_symbols: trait methods");
+    check(inout t, has_child(symbols, "Shape", 11, "area", 6),
+        "document_symbols: trait method kind");
+    check(inout t, selection_length(symbols, "Point", 23) == 5,
+        "document_symbols: struct selection range");
+    check(inout t, selection_length(symbols, "add", 12) == 3,
+        "document_symbols: function selection range");
+    check(inout t, selection_length(symbols, "LIMIT", 14) == 5,
+        "document_symbols: constant selection range");
+
+    let public_text = "package p; pub func open() {} " +
+        "pub struct S { pub a i32; } pub const K i32 = 1; " +
+        "async func run() {}";
+    let public_parsed = parse_text(4, "public.wz", public_text);
+    let public_symbols =
+        editornavigate.document_symbols(public_parsed.lexed.source);
+    check(inout t,
+        symbols_well_formed(public_parsed.lexed.source, public_symbols),
+        "document_symbols: pub declarations well formed");
+    check(inout t, has_symbol(public_symbols, "open", 12),
+        "document_symbols: pub function name");
+    check(inout t, has_symbol(public_symbols, "S", 23),
+        "document_symbols: pub struct name");
+    check(inout t, has_child(public_symbols, "S", 23, "a", 8),
+        "document_symbols: pub field name");
+    check(inout t, has_symbol(public_symbols, "K", 14),
+        "document_symbols: pub constant name");
+    check(inout t, has_symbol(public_symbols, "run", 12),
+        "document_symbols: async function name");
+
+    let empty = parse_text(2, "empty.wz", "");
+    let empty_symbols =
+        editornavigate.document_symbols(empty.lexed.source);
+    check(inout t, vec.len(empty_symbols) == 0,
+        "document_symbols: empty source");
+
+    var invalid_bytes = vec.empty[u8]();
+    vec.push(invalid_bytes, 0x70);
+    vec.push(invalid_bytes, 0x00);
+    let invalid = source.snapshot(9, 9, 9, "invalid.wz", invalid_bytes);
+    check(inout t, !invalid.valid, "document_symbols: invalid snapshot");
+    check(inout t, vec.len(editornavigate.document_symbols(invalid)) == 0,
+        "document_symbols: invalid source");
+
+    let broken = parse_text(3, "broken.wz", "package p; func (");
+    let broken_symbols =
+        editornavigate.document_symbols(broken.lexed.source);
+    check(inout t, symbols_well_formed(broken.lexed.source, broken_symbols),
+        "document_symbols: recovered source stays well formed");
+}
+
+func test_document_symbols_impls(t inout Test) {
+    let contents = "package p; struct Alpha {} struct Beta {} " +
+        "struct Box[T] {} trait Runner { func run(); } " +
+        "impl Alpha { func run() i32 { return 1; } } " +
+        "impl Beta { func run() i32 { return 2; } } " +
+        "impl Runner for Alpha { func run() i32 { return 3; } } " +
+        "impl Box[T] { func get() i32 { return 0; } }";
+    let parsed = parse_text(6, "impls.wz", contents);
+    check(inout t, parsed.has_value, "document_symbols: impls parse");
+    let snapshot = parsed.lexed.source;
+    let symbols = editornavigate.document_symbols(snapshot);
+    check(inout t, symbols_well_formed(snapshot, symbols),
+        "document_symbols: impls well formed");
+    check(inout t, ranges_contained(symbols),
+        "document_symbols: impls child ranges inside parents");
+    check(inout t, count_symbols(symbols, "impl Alpha", 19) == 1,
+        "document_symbols: impl Alpha is one distinct parent");
+    check(inout t, count_symbols(symbols, "impl Beta", 19) == 1,
+        "document_symbols: impl Beta is one distinct parent");
+    check(inout t, count_symbols(symbols, "impl Runner for Alpha", 19) == 1,
+        "document_symbols: impl Trait for Type parent");
+    check(inout t, count_symbols(symbols, "impl Box[T]", 19) == 1,
+        "document_symbols: generic impl header name");
+    check(inout t, child_count(symbols, "impl Alpha", 19) == 1 &&
+        has_child(symbols, "impl Alpha", 19, "run", 6),
+        "document_symbols: impl Alpha own run method");
+    check(inout t, child_count(symbols, "impl Beta", 19) == 1 &&
+        has_child(symbols, "impl Beta", 19, "run", 6),
+        "document_symbols: impl Beta own run method");
+    check(inout t, child_count(symbols, "impl Runner for Alpha", 19) == 1 &&
+        has_child(symbols, "impl Runner for Alpha", 19, "run", 6),
+        "document_symbols: trait impl own run method");
+    check(inout t, child_count(symbols, "impl Box[T]", 19) == 1 &&
+        has_child(symbols, "impl Box[T]", 19, "get", 6),
+        "document_symbols: generic impl method");
+    check(inout t, has_symbol(symbols, "run", 6) == false,
+        "document_symbols: same-named impl methods stay nested");
+    check(inout t, has_child(symbols, "Runner", 11, "run", 6),
+        "document_symbols: trait method stays under trait");
+}
+
+// ---------------------------------------------------------------------------
+// references
+
+func test_references_functions(t inout Test) {
+    let contents = "package p; func add(a i32) i32 { return a; } " +
+        "func use() i32 { return add(1) + add(2); }";
+    let parsed = parse_text(1, "functions.wz", contents);
+    let all = token_spans(parsed, "add");
+    let without = vec.empty[model.Span]();
+    for var index usize = 1; index < vec.len(all); index += 1 {
+        vec.push(without, all[index]);
+    }
+    check(inout t, vec.len(all) == 3, "references: function token count");
+    let got_all = reference_spans(inout t, contents, "add", 0, true,
+        "references: function with declaration");
+    check(inout t, spans_match(got_all, all),
+        "references: function with declaration spans");
+    let got_uses = reference_spans(inout t, contents, "add", 0, false,
+        "references: function without declaration");
+    check(inout t, spans_match(got_uses, without),
+        "references: function without declaration spans");
+    let from_use = reference_spans(inout t, contents, "add", 2, false,
+        "references: function from use site");
+    check(inout t, spans_match(from_use, without),
+        "references: function from use site spans");
+}
+
+func test_references_types_and_constants(t inout Test) {
+    let contents = "package p; struct Point { x i32; } " +
+        "const LIMIT i32 = 3; " +
+        "func make(p Point) Point { return p; } " +
+        "func count() i32 { return LIMIT + LIMIT; }";
+    let parsed = parse_text(1, "types.wz", contents);
+
+    let point_all = token_spans(parsed, "Point");
+    let point_without = vec.empty[model.Span]();
+    for var index usize = 1; index < vec.len(point_all); index += 1 {
+        vec.push(point_without, point_all[index]);
+    }
+    let got_points = reference_spans(inout t, contents, "Point", 0, true,
+        "references: struct with declaration");
+    check(inout t, spans_match(got_points, point_all),
+        "references: struct with declaration spans");
+    let got_point_uses = reference_spans(inout t, contents, "Point", 0,
+        false, "references: struct without declaration");
+    check(inout t, spans_match(got_point_uses, point_without),
+        "references: struct without declaration spans");
+
+    let limit_all = token_spans(parsed, "LIMIT");
+    let limit_without = vec.empty[model.Span]();
+    for var index usize = 1; index < vec.len(limit_all); index += 1 {
+        vec.push(limit_without, limit_all[index]);
+    }
+    let got_limits = reference_spans(inout t, contents, "LIMIT", 0, true,
+        "references: constant with declaration");
+    check(inout t, spans_match(got_limits, limit_all),
+        "references: constant with declaration spans");
+    let got_limit_uses = reference_spans(inout t, contents, "LIMIT", 0,
+        false, "references: constant without declaration");
+    check(inout t, spans_match(got_limit_uses, limit_without),
+        "references: constant without declaration spans");
+}
+
+func test_references_shadowing(t inout Test) {
+    let contents = "package p; func f() i32 { let a = 1; " +
+        "{ let a = 2; let b = a; } return a; }";
+    let parsed = parse_text(1, "shadow.wz", contents);
+    let outer_declaration = option_span(token_span(parsed, "a", 0));
+    let inner_declaration = option_span(token_span(parsed, "a", 1));
+    let inner_use = option_span(token_span(parsed, "a", 2));
+    let outer_use = option_span(token_span(parsed, "a", 3));
+
+    let outer_without = reference_spans(inout t, contents, "a", 0, false,
+        "references: shadowed outer use only");
+    check(inout t, vec.len(outer_without) == 1 &&
+        same_span(outer_without[0], outer_use),
+        "references: shadowed outer does not include inner");
+    let outer_with = reference_spans(inout t, contents, "a", 0, true,
+        "references: shadowed outer with declaration");
+    check(inout t, vec.len(outer_with) == 2 &&
+        same_span(outer_with[0], outer_declaration) &&
+        same_span(outer_with[1], outer_use),
+        "references: shadowed outer with declaration spans");
+
+    let inner_without = reference_spans(inout t, contents, "a", 1, false,
+        "references: shadowed inner use only");
+    check(inout t, vec.len(inner_without) == 1 &&
+        same_span(inner_without[0], inner_use),
+        "references: shadowed inner does not include outer");
+    let inner_with = reference_spans(inout t, contents, "a", 1, true,
+        "references: shadowed inner with declaration");
+    check(inout t, vec.len(inner_with) == 2 &&
+        same_span(inner_with[0], inner_declaration) &&
+        same_span(inner_with[1], inner_use),
+        "references: shadowed inner with declaration spans");
+
+    let from_use = reference_spans(inout t, contents, "a", 2, false,
+        "references: query from inner use");
+    check(inout t, vec.len(from_use) == 1 &&
+        same_span(from_use[0], inner_use),
+        "references: query from use resolves same identity");
+}
+
+func test_references_multifile(t inout Test) {
+    var project = build([[
+        "package p; import \"dep\" as d; " +
+        "func visible() i32 { return 2; } " +
+        "func use() i32 { return visible() + d.visible(); }"],
+        ["package q; pub func visible() i32 { return 1; }"]]);
+    wire_import(inout project, 0, 0, 1, "d");
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "references: multi-file resolved");
+    let first = project.files[project.modules[0].files[0]];
+    let second = project.files[project.modules[1].files[0]];
+    let first_source = first.lexed.source;
+    let second_source = second.lexed.source;
+    let declaration = option_span(token_span(second, "visible", 0));
+    let imported_use = option_span(token_span(first, "visible", 2));
+
+    let without = editornavigate.references(second_source,
+        declaration.begin_byte, false,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].None);
+    check(inout t, vec.len(without) == 1,
+        "references: multi-file without declaration count");
+    if vec.len(without) == 1 {
+        check(inout t, same_span(without[0], imported_use),
+            "references: multi-file member use only, no same-spelling local");
+        check(inout t, without[0].snapshot == first_source.id,
+            "references: multi-file snapshot identity");
+    }
+
+    let with_declaration = editornavigate.references(second_source,
+        declaration.begin_byte, true,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].None);
+    check(inout t, vec.len(with_declaration) == 2,
+        "references: multi-file with declaration count");
+    if vec.len(with_declaration) == 2 {
+        check(inout t, with_declaration[0].snapshot == first_source.id &&
+            same_span(with_declaration[0], imported_use),
+            "references: multi-file sorted first is imported use");
+        check(inout t, with_declaration[1].snapshot == second_source.id &&
+            same_span(with_declaration[1], declaration),
+            "references: multi-file sorted last is declaration");
+    }
+}
+
+func find_node(parsed model.ParseResult, kind_id u32)
+    option.Option[usize] {
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        if model.ast_kind_id(parsed.nodes[index].kind) == kind_id {
+            return option.Option[usize].Some(index);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func find_symbol_id(resolved model.ResolvedProject, name string,
+                    kind_id u32) option.Option[usize] {
+    for symbol in resolved.symbols {
+        if symbol.name == name &&
+           model.symbol_kind_id(symbol.kind) == kind_id {
+            return option.Option[usize].Some(symbol.id);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func check_config() model.CheckConfig {
+    return model.CheckConfig(backend: model.Backend.Native, word_bits: 64);
+}
+
+func test_references_typed_member(t inout Test) {
+    let contents = "package p; struct P { x i32; } " +
+        "func f(p P) i32 { return p.x; }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "references: typed member resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let field = find_symbol_id(resolved.value, "x", 7);
+    check(inout t, option.is_some(field), "references: typed field symbol");
+    let member = find_node(parsed, 40);
+    check(inout t, option.is_some(member), "references: member node");
+    var typed = hir.empty_module(resolved.value, 0, check_config());
+    if option.is_some(member) && option.is_some(field) {
+        var member_node usize = 0;
+        switch member {
+            case option.Option.Some(value): member_node = value;
+            case option.Option.None: {}
+        }
+        var field_id usize = 0;
+        switch field {
+            case option.Option.Some(value): field_id = value;
+            case option.Option.None: {}
+        }
+        let syntax = parsed.nodes[member_node];
+        vec.push(typed.nodes, hir.HirNode(type_id: 0,
+            source: hir.HirSource(node: model.NodeRef(module: 0, file: 0,
+                node: member_node), span: syntax.span),
+            scope: 0, children: vec.empty[usize](),
+            data: hir.NodeData.FieldRead(hir.FieldRead(field: field_id)),
+            errors: vec.empty[usize](), exits: vec.empty[hir.ExitPlan]()));
+    }
+    let member_span = option_span(token_span(parsed, "x", 1));
+    let declaration = option_span(token_span(parsed, "x", 0));
+
+    let without = editornavigate.references(snapshot,
+        member_span.begin_byte, false,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].Some(typed));
+    check(inout t, vec.len(without) == 1 &&
+        same_span(without[0], member_span),
+        "references: typed member use only");
+
+    let with_declaration = editornavigate.references(snapshot,
+        member_span.begin_byte, true,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].Some(typed));
+    check(inout t, vec.len(with_declaration) == 2 &&
+        same_span(with_declaration[0], declaration) &&
+        same_span(with_declaration[1], member_span),
+        "references: typed member with declaration");
+
+    let from_declaration = editornavigate.references(snapshot,
+        declaration.begin_byte, false,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].Some(typed));
+    check(inout t, vec.len(from_declaration) == 1 &&
+        same_span(from_declaration[0], member_span),
+        "references: typed member from declaration");
+}
+
+func test_references_typed_call(t inout Test) {
+    let contents = "package p; struct P {} " +
+        "impl P { func m(x P) i32 { return 1; } } " +
+        "func f(p P) i32 { return p.m(); }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "references: typed call resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let method = find_symbol_id(resolved.value, "m", 2);
+    check(inout t, option.is_some(method), "references: typed method symbol");
+    let call = find_node(parsed, 38);
+    check(inout t, option.is_some(call), "references: call node");
+    var typed = hir.empty_module(resolved.value, 0, check_config());
+    if option.is_some(call) && option.is_some(method) {
+        var call_node usize = 0;
+        switch call {
+            case option.Option.Some(value): call_node = value;
+            case option.Option.None: {}
+        }
+        var method_id usize = 0;
+        switch method {
+            case option.Option.Some(value): method_id = value;
+            case option.Option.None: {}
+        }
+        let syntax = parsed.nodes[call_node];
+        vec.push(typed.nodes, hir.HirNode(type_id: 0,
+            source: hir.HirSource(node: model.NodeRef(module: 0, file: 0,
+                node: call_node), span: syntax.span),
+            scope: 0, children: vec.empty[usize](),
+            data: hir.NodeData.Call(hir.Call(kind: hir.CalleeKind.Direct,
+                signature: 0,
+                direct_symbol: option.Option[usize].Some(method_id),
+                callee: option.Option[usize].None,
+                args: vec.empty[hir.CallArg](),
+                type_args: vec.empty[usize](),
+                binding: option.Option[usize].None,
+                c_callable: option.Option[u32].None,
+                omitted: vec.empty[u32](),
+                system: option.Option[u32].None)),
+            errors: vec.empty[usize](), exits: vec.empty[hir.ExitPlan]()));
+    }
+    let callee = option_span(token_span(parsed, "m", 1));
+    let declaration = option_span(token_span(parsed, "m", 0));
+
+    let without = editornavigate.references(snapshot, callee.begin_byte,
+        false, option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].Some(typed));
+    check(inout t, vec.len(without) == 1 && same_span(without[0], callee),
+        "references: typed call use only");
+
+    let with_declaration = editornavigate.references(snapshot,
+        callee.begin_byte, true,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        option.Option[hir.HirModule].Some(typed));
+    check(inout t, vec.len(with_declaration) == 2 &&
+        same_span(with_declaration[0], declaration) &&
+        same_span(with_declaration[1], callee),
+        "references: typed call with declaration");
+}
+
+func test_references_limits(t inout Test) {
+    let contents = "package p; func add() i32 { return 1; }";
+    let parsed = parse_text(1, "limits.wz", contents);
+    let snapshot = parsed.lexed.source;
+    let no_project = option.Option[model.ResolvedProject].None;
+    let no_typed = option.Option[hir.HirModule].None;
+    check(inout t, vec.len(editornavigate.references(snapshot, 20, true,
+        no_project, no_typed)) == 0,
+        "references: no resolved project");
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    let none = editornavigate.references(snapshot,
+        u64(vec.len(snapshot.original)), true,
+        option.Option[model.ResolvedProject].Some(resolved.value), no_typed);
+    check(inout t, vec.len(none) == 0,
+        "references: position past end");
+    let punctuation = editornavigate.references(snapshot, 0, true,
+        option.Option[model.ResolvedProject].Some(resolved.value), no_typed);
+    check(inout t, vec.len(punctuation) == 0,
+        "references: keyword is not a symbol");
+}
+
+// ---------------------------------------------------------------------------
+// incremental didChange
+
+func json_params(value string) json.Value {
+    try {
+        return json.parse(value);
+    } catch error json.Error {
+        return json.Value.Null;
+    }
+}
+
+func range_change(start_line usize, start_character usize, end_line usize,
+                  end_character usize, json_text string) json.Value {
+    let text_value = "{\"contentChanges\":[{\"range\":{\"start\":{\"line\":" +
+        strconv.format_u64(u64(start_line)) + ",\"character\":" +
+        strconv.format_u64(u64(start_character)) +
+        "},\"end\":{\"line\":" + strconv.format_u64(u64(end_line)) +
+        ",\"character\":" + strconv.format_u64(u64(end_character)) +
+        "}},\"text\":\"" + json_text + "\"}]}";
+    return json_params(text_value);
+}
+
+func full_change(json_text string) json.Value {
+    return json_params("{\"contentChanges\":[{\"text\":\"" + json_text +
+        "\"}]}");
+}
+
+func expect_change(t inout Test, current string, params json.Value,
+                   expected string, label string) {
+    switch editorsync.apply_content_changes(current, params) {
+        case option.Option.Some(value): {
+            check(inout t, value == expected, label + ": got \"" + value +
+                "\" want \"" + expected + "\"");
+        }
+        case option.Option.None: {
+            check(inout t, false, label + ": expected a value");
+        }
+    }
+}
+
+func expect_rejected(t inout Test, current string, params json.Value,
+                     label string) {
+    switch editorsync.apply_content_changes(current, params) {
+        case option.Option.Some(value): {
+            check(inout t, false, label + ": unexpected value");
+        }
+        case option.Option.None: {
+            check(inout t, true, label);
+        }
+    }
+}
+
+func test_sync_single_line(t inout Test) {
+    expect_change(inout t, "abc", range_change(0, 1, 0, 1, "X"), "aXbc",
+        "sync: insert");
+    expect_change(inout t, "abcdef", range_change(0, 1, 0, 4, ""), "aef",
+        "sync: delete");
+    expect_change(inout t, "abcdef", range_change(0, 0, 0, 3, "XYZ"),
+        "XYZdef", "sync: replace");
+    expect_change(inout t, "abc", range_change(0, 3, 0, 3, "!"), "abc!",
+        "sync: append at end");
+    expect_change(inout t, "abc", range_change(0, 0, 0, 0, ">"), ">abc",
+        "sync: insert at start");
+}
+
+func test_sync_multi_line(t inout Test) {
+    expect_change(inout t, "line1\nline2\nline3",
+        range_change(1, 0, 1, 5, "LINE2"), "line1\nLINE2\nline3",
+        "sync: multi-line replace");
+    expect_change(inout t, "ab", range_change(0, 1, 0, 1, "\\n"), "a\nb",
+        "sync: insert newline");
+    expect_change(inout t, "a\nb\nc", range_change(0, 1, 2, 0, ""), "ac",
+        "sync: delete across lines");
+    expect_change(inout t, "a\nb", range_change(1, 1, 1, 1, "c"), "a\nbc",
+        "sync: insert at last line end");
+    expect_change(inout t, "a\nb\n", range_change(2, 0, 2, 0, "c"), "a\nb\nc",
+        "sync: insert after trailing newline");
+}
+
+func test_sync_batch(t inout Test) {
+    let batch = json_params("{\"contentChanges\":[" +
+        "{\"range\":{\"start\":{\"line\":0,\"character\":1}," +
+        "\"end\":{\"line\":0,\"character\":2}},\"text\":\"XYZ\"}," +
+        "{\"range\":{\"start\":{\"line\":0,\"character\":4}," +
+        "\"end\":{\"line\":0,\"character\":5}},\"text\":\"!\"}]}");
+    expect_change(inout t, "abc", batch, "aXYZ!",
+        "sync: sequential batch");
+    let empty_batch = json_params("{\"contentChanges\":[]}");
+    expect_change(inout t, "kept", empty_batch, "kept",
+        "sync: empty batch keeps buffer");
+}
+
+func test_sync_full_fallback(t inout Test) {
+    expect_change(inout t, "old", full_change("next"), "next",
+        "sync: full replacement");
+    expect_change(inout t, "old",
+        json_params("{\"contentChanges\":[{\"range\":null,\"text\":\"next\"}]}"),
+        "next", "sync: explicit null range");
+    expect_change(inout t, "old",
+        json_params("{\"contentChanges\":[{\"range\":null,\"text\":\"a\"}," +
+            "{\"text\":\"b\"}]}"), "b",
+        "sync: full replacement mixed with full change");
+}
+
+func test_sync_crlf(t inout Test) {
+    expect_change(inout t, "a\r\nb", range_change(1, 0, 1, 0, "X"),
+        "a\r\nXb", "sync: CRLF line start");
+    expect_change(inout t, "a\r\nb", range_change(0, 1, 0, 1, "Y"),
+        "aY\r\nb", "sync: CRLF before pair");
+    expect_change(inout t, "a\r\nb", range_change(0, 0, 1, 1, "Z"), "Z",
+        "sync: CRLF replace whole buffer");
+    expect_rejected(inout t, "a\r\nb", range_change(0, 2, 0, 2, "X"),
+        "sync: reject position inside CRLF");
+}
+
+func test_sync_bom(t inout Test) {
+    let current = "\u{FEFF}abc";
+    expect_change(inout t, current, range_change(0, 1, 0, 4, "Z"),
+        "\u{FEFF}Z", "sync: BOM counts as one UTF-16 unit");
+    expect_change(inout t, current, range_change(0, 1, 0, 1, "X"),
+        "\u{FEFF}Xabc", "sync: BOM insert after mark");
+    expect_change(inout t, current, range_change(0, 0, 0, 0, "X"),
+        "X\u{FEFF}abc", "sync: insert before BOM");
+    expect_change(inout t, current, range_change(0, 0, 0, 1, ""), "abc",
+        "sync: delete BOM");
+    expect_change(inout t, "\u{FEFF}a\nb", range_change(1, 0, 1, 0, "Y"),
+        "\u{FEFF}a\nYb", "sync: BOM only shifts line zero");
+}
+
+func test_sync_utf16_units(t inout Test) {
+    let cjk = "a\u{4E2D}b";
+    expect_change(inout t, cjk, range_change(0, 1, 0, 2, "X"), "aXb",
+        "sync: BMP CJK one UTF-16 unit");
+    expect_change(inout t, cjk, range_change(0, 2, 0, 2, "Y"), "a\u{4E2D}Yb",
+        "sync: insert after BMP CJK");
+    expect_change(inout t, cjk, range_change(0, 1, 0, 2, "X"), "aXb",
+        "sync: BMP CJK scalar replace");
+    expect_change(inout t, cjk, range_change(0, 1, 0, 1, "Y"), "aY\u{4E2D}b",
+        "sync: BMP insert before scalar");
+    expect_rejected(inout t, cjk, range_change(0, 4, 0, 4, "X"),
+        "sync: BMP character beyond line rejected");
+    let emoji = "a\u{1F600}b";
+    expect_change(inout t, emoji, range_change(0, 1, 0, 3, "X"), "aXb",
+        "sync: supplementary scalar two UTF-16 units");
+    expect_change(inout t, emoji, range_change(0, 3, 0, 3, "Z"),
+        "a\u{1F600}Zb", "sync: insert after supplementary scalar");
+    expect_rejected(inout t, emoji, range_change(0, 2, 0, 3, "X"),
+        "sync: reject mid-surrogate start");
+    expect_rejected(inout t, emoji, range_change(0, 1, 0, 2, "X"),
+        "sync: reject mid-surrogate end");
+    expect_rejected(inout t, emoji, range_change(0, 2, 0, 2, "X"),
+        "sync: reject mid-surrogate caret");
+    expect_change(inout t, "\u{1F600}", range_change(0, 0, 0, 2, "Z"), "Z",
+        "sync: replace lone supplementary scalar");
+    expect_rejected(inout t, "\u{1F600}", range_change(0, 1, 0, 1, "Z"),
+        "sync: reject caret inside lone supplementary scalar");
+}
+
+func test_sync_rejections(t inout Test) {
+    expect_rejected(inout t, "abc",
+        json_params("{\"contentChanges\":[{\"range\":{\"start\":" +
+            "{\"line\":-1,\"character\":0},\"end\":{\"line\":0," +
+            "\"character\":0}},\"text\":\"X\"}]}"),
+        "sync: reject negative line");
+    expect_rejected(inout t, "abc",
+        json_params("{\"contentChanges\":[{\"range\":{\"start\":" +
+            "{\"line\":0,\"character\":-1},\"end\":{\"line\":0," +
+            "\"character\":0}},\"text\":\"X\"}]}"),
+        "sync: reject negative character");
+    expect_rejected(inout t, "abc", range_change(0, 2, 0, 1, "X"),
+        "sync: reject inverted range");
+    expect_rejected(inout t, "abc", range_change(5, 0, 5, 0, "X"),
+        "sync: reject out-of-bounds line");
+    expect_rejected(inout t, "abc", range_change(0, 99, 0, 99, "X"),
+        "sync: reject out-of-bounds character");
+    expect_rejected(inout t, "abc",
+        json_params("{\"contentChanges\":[{\"range\":{\"start\":" +
+            "{\"line\":0,\"character\":0},\"end\":{\"line\":0," +
+            "\"character\":1}}}]}"),
+        "sync: reject missing text");
+    expect_rejected(inout t, "abc", json_params("{}"),
+        "sync: reject missing contentChanges");
+    expect_rejected(inout t, "abc",
+        json_params("{\"contentChanges\":5}"),
+        "sync: reject non-array contentChanges");
+    expect_rejected(inout t, "abc",
+        json_params("{\"contentChanges\":[5]}"),
+        "sync: reject non-object change");
+    expect_rejected(inout t, "abc",
+        json_params("{\"contentChanges\":[{\"range\":7,\"text\":\"X\"}]}"),
+        "sync: reject non-object range");
+}
+
+func main() i32 throws os.Error {
+    var test = Test(checks: 0, failures: 0, failed: vec.empty[string]());
+    test_document_symbols(inout test);
+    test_document_symbols_impls(inout test);
+    test_references_functions(inout test);
+    test_references_types_and_constants(inout test);
+    test_references_shadowing(inout test);
+    test_references_multifile(inout test);
+    test_references_typed_member(inout test);
+    test_references_typed_call(inout test);
+    test_references_limits(inout test);
+    test_sync_single_line(inout test);
+    test_sync_multi_line(inout test);
+    test_sync_batch(inout test);
+    test_sync_full_fallback(inout test);
+    test_sync_crlf(inout test);
+    test_sync_bom(inout test);
+    test_sync_utf16_units(inout test);
+    test_sync_rejections(inout test);
+    for label in test.failed {
+        io.eprintln("editor-lsp-test FAIL: " + label);
+    }
+    io.println("editor-lsp-test checks");
+    io.println(test.checks);
+    io.println("editor-lsp-test failures");
+    io.println(test.failures);
+    return i32(test.failures);
+}

@@ -1,0 +1,239 @@
+// Real execution tests for the human-readable diagnostic renderer.
+//
+// The runner builds this program at O0 and O2. Every case compares the exact
+// output, including the line gutter, caret underline and related notes.
+package app;
+
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/render" as render;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/os" as os;
+import "std/text" as text;
+
+func snapshot(id u64, path string, contents string) model.Source {
+    return source.snapshot(id, 1, id, path, text.bytes(contents));
+}
+
+func expect_equal(label string, actual string, expected string)
+    i32 throws os.Error {
+    if actual == expected { return 0; }
+    io.eprintln("FAIL: " + label + "\nexpected:\n" + expected +
+        "\nactual:\n" + actual);
+    return 1;
+}
+
+func main() i32 throws os.Error {
+    var failures i32 = 0;
+
+    // (1) Single-line span: path:line:column, source line and a multi-char
+    // caret underline.
+    let single = snapshot(1, "demo.wz", "alpha beta\ngamma\n");
+    let single_span = source.raw_span(single, 6, 10);
+    let single_diagnostic = model.diagnostic("E_TEST", "sema", "bad name",
+        single_span);
+    failures += expect_equal("single-line",
+        render.format_diagnostics([single], [single_diagnostic]),
+        "demo.wz:1:7: error: E_TEST: bad name\n" +
+        "  1 | alpha beta\n" +
+        "    |       ^^^^");
+
+    // (2) A span that crosses a newline is clamped to the first line.
+    let multi = snapshot(2, "multi.wz", "first line\nsecond line\n");
+    let multi_span = source.raw_span(multi, 2, 16);
+    let multi_diagnostic = model.diagnostic("E_TEST", "parse", "crosses line",
+        multi_span);
+    failures += expect_equal("multi-line",
+        render.format_diagnostics([multi], [multi_diagnostic]),
+        "multi.wz:1:3: error: E_TEST: crosses line\n" +
+        "  1 | first line\n" +
+        "    |   ^^^^^^^^");
+
+    // (3) Zero-width EOF span: still one caret and a real source line.
+    let eof = snapshot(3, "eof.wz", "abc");
+    let eof_span = source.raw_span(eof, 3, 3);
+    let eof_diagnostic = model.diagnostic("E_EOF", "parse", "unexpected end",
+        eof_span);
+    failures += expect_equal("zero-width-eof",
+        render.format_diagnostics([eof], [eof_diagnostic]),
+        "eof.wz:1:4: error: E_EOF: unexpected end\n" +
+        "  1 | abc\n" +
+        "    |    ^");
+
+    // (4) A leading BOM is not source text, and CRLF still counts as one line
+    // separator with the CR removed from the displayed line.
+    let bom = snapshot(4, "bom.wz", "\u{FEFF}one\r\ntwo\r\n");
+    let bom_span = source.raw_span(bom, 8, 11);
+    let bom_diagnostic = model.diagnostic("E_BOM", "parse", "bad word",
+        bom_span);
+    failures += expect_equal("bom-crlf",
+        render.format_diagnostics([bom], [bom_diagnostic]),
+        "bom.wz:2:1: error: E_BOM: bad word\n" +
+        "  2 | two\n" +
+        "    | ^^^");
+
+    // (5) Expected/actual types, notes and a related declaration location.
+    let rich = snapshot(5, "rich.wz", "let first = 1;\nlet second = 2;\n");
+    let rich_span = source.raw_span(rich, 19, 25);
+    var rich_diagnostic = model.diagnostic("E_TYPE_MISMATCH", "sema",
+        "cannot assign", rich_span);
+    rich_diagnostic.has_expected_type = true;
+    rich_diagnostic.expected_type = "i32";
+    rich_diagnostic.has_actual_type = true;
+    rich_diagnostic.actual_type = "string";
+    rich_diagnostic.notes = ["check the binding", "or annotate"];
+    rich_diagnostic.related = [model.Related(
+        span: source.raw_span(rich, 4, 9), message: "previous declaration")];
+    failures += expect_equal("notes-types-related",
+        render.format_diagnostics([rich], [rich_diagnostic]),
+        "rich.wz:2:5: error: E_TYPE_MISMATCH: cannot assign\n" +
+        "  2 | let second = 2;\n" +
+        "    |     ^^^^^^\n" +
+        "  expected: i32\n" +
+        "  actual: string\n" +
+        "  note: check the binding\n" +
+        "  note: or annotate\n" +
+        "  note: rich.wz:1:5: previous declaration");
+
+    // (6) East Asian wide characters occupy two terminal columns while the
+    // header column remains the snapshot's 1-based UTF-16 coordinate.
+    let cjk = snapshot(20, "cjk.wz", "中x");
+    let cjk_han = model.diagnostic("E_CJK", "sema", "wide character",
+        source.raw_span(cjk, 0, 3));
+    failures += expect_equal("cjk-wide-caret",
+        render.format_diagnostics([cjk], [cjk_han]),
+        "cjk.wz:1:1: error: E_CJK: wide character\n" +
+        "  1 | 中x\n" +
+        "    | ^^");
+    let cjk_x = model.diagnostic("E_CJK", "sema",
+        "after wide character", source.raw_span(cjk, 3, 4));
+    failures += expect_equal("cjk-wide-indent",
+        render.format_diagnostics([cjk], [cjk_x]),
+        "cjk.wz:1:2: error: E_CJK: after wide character\n" +
+        "  1 | 中x\n" +
+        "    |   ^");
+
+    // (7) A combining mark has zero display width, so the caret under x is
+    // indented by one column even though the UTF-16 column is three.
+    let combining = snapshot(21, "combining.wz", "e\u{0301}x");
+    let combining_diagnostic = model.diagnostic("E_COMBINING", "sema",
+        "combining mark", source.raw_span(combining, 3, 4));
+    failures += expect_equal("combining-zero-width",
+        render.format_diagnostics([combining], [combining_diagnostic]),
+        "combining.wz:1:3: error: E_COMBINING: combining mark\n" +
+        "  1 | e\u{0301}x\n" +
+        "    |  ^");
+
+    // (8) A supplementary-plane emoji is four UTF-8 bytes, two UTF-16 code
+    // units and two terminal columns.
+    let supplementary = snapshot(22, "supplementary.wz", "\u{1F600}x");
+    let supplementary_diagnostic = model.diagnostic("E_SUPPLEMENTARY",
+        "sema", "supplementary plane",
+        source.raw_span(supplementary, 4, 5));
+    failures += expect_equal("supplementary-plane",
+        render.format_diagnostics([supplementary], [supplementary_diagnostic]),
+        "supplementary.wz:1:3: error: E_SUPPLEMENTARY: supplementary plane\n" +
+        "  1 | \u{1F600}x\n" +
+        "    |   ^");
+
+    // (9) Empty source, tab expansion, an inverted span and a span starting
+    // inside a UTF-8 scalar all render or fall back without panicking.
+    let empty = snapshot(23, "empty.wz", "");
+    let empty_diagnostic = model.diagnostic("E_EMPTY", "sema", "empty file",
+        source.raw_span(empty, 0, 0));
+    failures += expect_equal("empty-file",
+        render.format_diagnostics([empty], [empty_diagnostic]),
+        "empty.wz:1:1: error: E_EMPTY: empty file\n" +
+        "  1 | \n" +
+        "    | ^");
+
+    let tabs = snapshot(24, "tabs.wz", "\tx");
+    let tabs_diagnostic = model.diagnostic("E_TAB", "sema", "tab",
+        source.raw_span(tabs, 1, 2));
+    failures += expect_equal("tab-display",
+        render.format_diagnostics([tabs], [tabs_diagnostic]),
+        "tabs.wz:1:2: error: E_TAB: tab\n" +
+        "  1 |  x\n" +
+        "    |  ^");
+
+    let inverted = snapshot(25, "inverted.wz", "abc");
+    let inverted_diagnostic = model.diagnostic("E_INVERTED", "sema",
+        "inverted span", model.Span(snapshot: inverted.id,
+            begin_byte: 2, end_byte: 1));
+    failures += expect_equal("inverted-span",
+        render.format_diagnostics([inverted], [inverted_diagnostic]),
+        "inverted.wz:bytes[2,1): error: E_INVERTED: inverted span");
+
+    let midchar = snapshot(26, "midchar.wz", "中x");
+    let midchar_diagnostic = model.diagnostic("E_MIDCHAR", "sema",
+        "inside a character", model.Span(snapshot: midchar.id,
+            begin_byte: 1, end_byte: 4));
+    failures += expect_equal("mid-utf8-character",
+        render.format_diagnostics([midchar], [midchar_diagnostic]),
+        "midchar.wz:1:3: error: E_MIDCHAR: inside a character\n" +
+        "  1 | 中x\n" +
+        "    |   ^^^");
+
+    // (10) Missing, invalid and out-of-range snapshots fall back without
+    // panicking. No source line is printed in these cases.
+    let fallback = snapshot(6, "fallback.wz", "abc");
+    let unknown = model.diagnostic("E_UNKNOWN", "sema", "missing snapshot",
+        model.Span(snapshot: 999, begin_byte: 0, end_byte: 0));
+    failures += expect_equal("unknown-snapshot",
+        render.format_diagnostics([fallback], [unknown]),
+        "error: E_UNKNOWN: missing snapshot");
+
+    let invalid = source.snapshot(7, 1, 7, "invalid.wz", [65, 255]);
+    let invalid_diagnostic = model.diagnostic("E_INVALID", "source",
+        "bad bytes", model.Span(snapshot: invalid.id,
+            begin_byte: 0, end_byte: 1));
+    failures += expect_equal("invalid-snapshot",
+        render.format_diagnostics([invalid], [invalid_diagnostic]),
+        "invalid.wz:bytes[0,1): error: E_INVALID: bad bytes");
+
+    let beyond = model.diagnostic("E_RANGE", "sema", "out of range",
+        model.Span(snapshot: fallback.id, begin_byte: 0, end_byte: 99));
+    failures += expect_equal("out-of-range",
+        render.format_diagnostics([fallback], [beyond]),
+        "fallback.wz:bytes[0,99): error: E_RANGE: out of range");
+
+    var no_primary = model.diagnostic("E_NO_PRIMARY", "cli", "no location",
+        model.Span(snapshot: 0, begin_byte: 0, end_byte: 0));
+    no_primary.has_primary = false;
+    failures += expect_equal("no-primary",
+        render.format_diagnostics([fallback], [no_primary]),
+        "error: E_NO_PRIMARY: no location");
+
+    // (11) Single format_diagnostic, empty diagnostic list, and multi-diagnostic order.
+    failures += expect_equal("single-format-diagnostic",
+        render.format_diagnostic([single], single_diagnostic),
+        "demo.wz:1:7: error: E_TEST: bad name\n" +
+        "  1 | alpha beta\n" +
+        "    |       ^^^^");
+    let no_diags Vec[model.Diagnostic] = [];
+    failures += expect_equal("empty-diagnostic-list",
+        render.format_diagnostics([single], no_diags),
+        "");
+    failures += expect_equal("multi-diagnostic-order",
+        render.format_diagnostics([single, fallback], [single_diagnostic, no_primary]),
+        "demo.wz:1:7: error: E_TEST: bad name\n" +
+        "  1 | alpha beta\n" +
+        "    |       ^^^^\n" +
+        "error: E_NO_PRIMARY: no location");
+
+    // (12) Additional zero-width scalars (word joiner U+2060, interior U+FEFF,
+    // Cyrillic combining U+0483, variation selector supplement U+E0100).
+    // UTF-8 byte lengths: a(1) + U+2060(3) + U+FEFF(3) + U+0483(2) + U+E0100(4) = 13.
+    let zw = snapshot(27, "zw.wz", "a\u{2060}\u{FEFF}\u{0483}\u{E0100}b");
+    let zw_diag = model.diagnostic("E_ZW", "sema", "after zero width",
+        source.raw_span(zw, 13, 14));
+    failures += expect_equal("extra-zero-width",
+        render.format_diagnostic([zw], zw_diag),
+        "zw.wz:1:7: error: E_ZW: after zero width\n" +
+        "  1 | a\u{2060}\u{FEFF}\u{0483}\u{E0100}b\n" +
+        "    |  ^");
+
+    if failures != 0 { return 1; }
+    io.println("render_human ok");
+    return 0;
+}

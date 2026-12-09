@@ -5,6 +5,7 @@
 package editorlsp;
 
 import "app/wzcc/editorformat" as editorformat;
+import "app/wzcc/editorsync" as editorsync;
 import "app/wzcc/lexer" as lexer;
 import "app/wzcc/model" as model;
 import "app/wzcc/parser" as parser;
@@ -51,7 +52,7 @@ func terminate(state ServerState, code i32) Outcome {
 func initialize_result() json.Value {
     let sync = vec.empty[json.Member]();
     vec.push(sync, member("openClose", json_bool(true)));
-    vec.push(sync, member("change", json_number("1")));
+    vec.push(sync, member("change", json_number("2")));
 
     let capabilities = vec.empty[json.Member]();
     vec.push(capabilities, member("textDocumentSync", json_object(sync)));
@@ -61,6 +62,8 @@ func initialize_result() json.Value {
         member("documentFormattingProvider", json_bool(true)));
     vec.push(capabilities, member("hoverProvider", json_bool(true)));
     vec.push(capabilities, member("definitionProvider", json_bool(true)));
+    vec.push(capabilities, member("referencesProvider", json_bool(true)));
+    vec.push(capabilities, member("documentSymbolProvider", json_bool(true)));
     vec.push(capabilities, member("completionProvider",
         json_object([member("triggerCharacters", json_array([json_string(".")]))])));
 
@@ -214,37 +217,9 @@ func document_uri(params json.Value) option.Option[string] {
     }
 }
 
-// Full synchronization: every change must omit "range"; the last text wins.
-func changed_text(params json.Value) option.Option[string] {
-    switch json.field(params, "contentChanges") {
-        case option.Option.Some(changes_value): {
-            switch array_items(changes_value) {
-                case option.Option.Some(changes): {
-                    var result = option.Option[string].None;
-                    for change in changes {
-                        switch json.field(change, "range") {
-                            case option.Option.Some(_):
-                                return option.Option[string].None;
-                            case option.Option.None: {}
-                        }
-                        switch field_string(change, "text") {
-                            case option.Option.Some(value):
-                                result = option.Option[string].Some(value);
-                            case option.Option.None:
-                                return option.Option[string].None;
-                        }
-                    }
-                    return result;
-                }
-                case option.Option.None: {
-                    return option.Option[string].None;
-                }
-            }
-        }
-        case option.Option.None: return option.Option[string].None;
-    }
-}
-
+// Incremental synchronization: content changes are spliced onto the current
+// buffer by editorsync.  A change without "range" still replaces the whole
+// document, so full-sync clients keep working.
 func update_document(service Service, method string, params json.Value) bool throws os.Error {
     let output = service.output;
     let documents = service.documents;
@@ -292,7 +267,12 @@ func update_document(service Service, method string, params json.Value) bool thr
             case option.Option.None: return true;
         }
     } else {
-        switch changed_text(params) {
+        var base = "";
+        switch existing {
+            case option.Option.Some(index): base = documents[index].text;
+            case option.Option.None: return true;
+        }
+        switch editorsync.apply_content_changes(base, params) {
             case option.Option.Some(item): value = item;
             case option.Option.None: return true;
         }
@@ -484,7 +464,9 @@ func handle_message(service Service,
                     }
                 } else if method == "textDocument/completion" ||
                           method == "textDocument/hover" ||
-                          method == "textDocument/definition" {
+                          method == "textDocument/definition" ||
+                          method == "textDocument/references" ||
+                          method == "textDocument/documentSymbol" {
                     if !query_document(service, id, method, field_or_null(message, "params")) {
                         return terminate(state, 1);
                     }

@@ -83,6 +83,17 @@ func query_document(service Service, id json.Value, method string,
         case option.Option.None:
             return respond_error(service.output, id, -32602, "Expected a text document URI");
     }
+    if method == "textDocument/documentSymbol" {
+        var symbols = json_array([]);
+        switch find_document(service.documents, uri) {
+            case option.Option.None: {}
+            case option.Option.Some(index): {
+                symbols = symbols_response(source_for_document(service.documents[index]));
+            }
+        }
+        return respond(service.output, id, "result", symbols);
+    }
+    let include_declaration = reference_declaration(params);
     let position = field_or_null(params, "position");
     let line = option.unwrap_or(field_integer(position, "line"), -1);
     let character = option.unwrap_or(field_integer(position, "character"), -1);
@@ -105,7 +116,7 @@ func query_document(service Service, id json.Value, method string,
                         "Language server checks failed");
                     return false;
                 }
-                result = document_query(service, document, method, u64(line), u64(character), view);
+                result = document_query(service, document, method, u64(line), u64(character), include_declaration, view);
             }
         }
     }
@@ -119,8 +130,53 @@ func query_snapshot(current option.Option[model.Source], document Document) mode
     }
 }
 
+// textDocument/references defaults context.includeDeclaration to true, as the
+// protocol specifies, and only an explicit boolean overrides that default.
+func reference_declaration(params json.Value) bool {
+    let context = field_or_null(params, "context");
+    switch json.field(context, "includeDeclaration") {
+        case option.Option.Some(item): {
+            switch item {
+                case json.Value.Bool(flag): return flag;
+                case _: return true;
+            }
+        }
+        case option.Option.None: return true;
+    }
+}
+
+func symbol_json(snapshot model.Source,
+                 symbol editornavigate.DocumentSymbol) json.Value {
+    let out = vec.empty[json.Member]();
+    vec.push(out, member("name", json_string(symbol.name)));
+    vec.push(out, member("kind",
+        json_number(strconv.format_i64(i64(symbol.kind)))));
+    vec.push(out, member("range", range_json(
+        buffer_position(snapshot, symbol.range.begin_byte),
+        buffer_position(snapshot, symbol.range.end_byte))));
+    vec.push(out, member("selectionRange", range_json(
+        buffer_position(snapshot, symbol.selection_range.begin_byte),
+        buffer_position(snapshot, symbol.selection_range.end_byte))));
+    if vec.len(symbol.children) != 0 {
+        let children = vec.empty[json.Value]();
+        for child in symbol.children {
+            vec.push(children, symbol_json(snapshot, child));
+        }
+        vec.push(out, member("children", json_array(children)));
+    }
+    return json_object(out);
+}
+
+func symbols_response(snapshot model.Source) json.Value {
+    let items = vec.empty[json.Value]();
+    for symbol in editornavigate.document_symbols(snapshot) {
+        vec.push(items, symbol_json(snapshot, symbol));
+    }
+    return json_array(items);
+}
+
 func document_query(service Service, document Document, method string, line u64, character u64,
-                    view option.Option[View]) json.Value {
+                    include_declaration bool, view option.Option[View]) json.Value {
     let completion = method == "textDocument/completion";
     var current = option.Option[model.Source].None;
     var snapshots = vec.empty[model.Source]();
@@ -159,6 +215,18 @@ func document_query(service Service, document Document, method string, line u64,
                     case option.Option.None: return json_null();
                     case option.Option.Some(span): return definition_response(service, snapshots, span);
                 }
+            }
+            if method == "textDocument/references" {
+                let locations = vec.empty[json.Value]();
+                for span in editornavigate.references(snapshot, byte,
+                    include_declaration, resolved, typed) {
+                    let location = definition_response(service, snapshots, span);
+                    switch location {
+                        case json.Value.Null: {}
+                        case _: vec.push(locations, location);
+                    }
+                }
+                return json_array(locations);
             }
             switch editornavigate.hover(snapshot, byte, resolved, typed) {
                 case option.Option.None: return json_null();
