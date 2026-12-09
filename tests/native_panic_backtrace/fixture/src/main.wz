@@ -1,0 +1,22 @@
+// Nested calls that end in a located vec-index Panic. The runtime uses this
+// frame chain to prove that the opt-in backtrace recovers callers above the
+// panic site at both --opt 0 and --opt 2.
+package app;
+
+func leaf() i32 {
+    let values Vec[i32] = [1, 2];
+    let index i32 = 3;
+    return values[index];
+}
+
+func middle() i32 {
+    return leaf();
+}
+
+func outer() i32 {
+    return middle();
+}
+
+func main() i32 {
+    return outer();
+}

@@ -15,6 +15,12 @@ extern "C" void lang_process_init_v1(uint64_t, const char *const *,
 extern "C" {
 __attribute__((visibility("hidden")))
 int (*lang_native_vdso_clock_gettime)(int, void *) = nullptr;
+
+// Process environment from the initial stack. panic.cpp reads it through a
+// weak declaration, so a hosted or standalone link without start.cpp simply
+// falls back to /proc/self/environ.
+__attribute__((visibility("hidden")))
+const char *const *lang_native_startup_envp = nullptr;
 }
 
 alignas(64) static uintptr_t initial_tcb[8];
@@ -100,8 +106,9 @@ void lang_init_tcb(const uintptr_t *stack) noexcept {
     lang_native_vdso_clock_gettime = reinterpret_cast<int (*)(int, void *)>(addr);
     break;
   }
+  auto *argv = reinterpret_cast<const char *const *>(stack + 1);
+  lang_native_startup_envp = argv + *stack + 1;
   if (lang_process_init_v1) {
-    auto *argv = reinterpret_cast<const char *const *>(stack + 1);
     lang_process_init_v1(*stack, argv, argv + *stack + 1);
   }
 }
