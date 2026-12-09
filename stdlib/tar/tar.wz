@@ -1,0 +1,462 @@
+// POSIX ustar archive encoder and decoder over Vec[u8].
+//
+// encode writes a 512-byte header per entry with magic "ustar\0", version
+// "00", zero-padded octal mode/uid/gid/size/mtime fields and the standard
+// unsigned checksum (six octal digits, NUL, space). Regular file data is padded
+// with zeros to a 512-byte block boundary and the archive ends with two
+// all-zero blocks. Names longer than 100 bytes are split at a slash into the
+// ustar prefix (at most 155 bytes) and name (at most 100 bytes); names that
+// cannot be split are reported as Error.NameTooLong. Directory and symlink
+// entries must not carry data.
+//
+// decode verifies every header checksum, reports truncated archives as
+// Error.UnexpectedEof, rejects unsupported typeflags with
+// Error.UnsupportedType, and stops cleanly at the end-of-archive marker.
+// ustar headers must use the POSIX version "00" (magic "ustar\0") or the old
+// GNU version " \0" (magic "ustar "); any other version is InvalidHeader.
+// decode_limited enforces entry and payload byte limits before it slices or
+// copies any payload, so a small archive that declares a huge size is rejected
+// instead of allocated. All string fields must be valid UTF-8.
+//
+// is_safe_relative_path is the Tar Slip guard for callers that extract an
+// archive: it rejects empty paths, absolute paths, NUL bytes, backslashes and
+// any "." or ".." component.
+//
+// The module is pure Woozy: it only needs std/text and std/vec.
+package tar;
+
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub const DEFAULT_MAX_ENTRIES usize = 65536;
+pub const DEFAULT_MAX_TOTAL_BYTES usize = 268435456;
+
+const BLOCK usize = 512;
+const NAME_LENGTH usize = 100;
+const LINK_LENGTH usize = 100;
+const PREFIX_LENGTH usize = 155;
+const UNAME_LENGTH usize = 32;
+const GNAME_LENGTH usize = 32;
+const MAX_U64 u64 = ~u64(0);
+
+const MODE_OFFSET usize = 100;
+const UID_OFFSET usize = 108;
+const GID_OFFSET usize = 116;
+const SIZE_OFFSET usize = 124;
+const MTIME_OFFSET usize = 136;
+const CHECKSUM_OFFSET usize = 148;
+const TYPEFLAG_OFFSET usize = 156;
+const LINKNAME_OFFSET usize = 157;
+const MAGIC_OFFSET usize = 257;
+const VERSION_OFFSET usize = 263;
+const UNAME_OFFSET usize = 265;
+const GNAME_OFFSET usize = 297;
+const PREFIX_OFFSET usize = 345;
+
+pub enum EntryType {
+    Regular;
+    Directory;
+    Symlink;
+}
+
+pub struct Entry {
+    pub name string;
+    pub entry_type EntryType;
+    pub mode u32;
+    pub uid u64;
+    pub gid u64;
+    pub mtime u64;
+    pub linkname string;
+    pub uname string;
+    pub gname string;
+    pub data Vec[u8];
+}
+
+pub enum Error {
+    InvalidHeader;
+    BadChecksum;
+    UnexpectedEof;
+    InvalidOctal;
+    UnsupportedType;
+    NameTooLong;
+    LinkTooLong;
+    InvalidField;
+    LimitExceeded;
+    InvalidUtf8;
+}
+
+// ---------------------------------------------------------------------------
+// Constructors
+// ---------------------------------------------------------------------------
+
+pub func regular(name string, data Vec[u8], mode u32) Entry {
+    return Entry(name:name, entry_type:EntryType.Regular, mode:mode,
+                 uid:0, gid:0, mtime:0, linkname:"", uname:"", gname:"",
+                 data:data);
+}
+
+pub func directory(name string, mode u32) Entry {
+    return Entry(name:name, entry_type:EntryType.Directory, mode:mode,
+                 uid:0, gid:0, mtime:0, linkname:"", uname:"", gname:"",
+                 data:vec.empty[u8]());
+}
+
+pub func symlink(name string, target string) Entry {
+    return Entry(name:name, entry_type:EntryType.Symlink, mode:0o777,
+                 uid:0, gid:0, mtime:0, linkname:target, uname:"", gname:"",
+                 data:vec.empty[u8]());
+}
+
+// ---------------------------------------------------------------------------
+// Path safety
+// ---------------------------------------------------------------------------
+
+pub func is_safe_relative_path(path string) bool {
+    let length = text.byte_len(path);
+    if length == 0 { return false; }
+    if text.byte_at(path,0) == 47 { return false; }
+    let bytes = text.bytes(path);
+    for byte in bytes {
+        if byte == 0 { return false; }
+        if byte == 92 { return false; }
+    }
+    var start usize = 0;
+    for var index usize = 0; index <= length; index += 1 {
+        if index == length || text.byte_at(path,index) == 47 {
+            if index == start { return false; }
+            let component = text.compact_byte_slice(path,start,index);
+            if component == "." || component == ".." { return false; }
+            start = index + 1;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helpers
+// ---------------------------------------------------------------------------
+
+func contains_zero(data Vec[u8]) bool {
+    for byte in data {
+        if byte == 0 { return true; }
+    }
+    return false;
+}
+
+func put_bytes(header Vec[u8], offset usize, data Vec[u8]) {
+    for var index usize = 0; index < vec.len(data); index += 1 {
+        header[offset + index] = data[index];
+    }
+}
+
+func write_octal(header Vec[u8], offset usize, width usize, value u64) throws Error {
+    var remaining = value;
+    let digits = width - 1;
+    for var index usize = 0; index < digits; index += 1 {
+        header[offset + digits - 1 - index] = u8(48 + u8(remaining % 8));
+        remaining /= 8;
+    }
+    if remaining != 0 { throw Error.InvalidField; }
+}
+
+func write_string_field(header Vec[u8], offset usize, limit usize,
+                        value string) throws Error {
+    let data = text.bytes(value);
+    if vec.len(data) > limit { throw Error.InvalidField; }
+    if contains_zero(data) { throw Error.InvalidField; }
+    put_bytes(header,offset,data);
+}
+
+// make_header validates one entry and returns its 512-byte ustar header.
+func make_header(entry Entry) Vec[u8] throws Error {
+    let header = vec.make[u8](BLOCK,0);
+    let name = text.bytes(entry.name);
+    if vec.len(name) == 0 { throw Error.InvalidField; }
+    if contains_zero(name) { throw Error.InvalidField; }
+    if vec.len(name) <= NAME_LENGTH {
+        put_bytes(header,0,name);
+    } else {
+        var limit = vec.len(name) - 1;
+        if limit > PREFIX_LENGTH { limit = PREFIX_LENGTH; }
+        var position = limit + 1;
+        var found = false;
+        var split usize = 0;
+        for position > 0 {
+            position -= 1;
+            if position > 0 && name[position] == 47 {
+                let suffix = vec.len(name) - position - 1;
+                if suffix > 0 && suffix <= NAME_LENGTH {
+                    split = position;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found { throw Error.NameTooLong; }
+        let prefix = name[0:split];
+        let rest = name[split + 1:vec.len(name)];
+        put_bytes(header,PREFIX_OFFSET,prefix);
+        put_bytes(header,0,rest);
+    }
+
+    let linkname = text.bytes(entry.linkname);
+    if vec.len(linkname) > LINK_LENGTH { throw Error.LinkTooLong; }
+    if contains_zero(linkname) { throw Error.InvalidField; }
+    put_bytes(header,LINKNAME_OFFSET,linkname);
+
+    var typeflag = u8(48);
+    var is_regular = true;
+    switch entry.entry_type {
+        case EntryType.Regular: {
+            typeflag = 48;
+            is_regular = true;
+        }
+        case EntryType.Directory: {
+            typeflag = 53;
+            is_regular = false;
+        }
+        case EntryType.Symlink: {
+            typeflag = 50;
+            is_regular = false;
+        }
+    }
+    var size u64 = 0;
+    if is_regular {
+        size = u64(vec.len(entry.data));
+    } else if vec.len(entry.data) != 0 {
+        throw Error.InvalidField;
+    }
+    header[TYPEFLAG_OFFSET] = typeflag;
+
+    write_octal(header,MODE_OFFSET,8,u64(entry.mode));
+    write_octal(header,UID_OFFSET,8,entry.uid);
+    write_octal(header,GID_OFFSET,8,entry.gid);
+    write_octal(header,SIZE_OFFSET,12,size);
+    write_octal(header,MTIME_OFFSET,12,entry.mtime);
+    write_string_field(header,UNAME_OFFSET,UNAME_LENGTH,entry.uname);
+    write_string_field(header,GNAME_OFFSET,GNAME_LENGTH,entry.gname);
+
+    // magic "ustar\0", version "00"
+    header[MAGIC_OFFSET] = 117;
+    header[MAGIC_OFFSET + 1] = 115;
+    header[MAGIC_OFFSET + 2] = 116;
+    header[MAGIC_OFFSET + 3] = 97;
+    header[MAGIC_OFFSET + 4] = 114;
+    header[MAGIC_OFFSET + 5] = 0;
+    header[VERSION_OFFSET] = 48;
+    header[VERSION_OFFSET + 1] = 48;
+
+    // Unsigned checksum with the checksum field filled with spaces.
+    for var index usize = 0; index < 8; index += 1 {
+        header[CHECKSUM_OFFSET + index] = 32;
+    }
+    var sum u64 = 0;
+    for byte in header { sum += u64(byte); }
+    for var index usize = 0; index < 6; index += 1 {
+        header[CHECKSUM_OFFSET + 5 - index] = u8(48 + u8(sum % 8));
+        sum /= 8;
+    }
+    header[CHECKSUM_OFFSET + 6] = 0;
+    header[CHECKSUM_OFFSET + 7] = 32;
+    return header;
+}
+
+pub func encode(entries Vec[Entry]) Vec[u8] throws Error {
+    let out = vec.empty[u8]();
+    for entry in entries {
+        let header = make_header(entry);
+        for byte in header { vec.push(out,byte); }
+        switch entry.entry_type {
+            case EntryType.Regular: {
+                for byte in entry.data { vec.push(out,byte); }
+                let used = vec.len(entry.data) % BLOCK;
+                if used != 0 {
+                    let padding = BLOCK - used;
+                    for var index usize = 0; index < padding; index += 1 {
+                        vec.push(out,0);
+                    }
+                }
+            }
+            case EntryType.Directory: {}
+            case EntryType.Symlink: {}
+        }
+    }
+    for var index usize = 0; index < 2 * BLOCK; index += 1 {
+        vec.push(out,0);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Decoding helpers
+// ---------------------------------------------------------------------------
+
+func parse_octal(header Vec[u8], offset usize, width usize) u64 throws Error {
+    var end = offset + width;
+    for end > offset && (header[end - 1] == 0 || header[end - 1] == 32) {
+        end -= 1;
+    }
+    var index = offset;
+    for index < end && (header[index] == 32 || header[index] == 0) { index += 1; }
+    var value u64 = 0;
+    for index < end {
+        let byte = header[index];
+        if byte < 48 || byte > 55 { throw Error.InvalidOctal; }
+        let digit = u64(byte - 48);
+        if value > (MAX_U64 - digit) / 8 { throw Error.InvalidOctal; }
+        value = value * 8 + digit;
+        index += 1;
+    }
+    return value;
+}
+
+func header_checksum(header Vec[u8]) u64 {
+    var sum u64 = 0;
+    for var index usize = 0; index < BLOCK; index += 1 {
+        if index >= CHECKSUM_OFFSET && index < CHECKSUM_OFFSET + 8 {
+            sum += 32;
+        } else {
+            sum += u64(header[index]);
+        }
+    }
+    return sum;
+}
+
+func is_zero_block(block Vec[u8]) bool {
+    for byte in block {
+        if byte != 0 { return false; }
+    }
+    return true;
+}
+
+func parse_text_field(header Vec[u8], offset usize, width usize) string throws Error {
+    var end = offset;
+    let limit = offset + width;
+    for end < limit && header[end] != 0 { end += 1; }
+    try {
+        return text.from_bytes(header[offset:end]);
+    } catch error text.Error {
+        throw Error.InvalidUtf8;
+    }
+}
+
+// magic_kind returns 1 for ustar (POSIX or old GNU), 0 for v7 and -1 for an
+// unrecognized magic or ustar version field. POSIX ustar uses magic "ustar\0"
+// with version "00"; the old GNU spelling uses magic "ustar " with version
+// " \0". Both are accepted, every other combination is InvalidHeader.
+func magic_kind(header Vec[u8]) i32 {
+    if header[MAGIC_OFFSET] == 117 && header[MAGIC_OFFSET + 1] == 115 &&
+       header[MAGIC_OFFSET + 2] == 116 && header[MAGIC_OFFSET + 3] == 97 &&
+       header[MAGIC_OFFSET + 4] == 114 {
+        if header[MAGIC_OFFSET + 5] == 0 || header[MAGIC_OFFSET + 5] == 32 {
+            let posix_version = header[VERSION_OFFSET] == 48 &&
+                                header[VERSION_OFFSET + 1] == 48;
+            let gnu_version = header[VERSION_OFFSET] == 32 &&
+                              header[VERSION_OFFSET + 1] == 0;
+            if posix_version || gnu_version { return 1; }
+        }
+        return -1;
+    }
+    for var index usize = 0; index < 6; index += 1 {
+        if header[MAGIC_OFFSET + index] != 0 { return -1; }
+    }
+    return 0;
+}
+
+pub func decode(archive Vec[u8]) Vec[Entry] throws Error {
+    return decode_limited(archive,DEFAULT_MAX_ENTRIES,DEFAULT_MAX_TOTAL_BYTES);
+}
+
+pub func decode_limited(archive Vec[u8], max_entries usize,
+                        max_total_bytes usize) Vec[Entry] throws Error {
+    let entries = vec.empty[Entry]();
+    let archive_len = vec.len(archive);
+    let total_limit = u64(max_total_bytes);
+    var position usize = 0;
+    var total u64 = 0;
+    for {
+        let remaining = archive_len - position;
+        if remaining == 0 { break; }
+        if remaining < BLOCK { throw Error.UnexpectedEof; }
+        let header = archive[position:position + BLOCK];
+        if is_zero_block(header) {
+            let after = position + BLOCK;
+            if after == archive_len {
+                position = after;
+                break;
+            }
+            if archive_len - after < BLOCK { throw Error.UnexpectedEof; }
+            let second = archive[after:after + BLOCK];
+            if !is_zero_block(second) { throw Error.InvalidHeader; }
+            position = after + BLOCK;
+            break;
+        }
+
+        var stored u64 = 0;
+        try {
+            stored = parse_octal(header,CHECKSUM_OFFSET,8);
+        } catch error Error {
+            throw Error.BadChecksum;
+        }
+        if stored != header_checksum(header) { throw Error.BadChecksum; }
+
+        if vec.len(entries) >= max_entries { throw Error.LimitExceeded; }
+
+        let typeflag = header[TYPEFLAG_OFFSET];
+        var entry_type = EntryType.Regular;
+        var is_regular = true;
+        if typeflag == 48 || typeflag == 0 {
+            entry_type = EntryType.Regular;
+            is_regular = true;
+        } else if typeflag == 53 {
+            entry_type = EntryType.Directory;
+            is_regular = false;
+        } else if typeflag == 50 {
+            entry_type = EntryType.Symlink;
+            is_regular = false;
+        } else {
+            throw Error.UnsupportedType;
+        }
+
+        let mode = u32(parse_octal(header,MODE_OFFSET,8));
+        let uid = parse_octal(header,UID_OFFSET,8);
+        let gid = parse_octal(header,GID_OFFSET,8);
+        let size = parse_octal(header,SIZE_OFFSET,12);
+        let mtime = parse_octal(header,MTIME_OFFSET,12);
+
+        if !is_regular && size != 0 { throw Error.InvalidHeader; }
+        if total > total_limit { throw Error.LimitExceeded; }
+        if size > total_limit - total { throw Error.LimitExceeded; }
+
+        let data_start = position + BLOCK;
+        let available = archive_len - data_start;
+        if size > u64(available) { throw Error.UnexpectedEof; }
+        let count = usize(size);
+        let padded = ((count + BLOCK - 1) / BLOCK) * BLOCK;
+        if padded > available { throw Error.UnexpectedEof; }
+        var data = vec.empty[u8]();
+        if count != 0 { data = archive[data_start:data_start + count]; }
+        position = data_start + padded;
+        total += size;
+
+        let kind = magic_kind(header);
+        if kind < 0 { throw Error.InvalidHeader; }
+        var name = parse_text_field(header,0,NAME_LENGTH);
+        if kind == 1 {
+            let prefix = parse_text_field(header,PREFIX_OFFSET,PREFIX_LENGTH);
+            if text.len(prefix) != 0 {
+                if text.len(name) == 0 { throw Error.InvalidHeader; }
+                name = prefix + "/" + name;
+            }
+        }
+        if text.len(name) == 0 { throw Error.InvalidHeader; }
+        let linkname = parse_text_field(header,LINKNAME_OFFSET,LINK_LENGTH);
+        let uname = parse_text_field(header,UNAME_OFFSET,UNAME_LENGTH);
+        let gname = parse_text_field(header,GNAME_OFFSET,GNAME_LENGTH);
+
+        vec.push(entries,Entry(name:name, entry_type:entry_type, mode:mode,
+                               uid:uid, gid:gid, mtime:mtime, linkname:linkname,
+                               uname:uname, gname:gname, data:data));
+    }
+    return entries;
+}

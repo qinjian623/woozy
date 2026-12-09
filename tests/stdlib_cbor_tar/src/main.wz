@@ -1,0 +1,1161 @@
+// Behaviour checks for std/cbor (RFC 8949) and std/tar (POSIX ustar).
+//
+// The CBOR vectors are the RFC 8949 Appendix A examples plus indefinite-length
+// forms, canonical map ordering, duplicate-key rejection, integer range
+// bridging, depth/item limits and malformed-input errors. Floating-point
+// vectors cover float16 (including subnormals, signed zero, infinities and
+// NaN), float32 and float64.
+//
+// The TAR checks cover encode/decode round-trips for regular files, empty
+// payloads, block-boundary payloads, directories, symlinks, ustar prefix
+// splitting, path-safety validation, checksum and truncation rejection,
+// decode_limited entry/byte limits and an end-to-end .tar.gz round-trip with
+// std/compress.
+//
+// main returns 0 only when every check passes.
+package app;
+
+import "std/box" as box;
+import "std/cbor" as cbor;
+import "std/compress" as compress;
+import "std/hex" as hex;
+import "std/io" as io;
+import "std/math" as math;
+import "std/option" as option;
+import "std/os" as os;
+import "std/tar" as tar;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// TAR fixture generated independently by Python tarfile with
+// format=tarfile.USTAR_FORMAT. Only the trailing all-zero record padding
+// after the two EOF blocks was trimmed. It exercises ustar prefix split,
+// octal fields, checksum and payload content without using tar.encode.
+const TAR_FIXTURE_HEX string =
+    "66696c652e747874000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000030303030363430003030303137353100303030313735320030303030303030303032300031343532343737303537330030343033303500203000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000757374617200303066697874757265757365720000000000000000000000000000000000000000006669787475726567727000000000000000000000000000000000000000000000000000000000000000000000000000006c6576656c312f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000066697874757265207061796c6f61640a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+func hb(value string) Vec[u8] {
+    try { return hex.decode(value); }
+    catch error hex.Error { return vec.empty[u8](); }
+}
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func seq(count usize) Vec[u8] {
+    let out = vec.make[u8](count,0);
+    for var index usize = 0; index < count; index += 1 {
+        out[index] = u8(index & 0xff);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Error codes
+// ---------------------------------------------------------------------------
+
+// 1 UnexpectedEof, 2 TrailingBytes, 3 InvalidAdditionalInfo, 4 InvalidBreak,
+// 5 InvalidUtf8, 6 InvalidSimpleValue, 7 InvalidChunkType, 8 DepthLimit,
+// 9 LengthLimit, 10 IntegerRange, 11 DuplicateMapKey.
+func cbor_code(value cbor.Error) i32 {
+    switch value {
+        case cbor.Error.UnexpectedEof: return 1;
+        case cbor.Error.TrailingBytes: return 2;
+        case cbor.Error.InvalidAdditionalInfo: return 3;
+        case cbor.Error.InvalidBreak: return 4;
+        case cbor.Error.InvalidUtf8: return 5;
+        case cbor.Error.InvalidSimpleValue: return 6;
+        case cbor.Error.InvalidChunkType: return 7;
+        case cbor.Error.DepthLimit: return 8;
+        case cbor.Error.LengthLimit: return 9;
+        case cbor.Error.IntegerRange: return 10;
+        case cbor.Error.DuplicateMapKey: return 11;
+    }
+    return 99;
+}
+
+func cbor_status(data Vec[u8]) i32 {
+    try {
+        let value = cbor.decode(data);
+        return 0;
+    } catch error cbor.Error {
+        return cbor_code(error);
+    }
+}
+
+func cbor_limited_status(data Vec[u8], depth usize, items usize) i32 {
+    try {
+        let value = cbor.decode_limited(data,depth,items);
+        return 0;
+    } catch error cbor.Error {
+        return cbor_code(error);
+    }
+}
+
+func cbor_encode_status(value cbor.Value) i32 {
+    try {
+        let data = cbor.encode(value);
+        return 0;
+    } catch error cbor.Error {
+        return cbor_code(error);
+    }
+}
+
+func cbor_canonical_status(value cbor.Value) i32 {
+    try {
+        let data = cbor.encode_canonical(value);
+        return 0;
+    } catch error cbor.Error {
+        return cbor_code(error);
+    }
+}
+
+func as_i64_status(value cbor.Value) i32 {
+    try {
+        let result = cbor.as_i64(value);
+        return 0;
+    } catch error cbor.Error {
+        return cbor_code(error);
+    }
+}
+
+func as_u64_status(value cbor.Value) i32 {
+    try {
+        let result = cbor.as_u64(value);
+        return 0;
+    } catch error cbor.Error {
+        return cbor_code(error);
+    }
+}
+
+// 1 InvalidHeader, 2 BadChecksum, 3 UnexpectedEof, 4 InvalidOctal,
+// 5 UnsupportedType, 6 NameTooLong, 7 LinkTooLong, 8 InvalidField,
+// 9 LimitExceeded, 10 InvalidUtf8.
+func tar_code(value tar.Error) i32 {
+    switch value {
+        case tar.Error.InvalidHeader: return 1;
+        case tar.Error.BadChecksum: return 2;
+        case tar.Error.UnexpectedEof: return 3;
+        case tar.Error.InvalidOctal: return 4;
+        case tar.Error.UnsupportedType: return 5;
+        case tar.Error.NameTooLong: return 6;
+        case tar.Error.LinkTooLong: return 7;
+        case tar.Error.InvalidField: return 8;
+        case tar.Error.LimitExceeded: return 9;
+        case tar.Error.InvalidUtf8: return 10;
+    }
+    return 99;
+}
+
+func tar_status(archive Vec[u8]) i32 {
+    try {
+        let entries = tar.decode(archive);
+        return 0;
+    } catch error tar.Error {
+        return tar_code(error);
+    }
+}
+
+func tar_limited_status(archive Vec[u8], entries usize, bytes usize) i32 {
+    try {
+        let result = tar.decode_limited(archive,entries,bytes);
+        return 0;
+    } catch error tar.Error {
+        return tar_code(error);
+    }
+}
+
+func tar_encode_status(entries Vec[tar.Entry]) i32 {
+    try {
+        let archive = tar.encode(entries);
+        return 0;
+    } catch error tar.Error {
+        return tar_code(error);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CBOR wire helpers
+// ---------------------------------------------------------------------------
+
+func check_wire(input string, expected string) i32 throws os.Error {
+    try {
+        let value = cbor.decode(hb(input));
+        let actual = hex.encode(cbor.encode(value));
+        if actual != expected {
+            io.println("cbor wire mismatch: " + input + " -> " + actual +
+                       " expected " + expected);
+            return 1;
+        }
+    } catch error cbor.Error {
+        io.println("cbor wire decode failed: " + input);
+        return 2;
+    }
+    return 0;
+}
+
+func check_canonical_wire(input string, expected string) i32 throws os.Error {
+    try {
+        let value = cbor.decode(hb(input));
+        let actual = hex.encode(cbor.encode_canonical(value));
+        if actual != expected {
+            io.println("cbor canonical mismatch: " + input + " -> " + actual +
+                       " expected " + expected);
+            return 1;
+        }
+    } catch error cbor.Error {
+        io.println("cbor canonical decode failed: " + input);
+        return 2;
+    }
+    return 0;
+}
+
+func check_value(value cbor.Value, expected string) i32 throws os.Error {
+    try {
+        let actual = hex.encode(cbor.encode(value));
+        if actual != expected {
+            io.println("cbor value encode mismatch: " + actual + " expected " + expected);
+            return 1;
+        }
+    } catch error cbor.Error {
+        io.println("cbor value encode failed");
+        return 2;
+    }
+    return 0;
+}
+
+func check_canonical_value(value cbor.Value, expected string) i32 throws os.Error {
+    try {
+        let actual = hex.encode(cbor.encode_canonical(value));
+        if actual != expected {
+            io.println("cbor canonical value mismatch: " + actual +
+                       " expected " + expected);
+            return 1;
+        }
+    } catch error cbor.Error {
+        io.println("cbor canonical value encode failed");
+        return 2;
+    }
+    return 0;
+}
+
+func float_equal(left f64, right f64) bool {
+    if math.isnan(left) || math.isnan(right) {
+        return math.isnan(left) && math.isnan(right);
+    }
+    if left == 0.0 && right == 0.0 {
+        return math.signbit(left) == math.signbit(right);
+    }
+    return left == right;
+}
+
+func check_float_wire(input string, expected f64) i32 throws os.Error {
+    try {
+        let value = cbor.decode(hb(input));
+        switch value {
+            case cbor.Value.Float(item): {
+                if !float_equal(item,expected) {
+                    io.println("cbor float mismatch: " + input);
+                    return 1;
+                }
+            }
+            case cbor.Value.Unsigned(_): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Negative(_): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Bytes(_): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Text(_): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Array(_): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Map(_): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Tag(_, _): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Bool(_): { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Null: { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Undefined: { io.println("not a float: " + input); return 2; }
+            case cbor.Value.Simple(_): { io.println("not a float: " + input); return 2; }
+        }
+    } catch error cbor.Error {
+        io.println("cbor float decode failed: " + input);
+        return 3;
+    }
+    return 0;
+}
+
+func check_float_encode(value f64, expected string) i32 throws os.Error {
+    return check_value(cbor.Value.Float(value),expected);
+}
+
+// ---------------------------------------------------------------------------
+// CBOR integer vectors
+// ---------------------------------------------------------------------------
+
+func check_integers() i32 throws os.Error {
+    var failure i32 = 0;
+    failure += check_wire("00","00");
+    failure += check_wire("01","01");
+    failure += check_wire("0a","0a");
+    failure += check_wire("17","17");
+    failure += check_wire("1818","1818");
+    failure += check_wire("1819","1819");
+    failure += check_wire("1864","1864");
+    failure += check_wire("1903e8","1903e8");
+    failure += check_wire("1a000f4240","1a000f4240");
+    failure += check_wire("1b000000e8d4a51000","1b000000e8d4a51000");
+    failure += check_wire("1bffffffffffffffff","1bffffffffffffffff");
+    failure += check_wire("20","20");
+    failure += check_wire("29","29");
+    failure += check_wire("3863","3863");
+    failure += check_wire("3903e7","3903e7");
+    failure += check_wire("3bffffffffffffffff","3bffffffffffffffff");
+    // Non-preferred argument widths still decode and re-encode shortest.
+    failure += check_wire("1817","17");
+    failure += check_wire("1900ff","18ff");
+    failure += check_wire("1b0000000000000001","01");
+    failure += check_wire("3800","20");
+
+    failure += check_value(cbor.Value.Unsigned(0),"00");
+    failure += check_value(cbor.Value.Unsigned(1000000),"1a000f4240");
+    failure += check_value(cbor.Value.Unsigned(18446744073709551615),
+                           "1bffffffffffffffff");
+    failure += check_value(cbor.Value.Negative(0),"20");
+    failure += check_value(cbor.Value.Negative(999),"3903e7");
+    failure += check_value(cbor.Value.Negative(18446744073709551615),
+                           "3bffffffffffffffff");
+
+    failure += check_value(cbor.from_i64(0),"00");
+    failure += check_value(cbor.from_i64(-1),"20");
+    failure += check_value(cbor.from_i64(-10),"29");
+    failure += check_value(cbor.from_i64(-100),"3863");
+    failure += check_value(cbor.from_i64(-1000),"3903e7");
+    failure += check_value(cbor.from_i64(-9223372036854775808),
+                           "3b7fffffffffffffff");
+    try {
+        if cbor.as_i64(cbor.from_i64(-9223372036854775808)) !=
+           -9223372036854775808 {
+            failure += 1;
+        }
+        if cbor.as_i64(cbor.from_i64(42)) != 42 { failure += 1; }
+        if cbor.as_i64(cbor.from_i64(-42)) != -42 { failure += 1; }
+        if cbor.as_u64(cbor.Value.Unsigned(18446744073709551615)) !=
+           18446744073709551615 {
+            failure += 1;
+        }
+    } catch error cbor.Error {
+        failure += 1;
+    }
+    if as_i64_status(cbor.Value.Unsigned(9223372036854775808)) != 10 { failure += 1; }
+    if as_i64_status(cbor.Value.Negative(9223372036854775808)) != 10 { failure += 1; }
+    if as_u64_status(cbor.Value.Negative(0)) != 10 { failure += 1; }
+    if as_i64_status(cbor.Value.Text("x")) != 10 { failure += 1; }
+    return failure;
+}
+
+// ---------------------------------------------------------------------------
+// CBOR bytes and text vectors
+// ---------------------------------------------------------------------------
+
+func check_bytes_text() i32 throws os.Error {
+    var failure i32 = 0;
+    failure += check_wire("40","40");
+    failure += check_wire("4401020304","4401020304");
+    failure += check_wire("60","60");
+    failure += check_wire("6161","6161");
+    failure += check_wire("6449455446","6449455446");
+    failure += check_wire("62225c","62225c");
+    failure += check_wire("62c3bc","62c3bc");
+    failure += check_wire("63e6b0b4","63e6b0b4");
+    failure += check_wire("64f0908591","64f0908591");
+    failure += check_wire("5f42010243030405ff","450102030405");
+    failure += check_wire("7f657374726561646d696e67ff","6973747265616d696e67");
+    failure += check_wire("5fff","40");
+    failure += check_wire("7fff","60");
+
+    failure += check_value(cbor.Value.Bytes(hb("01020304")),"4401020304");
+    failure += check_value(cbor.Value.Text("IETF"),"6449455446");
+    failure += check_value(cbor.Value.Text("水"),"63e6b0b4");
+    failure += check_value(cbor.Value.Text("𐅑"),"64f0908591");
+
+    // Indefinite text chunks must each be valid UTF-8.
+    if cbor_status(hb("7f61ffff")) != 5 { failure += 1; }
+    if cbor_status(hb("5f6161ff")) != 7 { failure += 1; }
+    if cbor_status(hb("7f4161ff")) != 7 { failure += 1; }
+    if cbor_status(hb("61ff")) != 5 { failure += 1; }
+    if cbor_status(hb("62c328")) != 5 { failure += 1; }
+    return failure;
+}
+
+// ---------------------------------------------------------------------------
+// CBOR arrays and maps
+// ---------------------------------------------------------------------------
+
+func build_map_entry(key cbor.Value, value cbor.Value) cbor.MapEntry {
+    return cbor.MapEntry(key:key,value:value);
+}
+
+func check_containers() i32 throws os.Error {
+    var failure i32 = 0;
+    failure += check_wire("80","80");
+    failure += check_wire("a0","a0");
+    failure += check_wire("83010203","83010203");
+    failure += check_wire("8301820203820405","8301820203820405");
+    failure += check_wire("98190102030405060708090a0b0c0d0e0f101112131415161718181819",
+                           "98190102030405060708090a0b0c0d0e0f101112131415161718181819");
+    failure += check_wire("a201020304","a201020304");
+    failure += check_wire("a26161016162820203","a26161016162820203");
+    failure += check_wire("826161a161626163","826161a161626163");
+    failure += check_wire("a56161614161626142616361436164614461656145",
+                           "a56161614161626142616361436164614461656145");
+
+    // Indefinite-length containers normalize to definite-length encodings.
+    failure += check_wire("9fff","80");
+    failure += check_wire("bfff","a0");
+    failure += check_wire("9f018202039f0405ffff","8301820203820405");
+    failure += check_wire("9f01820203820405ff","8301820203820405");
+    failure += check_wire("83018202039f0405ff","8301820203820405");
+    failure += check_wire("83019f0203ff820405","8301820203820405");
+    failure += check_wire("9f0102030405060708090a0b0c0d0e0f101112131415161718181819ff",
+                           "98190102030405060708090a0b0c0d0e0f101112131415161718181819");
+    failure += check_wire("bf61610161629f0203ffff","a26161016162820203");
+    failure += check_wire("826161bf61626163ff","826161a161626163");
+    failure += check_wire("bf6346756ef563416d7421ff","a26346756ef563416d7421");
+    failure += check_canonical_wire("bf6346756ef563416d7421ff",
+                                     "a263416d74216346756ef5");
+
+    // Plain encoding keeps insertion order; canonical sorts encoded keys.
+    let entries = vec.empty[cbor.MapEntry]();
+    vec.push(entries,build_map_entry(cbor.Value.Text("b"),cbor.Value.Unsigned(1)));
+    vec.push(entries,build_map_entry(cbor.Value.Text("a"),cbor.Value.Unsigned(2)));
+    failure += check_value(cbor.Value.Map(entries),"a2616201616102");
+    failure += check_canonical_value(cbor.Value.Map(entries),"a2616102616201");
+
+    // Bytewise ordering puts 0x0a before 0x190100 before 0x20.
+    let mixed = vec.empty[cbor.MapEntry]();
+    vec.push(mixed,build_map_entry(cbor.Value.Unsigned(256),cbor.Value.Unsigned(2)));
+    vec.push(mixed,build_map_entry(cbor.Value.Negative(0),cbor.Value.Unsigned(3)));
+    vec.push(mixed,build_map_entry(cbor.Value.Unsigned(10),cbor.Value.Unsigned(1)));
+    failure += check_canonical_value(cbor.Value.Map(mixed),"a30a01190100022003");
+
+    // Duplicate encoded keys are rejected only by the canonical encoder.
+    let duplicate = vec.empty[cbor.MapEntry]();
+    vec.push(duplicate,build_map_entry(cbor.Value.Text("a"),cbor.Value.Unsigned(1)));
+    vec.push(duplicate,build_map_entry(cbor.Value.Text("a"),cbor.Value.Unsigned(2)));
+    if cbor_encode_status(cbor.Value.Map(duplicate)) != 0 { failure += 1; }
+    if cbor_canonical_status(cbor.Value.Map(duplicate)) != 11 { failure += 1; }
+
+    // Nested canonical ordering applies recursively.
+    let inner = vec.empty[cbor.MapEntry]();
+    vec.push(inner,build_map_entry(cbor.Value.Text("y"),cbor.Value.Unsigned(1)));
+    vec.push(inner,build_map_entry(cbor.Value.Text("x"),cbor.Value.Unsigned(2)));
+    let outer = vec.empty[cbor.MapEntry]();
+    vec.push(outer,build_map_entry(cbor.Value.Text("m"),cbor.Value.Map(inner)));
+    failure += check_canonical_value(cbor.Value.Map(outer),"a1616da2617802617901");
+
+    // map_get and direct structure inspection.
+    try {
+        let value = cbor.decode(hb("a26161016162820203"));
+        switch value {
+            case cbor.Value.Map(map_entries): {
+                switch cbor.map_get(map_entries,"a") {
+                    case option.Option.Some(item): {
+                        try {
+                            if cbor.as_u64(item) != 1 { failure += 1; }
+                        } catch error cbor.Error { failure += 1; }
+                    }
+                    case option.Option.None: { failure += 1; }
+                }
+                switch cbor.map_get(map_entries,"b") {
+                    case option.Option.Some(item): {
+                        switch item {
+                            case cbor.Value.Array(items): {
+                                if vec.len(items) != 2 { failure += 1; }
+                            }
+                            case cbor.Value.Null: { failure += 1; }
+                            case cbor.Value.Undefined: { failure += 1; }
+                            case cbor.Value.Unsigned(_): { failure += 1; }
+                            case cbor.Value.Negative(_): { failure += 1; }
+                            case cbor.Value.Bytes(_): { failure += 1; }
+                            case cbor.Value.Text(_): { failure += 1; }
+                            case cbor.Value.Map(_): { failure += 1; }
+                            case cbor.Value.Tag(_, _): { failure += 1; }
+                            case cbor.Value.Bool(_): { failure += 1; }
+                            case cbor.Value.Simple(_): { failure += 1; }
+                            case cbor.Value.Float(_): { failure += 1; }
+                        }
+                    }
+                    case option.Option.None: { failure += 1; }
+                }
+                switch cbor.map_get(map_entries,"missing") {
+                    case option.Option.Some(item): { failure += 1; }
+                    case option.Option.None: {}
+                }
+            }
+            case cbor.Value.Null: { failure += 1; }
+            case cbor.Value.Undefined: { failure += 1; }
+            case cbor.Value.Unsigned(_): { failure += 1; }
+            case cbor.Value.Negative(_): { failure += 1; }
+            case cbor.Value.Bytes(_): { failure += 1; }
+            case cbor.Value.Text(_): { failure += 1; }
+            case cbor.Value.Array(_): { failure += 1; }
+            case cbor.Value.Tag(_, _): { failure += 1; }
+            case cbor.Value.Bool(_): { failure += 1; }
+            case cbor.Value.Simple(_): { failure += 1; }
+            case cbor.Value.Float(_): { failure += 1; }
+        }
+    } catch error cbor.Error { failure += 1; }
+    return failure;
+}
+
+// ---------------------------------------------------------------------------
+// CBOR tags and simple values
+// ---------------------------------------------------------------------------
+
+func check_tags_simple() i32 throws os.Error {
+    var failure i32 = 0;
+    failure += check_wire("c074323031332d30332d32315432303a30343a30305a",
+                           "c074323031332d30332d32315432303a30343a30305a");
+    failure += check_wire("c11a514b67b0","c11a514b67b0");
+    failure += check_wire("c1fb41d452d9ec200000","c1fb41d452d9ec200000");
+    failure += check_wire("d74401020304","d74401020304");
+    failure += check_wire("d818456449455446","d818456449455446");
+    failure += check_wire("d82076687474703a2f2f7777772e6578616d706c652e636f6d",
+                           "d82076687474703a2f2f7777772e6578616d706c652e636f6d");
+    failure += check_wire("f4","f4");
+    failure += check_wire("f5","f5");
+    failure += check_wire("f6","f6");
+    failure += check_wire("f7","f7");
+    failure += check_wire("f0","f0");
+    failure += check_wire("f8ff","f8ff");
+
+    failure += check_value(cbor.Value.Bool(false),"f4");
+    failure += check_value(cbor.Value.Bool(true),"f5");
+    failure += check_value(cbor.Value.Null,"f6");
+    failure += check_value(cbor.Value.Undefined,"f7");
+    failure += check_value(cbor.Value.Simple(0),"e0");
+    failure += check_value(cbor.Value.Simple(16),"f0");
+    failure += check_value(cbor.Value.Simple(32),"f820");
+    failure += check_value(cbor.Value.Simple(255),"f8ff");
+    failure += check_value(cbor.Value.Tag(24,box.new[cbor.Value](
+        cbor.Value.Bytes(hb("6449455446")))),"d818456449455446");
+
+    // Inspect a decoded tag and simple item.
+    try {
+        let tagged = cbor.decode(hb("d818456449455446"));
+        switch tagged {
+            case cbor.Value.Tag(number, content): {
+                if number != 24 { failure += 1; }
+                switch box.get(content) {
+                    case cbor.Value.Bytes(data): {
+                        if !same_bytes(data,hb("6449455446")) { failure += 1; }
+                    }
+                    case cbor.Value.Null: { failure += 1; }
+                    case cbor.Value.Undefined: { failure += 1; }
+                    case cbor.Value.Unsigned(_): { failure += 1; }
+                    case cbor.Value.Negative(_): { failure += 1; }
+                    case cbor.Value.Text(_): { failure += 1; }
+                    case cbor.Value.Array(_): { failure += 1; }
+                    case cbor.Value.Map(_): { failure += 1; }
+                    case cbor.Value.Tag(_, _): { failure += 1; }
+                    case cbor.Value.Bool(_): { failure += 1; }
+                    case cbor.Value.Simple(_): { failure += 1; }
+                    case cbor.Value.Float(_): { failure += 1; }
+                }
+            }
+            case cbor.Value.Null: { failure += 1; }
+            case cbor.Value.Undefined: { failure += 1; }
+            case cbor.Value.Unsigned(_): { failure += 1; }
+            case cbor.Value.Negative(_): { failure += 1; }
+            case cbor.Value.Bytes(_): { failure += 1; }
+            case cbor.Value.Text(_): { failure += 1; }
+            case cbor.Value.Array(_): { failure += 1; }
+            case cbor.Value.Map(_): { failure += 1; }
+            case cbor.Value.Bool(_): { failure += 1; }
+            case cbor.Value.Simple(_): { failure += 1; }
+            case cbor.Value.Float(_): { failure += 1; }
+        }
+        let simple = cbor.decode(hb("f0"));
+        switch simple {
+            case cbor.Value.Simple(item): {
+                if item != 16 { failure += 1; }
+            }
+            case cbor.Value.Null: { failure += 1; }
+            case cbor.Value.Undefined: { failure += 1; }
+            case cbor.Value.Unsigned(_): { failure += 1; }
+            case cbor.Value.Negative(_): { failure += 1; }
+            case cbor.Value.Bytes(_): { failure += 1; }
+            case cbor.Value.Text(_): { failure += 1; }
+            case cbor.Value.Array(_): { failure += 1; }
+            case cbor.Value.Map(_): { failure += 1; }
+            case cbor.Value.Tag(_, _): { failure += 1; }
+            case cbor.Value.Bool(_): { failure += 1; }
+            case cbor.Value.Float(_): { failure += 1; }
+        }
+    } catch error cbor.Error { failure += 1; }
+
+    // Reserved simple values 24..31 are not encodable nor decodable.
+    if cbor_encode_status(cbor.Value.Simple(20)) != 6 { failure += 1; }
+    if cbor_encode_status(cbor.Value.Simple(24)) != 6 { failure += 1; }
+    if cbor_encode_status(cbor.Value.Simple(31)) != 6 { failure += 1; }
+    if cbor_status(hb("f800")) != 6 { failure += 1; }
+    if cbor_status(hb("f818")) != 6 { failure += 1; }
+    if cbor_status(hb("f81f")) != 6 { failure += 1; }
+    return failure;
+}
+
+// ---------------------------------------------------------------------------
+// CBOR floats
+// ---------------------------------------------------------------------------
+
+func check_floats() i32 throws os.Error {
+    var failure i32 = 0;
+    let infinity = math.ldexp(1.0,1024);
+    let nan = infinity - infinity;
+
+    failure += check_float_wire("f93c00",1.0);
+    failure += check_float_wire("f93e00",1.5);
+    failure += check_float_wire("f9c400",-4.0);
+    failure += check_float_wire("f97bff",65504.0);
+    failure += check_float_wire("f90001",5.960464477539063e-8);
+    failure += check_float_wire("f90400",0.00006103515625);
+    failure += check_float_wire("f98000",-0.0);
+    failure += check_float_wire("f97c00",infinity);
+    failure += check_float_wire("f9fc00",-infinity);
+    failure += check_float_wire("f97e00",nan);
+    failure += check_float_wire("fa47c35000",100000.0);
+    failure += check_float_wire("fa7f7fffff",3.4028234663852886e+38);
+    failure += check_float_wire("fb3ff199999999999a",1.1);
+    failure += check_float_wire("fb7e37e43c8800759c",1.0e+300);
+    failure += check_float_wire("fb41d452d9ec200000",1363896240.5);
+    failure += check_float_wire("fbc010666666666666",-4.1);
+
+    failure += check_float_encode(0.0,"f90000");
+    failure += check_float_encode(-0.0,"f98000");
+    failure += check_float_encode(1.0,"f93c00");
+    failure += check_float_encode(1.5,"f93e00");
+    failure += check_float_encode(65504.0,"f97bff");
+    failure += check_float_encode(5.960464477539063e-8,"f90001");
+    failure += check_float_encode(0.00006103515625,"f90400");
+    failure += check_float_encode(infinity,"f97c00");
+    failure += check_float_encode(-infinity,"f9fc00");
+    failure += check_float_encode(nan,"f97e00");
+    failure += check_float_encode(100000.0,"fa47c35000");
+    failure += check_float_encode(3.4028234663852886e+38,"fa7f7fffff");
+    failure += check_float_encode(1.1,"fb3ff199999999999a");
+    failure += check_float_encode(1.0e+300,"fb7e37e43c8800759c");
+    failure += check_float_encode(-4.1,"fbc010666666666666");
+
+    // Float32 and float64 subnormals stay exact in their own width.
+    failure += check_float_wire("fa00000001",1.401298464324817e-45);
+    failure += check_float_wire("fb0000000000000001",4.9406564584124654e-324);
+    failure += check_float_wire("fa80000001",-1.401298464324817e-45);
+    failure += check_float_wire("fb8000000000000001",-4.9406564584124654e-324);
+    failure += check_float_encode(1.401298464324817e-45,"fa00000001");
+    failure += check_float_encode(4.9406564584124654e-324,"fb0000000000000001");
+    failure += check_canonical_value(cbor.Value.Float(1.401298464324817e-45),"fa00000001");
+    failure += check_canonical_value(cbor.Value.Float(4.9406564584124654e-324),"fb0000000000000001");
+
+    // Canonical float encoding also uses the preferred form.
+    failure += check_canonical_value(cbor.Value.Float(1.0),"f93c00");
+    failure += check_canonical_value(cbor.Value.Float(100000.0),"fa47c35000");
+    failure += check_canonical_value(cbor.Value.Float(1.1),"fb3ff199999999999a");
+    failure += check_canonical_value(cbor.Value.Float(nan),"f97e00");
+
+    // Round-trip a set of exactly representable and inexact values.
+    let samples = vec.empty[f64]();
+    vec.push(samples,0.0);
+    vec.push(samples,-0.0);
+    vec.push(samples,2.0);
+    vec.push(samples,1024.0);
+    vec.push(samples,65504.0);
+    vec.push(samples,1.0e-8);
+    vec.push(samples,3.141592653589793);
+    vec.push(samples,-1.0e+300);
+    for sample in samples {
+        try {
+            let wire = cbor.encode(cbor.Value.Float(sample));
+            let back = cbor.decode(wire);
+            switch back {
+                case cbor.Value.Float(item): {
+                    if !float_equal(item,sample) { failure += 1; }
+                }
+                case cbor.Value.Null: { failure += 1; }
+                case cbor.Value.Undefined: { failure += 1; }
+                case cbor.Value.Unsigned(_): { failure += 1; }
+                case cbor.Value.Negative(_): { failure += 1; }
+                case cbor.Value.Bytes(_): { failure += 1; }
+                case cbor.Value.Text(_): { failure += 1; }
+                case cbor.Value.Array(_): { failure += 1; }
+                case cbor.Value.Map(_): { failure += 1; }
+                case cbor.Value.Tag(_, _): { failure += 1; }
+                case cbor.Value.Bool(_): { failure += 1; }
+                case cbor.Value.Simple(_): { failure += 1; }
+            }
+        } catch error cbor.Error { failure += 1; }
+    }
+    return failure;
+}
+
+// ---------------------------------------------------------------------------
+// CBOR error and limit behaviour
+// ---------------------------------------------------------------------------
+
+func check_cbor_errors() i32 throws os.Error {
+    var failure i32 = 0;
+    if cbor_status(hb("0000")) != 2 { failure += 1; }
+    if cbor_status(hb("18")) != 1 { failure += 1; }
+    if cbor_status(hb("1a000f")) != 1 { failure += 1; }
+    if cbor_status(hb("8201")) != 1 { failure += 1; }
+    if cbor_status(hb("a16161")) != 1 { failure += 1; }
+    if cbor_status(hb("5f42010243")) != 1 { failure += 1; }
+    if cbor_status(hb("9f01")) != 1 { failure += 1; }
+    if cbor_status(hb("bf6161")) != 1 { failure += 1; }
+    if cbor_status(hb("bf6161016162")) != 1 { failure += 1; }
+    if cbor_status(hb("5bffffffffffffffff")) != 1 { failure += 1; }
+    if cbor_status(hb("9bffffffffffffffff")) != 1 { failure += 1; }
+    if cbor_status(hb("bbffffffffffffffff")) != 1 { failure += 1; }
+
+    if cbor_status(hb("1c")) != 3 { failure += 1; }
+    if cbor_status(hb("1d")) != 3 { failure += 1; }
+    if cbor_status(hb("1e")) != 3 { failure += 1; }
+    if cbor_status(hb("1f")) != 3 { failure += 1; }
+    if cbor_status(hb("3f")) != 3 { failure += 1; }
+    if cbor_status(hb("5c")) != 3 { failure += 1; }
+    if cbor_status(hb("dc00")) != 3 { failure += 1; }
+
+    if cbor_status(hb("ff")) != 4 { failure += 1; }
+    if cbor_status(hb("81ff")) != 4 { failure += 1; }
+    if cbor_status(hb("bf6161ff")) != 4 { failure += 1; }
+
+    if cbor_status(hb("5f6161ff")) != 7 { failure += 1; }
+    if cbor_status(hb("7f4161ff")) != 7 { failure += 1; }
+    if cbor_status(hb("5f9f00ff")) != 7 { failure += 1; }
+
+    if cbor_status(hb("61ff")) != 5 { failure += 1; }
+    if cbor_status(hb("62c328")) != 5 { failure += 1; }
+    if cbor_status(hb("63e6b0b4")) != 0 { failure += 1; }
+
+    // Depth limit: four arrays are allowed only above depth 3.
+    if cbor_limited_status(hb("81818100"),2,100) != 8 { failure += 1; }
+    if cbor_limited_status(hb("81818100"),3,100) != 0 { failure += 1; }
+    if cbor_status(hb("81818100")) != 0 { failure += 1; }
+    // Item limit counts the container and every nested item.
+    if cbor_limited_status(hb("83010203"),128,3) != 9 { failure += 1; }
+    if cbor_limited_status(hb("83010203"),128,4) != 0 { failure += 1; }
+    if cbor_limited_status(hb("00"),128,0) != 9 { failure += 1; }
+    if cbor_limited_status(hb("00"),128,1) != 0 { failure += 1; }
+
+    // A small item budget rejects large definite containers before reserve,
+    // even though the input has enough bytes for every element.
+    let many_zeros = "9832" + text.repeat("00",50);
+    if cbor_limited_status(hb(many_zeros),128,10) != 9 { failure += 1; }
+    let many_pairs = "b4" + text.repeat("0000",20);
+    if cbor_limited_status(hb(many_pairs),128,10) != 9 { failure += 1; }
+
+    // Nested indefinite byte/text chunks are invalid chunk types.
+    if cbor_status(hb("5f5fffff")) != 7 { failure += 1; }
+    if cbor_status(hb("7f7fffff")) != 7 { failure += 1; }
+
+    // Encoding over-deep values is rejected rather than exhausting the stack.
+    var deep = cbor.Value.Null;
+    for var index usize = 0; index < 130; index += 1 {
+        let items = vec.empty[cbor.Value]();
+        vec.push(items,deep);
+        deep = cbor.Value.Array(items);
+    }
+    if cbor_encode_status(deep) != 8 { failure += 1; }
+    if cbor_canonical_status(deep) != 8 { failure += 1; }
+    return failure;
+}
+
+// ---------------------------------------------------------------------------
+// TAR helpers
+// ---------------------------------------------------------------------------
+
+func repair_checksum(archive Vec[u8], offset usize) {
+    for var index usize = 0; index < 8; index += 1 {
+        archive[offset + 148 + index] = 32;
+    }
+    var sum u64 = 0;
+    for var index usize = 0; index < 512; index += 1 {
+        sum += u64(archive[offset + index]);
+    }
+    for var index usize = 0; index < 6; index += 1 {
+        archive[offset + 148 + 5 - index] = u8(48 + u8(sum % 8));
+        sum /= 8;
+    }
+    archive[offset + 154] = 0;
+    archive[offset + 155] = 32;
+}
+
+func set_octal(archive Vec[u8], offset usize, width usize, value u64) {
+    var remaining = value;
+    let digits = width - 1;
+    for var index usize = 0; index < digits; index += 1 {
+        archive[offset + digits - 1 - index] = u8(48 + u8(remaining % 8));
+        remaining /= 8;
+    }
+    archive[offset + width - 1] = 0;
+}
+
+func encode_one(entry tar.Entry) Vec[u8] {
+    let entries = vec.empty[tar.Entry]();
+    vec.push(entries,entry);
+    try { return tar.encode(entries); }
+    catch error tar.Error { return vec.empty[u8](); }
+}
+
+func check_regular_roundtrip(name string, size usize) i32 {
+    let entries = vec.empty[tar.Entry]();
+    let data = seq(size);
+    vec.push(entries,tar.regular(name,data,0o640));
+    var archive = vec.empty[u8]();
+    try { archive = tar.encode(entries); }
+    catch error tar.Error { return 1; }
+    if vec.len(archive) % 512 != 0 { return 2; }
+    if vec.len(archive) != 1024 + 512 + ((size + 511) / 512) * 512 { return 3; }
+    for var index usize = vec.len(archive) - 1024; index < vec.len(archive); index += 1 {
+        if archive[index] != 0 { return 4; }
+    }
+    try {
+        let back = tar.decode(archive);
+        if vec.len(back) != 1 { return 5; }
+        if back[0].name != name { return 6; }
+        if back[0].mode != 0o640 { return 7; }
+        if back[0].uid != 0 || back[0].gid != 0 || back[0].mtime != 0 { return 8; }
+        if !same_bytes(back[0].data,data) { return 9; }
+    } catch error tar.Error { return 10; }
+    return 0;
+}
+
+func check_tar_roundtrip() i32 {
+    var failure i32 = 0;
+    failure += check_regular_roundtrip("empty.txt",0);
+    failure += check_regular_roundtrip("one.bin",1);
+    failure += check_regular_roundtrip("block511.bin",511);
+    failure += check_regular_roundtrip("block512.bin",512);
+    failure += check_regular_roundtrip("block513.bin",513);
+
+    let entries = vec.empty[tar.Entry]();
+    vec.push(entries,tar.regular("dir/empty.txt",vec.empty[u8](),0o644));
+    vec.push(entries,tar.directory("dir",0o755));
+    vec.push(entries,tar.symlink("dir/link","empty.txt"));
+    var archive = vec.empty[u8]();
+    try { archive = tar.encode(entries); }
+    catch error tar.Error { return 100; }
+    try {
+        let back = tar.decode(archive);
+        if vec.len(back) != 3 { return 101; }
+        if back[1].name != "dir" { return 102; }
+        if back[1].mode != 0o755 { return 103; }
+        var directory_ok = false;
+        switch back[1].entry_type {
+            case tar.EntryType.Directory: directory_ok = true;
+            case tar.EntryType.Regular: {}
+            case tar.EntryType.Symlink: {}
+        }
+        if !directory_ok { return 104; }
+        if vec.len(back[1].data) != 0 { return 105; }
+        var symlink_ok = false;
+        switch back[2].entry_type {
+            case tar.EntryType.Symlink: symlink_ok = true;
+            case tar.EntryType.Regular: {}
+            case tar.EntryType.Directory: {}
+        }
+        if !symlink_ok { return 106; }
+        if back[2].linkname != "empty.txt" { return 107; }
+        if vec.len(back[2].data) != 0 { return 108; }
+    } catch error tar.Error { return 109; }
+
+    // An empty archive is just the two EOF blocks.
+    try {
+        let empty_archive = tar.encode(vec.empty[tar.Entry]());
+        if vec.len(empty_archive) != 1024 { return 110; }
+        if tar_status(empty_archive) != 0 { return 111; }
+        let decoded = tar.decode(empty_archive);
+        if vec.len(decoded) != 0 { return 112; }
+    } catch error tar.Error { return 113; }
+
+    // A single zero block at the end and no zero block at all are accepted.
+    let single = vec.empty[tar.Entry]();
+    vec.push(single,tar.regular("single.txt",seq(10),0o644));
+    try {
+        let full = tar.encode(single);
+        let one_zero = full[0:vec.len(full) - 512];
+        let decoded_one = tar.decode(one_zero);
+        if vec.len(decoded_one) != 1 { return 114; }
+        let no_zero = full[0:vec.len(full) - 1024];
+        let decoded_none = tar.decode(no_zero);
+        if vec.len(decoded_none) != 1 { return 115; }
+    } catch error tar.Error { return 116; }
+    return failure;
+}
+
+func check_tar_names() i32 throws os.Error {
+    var failure i32 = 0;
+    let name100 = text.repeat("a",100);
+    let name101 = text.repeat("a",60) + "/" + text.repeat("b",40);
+    let name256 = text.repeat("a",155) + "/" + text.repeat("b",100);
+    let name257 = text.repeat("a",156) + "/" + text.repeat("b",100);
+    let no_slash = text.repeat("a",101);
+
+    failure += check_regular_roundtrip(name100,3);
+    failure += check_regular_roundtrip(name101,3);
+    failure += check_regular_roundtrip(name256,3);
+
+    if tar_encode_status(vec_with(tar.regular(name257,seq(1),0o644))) != 6 {
+        failure += 1;
+    }
+    if tar_encode_status(vec_with(tar.regular(no_slash,seq(1),0o644))) != 6 {
+        failure += 1;
+    }
+    if tar_encode_status(vec_with(tar.regular("",seq(1),0o644))) != 8 {
+        failure += 1;
+    }
+    let nul_name = nul_string();
+    if tar_encode_status(vec_with(tar.regular(nul_name,seq(1),0o644))) != 8 {
+        failure += 1;
+    }
+    let long_link = text.repeat("t",101);
+    if tar_encode_status(vec_with(tar.symlink("link",long_link))) != 7 {
+        failure += 1;
+    }
+    let nul_link = nul_string();
+    if tar_encode_status(vec_with(tar.symlink("link",nul_link))) != 8 {
+        failure += 1;
+    }
+    let bad_dir = tar.Entry(name:"dir", entry_type:tar.EntryType.Directory,
+                            mode:0o755, uid:0, gid:0, mtime:0,
+                            linkname:"", uname:"", gname:"", data:seq(1));
+    if tar_encode_status(vec_with(bad_dir)) != 8 { failure += 1; }
+    let huge_mode = tar.regular("mode.txt",seq(1),0o77777777);
+    if tar_encode_status(vec_with(huge_mode)) != 8 { failure += 1; }
+    return failure;
+}
+
+func vec_with(entry tar.Entry) Vec[tar.Entry] {
+    let entries = vec.empty[tar.Entry]();
+    vec.push(entries,entry);
+    return entries;
+}
+
+func nul_string() string {
+    let data = vec.make[u8](3,0);
+    data[0] = 97;
+    data[2] = 98;
+    try { return text.from_bytes(data); }
+    catch error text.Error { return ""; }
+}
+
+func check_tar_safety() i32 throws os.Error {
+    var failure i32 = 0;
+    if !tar.is_safe_relative_path("file") { failure += 1; }
+    if !tar.is_safe_relative_path("a/b/c") { failure += 1; }
+    if tar.is_safe_relative_path("") { failure += 1; }
+    if tar.is_safe_relative_path("/etc/passwd") { failure += 1; }
+    if tar.is_safe_relative_path("../escape") { failure += 1; }
+    if tar.is_safe_relative_path("a/../b") { failure += 1; }
+    if tar.is_safe_relative_path("..") { failure += 1; }
+    if tar.is_safe_relative_path(".") { failure += 1; }
+    if tar.is_safe_relative_path("a/./b") { failure += 1; }
+    if tar.is_safe_relative_path("a//b") { failure += 1; }
+    if tar.is_safe_relative_path("a/") { failure += 1; }
+    if tar.is_safe_relative_path("a\\b") { failure += 1; }
+    if tar.is_safe_relative_path(nul_string()) { failure += 1; }
+    return failure;
+}
+
+func check_tar_errors() i32 {
+    var failure i32 = 0;
+
+    // A flipped header byte fails the checksum.
+    var archive = encode_one(tar.regular("checksum.txt",seq(10),0o644));
+    if vec.len(archive) == 0 { return 1; }
+    archive[0] = u8(u32(archive[0]) ^ 1);
+    if tar_status(archive) != 2 { failure += 1; }
+
+    // Truncated header and truncated payload.
+    let good = encode_one(tar.regular("truncate.txt",seq(600),0o644));
+    if tar_status(good[0:300]) != 3 { failure += 1; }
+    if tar_status(good[0:vec.len(good) - 513]) != 3 { failure += 1; }
+
+    // Unsupported typeflag after a valid checksum.
+    var wrong_type = encode_one(tar.regular("type.txt",seq(10),0o644));
+    wrong_type[156] = 49;
+    repair_checksum(wrong_type,0);
+    if tar_status(wrong_type) != 5 { failure += 1; }
+
+    // Invalid octal digit in the mode field.
+    var wrong_octal = encode_one(tar.regular("octal.txt",seq(10),0o644));
+    wrong_octal[100] = 57;
+    repair_checksum(wrong_octal,0);
+    if tar_status(wrong_octal) != 4 { failure += 1; }
+
+    // Invalid UTF-8 in the name field.
+    var wrong_utf8 = encode_one(tar.regular("utf8.txt",seq(10),0o644));
+    wrong_utf8[0] = 0xff;
+    repair_checksum(wrong_utf8,0);
+    if tar_status(wrong_utf8) != 10 { failure += 1; }
+
+    // Unknown magic field.
+    var wrong_magic = encode_one(tar.regular("magic.txt",seq(10),0o644));
+    wrong_magic[257] = 88;
+    repair_checksum(wrong_magic,0);
+    if tar_status(wrong_magic) != 1 { failure += 1; }
+
+    // The POSIX version "00" is required; an unknown version is InvalidHeader,
+    // while the old GNU magic "ustar " with version " \0" is accepted.
+    var wrong_version = hb(TAR_FIXTURE_HEX);
+    wrong_version[263] = 57;
+    wrong_version[264] = 57;
+    repair_checksum(wrong_version,0);
+    if tar_status(wrong_version) != 1 { failure += 1; }
+    var gnu_version = hb(TAR_FIXTURE_HEX);
+    gnu_version[262] = 32;
+    gnu_version[263] = 32;
+    gnu_version[264] = 0;
+    repair_checksum(gnu_version,0);
+    if tar_status(gnu_version) != 0 { failure += 1; }
+
+    // Directory entry with a nonzero size.
+    var dir_size = encode_one(tar.regular("dirsize",seq(10),0o644));
+    dir_size[156] = 53;
+    repair_checksum(dir_size,0);
+    if tar_status(dir_size) != 1 { failure += 1; }
+
+    // A zero block followed by a nonzero block is not a valid terminator.
+    let two_entries = vec.empty[tar.Entry]();
+    vec.push(two_entries,tar.regular("first.txt",seq(10),0o644));
+    vec.push(two_entries,tar.regular("second.txt",seq(10),0o644));
+    var marker = vec.empty[u8]();
+    try { marker = tar.encode(two_entries); }
+    catch error tar.Error { return 2; }
+    marker[vec.len(marker) - 1] = 1;
+    if tar_status(marker) != 1 { failure += 1; }
+    return failure;
+}
+
+func check_tar_limits() i32 {
+    var failure i32 = 0;
+    let entries = vec.empty[tar.Entry]();
+    vec.push(entries,tar.regular("a.txt",seq(10),0o644));
+    vec.push(entries,tar.regular("b.txt",seq(10),0o644));
+    var archive = vec.empty[u8]();
+    try { archive = tar.encode(entries); }
+    catch error tar.Error { return 1; }
+    if tar_limited_status(archive,1,268435456) != 9 { failure += 1; }
+    if tar_limited_status(archive,2,268435456) != 0 { failure += 1; }
+    if tar_limited_status(archive,10,19) != 9 { failure += 1; }
+    if tar_limited_status(archive,10,20) != 0 { failure += 1; }
+
+    // A declared size above the byte budget is rejected before it is read.
+    let bomb_entries = vec.empty[tar.Entry]();
+    vec.push(bomb_entries,tar.regular("bomb.bin",seq(1),0o644));
+    var bomb = vec.empty[u8]();
+    try { bomb = tar.encode(bomb_entries); }
+    catch error tar.Error { return 2; }
+    set_octal(bomb,124,12,100000);
+    repair_checksum(bomb,0);
+    if tar_limited_status(bomb,10,1000) != 9 { failure += 1; }
+    if tar_limited_status(bomb,10,268435456) != 3 { failure += 1; }
+    return failure;
+}
+
+func check_tar_fixture() i32 throws os.Error {
+    let archive = hb(TAR_FIXTURE_HEX);
+    if vec.len(archive) != 2048 { return 1; }
+    // Independently inspect the raw header offsets before decoding.
+    if archive[156] != 48 { return 2; }
+    if archive[257] != 117 || archive[258] != 115 || archive[259] != 116 ||
+       archive[260] != 97 || archive[261] != 114 || archive[262] != 0 {
+        return 3;
+    }
+    if archive[263] != 48 || archive[264] != 48 { return 4; }
+    if archive[124] != 48 { return 5; }
+    let expected_name = "level1/" + text.repeat("a",100) + "/file.txt";
+    try {
+        let entries = tar.decode(archive);
+        if vec.len(entries) != 1 { return 6; }
+        if entries[0].name != expected_name { return 7; }
+        if entries[0].mode != 0o640 { return 8; }
+        if entries[0].uid != 1001 { return 9; }
+        if entries[0].gid != 1002 { return 10; }
+        if entries[0].mtime != 1700000123 { return 11; }
+        if entries[0].uname != "fixtureuser" { return 12; }
+        if entries[0].gname != "fixturegrp" { return 13; }
+        var regular_ok = false;
+        switch entries[0].entry_type {
+            case tar.EntryType.Regular: regular_ok = true;
+            case tar.EntryType.Directory: {}
+            case tar.EntryType.Symlink: {}
+        }
+        if !regular_ok { return 14; }
+        if !same_bytes(entries[0].data,text.bytes("fixture payload\n")) {
+            return 15;
+        }
+    } catch error tar.Error { return 16; }
+    return 0;
+}
+
+func check_tar_gzip() i32 {
+    let entries = vec.empty[tar.Entry]();
+    vec.push(entries,tar.regular("docs/readme.txt",
+        text.bytes(text.repeat("woozy tar gzip roundtrip\n",64)),0o644));
+    vec.push(entries,tar.regular("docs/empty.bin",vec.empty[u8](),0o600));
+    vec.push(entries,tar.directory("docs",0o755));
+    vec.push(entries,tar.symlink("docs/link","readme.txt"));
+    var archive = vec.empty[u8]();
+    try { archive = tar.encode(entries); }
+    catch error tar.Error { return 1; }
+    let compressed = compress.gzip_compress(archive);
+    if vec.len(compressed) == 0 { return 2; }
+    var restored = vec.empty[u8]();
+    try { restored = compress.gzip_decompress(compressed); }
+    catch error compress.Error { return 3; }
+    if !same_bytes(restored,archive) { return 4; }
+    try {
+        let back = tar.decode(restored);
+        if vec.len(back) != 4 { return 5; }
+        if back[0].name != "docs/readme.txt" { return 6; }
+        let expected = text.bytes(text.repeat("woozy tar gzip roundtrip\n",64));
+        if !same_bytes(back[0].data,expected) { return 7; }
+        if vec.len(back[1].data) != 0 { return 8; }
+        if back[3].linkname != "readme.txt" { return 9; }
+    } catch error tar.Error { return 10; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+func main() i32 throws os.Error {
+    var failure = check_integers();
+    if failure != 0 { return 100 + failure; }
+    failure = check_bytes_text();
+    if failure != 0 { return 200 + failure; }
+    failure = check_containers();
+    if failure != 0 { return 300 + failure; }
+    failure = check_tags_simple();
+    if failure != 0 { return 400 + failure; }
+    failure = check_floats();
+    if failure != 0 { return 500 + failure; }
+    failure = check_cbor_errors();
+    if failure != 0 { return 600 + failure; }
+    failure = check_tar_roundtrip();
+    if failure != 0 { return 700 + failure; }
+    failure = check_tar_names();
+    if failure != 0 { return 800 + failure; }
+    failure = check_tar_safety();
+    if failure != 0 { return 900 + failure; }
+    failure = check_tar_errors();
+    if failure != 0 { return 1000 + failure; }
+    failure = check_tar_limits();
+    if failure != 0 { return 1100 + failure; }
+    failure = check_tar_fixture();
+    if failure != 0 { return 1300 + failure; }
+    failure = check_tar_gzip();
+    if failure != 0 { return 1200 + failure; }
+    io.println("stdlib_cbor_tar: ok");
+    return 0;
+}

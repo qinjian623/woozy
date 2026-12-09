@@ -1,0 +1,332 @@
+// Behaviour checks for std/crypto Ed25519 signatures (RFC 8032) and X25519
+// key exchange (RFC 7748).
+//
+// The X25519 checks include both section 5.2 vectors, the 1 and 1,000
+// iteration vectors, the section 6.1 Alice/Bob Diffie-Hellman exchange, length
+// errors, small-order points and a non-canonical peer coordinate.
+//
+// The Ed25519 checks use TEST 1, TEST 2, TEST 3 and TEST 1024 from RFC 8032
+// section 7.1. TEST 1024 has the 1023-byte message printed by the RFC; the
+// complete digest is still called the 1024-byte test vector by convention.
+// The rejection checks cover truncated inputs, every one-bit tamper position
+// group, S >= L, S + L, non-canonical y, off-curve points and the forbidden
+// x == 0 / sign-bit-one encoding.
+//
+// main returns 0 only when every check passes.
+package app;
+
+import "std/crypto" as crypto;
+import "std/hex" as hex;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+func hb(value string) Vec[u8] {
+    try { return hex.decode(value); }
+    catch error hex.Error { return vec.make[u8](0,0); }
+}
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func copy_bytes(value Vec[u8]) Vec[u8] {
+    let out = vec.make[u8](vec.len(value),0);
+    for var index usize = 0; index < vec.len(value); index += 1 {
+        out[index] = value[index];
+    }
+    return out;
+}
+
+func all_zero(value Vec[u8]) bool {
+    var combined u8 = 0;
+    for var index usize = 0; index < vec.len(value); index += 1 {
+        combined |= value[index];
+    }
+    return combined == 0;
+}
+
+func flip_bit(value Vec[u8], index usize, bit u32) Vec[u8] {
+    let out = copy_bytes(value);
+    out[index] ^= u8(u32(1) << bit);
+    return out;
+}
+
+func replace_head(value Vec[u8], head Vec[u8]) Vec[u8] {
+    let out = copy_bytes(value);
+    for var index usize = 0; index < 32; index += 1 {
+        out[index] = head[index];
+    }
+    return out;
+}
+
+func replace_tail(value Vec[u8], tail Vec[u8]) Vec[u8] {
+    let out = copy_bytes(value);
+    for var index usize = 0; index < 32; index += 1 {
+        out[32 + index] = tail[index];
+    }
+    return out;
+}
+
+// add_l adds the canonical little-endian group order L to a 32-byte scalar.
+// The caller only uses this on S < L, so the sum stays below 2*L and fits in
+// 32 bytes.
+func add_l(value Vec[u8]) Vec[u8] {
+    let l = hb("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    let out = vec.make[u8](32,0);
+    var carry u64 = 0;
+    for var index usize = 0; index < 32; index += 1 {
+        let sum = u64(value[index]) + u64(l[index]) + carry;
+        out[index] = u8(sum & 0xff);
+        carry = sum >> 8;
+    }
+    return out;
+}
+
+func curve_error_kind(error crypto.CurveError) i32 {
+    switch error {
+        case crypto.CurveError.InvalidSeedLength: return 1;
+        case crypto.CurveError.InvalidKeyLength: return 2;
+        case crypto.CurveError.InvalidScalarLength: return 3;
+        case crypto.CurveError.LowOrderPoint: return 4;
+    }
+}
+
+func x25519_error(scalar Vec[u8], peer Vec[u8]) i32 {
+    try {
+        let ignored = crypto.x25519(scalar,peer);
+        return 0;
+    } catch error crypto.CurveError {
+        return curve_error_kind(error);
+    }
+}
+
+func x25519_checked_error(scalar Vec[u8], peer Vec[u8]) i32 {
+    try {
+        let ignored = crypto.x25519_checked(scalar,peer);
+        return 0;
+    } catch error crypto.CurveError {
+        return curve_error_kind(error);
+    }
+}
+
+func public_seed_error(seed Vec[u8]) i32 {
+    try {
+        let ignored = crypto.ed25519_public_key(seed);
+        return 0;
+    } catch error crypto.CurveError {
+        return curve_error_kind(error);
+    }
+}
+
+func sign_seed_error(seed Vec[u8], message Vec[u8]) i32 {
+    try {
+        let ignored = crypto.ed25519_sign(seed,message);
+        return 0;
+    } catch error crypto.CurveError {
+        return curve_error_kind(error);
+    }
+}
+
+func low_order_x25519(peer Vec[u8]) bool {
+    let nine = hb("0900000000000000000000000000000000000000000000000000000000000000");
+    try {
+        let shared = crypto.x25519(nine,peer);
+        if !all_zero(shared) { return false; }
+    } catch error crypto.CurveError {
+        return false;
+    }
+    return x25519_checked_error(nine,peer) == 4;
+}
+
+func check_ed25519(seed_hex string, public_hex string, message_hex string,
+                   signature_hex string) bool {
+    let seed = hb(seed_hex);
+    let expected_public = hb(public_hex);
+    let message = hb(message_hex);
+    let expected_signature = hb(signature_hex);
+    try {
+        let public_key = crypto.ed25519_public_key(seed);
+        if !same_bytes(public_key,expected_public) { return false; }
+        let signature = crypto.ed25519_sign(seed,message);
+        if !same_bytes(signature,expected_signature) { return false; }
+        if !crypto.ed25519_verify(public_key,message,signature) { return false; }
+        if !crypto.ed25519_verify(expected_public,message,expected_signature) {
+            return false;
+        }
+    } catch error crypto.CurveError {
+        return false;
+    }
+    return true;
+}
+
+func main() i32 throws os.Error {
+    let nine = hb("0900000000000000000000000000000000000000000000000000000000000000");
+    let zero32 = vec.make[u8](32,0);
+    let one32 = hb("0100000000000000000000000000000000000000000000000000000000000000");
+
+    // RFC 7748 section 5.2: two direct X25519 vectors.
+    let vector1_scalar = hb("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+    let vector1_peer = hb("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    let vector1_expected = hb("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+    let vector2_scalar = hb("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
+    let vector2_peer = hb("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
+    let vector2_expected = hb("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
+
+    try {
+        if !same_bytes(crypto.x25519(vector1_scalar,vector1_peer),vector1_expected) {
+            return 10;
+        }
+        if !same_bytes(crypto.x25519(vector2_scalar,vector2_peer),vector2_expected) {
+            return 11;
+        }
+
+        // RFC 7748 iterated test: k = u = 9; k = X25519(k, u); u = old k.
+        var iterated_k = nine;
+        var iterated_u = nine;
+        var after_one = vec.make[u8](32,0);
+        for var iteration usize = 0; iteration < 1000; iteration += 1 {
+            let old = iterated_k;
+            iterated_k = crypto.x25519(iterated_k,iterated_u);
+            iterated_u = old;
+            if iteration == 0 { after_one = iterated_k; }
+        }
+        let expected_one = hb("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
+        let expected_thousand = hb("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
+        if !same_bytes(after_one,expected_one) { return 12; }
+        if !same_bytes(iterated_k,expected_thousand) { return 13; }
+
+        // RFC 7748 section 6.1: Alice and Bob derive the same shared secret.
+        let alice = hb("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let bob = hb("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let alice_public = hb("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob_public = hb("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared_expected = hb("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        let alice_computed = crypto.x25519_base(alice);
+        let bob_computed = crypto.x25519_base(bob);
+        if !same_bytes(alice_computed,alice_public) { return 20; }
+        if !same_bytes(bob_computed,bob_public) { return 21; }
+        let alice_shared = crypto.x25519(alice,bob_computed);
+        let bob_shared = crypto.x25519(bob,alice_computed);
+        if !same_bytes(alice_shared,shared_expected) { return 22; }
+        if !same_bytes(bob_shared,shared_expected) { return 23; }
+        if !same_bytes(crypto.x25519_checked(alice,bob_computed),shared_expected) {
+            return 24;
+        }
+
+        // Length errors and non-canonical peer coordinates.
+        if x25519_error(vec.make[u8](31,0),vector1_peer) != 3 { return 30; }
+        if x25519_error(vector1_scalar,vec.make[u8](31,0)) != 2 { return 31; }
+        let noncanonical = hb("f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+        if !same_bytes(crypto.x25519(nine,noncanonical),crypto.x25519_base(nine)) {
+            return 32;
+        }
+
+        // Small-order peers: raw X25519 returns all zero, checked throws.
+        if !low_order_x25519(zero32) { return 33; }
+        if !low_order_x25519(one32) { return 34; }
+        if !low_order_x25519(hb("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")) {
+            return 35;
+        }
+        if !low_order_x25519(hb("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")) {
+            return 36;
+        }
+        if !low_order_x25519(hb("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")) {
+            return 37;
+        }
+    } catch error crypto.CurveError {
+        return 38;
+    }
+
+    // RFC 8032 section 7.1 official Ed25519 test vectors.
+    if !check_ed25519(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "",
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b") {
+        return 40;
+    }
+    if !check_ed25519(
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "72",
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00") {
+        return 41;
+    }
+    if !check_ed25519(
+        "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        "af82",
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a") {
+        return 42;
+    }
+    try {
+        if !check_ed25519(
+            "f5e5767cf153319517630f226876b86c8160cc583bc013744c6bf255f5cc0ee5",
+            "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e",
+            "08b8b2b733424243760fe426a4b54908632110a66c2f6591eabd3345e3e4eb98fa6e264bf09efe12ee50f8f54e9f77b1e355f6c50544e23fb1433ddf73be84d879de7c0046dc4996d9e773f4bc9efe5738829adb26c81b37c93a1b270b20329d658675fc6ea534e0810a4432826bf58c941efb65d57a338bbd2e26640f89ffbc1a858efcb8550ee3a5e1998bd177e93a7363c344fe6b199ee5d02e82d522c4feba15452f80288a821a579116ec6dad2b3b310da903401aa62100ab5d1a36553e06203b33890cc9b832f79ef80560ccb9a39ce767967ed628c6ad573cb116dbefefd75499da96bd68a8a97b928a8bbc103b6621fcde2beca1231d206be6cd9ec7aff6f6c94fcd7204ed3455c68c83f4a41da4af2b74ef5c53f1d8ac70bdcb7ed185ce81bd84359d44254d95629e9855a94a7c1958d1f8ada5d0532ed8a5aa3fb2d17ba70eb6248e594e1a2297acbbb39d502f1a8c6eb6f1ce22b3de1a1f40cc24554119a831a9aad6079cad88425de6bde1a9187ebb6092cf67bf2b13fd65f27088d78b7e883c8759d2c4f5c65adb7553878ad575f9fad878e80a0c9ba63bcbcc2732e69485bbc9c90bfbd62481d9089beccf80cfe2df16a2cf65bd92dd597b0707e0917af48bbb75fed413d238f5555a7a569d80c3414a8d0859dc65a46128bab27af87a71314f318c782b23ebfe808b82b0ce26401d2e22f04d83d1255dc51addd3b75a2b1ae0784504df543af8969be3ea7082ff7fc9888c144da2af58429ec96031dbcad3dad9af0dcbaaaf268cb8fcffead94f3c7ca495e056a9b47acdb751fb73e666c6c655ade8297297d07ad1ba5e43f1bca32301651339e22904cc8c42f58c30c04aafdb038dda0847dd988dcda6f3bfd15c4b4c4525004aa06eeff8ca61783aacec57fb3d1f92b0fe2fd1a85f6724517b65e614ad6808d6f6ee34dff7310fdc82aebfd904b01e1dc54b2927094b2db68d6f903b68401adebf5a7e08d78ff4ef5d63653a65040cf9bfd4aca7984a74d37145986780fc0b16ac451649de6188a7dbdf191f64b5fc5e2ab47b57f7f7276cd419c17a3ca8e1b939ae49e488acba6b965610b5480109c8b17b80e1b7b750dfc7598d5d5011fd2dcc5600a32ef5b52a1ecc820e308aa342721aac0943bf6686b64b2579376504ccc493d97e6aed3fb0f9cd71a43dd497f01f17c0e2cb3797aa2a2f256656168e6c496afc5fb93246f6b1116398a346f1a641f3b041e989f7914f90cc2c7fff357876e506b50d334ba77c225bc307ba537152f3f1610e4eafe595f6d9d90d11faa933a15ef1369546868a7f3a45a96768d40fd9d03412c091c6315cf4fde7cb68606937380db2eaaa707b4c4185c32eddcdd306705e4dc1ffc872eeee475a64dfac86aba41c0618983f8741c5ef68d3a101e8a3b8cac60c905c15fc910840b94c00a0b9d0",
+            "0aab4c900501b3e24d7cdf4663326a3a87df5e4843b2cbdb67cbf6e460fec350aa5371b1508f9f4528ecea23c436d94b5e8fcd4f681e30a6ac00a9704a188a03") {
+            return 43;
+        }
+    } catch error crypto.CurveError {
+        return 44;
+    }
+
+    // Length and tamper rejection tests use RFC 8032 TEST 2.
+    let seed = hb("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+    let public_key = hb("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    let message = hb("72");
+    let signature = hb("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+    if public_seed_error(vec.make[u8](31,0)) != 1 { return 50; }
+    if sign_seed_error(vec.make[u8](31,0),message) != 1 { return 51; }
+    if crypto.ed25519_verify(vec.make[u8](31,0),message,signature) { return 52; }
+    if crypto.ed25519_verify(public_key,message,vec.make[u8](63,0)) { return 53; }
+    if crypto.ed25519_verify(public_key,message,vec.make[u8](65,0)) { return 54; }
+    if crypto.ed25519_verify(public_key,flip_bit(message,0,0),signature) { return 55; }
+    if crypto.ed25519_verify(public_key,message,flip_bit(signature,0,0)) { return 56; }
+    if crypto.ed25519_verify(public_key,message,flip_bit(signature,32,0)) { return 57; }
+    if crypto.ed25519_verify(flip_bit(public_key,0,0),message,signature) { return 58; }
+
+    // S + L is not a canonical S, so strict verification must reject it.
+    let response = vec.make[u8](32,0);
+    for var index usize = 0; index < 32; index += 1 {
+        response[index] = signature[32 + index];
+    }
+    let malleable = replace_tail(signature,add_l(response));
+    if crypto.ed25519_verify(public_key,message,malleable) { return 60; }
+
+    // S == L is also non-canonical.
+    let order_l = hb("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    if crypto.ed25519_verify(public_key,message,replace_tail(signature,order_l)) {
+        return 61;
+    }
+
+    // Non-canonical y >= p in the public key and in R.
+    let p_bytes = hb("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    if crypto.ed25519_verify(p_bytes,message,signature) { return 62; }
+    if crypto.ed25519_verify(public_key,message,replace_head(signature,p_bytes)) {
+        return 63;
+    }
+
+    // y = 2 is below p but is not on the curve.
+    let off_curve = hb("0200000000000000000000000000000000000000000000000000000000000000");
+    if crypto.ed25519_verify(off_curve,message,signature) { return 64; }
+    if crypto.ed25519_verify(public_key,message,replace_head(signature,off_curve)) {
+        return 65;
+    }
+
+    // y = 1 with the sign bit set encodes x = 0 with sign 1, which RFC 8032
+    // section 5.1.3 forbids.
+    let x_zero_sign_one = hb("0100000000000000000000000000000000000000000000000000000000000080");
+    if crypto.ed25519_verify(x_zero_sign_one,message,signature) { return 66; }
+    if crypto.ed25519_verify(public_key,message,replace_head(signature,x_zero_sign_one)) {
+        return 67;
+    }
+
+    io.println("stdlib_ed25519_x25519: ok");
+    return 0;
+}

@@ -1,6 +1,6 @@
 # Woozy 标准库
 
-标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/websocket`、`std/glob`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set`、`std/hex`、`std/base64`、`std/crypto`、`std/url`、`std/cli`、`std/log`、`std/compress`、`std/toml`、`std/uuid`、`std/semver` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
+标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/websocket`、`std/glob`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set`、`std/hex`、`std/base64`、`std/crypto`、`std/url`、`std/cli`、`std/log`、`std/compress`、`std/toml`、`std/uuid`、`std/semver`、`std/cbor`、`std/tar` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
 
 `std/algo`、`std/deque`、`std/heap`、`std/fmt`、`std/regex` 和 `std/csv` 有 Linux Native 用例。`std/csv_io` 和 `std/json_io` 提供 Linux Native 文件读写接口。`std/ffi` 提供托管原生 C FFI 辅助接口，说明见 [FFI 文档](FFI.md)。
 
@@ -1266,7 +1266,7 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 
 - `std/hex`：`encode(data Vec[u8]) string`、`encode_upper(data Vec[u8]) string`、`decode(input string) Vec[u8] throws Error`（`Error.OddLength`、`Error.InvalidCharacter(usize)`）。
 - `std/base64`：`encode`、`decode`、`encode_url`、`decode_url`、`encode_url_no_pad`、`decode_url_no_pad`（RFC 4648 严格校验填充与非规范尾位，`Error.InvalidLength`、`Error.InvalidCharacter(usize)`、`Error.InvalidPadding`）。
-- `std/crypto`：`sha256(data Vec[u8]) Vec[u8]`、`sha256_hex(data Vec[u8]) string`、`Sha256` 增量流式接口（`sha256_new`、`sha256_update`、`sha256_finalize`）、`hmac_sha256(key Vec[u8], data Vec[u8]) Vec[u8]`、`hmac_sha256_hex(key Vec[u8], data Vec[u8]) string`、`constant_time_equal(a Vec[u8], b Vec[u8]) bool`，扩展的 `sha512` / `sha512_hex` / `Sha512`（`sha512_new`、`sha512_update`、`sha512_finalize`）、`hmac_sha512` / `hmac_sha512_hex`、`hkdf_extract_sha256` / `hkdf_expand_sha256` / `hkdf_sha256`（RFC 5869）与 `pbkdf2_hmac_sha256`（RFC 8018），面向协议兼容的 `sha1` / `sha1_hex` / `Sha1`（FIPS 180-4，仅用于 WebSocket 等旧协议握手，勿用于新安全场景），以及 RFC 8439 认证加密 `chacha20_block`、`chacha20_xor`、`poly1305_mac`、`chacha20_poly1305_seal`、`chacha20_poly1305_open`（`AeadError`）。
+- `std/crypto`：`sha256(data Vec[u8]) Vec[u8]`、`sha256_hex(data Vec[u8]) string`、`Sha256` 增量流式接口（`sha256_new`、`sha256_update`、`sha256_finalize`）、`hmac_sha256(key Vec[u8], data Vec[u8]) Vec[u8]`、`hmac_sha256_hex(key Vec[u8], data Vec[u8]) string`、`constant_time_equal(a Vec[u8], b Vec[u8]) bool`，扩展的 `sha512` / `sha512_hex` / `Sha512`（`sha512_new`、`sha512_update`、`sha512_finalize`）、`hmac_sha512` / `hmac_sha512_hex`、`hkdf_extract_sha256` / `hkdf_expand_sha256` / `hkdf_sha256`（RFC 5869）与 `pbkdf2_hmac_sha256`（RFC 8018），面向协议兼容的 `sha1` / `sha1_hex` / `Sha1`（FIPS 180-4，仅用于 WebSocket 等旧协议握手，勿用于新安全场景），RFC 8439 认证加密 `chacha20_block`、`chacha20_xor`、`poly1305_mac`、`chacha20_poly1305_seal`、`chacha20_poly1305_open`（`AeadError`），以及纯 Woozy 非对称密码原语：RFC 7748 `x25519`、`x25519_checked`、`x25519_base` 与 RFC 8032 `ed25519_public_key`、`ed25519_sign`、`ed25519_verify`（`CurveError`）。
 
 ## std/url、std/cli、std/log 和 std/compress
 
@@ -1291,6 +1291,13 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 
 - `std/websocket`：RFC 6455 WebSocket 握手、帧编解码与流式连接（`compute_accept_key`、`generate_client_key`、`client_request`、`server_response`、`validate_client_request`、`validate_server_response`、`encode_frame`、`decode_frame`、`Limits`/`default_limits`、`Connection`/`connection`/`feed`/`is_closed`/`close_fd`、`client_handshake`、`server_handshake`、`send_text`/`send_binary`/`send_ping`/`send_pong`/`send_close`/`send_frame`、`receive`）。支持掩码校验、分片消息重组、交错控制帧、UTF-8 校验及帧/消息大小上限；连接不自动关闭底层描述符，调用方需显式关闭。
 - `std/glob`：确定性线性时间通配符匹配与目录遍历（`compile`、`matches`、`match_pattern`、`walk`、`Pattern`、`Error`）。支持 `*`、`?`、`**`（含零段匹配）、字符类 `[a-z]`/`[!...]`/`[^...]` 与花括号展开 `{a,b}`，匹配算法避免回溯爆炸（ReDoS-safe），`walk` 返回稳定排序的相对路径并按 fail-closed 原则向上抛出遍历错误。
+
+## std/cbor 和 std/tar
+
+两者均为纯 Woozy 实现，零额外运行时与系统调用依赖：
+
+- `std/cbor`：RFC 8949 CBOR 二进制编解码（`Value`、`MapEntry`、`Error`、`encode`、`encode_canonical`、`decode`、`decode_limited`、`from_i64`、`as_i64`、`as_u64`、`map_get`）。完整覆盖 8 种主类型（含无损 `-1..-2^64` 负整数与 IEEE 754 half/single/double 浮点）、定长与不定长解码、RFC 8949 §4.2 规范确定性编码（最短整数/浮点与按编码字节序排序键并拒绝重复键），并在容器预分配前强制校验深度与条目上限（`DEFAULT_MAX_DEPTH`、`DEFAULT_MAX_ITEMS`）。
+- `std/tar`：POSIX ustar 归档编解码（`Entry`、`EntryType`、`Error`、`regular`、`directory`、`symlink`、`is_safe_relative_path`、`encode`、`decode`、`decode_limited`）。支持 512 字节 ustar 头校验和验证、长路径 `prefix` 拆分与重组、安全相对路径校验（防路径穿越）与条目/总字节上限控制，可与 `std/compress` 的 `gzip_compress`/`gzip_decompress` 组合读写 `.tar.gz`。
 
 ## 尚未提供
 

@@ -1,0 +1,885 @@
+// RFC 8032 Ed25519 signatures and RFC 7748 X25519 key exchange.
+//
+// This file is pure Woozy and belongs to package crypto. It reuses sha512 from
+// the sibling ext.wz file and constant_time_equal from crypto.wz, so it has no
+// C, OpenSSL or operating-system dependency.
+//
+// Field elements modulo p = 2^255 - 19 use sixteen 16-bit limbs held in u64.
+// A product limb is at most 15 * (2^16 - 1)^2 and a folded high limb is at
+// most 15 * 38 * (2^16 - 1)^2, both far below 2^64. Carries are propagated in
+// base 2^16 and the overflow above limb 15 is folded back with 2^256 == 38
+// (mod p). Field values are kept canonical in [0, p - 1] after every
+// operation, which makes the final conditional subtraction simple and keeps
+// every sub operation non-negative.
+//
+// Scalars modulo L = 2^252 + 27742317777372353535851937790883648493 use 16
+// 16-bit limbs and a fixed 512-bit shift-and-subtract reduction. The product
+// in sc_muladd is built in 32 limbs; each limb accumulates at most sixteen
+// products of two 16-bit values, well inside u64.
+//
+// X25519 uses the RFC 7748 Montgomery ladder with a constant-time limb swap.
+// Ed25519 uses the RFC 8032 extended twisted Edwards formulas. Scalar
+// multiplication is a constant-time Montgomery ladder over the group: every
+// bit performs one addition and one doubling, and the conditional swap only
+// exchanges limb words under a full-width mask.
+//
+// Verification rejects non-canonical S (S >= L), non-canonical y (y >= p) in
+// A and R, x == 0 with the sign bit set, and points that are not on the curve.
+// The final comparison is constant_time_equal over the canonical encodings.
+package crypto;
+
+import "std/vec" as vec;
+
+pub enum CurveError {
+    // A seed or private key must be exactly 32 bytes.
+    InvalidSeedLength;
+    // A peer public key or encoded point must be exactly 32 bytes.
+    InvalidKeyLength;
+    // An X25519 scalar must be exactly 32 bytes.
+    InvalidScalarLength;
+    // X25519 produced the all-zero shared secret, which means the peer sent a
+    // small-order point.
+    LowOrderPoint;
+}
+
+const ED_FIELD_LIMBS usize = 16;
+const ED_SCALAR_LIMBS usize = 16;
+const ED_PRODUCT_LIMBS usize = 32;
+const ED_WORD_BASE u64 = 65536;
+const ED_WORD_MASK u64 = 65535;
+
+// A field element modulo 2^255 - 19. The Vec is always sixteen limbs in
+// little-endian base 2^16 and the represented value is in [0, p - 1].
+struct EdField {
+    words Vec[u64];
+}
+
+// An extended twisted Edwards point (X : Y : Z : T) with x = X/Z, y = Y/Z and
+// T = X*Y/Z.
+struct EdPoint {
+    x EdField;
+    y EdField;
+    z EdField;
+    t EdField;
+}
+
+struct EdDecode {
+    ok bool;
+    point EdPoint;
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers for byte vectors.
+// ---------------------------------------------------------------------------
+
+func ed_copy32(source Vec[u8], offset usize) Vec[u8] {
+    let out = vec.make[u8](32,0);
+    for var index usize = 0; index < 32; index += 1 {
+        out[index] = source[offset + index];
+    }
+    return out;
+}
+
+func ed_concat(left Vec[u8], right Vec[u8]) Vec[u8] {
+    let out = vec.make[u8](vec.len(left) + vec.len(right),0);
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        out[index] = left[index];
+    }
+    for var index usize = 0; index < vec.len(right); index += 1 {
+        out[vec.len(left) + index] = right[index];
+    }
+    return out;
+}
+
+func ed_concat3(first Vec[u8], second Vec[u8], third Vec[u8]) Vec[u8] {
+    return ed_concat(ed_concat(first,second),third);
+}
+
+// ed_all_zero is the RFC 7748 constant-time all-zero test: OR every byte and
+// compare once. It is used to detect a small-order X25519 result.
+func ed_all_zero(value Vec[u8]) bool {
+    var combined u8 = 0;
+    for var index usize = 0; index < vec.len(value); index += 1 {
+        combined |= value[index];
+    }
+    return combined == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Field constants and element construction.
+// ---------------------------------------------------------------------------
+
+func ed_l_words() Vec[u64] {
+    let words Vec[u64] = [
+        0xd3ed, 0x5cf5, 0x631a, 0x5812,
+        0x9cd6, 0xa2f7, 0xf9de, 0x14de,
+        0x0, 0x0, 0x0, 0x0,
+        0x0, 0x0, 0x0, 0x1000,
+    ];
+    return words;
+}
+
+func ed_l_bytes() Vec[u8] {
+    let bytes Vec[u8] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0x4e, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    ];
+    return bytes;
+}
+
+func ed_p_bytes() Vec[u8] {
+    let bytes Vec[u8] = [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+    ];
+    return bytes;
+}
+
+func ed_d_words() Vec[u64] {
+    let words Vec[u64] = [
+        0x78a3, 0x1359, 0x4dca, 0x75eb,
+        0xd8ab, 0x4141, 0x0a4d, 0x0070,
+        0xe898, 0x7779, 0x4079, 0x8cc7,
+        0xfe73, 0x2b6f, 0x6cee, 0x5203,
+    ];
+    return words;
+}
+
+func ed_d2_words() Vec[u64] {
+    let words Vec[u64] = [
+        0xf159, 0x26b2, 0x9b94, 0xebd6,
+        0xb156, 0x8283, 0x149a, 0x00e0,
+        0xd130, 0xeef3, 0x80f2, 0x198e,
+        0xfce7, 0x56df, 0xd9dc, 0x2406,
+    ];
+    return words;
+}
+
+func ed_sqrt_m1_words() Vec[u64] {
+    let words Vec[u64] = [
+        0xa0b0, 0x4a0e, 0x1b27, 0xc4ee,
+        0xe478, 0xad2f, 0x1806, 0x2f43,
+        0xd7a7, 0x3dfb, 0x0099, 0x2b4d,
+        0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+    ];
+    return words;
+}
+
+func ed_base_x_words() Vec[u64] {
+    let words Vec[u64] = [
+        0xd51a, 0x8f25, 0x2d60, 0xc956,
+        0xa7b2, 0x9525, 0xc760, 0x692c,
+        0xdc5c, 0xfdd6, 0xe231, 0xc0a4,
+        0x53fe, 0xcd6e, 0x36d3, 0x2169,
+    ];
+    return words;
+}
+
+func ed_base_y_words() Vec[u64] {
+    let words Vec[u64] = [
+        0x6658, 0x6666, 0x6666, 0x6666,
+        0x6666, 0x6666, 0x6666, 0x6666,
+        0x6666, 0x6666, 0x6666, 0x6666,
+        0x6666, 0x6666, 0x6666, 0x6666,
+    ];
+    return words;
+}
+
+func ed_p_minus_2_bytes() Vec[u8] {
+    let bytes Vec[u8] = [
+        0xeb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+    ];
+    return bytes;
+}
+
+func ed_sqrt_exponent_bytes() Vec[u8] {
+    let bytes Vec[u8] = [
+        0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f,
+    ];
+    return bytes;
+}
+
+func ed_field_zero() EdField {
+    return EdField(words: vec.make[u64](ED_FIELD_LIMBS,0));
+}
+
+func ed_field_one() EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    words[0] = 1;
+    return EdField(words: words);
+}
+
+func ed_field_copy(value EdField) EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        words[index] = value.words[index];
+    }
+    return EdField(words: words);
+}
+
+func ed_field_from_words(source Vec[u64]) EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        words[index] = source[index] & ED_WORD_MASK;
+    }
+    return ed_field_canonical(words);
+}
+
+func ed_field_from_bytes(source Vec[u8]) EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        words[index] = u64(source[index * 2]) |
+                       (u64(source[index * 2 + 1]) << 8);
+    }
+    return ed_field_canonical(words);
+}
+
+func ed_field_to_bytes(value EdField) Vec[u8] {
+    let out = vec.make[u8](32,0);
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        let word = value.words[index];
+        out[index * 2] = u8(word & 0xff);
+        out[index * 2 + 1] = u8((word >> 8) & 0xff);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Field arithmetic.
+// ---------------------------------------------------------------------------
+
+// ed_field_carry normalizes base-2^16 limbs and folds the overflow above
+// limb 15 with 2^256 == 38 (mod p). Five passes are more than enough: the
+// first pass bounds limbs 0..14 by 2^16, and after that the only carry into
+// limb 15 is at most one, so the representation reaches its fixed point.
+func ed_field_carry(words Vec[u64]) {
+    for var round usize = 0; round < 5; round += 1 {
+        for var index usize = 0; index < ED_FIELD_LIMBS - 1; index += 1 {
+            let carry = words[index] >> 16;
+            words[index] &= ED_WORD_MASK;
+            words[index + 1] += carry;
+        }
+        let carry = words[ED_FIELD_LIMBS - 1] >> 16;
+        words[ED_FIELD_LIMBS - 1] &= ED_WORD_MASK;
+        words[0] += carry * 38;
+    }
+}
+
+// ed_field_sub_p subtracts p when the current limbs represent a value >= p.
+// The subtraction is done with a full-width mask and no data-dependent
+// branch, so it does not leak the comparison result through control flow.
+func ed_field_sub_p(words Vec[u64]) {
+    let difference = vec.make[u64](ED_FIELD_LIMBS,0);
+    var borrow u64 = 0;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        var p_word u64 = 0xffff;
+        if index == 0 { p_word = 0xffed; }
+        if index == ED_FIELD_LIMBS - 1 { p_word = 0x7fff; }
+        let subtrahend = p_word + borrow;
+        let raw = words[index] + ED_WORD_BASE - subtrahend;
+        difference[index] = raw & ED_WORD_MASK;
+        borrow = 1 - (raw >> 16);
+    }
+    let ge = 1 - borrow;
+    let mask = 0 - ge;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        words[index] = (difference[index] & mask) |
+                       (words[index] & (~mask));
+    }
+}
+
+func ed_field_canonical(words Vec[u64]) EdField {
+    ed_field_carry(words);
+    ed_field_sub_p(words);
+    ed_field_sub_p(words);
+    return EdField(words: words);
+}
+
+func ed_field_add(left EdField, right EdField) EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        words[index] = left.words[index] + right.words[index];
+    }
+    return ed_field_canonical(words);
+}
+
+func ed_field_sub(left EdField, right EdField) EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    // First form left + p. Both operands are canonical, so the sum is below
+    // 2p = 2^256 - 38 and fits in sixteen limbs without a carry out.
+    var carry u64 = 0;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        var p_word u64 = 0xffff;
+        if index == 0 { p_word = 0xffed; }
+        if index == ED_FIELD_LIMBS - 1 { p_word = 0x7fff; }
+        let sum = left.words[index] + p_word + carry;
+        words[index] = sum & ED_WORD_MASK;
+        carry = sum >> 16;
+    }
+    // Now subtract right with a real base-2^16 borrow chain. The previous
+    // limb-wise formula underflowed when right's low limb exceeded p's low
+    // limb (0xffed); propagating the borrow here keeps the result exact.
+    var borrow u64 = 0;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        let subtrahend = right.words[index] + borrow;
+        let raw = words[index] + ED_WORD_BASE - subtrahend;
+        words[index] = raw & ED_WORD_MASK;
+        borrow = 1 - (raw >> 16);
+    }
+    return ed_field_canonical(words);
+}
+
+func ed_field_neg(value EdField) EdField {
+    return ed_field_sub(ed_field_zero(),value);
+}
+
+func ed_field_mul(left EdField, right EdField) EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    for var left_index usize = 0; left_index < ED_FIELD_LIMBS; left_index += 1 {
+        let left_word = left.words[left_index];
+        for var right_index usize = 0; right_index < ED_FIELD_LIMBS; right_index += 1 {
+            let position = left_index + right_index;
+            let product = left_word * right.words[right_index];
+            if position < ED_FIELD_LIMBS {
+                words[position] += product;
+            } else {
+                words[position - ED_FIELD_LIMBS] += product * 38;
+            }
+        }
+    }
+    return ed_field_canonical(words);
+}
+
+func ed_field_mul_small(value EdField, small u64) EdField {
+    let words = vec.make[u64](ED_FIELD_LIMBS,0);
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        words[index] = value.words[index] * small;
+    }
+    return ed_field_canonical(words);
+}
+
+func ed_field_square(value EdField) EdField {
+    return ed_field_mul(value,value);
+}
+
+func ed_field_is_zero(value EdField) bool {
+    var combined u64 = 0;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        combined |= value.words[index];
+    }
+    return combined == 0;
+}
+
+func ed_field_equal(left EdField, right EdField) bool {
+    var difference u64 = 0;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        difference |= left.words[index] ^ right.words[index];
+    }
+    return difference == 0;
+}
+
+// ed_field_pow raises base to a little-endian byte exponent. The exponent is
+// always a public curve constant here, so its bit pattern may drive the
+// branches; the base is not revealed through the loop shape.
+func ed_field_pow(base EdField, exponent Vec[u8]) EdField {
+    var result = ed_field_one();
+    for var bit_index usize = vec.len(exponent) * 8; bit_index > 0; bit_index -= 1 {
+        result = ed_field_square(result);
+        let position = bit_index - 1;
+        let byte_index = position / 8;
+        let bit_offset = position % 8;
+        let bit = (exponent[byte_index] >> bit_offset) & 1;
+        if bit == 1 {
+            result = ed_field_mul(result,base);
+        }
+    }
+    return result;
+}
+
+func ed_field_invert(value EdField) EdField {
+    return ed_field_pow(value,ed_p_minus_2_bytes());
+}
+
+// ed_field_cswap exchanges two field elements under a 0/1 mask. It touches
+// every limb and uses no data-dependent branch.
+func ed_field_cswap(left inout EdField, right inout EdField, swap u64) {
+    let mask = 0 - swap;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        let difference = (left.words[index] ^ right.words[index]) & mask;
+        left.words[index] ^= difference;
+        right.words[index] ^= difference;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended twisted Edwards point arithmetic.
+// ---------------------------------------------------------------------------
+
+func ed_point_identity() EdPoint {
+    return EdPoint(
+        x: ed_field_zero(),
+        y: ed_field_one(),
+        z: ed_field_one(),
+        t: ed_field_zero());
+}
+
+func ed_point_copy(point EdPoint) EdPoint {
+    return EdPoint(
+        x: ed_field_copy(point.x),
+        y: ed_field_copy(point.y),
+        z: ed_field_copy(point.z),
+        t: ed_field_copy(point.t));
+}
+
+func ed_base_point() EdPoint {
+    let x = ed_field_from_words(ed_base_x_words());
+    let y = ed_field_from_words(ed_base_y_words());
+    return EdPoint(
+        x: x,
+        y: y,
+        z: ed_field_one(),
+        t: ed_field_mul(x,y));
+}
+
+// ed_point_add is the complete extended-coordinate addition formula for
+// a = -1 twisted Edwards curves (add-2008-hwcd-3).
+func ed_point_add(left EdPoint, right EdPoint) EdPoint {
+    let a = ed_field_mul(
+        ed_field_sub(left.y,left.x),
+        ed_field_sub(right.y,right.x));
+    let b = ed_field_mul(
+        ed_field_add(left.y,left.x),
+        ed_field_add(right.y,right.x));
+    let c = ed_field_mul(
+        ed_field_mul(left.t,ed_field_from_words(ed_d2_words())),
+        right.t);
+    let d = ed_field_mul(
+        ed_field_mul_small(left.z,2),
+        right.z);
+    let e = ed_field_sub(b,a);
+    let f = ed_field_sub(d,c);
+    let g = ed_field_add(d,c);
+    let h = ed_field_add(b,a);
+    let x3 = ed_field_mul(e,f);
+    let y3 = ed_field_mul(g,h);
+    let z3 = ed_field_mul(f,g);
+    let t3 = ed_field_mul(e,h);
+    return EdPoint(x: x3, y: y3, z: z3, t: t3);
+}
+
+// ed_point_double is the extended-coordinate doubling formula for
+// a = -1 twisted Edwards curves (dbl-2008-hwcd).
+func ed_point_double(point EdPoint) EdPoint {
+    let a = ed_field_square(point.x);
+    let b = ed_field_square(point.y);
+    let c = ed_field_mul_small(ed_field_square(point.z),2);
+    let d = ed_field_neg(a);
+    let sum = ed_field_add(point.x,point.y);
+    let e = ed_field_sub(ed_field_sub(ed_field_square(sum),a),b);
+    let g = ed_field_add(d,b);
+    let f = ed_field_sub(g,c);
+    let h = ed_field_sub(d,b);
+    let x3 = ed_field_mul(e,f);
+    let y3 = ed_field_mul(g,h);
+    let z3 = ed_field_mul(f,g);
+    let t3 = ed_field_mul(e,h);
+    return EdPoint(x: x3, y: y3, z: z3, t: t3);
+}
+
+func ed_point_cswap(left inout EdPoint, right inout EdPoint, swap u64) {
+    let mask = 0 - swap;
+    for var index usize = 0; index < ED_FIELD_LIMBS; index += 1 {
+        let dx = (left.x.words[index] ^ right.x.words[index]) & mask;
+        left.x.words[index] ^= dx;
+        right.x.words[index] ^= dx;
+        let dy = (left.y.words[index] ^ right.y.words[index]) & mask;
+        left.y.words[index] ^= dy;
+        right.y.words[index] ^= dy;
+        let dz = (left.z.words[index] ^ right.z.words[index]) & mask;
+        left.z.words[index] ^= dz;
+        right.z.words[index] ^= dz;
+        let dt = (left.t.words[index] ^ right.t.words[index]) & mask;
+        left.t.words[index] ^= dt;
+        right.t.words[index] ^= dt;
+    }
+}
+
+// ed_scalar_mult is a constant-time Montgomery ladder in the group. Each bit
+// performs one addition and one doubling, and the only selection is a masked
+// limb swap. The scalar is a 32-byte little-endian integer.
+func ed_scalar_mult(scalar Vec[u8], point EdPoint) EdPoint {
+    var lower = ed_point_identity();
+    var upper = ed_point_copy(point);
+    for var bit_index usize = 256; bit_index > 0; bit_index -= 1 {
+        let position = bit_index - 1;
+        let bit = u64((scalar[position / 8] >> u8(position % 8)) & 1);
+        ed_point_cswap(inout lower,inout upper,bit);
+        upper = ed_point_add(lower,upper);
+        lower = ed_point_double(lower);
+        ed_point_cswap(inout lower,inout upper,bit);
+    }
+    return lower;
+}
+
+func ed_point_mul8(point EdPoint) EdPoint {
+    var result = ed_point_double(point);
+    result = ed_point_double(result);
+    result = ed_point_double(result);
+    return result;
+}
+
+func ed_point_encode(point EdPoint) Vec[u8] {
+    let z_inverse = ed_field_invert(point.z);
+    let x = ed_field_mul(point.x,z_inverse);
+    let y = ed_field_mul(point.y,z_inverse);
+    let out = ed_field_to_bytes(y);
+    out[31] |= u8((x.words[0] & 1) << 7);
+    return out;
+}
+
+// ed_bytes_less_than_p compares a 32-byte little-endian integer with p.
+func ed_bytes_less_than_p(value Vec[u8]) bool {
+    let p = ed_p_bytes();
+    for var index usize = 32; index > 0; index -= 1 {
+        let position = index - 1;
+        if value[position] < p[position] { return true; }
+        if value[position] > p[position] { return false; }
+    }
+    return false;
+}
+
+// ed_point_decode implements the strict RFC 8032 section 5.1.3 decoding:
+// y must be below p, the square root must exist, and x == 0 may not carry the
+// sign bit. The returned ok flag is false for every rejected encoding.
+func ed_point_decode(encoded Vec[u8]) EdDecode {
+    let y_bytes = vec.make[u8](32,0);
+    for var index usize = 0; index < 32; index += 1 {
+        y_bytes[index] = encoded[index];
+    }
+    let sign = y_bytes[31] >> 7;
+    y_bytes[31] &= 0x7f;
+    if !ed_bytes_less_than_p(y_bytes) {
+        return EdDecode(ok: false, point: ed_point_identity());
+    }
+
+    let y = ed_field_from_bytes(y_bytes);
+    let y_squared = ed_field_square(y);
+    let u = ed_field_sub(y_squared,ed_field_one());
+    let v = ed_field_add(
+        ed_field_mul(ed_field_from_words(ed_d_words()),y_squared),
+        ed_field_one());
+    if ed_field_is_zero(v) {
+        return EdDecode(ok: false, point: ed_point_identity());
+    }
+
+    let v2 = ed_field_square(v);
+    let v3 = ed_field_mul(v2,v);
+    let v6 = ed_field_square(v3);
+    let v7 = ed_field_mul(v6,v);
+    var x = ed_field_mul(
+        ed_field_mul(u,v3),
+        ed_field_pow(ed_field_mul(u,v7),ed_sqrt_exponent_bytes()));
+    let check = ed_field_mul(v,ed_field_square(x));
+    if ed_field_equal(check,u) {
+        // x is already a square root of u/v.
+    } else if ed_field_equal(check,ed_field_neg(u)) {
+        x = ed_field_mul(x,ed_field_from_words(ed_sqrt_m1_words()));
+    } else {
+        return EdDecode(ok: false, point: ed_point_identity());
+    }
+
+    if ed_field_is_zero(x) && sign == 1 {
+        return EdDecode(ok: false, point: ed_point_identity());
+    }
+    let x_is_odd = x.words[0] & 1;
+    if x_is_odd != u64(sign) {
+        x = ed_field_neg(x);
+    }
+    return EdDecode(
+        ok: true,
+        point: EdPoint(
+            x: x,
+            y: y,
+            z: ed_field_one(),
+            t: ed_field_mul(x,y)));
+}
+
+// ---------------------------------------------------------------------------
+// Scalar arithmetic modulo L.
+// ---------------------------------------------------------------------------
+
+func ed_scalar_to_words(value Vec[u8]) Vec[u64] {
+    let words = vec.make[u64](ED_SCALAR_LIMBS,0);
+    for var index usize = 0; index < ED_SCALAR_LIMBS; index += 1 {
+        words[index] = u64(value[index * 2]) |
+                       (u64(value[index * 2 + 1]) << 8);
+    }
+    return words;
+}
+
+func ed_scalar_to_bytes(words Vec[u64]) Vec[u8] {
+    let out = vec.make[u8](32,0);
+    for var index usize = 0; index < ED_SCALAR_LIMBS; index += 1 {
+        out[index * 2] = u8(words[index] & 0xff);
+        out[index * 2 + 1] = u8((words[index] >> 8) & 0xff);
+    }
+    return out;
+}
+
+// ed_scalar_sub_l subtracts L under a full-width mask when the current
+// remainder is at least L.
+func ed_scalar_sub_l(remainder Vec[u64], l_words Vec[u64]) {
+    let difference = vec.make[u64](ED_SCALAR_LIMBS,0);
+    var borrow u64 = 0;
+    for var index usize = 0; index < ED_SCALAR_LIMBS; index += 1 {
+        let subtrahend = l_words[index] + borrow;
+        let raw = remainder[index] + ED_WORD_BASE - subtrahend;
+        difference[index] = raw & ED_WORD_MASK;
+        borrow = 1 - (raw >> 16);
+    }
+    let ge = 1 - borrow;
+    let mask = 0 - ge;
+    for var index usize = 0; index < ED_SCALAR_LIMBS; index += 1 {
+        remainder[index] = (difference[index] & mask) |
+                           (remainder[index] & (~mask));
+    }
+}
+
+// ed_scalar_reduce_words reduces a little-endian base-2^16 integer of
+// bit_count bits modulo L. It processes bits from most significant to least
+// significant and performs the fixed comparison/subtraction after each bit.
+func ed_scalar_reduce_words(words Vec[u64], bit_count usize) Vec[u8] {
+    let l_words = ed_l_words();
+    let remainder = vec.make[u64](ED_SCALAR_LIMBS,0);
+    for var bit_index usize = bit_count; bit_index > 0; bit_index -= 1 {
+        let position = bit_index - 1;
+        let bit = (words[position / 16] >> u64(position % 16)) & 1;
+        var carry = bit;
+        for var index usize = 0; index < ED_SCALAR_LIMBS; index += 1 {
+            let shifted = (remainder[index] << 1) | carry;
+            remainder[index] = shifted & ED_WORD_MASK;
+            carry = shifted >> 16;
+        }
+        ed_scalar_sub_l(remainder,l_words);
+    }
+    return ed_scalar_to_bytes(remainder);
+}
+
+// ed_scalar_reduce64 reduces a 64-byte SHA-512 digest modulo L.
+func ed_scalar_reduce64(digest Vec[u8]) Vec[u8] {
+    let words = vec.make[u64](ED_PRODUCT_LIMBS,0);
+    for var index usize = 0; index < ED_PRODUCT_LIMBS; index += 1 {
+        words[index] = u64(digest[index * 2]) |
+                       (u64(digest[index * 2 + 1]) << 8);
+    }
+    return ed_scalar_reduce_words(words,512);
+}
+
+// ed_scalar_muladd computes (a * b + c) mod L. a, b and c are 32-byte
+// little-endian integers, normally already below L.
+func ed_scalar_muladd(a Vec[u8], b Vec[u8], c Vec[u8]) Vec[u8] {
+    let a_words = ed_scalar_to_words(a);
+    let b_words = ed_scalar_to_words(b);
+    let c_words = ed_scalar_to_words(c);
+    let product = vec.make[u64](ED_PRODUCT_LIMBS,0);
+    for var left_index usize = 0; left_index < ED_SCALAR_LIMBS; left_index += 1 {
+        for var right_index usize = 0; right_index < ED_SCALAR_LIMBS; right_index += 1 {
+            product[left_index + right_index] +=
+                a_words[left_index] * b_words[right_index];
+        }
+    }
+    for var index usize = 0; index < ED_SCALAR_LIMBS; index += 1 {
+        product[index] += c_words[index];
+    }
+    for var index usize = 0; index < ED_PRODUCT_LIMBS - 1; index += 1 {
+        let carry = product[index] >> 16;
+        product[index] &= ED_WORD_MASK;
+        product[index + 1] += carry;
+    }
+    product[ED_PRODUCT_LIMBS - 1] &= ED_WORD_MASK;
+    return ed_scalar_reduce_words(product,512);
+}
+
+// ed_scalar_is_canonical applies the strict S < L test in little-endian byte
+// order. Equality is rejected because RFC 8032 requires S to be canonical.
+func ed_scalar_is_canonical(value Vec[u8]) bool {
+    let l_bytes = ed_l_bytes();
+    for var index usize = 32; index > 0; index -= 1 {
+        let position = index - 1;
+        if value[position] < l_bytes[position] { return true; }
+        if value[position] > l_bytes[position] { return false; }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Key derivation and signing.
+// ---------------------------------------------------------------------------
+
+func ed_clamped_scalar(hash Vec[u8]) Vec[u8] {
+    let scalar = vec.make[u8](32,0);
+    for var index usize = 0; index < 32; index += 1 {
+        scalar[index] = hash[index];
+    }
+    scalar[0] &= 248;
+    scalar[31] &= 127;
+    scalar[31] |= 64;
+    return scalar;
+}
+
+func ed_hash_prefix(hash Vec[u8]) Vec[u8] {
+    return ed_copy32(hash,32);
+}
+
+pub func ed25519_public_key(seed Vec[u8]) Vec[u8] throws CurveError {
+    if vec.len(seed) != 32 {
+        throw CurveError.InvalidSeedLength;
+    }
+    let hash = sha512(seed);
+    let scalar = ed_clamped_scalar(hash);
+    let public_point = ed_scalar_mult(scalar,ed_base_point());
+    return ed_point_encode(public_point);
+}
+
+pub func ed25519_sign(seed Vec[u8], message Vec[u8]) Vec[u8] throws CurveError {
+    if vec.len(seed) != 32 {
+        throw CurveError.InvalidSeedLength;
+    }
+    let hash = sha512(seed);
+    let scalar = ed_clamped_scalar(hash);
+    let prefix = ed_hash_prefix(hash);
+    let base = ed_base_point();
+
+    let public_point = ed_scalar_mult(scalar,base);
+    let public_key = ed_point_encode(public_point);
+
+    let nonce = ed_scalar_reduce64(sha512(ed_concat(prefix,message)));
+    let nonce_point = ed_scalar_mult(nonce,base);
+    let encoded_nonce = ed_point_encode(nonce_point);
+
+    let challenge = ed_scalar_reduce64(
+        sha512(ed_concat3(encoded_nonce,public_key,message)));
+    let response = ed_scalar_muladd(challenge,scalar,nonce);
+    return ed_concat(encoded_nonce,response);
+}
+
+pub func ed25519_verify(public_key Vec[u8], message Vec[u8],
+                        signature Vec[u8]) bool {
+    if vec.len(public_key) != 32 { return false; }
+    if vec.len(signature) != 64 { return false; }
+
+    let encoded_nonce = ed_copy32(signature,0);
+    let encoded_response = ed_copy32(signature,32);
+    if !ed_scalar_is_canonical(encoded_response) { return false; }
+
+    let public_decoded = ed_point_decode(public_key);
+    if !public_decoded.ok { return false; }
+    let nonce_decoded = ed_point_decode(encoded_nonce);
+    if !nonce_decoded.ok { return false; }
+
+    let challenge = ed_scalar_reduce64(
+        sha512(ed_concat3(encoded_nonce,public_key,message)));
+    let base = ed_base_point();
+    let left = ed_scalar_mult(encoded_response,base);
+    let right = ed_point_add(
+        nonce_decoded.point,
+        ed_scalar_mult(challenge,public_decoded.point));
+    let left_eight = ed_point_mul8(left);
+    let right_eight = ed_point_mul8(right);
+    return constant_time_equal(
+        ed_point_encode(left_eight),
+        ed_point_encode(right_eight));
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7748 X25519.
+// ---------------------------------------------------------------------------
+
+func ed_x25519_bytes(scalar Vec[u8], peer_public Vec[u8]) Vec[u8] {
+    let clamped = vec.make[u8](32,0);
+    for var index usize = 0; index < 32; index += 1 {
+        clamped[index] = scalar[index];
+    }
+    clamped[0] &= 248;
+    clamped[31] &= 127;
+    clamped[31] |= 64;
+
+    let peer = vec.make[u8](32,0);
+    for var index usize = 0; index < 32; index += 1 {
+        peer[index] = peer_public[index];
+    }
+    // RFC 7748 masks the most significant bit and then reduces modulo p.
+    peer[31] &= 0x7f;
+
+    let x1 = ed_field_from_bytes(peer);
+    var x2 = ed_field_one();
+    var z2 = ed_field_zero();
+    var x3 = ed_field_from_bytes(peer);
+    var z3 = ed_field_one();
+    var swap u64 = 0;
+    for var bit_index usize = 255; bit_index > 0; bit_index -= 1 {
+        let position = bit_index - 1;
+        let bit = u64((clamped[position / 8] >> u8(position % 8)) & 1);
+        swap ^= bit;
+        ed_field_cswap(inout x2,inout x3,swap);
+        ed_field_cswap(inout z2,inout z3,swap);
+        swap = bit;
+
+        let a = ed_field_add(x2,z2);
+        let aa = ed_field_square(a);
+        let b = ed_field_sub(x2,z2);
+        let bb = ed_field_square(b);
+        let e = ed_field_sub(aa,bb);
+        let c = ed_field_add(x3,z3);
+        let d = ed_field_sub(x3,z3);
+        let da = ed_field_mul(d,a);
+        let cb = ed_field_mul(c,b);
+        let da_plus_cb = ed_field_add(da,cb);
+        let da_minus_cb = ed_field_sub(da,cb);
+        x3 = ed_field_square(da_plus_cb);
+        z3 = ed_field_mul(x1,ed_field_square(da_minus_cb));
+        x2 = ed_field_mul(aa,bb);
+        z2 = ed_field_mul(
+            e,
+            ed_field_add(aa,ed_field_mul_small(e,121665)));
+    }
+    ed_field_cswap(inout x2,inout x3,swap);
+    ed_field_cswap(inout z2,inout z3,swap);
+    let result = ed_field_mul(x2,ed_field_invert(z2));
+    return ed_field_to_bytes(result);
+}
+
+pub func x25519(scalar Vec[u8], peer_public Vec[u8]) Vec[u8] throws CurveError {
+    if vec.len(scalar) != 32 {
+        throw CurveError.InvalidScalarLength;
+    }
+    if vec.len(peer_public) != 32 {
+        throw CurveError.InvalidKeyLength;
+    }
+    return ed_x25519_bytes(scalar,peer_public);
+}
+
+pub func x25519_checked(scalar Vec[u8],
+                        peer_public Vec[u8]) Vec[u8] throws CurveError {
+    let shared = x25519(scalar,peer_public);
+    if ed_all_zero(shared) {
+        throw CurveError.LowOrderPoint;
+    }
+    return shared;
+}
+
+pub func x25519_base(scalar Vec[u8]) Vec[u8] throws CurveError {
+    let basepoint = vec.make[u8](32,0);
+    basepoint[0] = 9;
+    return x25519(scalar,basepoint);
+}

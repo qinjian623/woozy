@@ -1,0 +1,724 @@
+// CBOR (RFC 8949) encoder and decoder over Vec[u8].
+//
+// Value models every CBOR data item without narrowing. Unsigned and Negative
+// stay in the u64 domain, so the whole major-type-1 range (-1 .. -2^64) is
+// representable; from_i64/as_i64 bridge to the signed domain and report
+// Error.IntegerRange instead of overflowing.
+//
+// decode accepts definite-length and indefinite-length byte strings, text
+// strings, arrays and maps, including the 0xff break marker. Each indefinite
+// text chunk must be well-formed UTF-8 on its own, as RFC 8949 requires, and a
+// chunk with the wrong major type is reported as Error.InvalidChunkType.
+// Trailing bytes, truncated input, unclosed indefinite items, invalid UTF-8,
+// the reserved simple values 24..31 and the reserved additional-information
+// values 28..30 are rejected with typed errors.
+//
+// decode_limited bounds nesting depth and the number of decoded data items.
+// Byte and text lengths are checked against the remaining input before any
+// buffer is allocated, so a tiny input that declares a huge length reports
+// Error.UnexpectedEof and never allocates.
+//
+// encode emits the shortest argument form for integers and the preferred
+// floating-point form: the value is encoded as float16, float32 or float64
+// only when that form preserves it exactly (NaN uses the canonical half NaN
+// 0xf97e00). encode_canonical additionally sorts map entries by their encoded
+// key bytes and rejects maps whose keys encode to the same bytes with
+// Error.DuplicateMapKey, following RFC 8949 section 4.2.
+//
+// Floats are converted bit-exactly through std/math frexp/ldexp; the module is
+// pure Woozy and needs no OS access.
+package cbor;
+
+import "std/box" as box;
+import "std/math" as math;
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub const DEFAULT_MAX_DEPTH usize = 128;
+pub const DEFAULT_MAX_ITEMS usize = 1048576;
+
+pub enum Error {
+    UnexpectedEof;
+    TrailingBytes;
+    InvalidAdditionalInfo;
+    InvalidBreak;
+    InvalidUtf8;
+    InvalidSimpleValue;
+    InvalidChunkType;
+    DepthLimit;
+    LengthLimit;
+    IntegerRange;
+    DuplicateMapKey;
+}
+
+pub enum Value {
+    Unsigned(value u64);
+    Negative(magnitude u64);
+    Bytes(data Vec[u8]);
+    Text(data string);
+    Array(items Vec[Value]);
+    Map(entries Vec[MapEntry]);
+    Tag(number u64, content box.Box[Value]);
+    Bool(value bool);
+    Null;
+    Undefined;
+    Simple(value u8);
+    Float(value f64);
+}
+
+pub struct MapEntry {
+    pub key Value;
+    pub value Value;
+}
+
+// ---------------------------------------------------------------------------
+// Signed helpers
+// ---------------------------------------------------------------------------
+
+pub func from_i64(n i64) Value {
+    if n >= 0 { return Value.Unsigned(u64(n)); }
+    return Value.Negative(u64(-(n + 1)));
+}
+
+pub func as_i64(value Value) i64 throws Error {
+    switch value {
+        case Value.Unsigned(item): {
+            if item > 9223372036854775807 { throw Error.IntegerRange; }
+            return i64(item);
+        }
+        case Value.Negative(magnitude): {
+            if magnitude > 9223372036854775807 { throw Error.IntegerRange; }
+            return -1 - i64(magnitude);
+        }
+        case Value.Bool(_): { throw Error.IntegerRange; }
+        case Value.Null: { throw Error.IntegerRange; }
+        case Value.Undefined: { throw Error.IntegerRange; }
+        case Value.Simple(_): { throw Error.IntegerRange; }
+        case Value.Float(_): { throw Error.IntegerRange; }
+        case Value.Bytes(_): { throw Error.IntegerRange; }
+        case Value.Text(_): { throw Error.IntegerRange; }
+        case Value.Array(_): { throw Error.IntegerRange; }
+        case Value.Map(_): { throw Error.IntegerRange; }
+        case Value.Tag(_, _): { throw Error.IntegerRange; }
+    }
+}
+
+pub func as_u64(value Value) u64 throws Error {
+    switch value {
+        case Value.Unsigned(item): return item;
+        case Value.Negative(_): { throw Error.IntegerRange; }
+        case Value.Bool(_): { throw Error.IntegerRange; }
+        case Value.Null: { throw Error.IntegerRange; }
+        case Value.Undefined: { throw Error.IntegerRange; }
+        case Value.Simple(_): { throw Error.IntegerRange; }
+        case Value.Float(_): { throw Error.IntegerRange; }
+        case Value.Bytes(_): { throw Error.IntegerRange; }
+        case Value.Text(_): { throw Error.IntegerRange; }
+        case Value.Array(_): { throw Error.IntegerRange; }
+        case Value.Map(_): { throw Error.IntegerRange; }
+        case Value.Tag(_, _): { throw Error.IntegerRange; }
+    }
+}
+
+// map_get finds the first entry whose key is a text string equal to key_text.
+pub func map_get(entries Vec[MapEntry], key_text string) option.Option[Value] {
+    for entry in entries {
+        switch entry.key {
+            case Value.Text(item): {
+                if item == key_text { return option.Option[Value].Some(entry.value); }
+            }
+            case Value.Unsigned(_): {}
+            case Value.Negative(_): {}
+            case Value.Bytes(_): {}
+            case Value.Array(_): {}
+            case Value.Map(_): {}
+            case Value.Tag(_, _): {}
+            case Value.Bool(_): {}
+            case Value.Null: {}
+            case Value.Undefined: {}
+            case Value.Simple(_): {}
+            case Value.Float(_): {}
+        }
+    }
+    return option.Option[Value].None;
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+func push_u32_be(out Vec[u8], value u32) {
+    vec.push(out, u8((value >> 24) & 0xff));
+    vec.push(out, u8((value >> 16) & 0xff));
+    vec.push(out, u8((value >> 8) & 0xff));
+    vec.push(out, u8(value & 0xff));
+}
+
+func push_u64_be(out Vec[u8], value u64) {
+    vec.push(out, u8((value >> 56) & 0xff));
+    vec.push(out, u8((value >> 48) & 0xff));
+    vec.push(out, u8((value >> 40) & 0xff));
+    vec.push(out, u8((value >> 32) & 0xff));
+    vec.push(out, u8((value >> 24) & 0xff));
+    vec.push(out, u8((value >> 16) & 0xff));
+    vec.push(out, u8((value >> 8) & 0xff));
+    vec.push(out, u8(value & 0xff));
+}
+
+// ---------------------------------------------------------------------------
+// Floating point: exact bit-level conversion without compiler intrinsics
+// ---------------------------------------------------------------------------
+
+func infinity() f64 {
+    return math.ldexp(1.0, 1024);
+}
+
+func not_a_number() f64 {
+    let value = infinity();
+    return value - value;
+}
+
+func decode_f16(bits u16) f64 {
+    let negative = (bits & 0x8000) != 0;
+    let exponent = (bits >> 10) & 0x1f;
+    let fraction = bits & 0x03ff;
+    var value f64 = 0.0;
+    if exponent == 0x1f {
+        if fraction == 0 { value = infinity(); }
+        else { value = not_a_number(); }
+    } else if exponent == 0 {
+        value = math.ldexp(f64(fraction), -24);
+    } else {
+        value = math.ldexp(f64(0x0400 + u32(fraction)), i32(exponent) - 25);
+    }
+    if negative { return -value; }
+    return value;
+}
+
+func decode_f32(bits u32) f64 {
+    let negative = (bits & 0x80000000) != 0;
+    let exponent = (bits >> 23) & 0xff;
+    let fraction = bits & 0x007fffff;
+    var value f64 = 0.0;
+    if exponent == 0xff {
+        if fraction == 0 { value = infinity(); }
+        else { value = not_a_number(); }
+    } else if exponent == 0 {
+        value = math.ldexp(f64(fraction), -149);
+    } else {
+        value = math.ldexp(f64(0x00800000 + fraction), i32(exponent) - 150);
+    }
+    if negative { return -value; }
+    return value;
+}
+
+func decode_f64(bits u64) f64 {
+    let negative = (bits & 0x8000000000000000) != 0;
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & 0x000fffffffffffff;
+    var value f64 = 0.0;
+    if exponent == 0x7ff {
+        if fraction == 0 { value = infinity(); }
+        else { value = not_a_number(); }
+    } else if exponent == 0 {
+        value = math.ldexp(f64(fraction), -1074);
+    } else {
+        value = math.ldexp(f64(0x0010000000000000 + fraction), i32(exponent) - 1075);
+    }
+    if negative { return -value; }
+    return value;
+}
+
+// f64_bits rebuilds the IEEE 754 bit pattern through frexp/ldexp. All scaling
+// steps are exact powers of two inside the f64 exponent range.
+func f64_bits(value f64) u64 {
+    var sign u64 = 0;
+    if math.signbit(value) { sign = 0x8000000000000000; }
+    if value == 0.0 { return sign; }
+    if math.isnan(value) { return sign | 0x7ff8000000000000; }
+    if math.isinf(value) { return sign | 0x7ff0000000000000; }
+    let magnitude = math.fabs(value);
+    let parts = math.frexp(magnitude);
+    let m = parts.fraction * 2.0;
+    let exponent = parts.exponent - 1;
+    if exponent >= -1022 {
+        let mantissa = u64(math.ldexp(m - 1.0, 52));
+        let field = u64(exponent + 1023);
+        return sign | (field << 52) | (mantissa & 0x000fffffffffffff);
+    }
+    let fraction = u64(math.ldexp(m, exponent + 1074));
+    return sign | fraction;
+}
+
+// f16_bits_exact returns the half-precision bit pattern when value is exactly
+// representable, including signed zero and infinity; otherwise -1.
+func f16_bits_exact(value f64) i64 {
+    var sign i64 = 0;
+    if math.signbit(value) { sign = 0x8000; }
+    if value == 0.0 { return sign; }
+    if math.isinf(value) { return sign | 0x7c00; }
+    if math.isnan(value) { return sign | 0x7e00; }
+    let magnitude = math.fabs(value);
+    let parts = math.frexp(magnitude);
+    let m = parts.fraction * 2.0;
+    let exponent = parts.exponent - 1;
+    if exponent > 15 { return -1; }
+    if exponent >= -14 {
+        let scaled = math.ldexp(m - 1.0, 10);
+        if scaled != math.floor(scaled) { return -1; }
+        let mantissa = i64(scaled);
+        if mantissa < 0 || mantissa > 1023 { return -1; }
+        return sign | (i64(exponent + 15) << 10) | mantissa;
+    }
+    if exponent < -24 { return -1; }
+    let scaled = math.ldexp(m, exponent + 24);
+    if scaled != math.floor(scaled) { return -1; }
+    let fraction = i64(scaled);
+    if fraction <= 0 || fraction > 1023 { return -1; }
+    return sign | fraction;
+}
+
+// f32_bits_exact returns the single-precision bit pattern when value is
+// exactly representable, including signed zero and infinity; otherwise -1.
+func f32_bits_exact(value f64) i64 {
+    var sign i64 = 0;
+    if math.signbit(value) { sign = 0x80000000; }
+    if value == 0.0 { return sign; }
+    if math.isinf(value) { return sign | 0x7f800000; }
+    if math.isnan(value) { return sign | 0x7fc00000; }
+    let magnitude = math.fabs(value);
+    let parts = math.frexp(magnitude);
+    let m = parts.fraction * 2.0;
+    let exponent = parts.exponent - 1;
+    if exponent > 127 { return -1; }
+    if exponent >= -126 {
+        let scaled = math.ldexp(m - 1.0, 23);
+        if scaled != math.floor(scaled) { return -1; }
+        let mantissa = i64(scaled);
+        if mantissa < 0 || mantissa > 0x007fffff { return -1; }
+        return sign | (i64(exponent + 127) << 23) | mantissa;
+    }
+    if exponent < -149 { return -1; }
+    let scaled = math.ldexp(m, exponent + 149);
+    if scaled != math.floor(scaled) { return -1; }
+    let fraction = i64(scaled);
+    if fraction <= 0 || fraction > 0x007fffff { return -1; }
+    return sign | fraction;
+}
+
+func write_float(out Vec[u8], value f64) {
+    if math.isnan(value) {
+        vec.push(out, 0xf9);
+        vec.push(out, 0x7e);
+        vec.push(out, 0x00);
+        return;
+    }
+    let half = f16_bits_exact(value);
+    if half >= 0 {
+        vec.push(out, 0xf9);
+        vec.push(out, u8((half >> 8) & 0xff));
+        vec.push(out, u8(half & 0xff));
+        return;
+    }
+    let single = f32_bits_exact(value);
+    if single >= 0 {
+        vec.push(out, 0xfa);
+        push_u32_be(out, u32(single));
+        return;
+    }
+    vec.push(out, 0xfb);
+    push_u64_be(out, f64_bits(value));
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+func write_argument(out Vec[u8], major u8, argument u64) {
+    let base = major << 5;
+    if argument < 24 {
+        vec.push(out, base | u8(argument));
+    } else if argument <= 0xff {
+        vec.push(out, base | 24);
+        vec.push(out, u8(argument));
+    } else if argument <= 0xffff {
+        vec.push(out, base | 25);
+        vec.push(out, u8(argument >> 8));
+        vec.push(out, u8(argument & 0xff));
+    } else if argument <= 0xffffffff {
+        vec.push(out, base | 26);
+        push_u32_be(out, u32(argument));
+    } else {
+        vec.push(out, base | 27);
+        push_u64_be(out, argument);
+    }
+}
+
+func bytes_equal(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func compare_bytes(left Vec[u8], right Vec[u8]) i32 {
+    var limit = vec.len(left);
+    if vec.len(right) < limit { limit = vec.len(right); }
+    for var index usize = 0; index < limit; index += 1 {
+        if left[index] < right[index] { return -1; }
+        if left[index] > right[index] { return 1; }
+    }
+    if vec.len(left) < vec.len(right) { return -1; }
+    if vec.len(left) > vec.len(right) { return 1; }
+    return 0;
+}
+
+struct EncodedEntry {
+    key Vec[u8];
+    value Value;
+}
+
+func sort_encoded(entries Vec[EncodedEntry]) {
+    for var index usize = 1; index < vec.len(entries); index += 1 {
+        let current = entries[index];
+        var position = index;
+        for position > 0 && compare_bytes(entries[position - 1].key, current.key) > 0 {
+            entries[position] = entries[position - 1];
+            position -= 1;
+        }
+        entries[position] = current;
+    }
+}
+
+func write_canonical_map(out Vec[u8], entries Vec[MapEntry], depth usize) throws Error {
+    let encoded = vec.empty[EncodedEntry]();
+    for entry in entries {
+        let key = vec.empty[u8]();
+        write_value(key, entry.key, true, depth + 1);
+        vec.push(encoded, EncodedEntry(key:key, value:entry.value));
+    }
+    sort_encoded(encoded);
+    for var index usize = 1; index < vec.len(encoded); index += 1 {
+        if bytes_equal(encoded[index - 1].key, encoded[index].key) {
+            throw Error.DuplicateMapKey;
+        }
+    }
+    write_argument(out, 5, u64(vec.len(encoded)));
+    for entry in encoded {
+        for byte in entry.key { vec.push(out, byte); }
+        write_value(out, entry.value, true, depth + 1);
+    }
+}
+
+func write_value(out Vec[u8], value Value, canonical bool, depth usize) throws Error {
+    switch value {
+        case Value.Unsigned(item): write_argument(out, 0, item);
+        case Value.Negative(magnitude): write_argument(out, 1, magnitude);
+        case Value.Bytes(data): {
+            write_argument(out, 2, u64(vec.len(data)));
+            for byte in data { vec.push(out, byte); }
+        }
+        case Value.Text(item): {
+            let data = text.bytes(item);
+            write_argument(out, 3, u64(vec.len(data)));
+            for byte in data { vec.push(out, byte); }
+        }
+        case Value.Array(items): {
+            if depth >= DEFAULT_MAX_DEPTH { throw Error.DepthLimit; }
+            write_argument(out, 4, u64(vec.len(items)));
+            for item in items { write_value(out, item, canonical, depth + 1); }
+        }
+        case Value.Map(entries): {
+            if depth >= DEFAULT_MAX_DEPTH { throw Error.DepthLimit; }
+            if canonical {
+                write_canonical_map(out, entries, depth);
+            } else {
+                write_argument(out, 5, u64(vec.len(entries)));
+                for entry in entries {
+                    write_value(out, entry.key, false, depth + 1);
+                    write_value(out, entry.value, false, depth + 1);
+                }
+            }
+        }
+        case Value.Tag(number, content): {
+            if depth >= DEFAULT_MAX_DEPTH { throw Error.DepthLimit; }
+            write_argument(out, 6, number);
+            write_value(out, box.get(content), canonical, depth + 1);
+        }
+        case Value.Bool(item): {
+            if item { vec.push(out, 0xf5); }
+            else { vec.push(out, 0xf4); }
+        }
+        case Value.Null: vec.push(out, 0xf6);
+        case Value.Undefined: vec.push(out, 0xf7);
+        case Value.Simple(item): {
+            if item < 20 {
+                vec.push(out, 0xe0 | item);
+            } else if item >= 32 {
+                vec.push(out, 0xf8);
+                vec.push(out, item);
+            } else {
+                throw Error.InvalidSimpleValue;
+            }
+        }
+        case Value.Float(item): write_float(out, item);
+    }
+}
+
+pub func encode(value Value) Vec[u8] throws Error {
+    let out = vec.empty[u8]();
+    write_value(out, value, false, 0);
+    return out;
+}
+
+pub func encode_canonical(value Value) Vec[u8] throws Error {
+    let out = vec.empty[u8]();
+    write_value(out, value, true, 0);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+struct Decoder {
+    data Vec[u8];
+    pos usize;
+    max_depth usize;
+    max_items usize;
+    items usize;
+}
+
+func peek_byte(dec inout Decoder) u8 throws Error {
+    if dec.pos >= vec.len(dec.data) { throw Error.UnexpectedEof; }
+    return dec.data[dec.pos];
+}
+
+func read_byte(dec inout Decoder) u8 throws Error {
+    if dec.pos >= vec.len(dec.data) { throw Error.UnexpectedEof; }
+    let value = dec.data[dec.pos];
+    dec.pos += 1;
+    return value;
+}
+
+func read_uint(dec inout Decoder, ai u8) u64 throws Error {
+    if ai <= 23 { return u64(ai); }
+    if ai == 24 { return u64(read_byte(inout dec)); }
+    if ai == 25 {
+        let high = u64(read_byte(inout dec));
+        let low = u64(read_byte(inout dec));
+        return (high << 8) | low;
+    }
+    if ai == 26 {
+        var value u64 = 0;
+        for var index usize = 0; index < 4; index += 1 {
+            value = (value << 8) | u64(read_byte(inout dec));
+        }
+        return value;
+    }
+    if ai == 27 {
+        var value u64 = 0;
+        for var index usize = 0; index < 8; index += 1 {
+            value = (value << 8) | u64(read_byte(inout dec));
+        }
+        return value;
+    }
+    throw Error.InvalidAdditionalInfo;
+}
+
+func read_data(dec inout Decoder, length u64) Vec[u8] throws Error {
+    let remaining = vec.len(dec.data) - dec.pos;
+    if length > u64(remaining) { throw Error.UnexpectedEof; }
+    let count = usize(length);
+    let start = dec.pos;
+    dec.pos = start + count;
+    return dec.data[start:dec.pos];
+}
+
+func decode_utf8(data Vec[u8]) string throws Error {
+    try {
+        return text.from_bytes(data);
+    } catch error text.Error {
+        throw Error.InvalidUtf8;
+    }
+}
+
+func decode_indefinite_bytes(dec inout Decoder) Vec[u8] throws Error {
+    let out = vec.empty[u8]();
+    for {
+        let initial = read_byte(inout dec);
+        if initial == 0xff { return out; }
+        let major = initial >> 5;
+        let ai = initial & 31;
+        if major != 2 || ai == 31 { throw Error.InvalidChunkType; }
+        let length = read_uint(inout dec, ai);
+        let chunk = read_data(inout dec, length);
+        for byte in chunk { vec.push(out, byte); }
+    }
+}
+
+func decode_indefinite_text(dec inout Decoder) string throws Error {
+    let out = vec.empty[u8]();
+    for {
+        let initial = read_byte(inout dec);
+        if initial == 0xff { return decode_utf8(out); }
+        let major = initial >> 5;
+        let ai = initial & 31;
+        if major != 3 || ai == 31 { throw Error.InvalidChunkType; }
+        let length = read_uint(inout dec, ai);
+        let chunk = read_data(inout dec, length);
+        // Each chunk must be well-formed UTF-8 by itself.
+        let ignored = decode_utf8(chunk);
+        for byte in chunk { vec.push(out, byte); }
+    }
+}
+
+func decode_array(dec inout Decoder, ai u8, depth usize) Value throws Error {
+    if depth >= dec.max_depth { throw Error.DepthLimit; }
+    let items = vec.empty[Value]();
+    if ai == 31 {
+        for {
+            let next = peek_byte(inout dec);
+            if next == 0xff {
+                dec.pos += 1;
+                return Value.Array(items);
+            }
+            vec.push(items, decode_item(inout dec, depth + 1));
+        }
+    }
+    let length = read_uint(inout dec, ai);
+    let remaining_bytes = vec.len(dec.data) - dec.pos;
+    if length > u64(remaining_bytes) { throw Error.UnexpectedEof; }
+    // Budget check before reserve: every element consumes one item.
+    if dec.items > dec.max_items { throw Error.LengthLimit; }
+    let remaining_items = dec.max_items - dec.items;
+    if length > u64(remaining_items) { throw Error.LengthLimit; }
+    vec.reserve(items, usize(length));
+    for var index usize = 0; index < usize(length); index += 1 {
+        vec.push(items, decode_item(inout dec, depth + 1));
+    }
+    return Value.Array(items);
+}
+
+func decode_map(dec inout Decoder, ai u8, depth usize) Value throws Error {
+    if depth >= dec.max_depth { throw Error.DepthLimit; }
+    let entries = vec.empty[MapEntry]();
+    if ai == 31 {
+        for {
+            let next = peek_byte(inout dec);
+            if next == 0xff {
+                dec.pos += 1;
+                return Value.Map(entries);
+            }
+            let key = decode_item(inout dec, depth + 1);
+            let marker = peek_byte(inout dec);
+            if marker == 0xff { throw Error.InvalidBreak; }
+            let value = decode_item(inout dec, depth + 1);
+            vec.push(entries, MapEntry(key:key, value:value));
+        }
+    }
+    let length = read_uint(inout dec, ai);
+    let remaining_bytes = vec.len(dec.data) - dec.pos;
+    // Each map entry needs a one-byte key and a one-byte value at minimum.
+    if length > u64(remaining_bytes / 2) { throw Error.UnexpectedEof; }
+    // Budget check before reserve: each entry consumes a key and a value item.
+    if dec.items > dec.max_items { throw Error.LengthLimit; }
+    let remaining_items = dec.max_items - dec.items;
+    if length > u64(remaining_items / 2) { throw Error.LengthLimit; }
+    vec.reserve(entries, usize(length));
+    for var index usize = 0; index < usize(length); index += 1 {
+        let key = decode_item(inout dec, depth + 1);
+        let value = decode_item(inout dec, depth + 1);
+        vec.push(entries, MapEntry(key:key, value:value));
+    }
+    return Value.Map(entries);
+}
+
+func decode_tag(dec inout Decoder, ai u8, depth usize) Value throws Error {
+    if ai == 31 { throw Error.InvalidAdditionalInfo; }
+    let number = read_uint(inout dec, ai);
+    if depth >= dec.max_depth { throw Error.DepthLimit; }
+    let content = decode_item(inout dec, depth + 1);
+    return Value.Tag(number, box.new[Value](content));
+}
+
+func decode_simple(dec inout Decoder, ai u8) Value throws Error {
+    if ai <= 19 { return Value.Simple(ai); }
+    if ai == 20 { return Value.Bool(false); }
+    if ai == 21 { return Value.Bool(true); }
+    if ai == 22 { return Value.Null; }
+    if ai == 23 { return Value.Undefined; }
+    if ai == 24 {
+        let item = read_byte(inout dec);
+        if item < 32 { throw Error.InvalidSimpleValue; }
+        return Value.Simple(item);
+    }
+    if ai == 25 {
+        let high = u16(read_byte(inout dec));
+        let low = u16(read_byte(inout dec));
+        return Value.Float(decode_f16((high << 8) | low));
+    }
+    if ai == 26 {
+        var bits u32 = 0;
+        for var index usize = 0; index < 4; index += 1 {
+            bits = (bits << 8) | u32(read_byte(inout dec));
+        }
+        return Value.Float(decode_f32(bits));
+    }
+    if ai == 27 {
+        var bits u64 = 0;
+        for var index usize = 0; index < 8; index += 1 {
+            bits = (bits << 8) | u64(read_byte(inout dec));
+        }
+        return Value.Float(decode_f64(bits));
+    }
+    if ai == 31 { throw Error.InvalidBreak; }
+    throw Error.InvalidAdditionalInfo;
+}
+
+func decode_item(dec inout Decoder, depth usize) Value throws Error {
+    if dec.items >= dec.max_items { throw Error.LengthLimit; }
+    dec.items += 1;
+    let initial = read_byte(inout dec);
+    let major = initial >> 5;
+    let ai = initial & 31;
+    switch major {
+        case 0: {
+            if ai == 31 { throw Error.InvalidAdditionalInfo; }
+            return Value.Unsigned(read_uint(inout dec, ai));
+        }
+        case 1: {
+            if ai == 31 { throw Error.InvalidAdditionalInfo; }
+            return Value.Negative(read_uint(inout dec, ai));
+        }
+        case 2: {
+            if ai == 31 { return Value.Bytes(decode_indefinite_bytes(inout dec)); }
+            let length = read_uint(inout dec, ai);
+            return Value.Bytes(read_data(inout dec, length));
+        }
+        case 3: {
+            if ai == 31 { return Value.Text(decode_indefinite_text(inout dec)); }
+            let length = read_uint(inout dec, ai);
+            let data = read_data(inout dec, length);
+            return Value.Text(decode_utf8(data));
+        }
+        case 4: return decode_array(inout dec, ai, depth);
+        case 5: return decode_map(inout dec, ai, depth);
+        case 6: return decode_tag(inout dec, ai, depth);
+        default: return decode_simple(inout dec, ai);
+    }
+}
+
+pub func decode(data Vec[u8]) Value throws Error {
+    return decode_limited(data, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ITEMS);
+}
+
+pub func decode_limited(data Vec[u8], max_depth usize, max_items usize) Value throws Error {
+    var dec = Decoder(data:data, pos:0, max_depth:max_depth,
+                      max_items:max_items, items:0);
+    let value = decode_item(inout dec, 0);
+    if dec.pos != vec.len(dec.data) { throw Error.TrailingBytes; }
+    return value;
+}
