@@ -1,0 +1,912 @@
+// Convention-based project microbenchmarks.
+//
+// A benchmark is a top-level `pub func bench_*()` declaration with no value
+// parameters, no generic parameters, not `async`, returning Unit (omitted or
+// explicit) and either not throwing or throwing os.Error. Discovery parses the
+// project modules with the shared lexer/parser only, so it needs no semantic
+// analysis and stays cheap.
+//
+// Execution builds ONE generated harness project that imports the target
+// project as a source dependency and dispatches on argv[1]. Every benchmark
+// then runs in its own process: a Panic or a thrown os.Error fails only that
+// benchmark and the remaining ones still run.
+//
+// The harness times three phases per benchmark:
+// 1. a warmup loop that spins until `warmup_ms` of monotonic time passed,
+// 2. a doubling calibration that picks the smallest batch of `iters` calls
+//    whose single batch takes at least `measure_ms / samples` and never
+//    drops below one iteration (capped so a folded-away body terminates),
+// 3. `samples` timed batches; each batch becomes one nanoseconds-per-call
+//    sample that is sorted for min/median/p95/max/mean and ops/second.
+//
+// It then prints exactly one tab-separated marker line on stdout:
+//
+//   WZ_BENCH_RESULT<TAB>iters<TAB>min<TAB>median<TAB>mean<TAB>p95<TAB>max<TAB>ops_per_sec
+//
+// Every timing is an integer number of nanoseconds per operation, so this
+// module never depends on a host float spelling when it parses the result.
+//
+// This module is deliberately lightweight (manifest/paths/source/toolio plus
+// the front end) so its own test project builds quickly. It never imports
+// sema, hir, nativeemit or the CLI package.
+package projectbench;
+
+import "app/wzcc/lexer" as lexer;
+import "app/wzcc/manifest" as manifest;
+import "app/wzcc/model" as model;
+import "app/wzcc/parser" as parser;
+import "app/wzcc/paths" as paths;
+import "app/wzcc/source" as source;
+import "app/wzcc/toolio" as toolio;
+import "std/fs" as fs;
+import "std/os" as os;
+import "std/sort" as sort;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Frozen AstKind ordinals published by app/wzcc/model.
+const AST_FUNCTION u32 = 4;
+const AST_GENERIC_PARAMETER u32 = 11;
+const AST_ASYNC u32 = 13;
+
+// The harness project declares this package name; the target dependency keeps
+// the target's own package name so its logical import path is stable.
+const HARNESS_PACKAGE string = "wzbench_harness";
+
+// Marker prefix and field count of the harness result line.
+const MARKER string = "WZ_BENCH_RESULT";
+const MARKER_FIELDS usize = 8;
+
+// Smallest/largest batch size the harness will calibrate to.
+const CALIBRATION_CAP u64 = 1073741824;
+
+// Defaults for a benchmark run: benchmarks are built at -O2 unless asked
+// otherwise, and five samples inside a 100 ms window are enough for a stable
+// median while keeping the whole run short.
+pub const DEFAULT_SAMPLES usize = 5;
+// Valid --samples range.
+pub const MAX_SAMPLES usize = 1000;
+pub const DEFAULT_WARMUP_MS u64 = 50;
+pub const DEFAULT_MEASURE_MS u64 = 100;
+
+// Upper bound for --warmup-ms and --measure-ms: 24 hours. 86 400 000 ms is
+// 8.64e13 ns, orders of magnitude below i64::MAX, so converting a validated
+// value to i64 nanoseconds and multiplying by 1e6 can never overflow.
+pub const MAX_DURATION_MS u64 = 86400000;
+
+// Table column widths for the human summary.
+const COL_NAME usize = 40;
+const COL_STATUS usize = 11;
+const COL_SAMPLES usize = 8;
+const COL_ITERS usize = 11;
+const COL_NS usize = 14;
+const COL_OPS usize = 14;
+
+pub struct BenchOptions {
+    // --project MANIFEST.
+    pub manifest string;
+    // Compiler used for the generated harness; empty means this executable.
+    pub compiler string;
+    // --filter PATTERN: substring match on "<module>::<func>".
+    pub filter string;
+    pub list_only bool;
+    pub json bool;
+    // --opt "0" or "2"; empty defaults to "2" for benchmarks.
+    pub opt string;
+    // --samples N: must be 1..=1000 once validated.
+    pub samples usize;
+    // --warmup-ms N and --measure-ms N: 0..=MAX_DURATION_MS once validated.
+    pub warmup_ms u64;
+    pub measure_ms u64;
+}
+
+pub struct DiscoveredBench {
+    pub import_path string;
+    pub func_name string;
+    pub full_name string;
+    pub throws_os bool;
+}
+
+struct Outcome {
+    pub status string;
+    pub exit_code i32;
+    pub samples usize;
+    pub iters u64;
+    pub min_ns u64;
+    pub median_ns u64;
+    pub mean_ns u64;
+    pub p95_ns u64;
+    pub max_ns u64;
+    pub ops_per_sec u64;
+    pub output string;
+}
+
+pub func default_options() BenchOptions {
+    return BenchOptions(manifest: "", compiler: "", filter: "", list_only: false,
+        json: false, opt: "2", samples: DEFAULT_SAMPLES,
+        warmup_ms: DEFAULT_WARMUP_MS, measure_ms: DEFAULT_MEASURE_MS);
+}
+
+// Options are normalised once so every caller (the CLI or a test) sees the
+// same limits: --opt falls back to 2, the sample count stays inside
+// 1..=1000 and both timing windows stay inside MAX_DURATION_MS. Values that
+// normalize would have to reject are reported by check_options before any
+// project is touched.
+pub func normalize(input BenchOptions) BenchOptions {
+    var options = input;
+    if options.opt != "0" && options.opt != "2" { options.opt = "2"; }
+    if options.samples < 1 { options.samples = 1; }
+    if options.samples > MAX_SAMPLES { options.samples = MAX_SAMPLES; }
+    if options.warmup_ms > MAX_DURATION_MS {
+        options.warmup_ms = MAX_DURATION_MS;
+    }
+    if options.measure_ms > MAX_DURATION_MS {
+        options.measure_ms = MAX_DURATION_MS;
+    }
+    return options;
+}
+
+// Empty when the options are usable, otherwise the message reported with exit
+// code 2 before the manifest is read or a harness is built. The timing windows
+// are bounded so the harness can multiply them by 1e6 in i64 nanoseconds.
+pub func check_options(input BenchOptions) string {
+    if input.opt != "" && input.opt != "0" && input.opt != "2" {
+        return "bench error: --opt accepts only 0 or 2";
+    }
+    if input.samples < 1 || input.samples > MAX_SAMPLES {
+        return "bench error: --samples must be between 1 and 1000";
+    }
+    let limit = strconv.format_u64(MAX_DURATION_MS);
+    if input.warmup_ms > MAX_DURATION_MS {
+        return "bench error: --warmup-ms must be at most " + limit;
+    }
+    if input.measure_ms > MAX_DURATION_MS {
+        return "bench error: --measure-ms must be at most " + limit;
+    }
+    return "";
+}
+
+func os_text(problem os.Error) string {
+    switch problem {
+        case os.Error.Interrupted(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.WouldBlock(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.System(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.NoProgress(completed):
+            return "no progress";
+    }
+}
+
+func emit(value string) {
+    try { let ignored = os.write_all_text(os.stdout(), value + "\n"); }
+    catch problem os.Error {}
+}
+
+func emit_error(value string) {
+    try { let ignored = os.write_all_text(os.stderr(), value + "\n"); }
+    catch problem os.Error {}
+}
+
+// Hex digits for \u00XX escapes; the input is always 0..15.
+func push_hex_digit(out Vec[u8], value u8) {
+    vec.push(out, text.byte_at("0123456789abcdef", usize(value)));
+}
+
+func push_hex_byte(out Vec[u8], value u8) {
+    push_hex_digit(out, u8((value >> 4) & 15));
+    push_hex_digit(out, u8(value & 15));
+}
+
+func bytes_string(out Vec[u8]) string {
+    try { return text.from_bytes(out); }
+    catch problem text.Error { return "\"\""; }
+}
+
+func push_escape(out Vec[u8], byte u8) {
+    vec.push(out, 92);
+    vec.push(out, byte);
+}
+
+// RFC 8259 JSON string. Every byte below 0x20 is escaped; DEL and all UTF-8
+// bytes are legal unescaped, so benchmark output can be embedded verbatim.
+pub func json_string(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 { push_escape(out, 34); }
+        else if byte == 92 { push_escape(out, 92); }
+        else if byte == 8 { push_escape(out, 98); }
+        else if byte == 12 { push_escape(out, 102); }
+        else if byte == 10 { push_escape(out, 110); }
+        else if byte == 13 { push_escape(out, 114); }
+        else if byte == 9 { push_escape(out, 116); }
+        else if byte < 32 {
+            vec.push(out, 92); vec.push(out, 117);
+            vec.push(out, 48); vec.push(out, 48);
+            push_hex_byte(out, byte);
+        } else { vec.push(out, byte); }
+    }
+    vec.push(out, 34);
+    return bytes_string(out);
+}
+
+// TOML v1.0 basic string: the same short escapes plus \u00XX for the remaining
+// control bytes and DEL (0x7f), which TOML forbids literally.
+func quote_toml(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 { push_escape(out, 34); }
+        else if byte == 92 { push_escape(out, 92); }
+        else if byte == 8 { push_escape(out, 98); }
+        else if byte == 12 { push_escape(out, 102); }
+        else if byte == 10 { push_escape(out, 110); }
+        else if byte == 13 { push_escape(out, 114); }
+        else if byte == 9 { push_escape(out, 116); }
+        else if byte < 32 || byte == 127 {
+            vec.push(out, 92); vec.push(out, 117);
+            vec.push(out, 48); vec.push(out, 48);
+            push_hex_byte(out, byte);
+        } else { vec.push(out, byte); }
+    }
+    vec.push(out, 34);
+    return bytes_string(out);
+}
+
+// Woozy source string literal: \n, \r, \t, \0, \\, \" and \u{hex} are the
+// escapes the lexer accepts; every other byte below 0x20 and DEL uses \u{hex}.
+func quote_woozy(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 { push_escape(out, 34); }
+        else if byte == 92 { push_escape(out, 92); }
+        else if byte == 10 { push_escape(out, 110); }
+        else if byte == 13 { push_escape(out, 114); }
+        else if byte == 9 { push_escape(out, 116); }
+        else if byte == 0 { push_escape(out, 48); }
+        else if byte < 32 || byte == 127 {
+            vec.push(out, 92); vec.push(out, 117); vec.push(out, 123);
+            push_hex_byte(out, byte);
+            vec.push(out, 125);
+        } else { vec.push(out, byte); }
+    }
+    vec.push(out, 34);
+    return bytes_string(out);
+}
+
+func quoted_array(values Vec[string]) string {
+    var out = "[";
+    for var index usize = 0; index < vec.len(values); index += 1 {
+        if index != 0 { out += ","; }
+        out += json_string(values[index]);
+    }
+    return out + "]";
+}
+
+func decode(result toolio.ProcessResult) string {
+    try { return text.from_bytes(result.output); }
+    catch problem text.Error { return "(output is not UTF-8)"; }
+}
+
+// A dependency name must be a manifest identifier; "std" and "app" are
+// reserved module heads, so a project named after them is prefixed.
+func dependency_name(package_name string) string {
+    if package_name == "" { return "wzbench_target"; }
+    if package_name == "std" || package_name == "app" {
+        return "wzbench_" + package_name;
+    }
+    return package_name;
+}
+
+func compiler_path(options BenchOptions) string throws os.Error {
+    if options.compiler != "" { return options.compiler; }
+    return os.executable_path();
+}
+
+// ---- discovery -------------------------------------------------------------
+
+// Collect .wz files below one source directory. Entries are sorted and only
+// real directories/files are followed; symlinks are skipped so a link cycle
+// cannot make discovery non-terminating.
+func collect_sources(directory string, suffix string, files Vec[string],
+                     suffixes Vec[string]) throws os.Error {
+    let names = vec.empty[string]();
+    for entry in fs.read_dir(directory) {
+        vec.push(names, fs.name_text(entry));
+    }
+    sort.sort_by(names, func(left string, right string) bool { return left < right; });
+    for name in names {
+        let candidate = directory + "/" + name;
+        let info = os.lstat(candidate);
+        if fs.is_dir(info) {
+            var child = name;
+            if suffix != "" { child = suffix + "/" + name; }
+            collect_sources(candidate, child, files, suffixes);
+        } else if fs.is_file(info) && text.ends_with(name, ".wz") {
+            vec.push(files, candidate);
+            vec.push(suffixes, suffix);
+        }
+    }
+}
+
+func is_public(tokens Vec[model.Token], node model.AstNode) bool {
+    if node.token_begin >= vec.len(tokens) { return false; }
+    return tokens[node.token_begin].spelling == "pub";
+}
+
+func has_kind(nodes Vec[model.AstNode], node model.AstNode, kind u32) bool {
+    for child in node.children {
+        if model.ast_kind_id(nodes[child].kind) == kind { return true; }
+    }
+    return false;
+}
+
+// The declaration grammar does not store the declared name as a child node;
+// the first `func` token inside the declaration is always the function keyword.
+func function_name(nodes Vec[model.AstNode], tokens Vec[model.Token],
+                   id usize) string {
+    let node = nodes[id];
+    var index = node.token_begin;
+    for index + 1 < node.token_end && index + 1 < vec.len(tokens) {
+        if tokens[index].spelling == "func" &&
+           model.token_kind_id(tokens[index + 1].kind) == 1 {
+            return tokens[index + 1].spelling;
+        }
+        index += 1;
+    }
+    return "";
+}
+
+// Type spelling from the declaration tokens, e.g. "Unit" or "os.Error".
+func type_text(nodes Vec[model.AstNode], tokens Vec[model.Token],
+               id usize) string {
+    let node = nodes[id];
+    var out = "";
+    var index = node.token_begin;
+    for index < node.token_end && index < vec.len(tokens) {
+        out += tokens[index].spelling;
+        index += 1;
+    }
+    return out;
+}
+
+func contains_bench(benches Vec[DiscoveredBench], full_name string) bool {
+    for bench in benches {
+        if bench.full_name == full_name { return true; }
+    }
+    return false;
+}
+
+pub func discover_benches(manifest_path string, filter string,
+                          manager inout source.Manager)
+                          Vec[DiscoveredBench] throws os.Error {
+    let out = vec.empty[DiscoveredBench]();
+    let loaded = manifest.load(manifest_path, true, inout manager);
+    if !loaded.has_value { return out; }
+    let project = loaded.value;
+    let files = vec.empty[string]();
+    let suffixes = vec.empty[string]();
+    collect_sources(project.root, "", files, suffixes);
+    let dependency = dependency_name(project.package_name);
+    for var index usize = 0; index < vec.len(files); index += 1 {
+        let file = files[index];
+        let bytes = fs.read_file(file);
+        let file_id = source.add_file(inout manager, file);
+        let snapshot = source.update(inout manager, file_id, bytes);
+        let parsed = parser.parse(lexer.lex(snapshot));
+        if !parsed.has_value { continue; }
+        var import_path = dependency;
+        if suffixes[index] != "" {
+            import_path = dependency + "/" + suffixes[index];
+        }
+        for child in parsed.nodes[parsed.root].children {
+            let node = parsed.nodes[child];
+            if model.ast_kind_id(node.kind) != AST_FUNCTION { continue; }
+            let name = function_name(parsed.nodes, parsed.lexed.tokens, child);
+            if name == "" || !text.starts_with(name, "bench_") { continue; }
+            if !is_public(parsed.lexed.tokens, node) { continue; }
+            if has_kind(parsed.nodes, node, AST_ASYNC) { continue; }
+            if has_kind(parsed.nodes, node, AST_GENERIC_PARAMETER) { continue; }
+            let signature = parser.split_signature(parsed.nodes,
+                parsed.lexed.tokens, child);
+            if !signature.valid || vec.len(signature.parameters) != 0 {
+                continue;
+            }
+            if signature.has_result &&
+               type_text(parsed.nodes, parsed.lexed.tokens, signature.result) != "Unit" {
+                continue;
+            }
+            var throws_os = false;
+            if signature.has_throws_type {
+                if type_text(parsed.nodes, parsed.lexed.tokens,
+                             signature.throws_type) != "os.Error" {
+                    continue;
+                }
+                throws_os = true;
+            }
+            let full_name = import_path + "::" + name;
+            if filter != "" && !text.contains(full_name, filter) { continue; }
+            if contains_bench(out, full_name) { continue; }
+            vec.push(out, DiscoveredBench(import_path: import_path,
+                func_name: name, full_name: full_name, throws_os: throws_os));
+        }
+    }
+    sort.sort_by(out, func(left DiscoveredBench, right DiscoveredBench) bool {
+        return left.full_name < right.full_name;
+    });
+    return out;
+}
+
+// Keep the discovered order; the "no benchmarks at all" decision is taken
+// before this selection so an unmatched filter is not an error.
+pub func select_benches(benches Vec[DiscoveredBench],
+                        filter string) Vec[DiscoveredBench] {
+    let out = vec.empty[DiscoveredBench]();
+    for bench in benches {
+        if filter == "" || text.contains(bench.full_name, filter) {
+            vec.push(out, bench);
+        }
+    }
+    return out;
+}
+
+// ---- harness generation ----------------------------------------------------
+
+func build_arguments(compiler string, manifest_path string, output string,
+                     opt string) Vec[string] {
+    let argv = [compiler, "build", "--project", manifest_path,
+        "--out-dir", output];
+    if opt != "" {
+        vec.push(argv, "--opt");
+        vec.push(argv, opt);
+    }
+    return argv;
+}
+
+func harness_manifest(dependency string, project_dir string) string {
+    var out = "schema_version = 1\n";
+    out += "[package]\n";
+    out += "name = \"" + HARNESS_PACKAGE + "\"\n";
+    out += "source_root = \"src\"\n";
+    out += "entry = \"app\"\n";
+    out += "[build]\n";
+    out += "backend = \"native\"\n";
+    out += "word_bits = 64\n";
+    out += "[dependencies]\n";
+    out += dependency + " = { kind = \"source\", path = " +
+        quote_toml(project_dir) + " }\n";
+    return out;
+}
+
+func alias_of(modules Vec[string], aliases Vec[string],
+              import_path string) string {
+    for var index usize = 0; index < vec.len(modules); index += 1 {
+        if modules[index] == import_path { return aliases[index]; }
+    }
+    return "";
+}
+
+// The fixed half of the harness: monotonic clock, batch calibration helpers
+// and the marker-line emitter. It is emitted verbatim, so the parent keeps the
+// timing contract in one place.
+func harness_preamble() string {
+    var out = "const CALIBRATION_CAP u64 = " +
+        strconv.format_u64(CALIBRATION_CAP) + ";\n";
+    out += "const MAX_DURATION_MS u64 = " +
+        strconv.format_u64(MAX_DURATION_MS) + ";\n";
+    out += "\n";
+    out += "// Elapsed nanoseconds between two monotonic stamps. Subtracting stamps\n";
+    out += "// cannot overflow a deadline addition, and every window is bounded by\n";
+    out += "// MAX_DURATION_MS, so the multiplication stays far inside i64.\n";
+    out += "func elapsed_ns(end os.Timespec, start os.Timespec) i64 {\n";
+    out += "    return (end.seconds - start.seconds) * 1000000000 +\n";
+    out += "        (end.nanoseconds - start.nanoseconds);\n";
+    out += "}\n";
+    out += "\n";
+    out += "// Integer nanoseconds per operation; a positive sub-nanosecond value\n";
+    out += "// still reports 1 so a passing benchmark never claims a zero cost.\n";
+    out += "func rounded_ns(value f64) u64 {\n";
+    out += "    if !(value > 0.0) { return 0; }\n";
+    out += "    var result = u64(value + 0.5);\n";
+    out += "    if result == 0 { result = 1; }\n";
+    out += "    return result;\n";
+    out += "}\n";
+    out += "\n";
+    out += "func emit_result(iters u64, samples Vec[f64]) throws os.Error {\n";
+    out += "    sort.sort_by(samples, func(left f64, right f64) bool { return left < right; });\n";
+    out += "    let count = vec.len(samples);\n";
+    out += "    var total = 0.0;\n";
+    out += "    for value in samples { total = total + value; }\n";
+    out += "    let mean = total / f64(count);\n";
+    out += "    let minimum = samples[0];\n";
+    out += "    let maximum = samples[count - 1];\n";
+    out += "    var median = samples[count / 2];\n";
+    out += "    if count % 2 == 0 {\n";
+    out += "        median = (samples[count / 2 - 1] + samples[count / 2]) / 2.0;\n";
+    out += "    }\n";
+    out += "    var rank = (95 * count + 99) / 100;\n";
+    out += "    if rank < 1 { rank = 1; }\n";
+    out += "    if rank > count { rank = count; }\n";
+    out += "    let p95 = samples[rank - 1];\n";
+    out += "    let median_ns = rounded_ns(median);\n";
+    out += "    var ops_per_sec = u64(0);\n";
+    out += "    if median_ns != 0 { ops_per_sec = 1000000000 / median_ns; }\n";
+    out += "    let line = \"" + MARKER + "\\t\" + strconv.format_u64(iters) + \"\\t\" +\n";
+    out += "        strconv.format_u64(rounded_ns(minimum)) + \"\\t\" +\n";
+    out += "        strconv.format_u64(median_ns) + \"\\t\" +\n";
+    out += "        strconv.format_u64(rounded_ns(mean)) + \"\\t\" +\n";
+    out += "        strconv.format_u64(rounded_ns(p95)) + \"\\t\" +\n";
+    out += "        strconv.format_u64(rounded_ns(maximum)) + \"\\t\" +\n";
+    out += "        strconv.format_u64(ops_per_sec);\n";
+    out += "    let ignored = os.write_all_text(os.stdout(), line + \"\\n\");\n";
+    out += "}\n";
+    return out;
+}
+
+// One function per benchmark keeps the measured call inside the timed loops
+// and lets a throwing benchmark return a normal failure from wherever it is
+// invoked. A Panic is never caught here: it terminates only this process.
+func harness_bench_function(bench DiscoveredBench, alias string,
+                            index usize) string {
+    var call = "        " + alias + "." + bench.func_name + "();";
+    if bench.throws_os {
+        call = "        try { " + alias + "." + bench.func_name +
+            "(); } catch problem os.Error { return 1; }";
+    }
+    let name = "run_" + strconv.format_u64(u64(index));
+    var out = "func " + name +
+        "(warmup_ms u64, measure_ms u64, sample_count u64) i32 throws os.Error {\n";
+    out += "    let warmup_ns = i64(warmup_ms) * 1000000;\n";
+    out += "    let warm_start = time.monotonic();\n";
+    out += "    for elapsed_ns(time.monotonic(), warm_start) < warmup_ns {\n";
+    out += call + "\n";
+    out += "    }\n";
+    out += "    var target_ns = i64(measure_ms) * 1000000 / i64(sample_count);\n";
+    out += "    if target_ns < 1 { target_ns = 1; }\n";
+    out += "    var iters u64 = 1;\n";
+    out += "    for true {\n";
+    out += "        let start = time.monotonic();\n";
+    out += "        var pass u64 = 0;\n";
+    out += "        for pass < iters {\n";
+    out += call + "\n";
+    out += "            pass += 1;\n";
+    out += "        }\n";
+    out += "        let elapsed = elapsed_ns(time.monotonic(), start);\n";
+    out += "        if elapsed >= target_ns || iters >= CALIBRATION_CAP { break; }\n";
+    out += "        iters *= 2;\n";
+    out += "        if iters > CALIBRATION_CAP { iters = CALIBRATION_CAP; }\n";
+    out += "    }\n";
+    out += "    let samples = vec.empty[f64]();\n";
+    out += "    var taken u64 = 0;\n";
+    out += "    for taken < sample_count {\n";
+    out += "        let start = time.monotonic();\n";
+    out += "        var pass u64 = 0;\n";
+    out += "        for pass < iters {\n";
+    out += call + "\n";
+    out += "            pass += 1;\n";
+    out += "        }\n";
+    out += "        let elapsed = elapsed_ns(time.monotonic(), start);\n";
+    out += "        var per_op = f64(elapsed) / f64(iters);\n";
+    out += "        if per_op < 0.0 { per_op = 0.0; }\n";
+    out += "        vec.push(samples, per_op);\n";
+    out += "        taken += 1;\n";
+    out += "    }\n";
+    out += "    emit_result(iters, samples);\n";
+    out += "    return 0;\n";
+    out += "}\n";
+    return out;
+}
+
+// One harness project imports every distinct target module once and dispatches
+// on argv[1]; argv[2..4] carry warmup_ms, measure_ms and the sample count.
+func harness_source(benches Vec[DiscoveredBench]) string {
+    let modules = vec.empty[string]();
+    let aliases = vec.empty[string]();
+    for bench in benches {
+        if alias_of(modules, aliases, bench.import_path) == "" {
+            vec.push(modules, bench.import_path);
+            vec.push(aliases, "m" +
+                strconv.format_i64(i64(vec.len(modules) - 1)));
+        }
+    }
+    var out = "package app;\n";
+    for var index usize = 0; index < vec.len(modules); index += 1 {
+        out += "import " + quote_woozy(modules[index]) + " as " +
+            aliases[index] + ";\n";
+    }
+    out += "import \"std/os\" as os;\n";
+    out += "import \"std/process\" as process;\n";
+    out += "import \"std/sort\" as sort;\n";
+    out += "import \"std/strconv\" as strconv;\n";
+    out += "import \"std/time\" as time;\n";
+    out += "import \"std/vec\" as vec;\n";
+    out += "\n";
+    out += harness_preamble();
+    for var index usize = 0; index < vec.len(benches); index += 1 {
+        out += "\n";
+        out += harness_bench_function(benches[index],
+            alias_of(modules, aliases, benches[index].import_path), index);
+    }
+    out += "\n";
+    out += "func main() i32 throws os.Error {\n";
+    out += "    let arguments = process.args();\n";
+    out += "    if vec.len(arguments) < 5 { return 2; }\n";
+    out += "    var warmup_ms u64 = 0;\n";
+    out += "    var measure_ms u64 = 0;\n";
+    out += "    var sample_count u64 = 0;\n";
+    out += "    try { warmup_ms = strconv.parse_u64(arguments[2]); }\n";
+    out += "    catch problem strconv.Error { return 2; }\n";
+    out += "    try { measure_ms = strconv.parse_u64(arguments[3]); }\n";
+    out += "    catch problem strconv.Error { return 2; }\n";
+    out += "    try { sample_count = strconv.parse_u64(arguments[4]); }\n";
+    out += "    catch problem strconv.Error { return 2; }\n";
+    out += "    if sample_count == 0 { return 2; }\n";
+    out += "    if sample_count > 1000 { return 2; }\n";
+    out += "    if warmup_ms > MAX_DURATION_MS { return 2; }\n";
+    out += "    if measure_ms > MAX_DURATION_MS { return 2; }\n";
+    out += "    let requested = arguments[1];\n";
+    for var index usize = 0; index < vec.len(benches); index += 1 {
+        out += "    if requested == " + quote_woozy(benches[index].full_name) +
+            " { return run_" + strconv.format_u64(u64(index)) +
+            "(warmup_ms, measure_ms, sample_count); }\n";
+    }
+    out += "    return 3;\n";
+    out += "}\n";
+    return out;
+}
+
+// ---- result parsing --------------------------------------------------------
+
+func empty_outcome(status string) Outcome {
+    return Outcome(status: status, exit_code: 0, samples: 0, iters: 0,
+        min_ns: 0, median_ns: 0, mean_ns: 0, p95_ns: 0, max_ns: 0,
+        ops_per_sec: 0, output: "");
+}
+
+func failed_outcome(status string, result toolio.ProcessResult) Outcome {
+    var outcome = empty_outcome(status);
+    outcome.exit_code = result.exit_code;
+    outcome.output = decode(result);
+    return outcome;
+}
+
+// The last marker line wins so a benchmark that prints to stdout does not hide
+// its own result. Fields are iters, min, median, mean, p95, max, ops/second.
+func parse_marker(value string) Outcome {
+    var outcome = empty_outcome("run_failed");
+    for line in text.split_lines(value) {
+        if !text.starts_with(line, MARKER + "\t") { continue; }
+        let fields = text.split(line, "\t");
+        if vec.len(fields) != MARKER_FIELDS { continue; }
+        let numbers = vec.empty[u64]();
+        var valid = true;
+        for var index usize = 1; index < vec.len(fields); index += 1 {
+            var number u64 = 0;
+            try { number = strconv.parse_u64(fields[index]); }
+            catch problem strconv.Error { valid = false; }
+            vec.push(numbers, number);
+        }
+        if !valid { continue; }
+        outcome.status = "passed";
+        outcome.iters = numbers[0];
+        outcome.min_ns = numbers[1];
+        outcome.median_ns = numbers[2];
+        outcome.mean_ns = numbers[3];
+        outcome.p95_ns = numbers[4];
+        outcome.max_ns = numbers[5];
+        outcome.ops_per_sec = numbers[6];
+    }
+    return outcome;
+}
+
+func run_bench(program string, capture string, bench DiscoveredBench,
+               options BenchOptions) Outcome throws toolio.Error {
+    let ran = toolio.run([program, bench.full_name,
+        strconv.format_u64(options.warmup_ms),
+        strconv.format_u64(options.measure_ms),
+        strconv.format_u64(u64(options.samples))], capture);
+    var outcome = parse_marker(decode(ran));
+    outcome.exit_code = ran.exit_code;
+    outcome.output = decode(ran);
+    outcome.samples = options.samples;
+    if ran.exit_code != 0 || outcome.status != "passed" {
+        outcome.status = "run_failed";
+    }
+    return outcome;
+}
+
+// ---- reporting -------------------------------------------------------------
+
+func pad_right(value string, width usize) string {
+    var out = value;
+    for text.len(out) < width { out += " "; }
+    return out;
+}
+
+func pad_left(value string, width usize) string {
+    var out = value;
+    for text.len(out) < width { out = " " + out; }
+    return out;
+}
+
+func table_header() string {
+    return pad_right("bench", COL_NAME) + " " +
+        pad_right("status", COL_STATUS) + " " +
+        pad_left("samples", COL_SAMPLES) + " " +
+        pad_left("iters", COL_ITERS) + " " +
+        pad_left("median ns/op", COL_NS) + " " +
+        pad_left("min ns", COL_NS) + " " +
+        pad_left("max ns", COL_NS) + " " +
+        pad_left("ops/s", COL_OPS);
+}
+
+func table_row(bench DiscoveredBench, outcome Outcome) string {
+    return pad_right(bench.full_name, COL_NAME) + " " +
+        pad_right(outcome.status, COL_STATUS) + " " +
+        pad_left(strconv.format_u64(u64(outcome.samples)), COL_SAMPLES) + " " +
+        pad_left(strconv.format_u64(outcome.iters), COL_ITERS) + " " +
+        pad_left(strconv.format_u64(outcome.median_ns), COL_NS) + " " +
+        pad_left(strconv.format_u64(outcome.min_ns), COL_NS) + " " +
+        pad_left(strconv.format_u64(outcome.max_ns), COL_NS) + " " +
+        pad_left(strconv.format_u64(outcome.ops_per_sec), COL_OPS);
+}
+
+func json_row(bench DiscoveredBench, outcome Outcome) string {
+    return "{\"bench\":" + json_string(bench.full_name) +
+        ",\"status\":" + json_string(outcome.status) +
+        ",\"exit_code\":" + strconv.format_i64(i64(outcome.exit_code)) +
+        ",\"samples\":" + strconv.format_u64(u64(outcome.samples)) +
+        ",\"iters\":" + strconv.format_u64(outcome.iters) +
+        ",\"min_ns\":" + strconv.format_u64(outcome.min_ns) +
+        ",\"median_ns\":" + strconv.format_u64(outcome.median_ns) +
+        ",\"mean_ns\":" + strconv.format_u64(outcome.mean_ns) +
+        ",\"p95_ns\":" + strconv.format_u64(outcome.p95_ns) +
+        ",\"max_ns\":" + strconv.format_u64(outcome.max_ns) +
+        ",\"ops_per_sec\":" + strconv.format_u64(outcome.ops_per_sec) +
+        ",\"output\":" + json_string(outcome.output) + "}";
+}
+
+func push_row(options BenchOptions, rows Vec[string], bench DiscoveredBench,
+              outcome Outcome) {
+    if options.json {
+        vec.push(rows, json_row(bench, outcome));
+    } else {
+        emit(table_row(bench, outcome));
+        // The harness marker line is the passing output; only a failure is
+        // worth forwarding to stderr in the human mode.
+        if outcome.status != "passed" && outcome.output != "" {
+            emit_error(outcome.output);
+        }
+    }
+}
+
+func report(options BenchOptions, rows Vec[string], error string,
+            code i32) i32 {
+    if options.json {
+        emit("{\"benches\":[" + text.join(rows, ",") + "],\"error\":" +
+            json_string(error) + "}");
+    } else if error != "" {
+        emit_error(error);
+    }
+    return code;
+}
+
+func list_result(options BenchOptions, benches Vec[DiscoveredBench]) i32 {
+    let names = vec.empty[string]();
+    for bench in benches { vec.push(names, bench.full_name); }
+    if options.json {
+        emit("{\"benches\":" + quoted_array(names) + ",\"error\":\"\"}");
+        return 0;
+    }
+    for name in names { emit("bench " + name); }
+    return 0;
+}
+
+// ---- execution -------------------------------------------------------------
+
+func execute(options BenchOptions, package_name string, project_dir string,
+             benches Vec[DiscoveredBench], rows Vec[string]) i32 throws os.Error {
+    try {
+        let compiler = compiler_path(options);
+        let stage = toolio.stage("/tmp", "wzbench");
+        defer { toolio.cleanup(stage); }
+        let project = stage.path + "/project";
+        fs.create_dir_all(project + "/src", 0o777);
+        fs.write_text(project + "/lang.toml",
+            harness_manifest(dependency_name(package_name), project_dir), 0o644);
+        fs.write_text(project + "/src/main.wz", harness_source(benches), 0o644);
+        let capture = stage.path + "/capture";
+        let built = toolio.run(build_arguments(compiler,
+            project + "/lang.toml", stage.path + "/out", options.opt), capture);
+        if built.exit_code != 0 {
+            let outcome = failed_outcome("build_failed", built);
+            for bench in benches { push_row(options, rows, bench, outcome); }
+            return report(options, rows, "bench error: harness build failed", 2);
+        }
+        let program = stage.path + "/out/program";
+        var failed usize = 0;
+        for bench in benches {
+            let outcome = run_bench(program, capture, bench, options);
+            if outcome.status != "passed" { failed += 1; }
+            push_row(options, rows, bench, outcome);
+        }
+        var code i32 = 0;
+        if failed != 0 { code = 1; }
+        if !options.json {
+            let total = strconv.format_u64(u64(vec.len(benches)));
+            if failed == 0 {
+                emit("bench ok: " + total + " benchmarks");
+            } else {
+                emit("bench failed: " + strconv.format_u64(u64(failed)) +
+                    " of " + total + " benchmarks");
+            }
+        }
+        return report(options, rows, "", code);
+    } catch problem toolio.Error {
+        switch problem {
+            case toolio.Error.System(error):
+                return report(options, rows, "bench error: " + os_text(error), 2);
+            case toolio.Error.Rollback(backup, error):
+                return report(options, rows, "bench error: " + os_text(error), 2);
+        }
+    } catch problem os.Error {
+        return report(options, rows, "bench error: " + os_text(problem), 2);
+    }
+}
+
+pub func run(input BenchOptions, manager inout source.Manager) i32 throws os.Error {
+    let problem = check_options(input);
+    if problem != "" {
+        let rows = vec.empty[string]();
+        return report(normalize(input), rows, problem, 2);
+    }
+    let options = normalize(input);
+    let rows = vec.empty[string]();
+    try {
+        let main = paths.canonical(options.manifest);
+        let loaded = manifest.load(main, true, inout manager);
+        if !loaded.has_value {
+            var message = "invalid project manifest";
+            if vec.len(loaded.diagnostics) != 0 {
+                message = loaded.diagnostics[0].message;
+            }
+            return report(options, rows, message, 2);
+        }
+        let project_dir = path_dir(main);
+        let discovered = discover_benches(main, "", inout manager);
+        // The emptiness decision is taken before --filter so a filter that
+        // matches nothing stays a normal empty selection, not an error.
+        if vec.len(discovered) == 0 {
+            return report(options, rows,
+                "no benchmarks found (expected pub func bench_*() returning Unit)",
+                2);
+        }
+        let benches = select_benches(discovered, options.filter);
+        if options.list_only { return list_result(options, benches); }
+        if vec.len(benches) == 0 {
+            if !options.json { emit("bench: no benchmarks match the filter"); }
+            return report(options, rows, "", 0);
+        }
+        if !options.json { emit(table_header()); }
+        return execute(options, loaded.value.package_name, project_dir, benches,
+            rows);
+    } catch problem os.Error {
+        return report(options, rows, "bench error: " + os_text(problem), 2);
+    }
+}
+
+// Lexical parent of an absolute path, matching std::filesystem::path::parent_path
+// for the canonical manifest spellings passed to run.
+func path_dir(value string) string {
+    var slash i64 = -1;
+    for var index usize = 0; index < text.len(value); index += 1 {
+        if value[index] == 47 { slash = i64(index); }
+    }
+    if slash < 0 { return value; }
+    if slash == 0 { return "/"; }
+    return value[0:usize(slash)];
+}

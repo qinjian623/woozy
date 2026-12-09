@@ -1,0 +1,1168 @@
+package app;
+
+// Acceptance tests for semantic rename (prepareRename/rename) and workspace
+// symbol search.  Sources go through the real lexer, parser and resolver; no
+// spelling search and no stubbed project is used here.
+import "compiler/wzcc/editornavigate" as editornavigate;
+import "compiler/wzcc/hir" as hir;
+import "compiler/wzcc/lexer" as lexer;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/parser" as parser;
+import "compiler/wzcc/resolve" as resolve;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const AST_IMPORT u32 = 2;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+struct Builder {
+    files Vec[model.ParseResult];
+    next_snapshot u64;
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func parse_text(id u64, path string,
+                contents string) model.ParseResult {
+    let input = source.snapshot(id, id, id, path, text.bytes(contents));
+    let lexed = lexer.lex(input);
+    return parser.parse(lexed);
+}
+
+func add_source(state inout Builder, path string,
+                contents string) usize {
+    let snapshot_id = state.next_snapshot;
+    state.next_snapshot += 1;
+    let parsed = parse_text(snapshot_id, path, contents);
+    let index = vec.len(state.files);
+    vec.push(state.files, parsed);
+    return index;
+}
+
+func build(modules Vec[Vec[string]]) model.Project {
+    var state = Builder(files: vec.empty[model.ParseResult](),
+        next_snapshot: 1);
+    var result = model.empty_project();
+    result.entry = 0;
+    for var module_index usize = 0; module_index < vec.len(modules);
+        module_index += 1 {
+        let logical = "module" + strconv.format_u64(u64(module_index));
+        var module = model.Module(id: module_index, logical_path: logical,
+            identity: logical, package_name: "p",
+            files: vec.empty[usize](), imports: vec.empty[model.Import](),
+            foreign_exports: vec.empty[model.ForeignExport](),
+            binding: option.Option[model.BindingModuleRef].None,
+            c_binding: option.Option[usize].None);
+        for var file_index usize = 0;
+            file_index < vec.len(modules[module_index]); file_index += 1 {
+            let path = logical + "/" +
+                strconv.format_u64(u64(file_index)) + ".wz";
+            let index = add_source(inout state, path,
+                modules[module_index][file_index]);
+            vec.push(module.files, index);
+        }
+        vec.push(result.modules, module);
+    }
+    result.files = state.files;
+    return result;
+}
+
+func wire_import(project inout model.Project, module_index usize,
+                 file_index usize, target usize, alias string) {
+    let parse_index = project.modules[module_index].files[file_index];
+    let parsed = project.files[parse_index];
+    for id in parsed.nodes[parsed.root].children {
+        if model.ast_kind_id(parsed.nodes[id].kind) != AST_IMPORT {
+            continue;
+        }
+        vec.push(project.modules[module_index].imports,
+            model.Import(file: file_index, node: id, target: target,
+                alias: alias, span: parsed.nodes[id].span));
+    }
+}
+
+func same_span(left model.Span, right model.Span) bool {
+    return left.snapshot == right.snapshot &&
+        left.begin_byte == right.begin_byte &&
+        left.end_byte == right.end_byte;
+}
+
+func option_span(value option.Option[model.Span]) model.Span {
+    switch value {
+        case option.Option.Some(item): return item;
+        case option.Option.None:
+            return model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    }
+}
+
+func token_span(parsed model.ParseResult, spelling string,
+                occurrence usize) option.Option[model.Span] {
+    var seen usize = 0;
+    for token in parsed.lexed.tokens {
+        if token.spelling != spelling { continue; }
+        if seen == occurrence {
+            return option.Option[model.Span].Some(token.span);
+        }
+        seen += 1;
+    }
+    return option.Option[model.Span].None;
+}
+
+func token_spans(parsed model.ParseResult,
+                 spelling string) Vec[model.Span] {
+    let out = vec.empty[model.Span]();
+    for token in parsed.lexed.tokens {
+        if token.spelling == spelling { vec.push(out, token.span); }
+    }
+    return out;
+}
+
+func no_typed() option.Option[hir.HirModule] {
+    return option.Option[hir.HirModule].None;
+}
+
+func resolved_none() option.Option[model.ResolvedProject] {
+    return option.Option[model.ResolvedProject].None;
+}
+
+func byte_text(snapshot model.Source, span model.Span) string {
+    if span.end_byte < span.begin_byte ||
+       span.end_byte > u64(vec.len(snapshot.original)) {
+        return "";
+    }
+    let out = vec.empty[u8]();
+    for var index usize = usize(span.begin_byte);
+        index < usize(span.end_byte); index += 1 {
+        vec.push(out, snapshot.original[index]);
+    }
+    try { return text.from_bytes(out); }
+    catch error text.Error { return ""; }
+}
+
+// Applies a rename's edits to the snapshot bytes, left to right, so the caller
+// can prove the result is still valid Woozy source.
+func apply_edits(snapshot model.Source, edits Vec[model.Span],
+                 replacement string) string {
+    let out = vec.empty[u8]();
+    let inserted = text.bytes(replacement);
+    var cursor usize = 0;
+    for edit in edits {
+        let begin = usize(edit.begin_byte);
+        let end = usize(edit.end_byte);
+        if begin < cursor || end < begin ||
+           end > vec.len(snapshot.original) {
+            return "";
+        }
+        for var index usize = cursor; index < begin; index += 1 {
+            vec.push(out, snapshot.original[index]);
+        }
+        for byte in inserted { vec.push(out, byte); }
+        cursor = end;
+    }
+    for var index usize = cursor; index < vec.len(snapshot.original);
+        index += 1 {
+        vec.push(out, snapshot.original[index]);
+    }
+    try { return text.from_bytes(out); }
+    catch error text.Error { return ""; }
+}
+
+func parses(contents string) bool {
+    if contents == "" { return false; }
+    let parsed = parse_text(99, "renamed.wz", contents);
+    return parsed.has_value;
+}
+
+// ---------------------------------------------------------------------------
+// identifier validation
+
+func test_identifier_validation(t inout Test) {
+    for valid in ["x", "a1", "_x", "x_", "snake_case", "CamelCase",
+                  "_private", "value_2", "Z"] {
+        check(inout t, editornavigate.is_valid_rename_identifier(valid),
+            "identifier: valid " + valid);
+    }
+    for invalid in ["", "_", "1abc", "0", "a-b", "a b", "a.b", "a!",
+                    "a+b", "$x", "a\tb"] {
+        check(inout t, !editornavigate.is_valid_rename_identifier(invalid),
+            "identifier: invalid " + invalid);
+    }
+    for keyword in ["func", "struct", "let", "var", "const", "async",
+                    "await", "switch", "throws", "try", "catch", "as",
+                    "return", "impl", "trait", "enum", "pub", "import",
+                    "package", "in", "inout", "move", "defer", "unsafe",
+                    "break", "continue", "case", "default", "else", "for",
+                    "if", "throw", "true", "false",
+                    // Reserved words are rejected by the lexer as well.
+                    "class", "extends", "extern", "operator"] {
+        check(inout t, !editornavigate.is_valid_rename_identifier(keyword),
+            "identifier: keyword " + keyword);
+    }
+    // Names that only look like keywords stay valid.
+    check(inout t, editornavigate.is_valid_rename_identifier("iffy"),
+        "identifier: keyword prefix is valid");
+    check(inout t, editornavigate.is_valid_rename_identifier("Func"),
+        "identifier: keyword case variant is valid");
+}
+
+// ---------------------------------------------------------------------------
+// prepareRename
+
+func prepare_at(snapshot model.Source, byte u64,
+                resolved model.ResolvedProject)
+    option.Option[editornavigate.PrepareRename] {
+    return editornavigate.prepare_rename(snapshot, byte, resolved, no_typed());
+}
+
+func expect_prepare(t inout Test, label string, snapshot model.Source,
+                    byte u64, resolved model.ResolvedProject, expected bool) {
+    let found = prepare_at(snapshot, byte, resolved);
+    check(inout t, option.is_some(found) == expected, label);
+}
+
+func test_prepare_rename(t inout Test) {
+    let contents = "package p; func add(a i32) i32 { return a; } " +
+        "func use() i32 { return add(1); }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "prepare: resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let declaration = option_span(token_span(parsed, "add", 0));
+    let call = option_span(token_span(parsed, "add", 1));
+    let parameter = option_span(token_span(parsed, "a", 0));
+
+    let prepared = prepare_at(snapshot, declaration.begin_byte, resolved.value);
+    check(inout t, option.is_some(prepared), "prepare: declaration renameable");
+    switch prepared {
+        case option.Option.Some(value): {
+            check(inout t, same_span(value.span, declaration),
+                "prepare: declaration span is the identifier");
+            check(inout t, value.placeholder == "add",
+                "prepare: declaration placeholder");
+        }
+        case option.Option.None: {}
+    }
+    let from_call = prepare_at(snapshot, call.begin_byte, resolved.value);
+    check(inout t, option.is_some(from_call), "prepare: call site renameable");
+    switch from_call {
+        case option.Option.Some(value): {
+            check(inout t, same_span(value.span, call),
+                "prepare: call site span");
+            check(inout t, value.placeholder == "add",
+                "prepare: call site placeholder");
+        }
+        case option.Option.None: {}
+    }
+    let from_parameter = prepare_at(snapshot, parameter.begin_byte,
+        resolved.value);
+    check(inout t, option.is_some(from_parameter),
+        "prepare: parameter renameable");
+    switch from_parameter {
+        case option.Option.Some(value): {
+            check(inout t, value.placeholder == "a",
+                "prepare: parameter placeholder");
+        }
+        case option.Option.None: {}
+    }
+
+    // Inside a multi-character identifier, not only at its first byte.
+    let inside = prepare_at(snapshot, call.begin_byte + 1, resolved.value);
+    check(inout t, option.is_some(inside), "prepare: identifier offset");
+    switch inside {
+        case option.Option.Some(value): {
+            check(inout t, same_span(value.span, call),
+                "prepare: identifier offset span");
+            check(inout t, value.placeholder == "add",
+                "prepare: identifier offset placeholder");
+        }
+        case option.Option.None: {}
+    }
+
+    expect_prepare(inout t, "prepare: keyword is not renameable", snapshot,
+        0, resolved.value, false);
+    let space = declaration.begin_byte - 1;
+    expect_prepare(inout t, "prepare: whitespace is not renameable", snapshot,
+        space, resolved.value, false);
+    let semicolon = declaration.begin_byte - 3;
+    expect_prepare(inout t, "prepare: punctuation is not renameable", snapshot,
+        semicolon, resolved.value, false);
+    expect_prepare(inout t, "prepare: out of bounds is not renameable",
+        snapshot, u64(vec.len(snapshot.original)) + 40, resolved.value, false);
+    let literal = option_span(token_span(parsed, "1", 0));
+    expect_prepare(inout t, "prepare: literal is not renameable", snapshot,
+        literal.begin_byte, resolved.value, false);
+
+    let wildcard_text = "package p; func f() i32 { let _ = 1; return 2; }";
+    let wildcard_project = build([[wildcard_text]]);
+    let wildcard_resolved = resolve.resolve_project(wildcard_project);
+    check(inout t, wildcard_resolved.has_value,
+        "prepare: wildcard source resolved");
+    let wildcard_parsed = wildcard_project.files[0];
+    let wildcard = option_span(token_span(wildcard_parsed, "_", 0));
+    expect_prepare(inout t, "prepare: wildcard is not renameable",
+        wildcard_parsed.lexed.source, wildcard.begin_byte,
+        wildcard_resolved.value, false);
+
+    // A symbol that only exists in the prelude has no writable declaration.
+    let builtin_text = "package p; func f() i32 { return len(\"a\"); }";
+    let builtin_project = build([[builtin_text]]);
+    let builtin_resolved = resolve.resolve_project(builtin_project);
+    check(inout t, builtin_resolved.has_value,
+        "prepare: builtin source resolved");
+    let builtin_parsed = builtin_project.files[0];
+    let builtin = option_span(token_span(builtin_parsed, "len", 0));
+    expect_prepare(inout t, "prepare: builtin is not renameable",
+        builtin_parsed.lexed.source, builtin.begin_byte,
+        builtin_resolved.value, false);
+
+    let invalid = source.snapshot(70, 70, 70, "invalid.wz", [u8(0x70), u8(0)]);
+    expect_prepare(inout t, "prepare: invalid snapshot is not renameable",
+        invalid, 0, resolved.value, false);
+}
+
+// ---------------------------------------------------------------------------
+// rename
+
+func rename_at(snapshot model.Source, byte u64, new_name string,
+               resolved model.ResolvedProject) editornavigate.RenameResult {
+    return editornavigate.rename(snapshot, byte, new_name, resolved, no_typed());
+}
+
+func edit_count(result editornavigate.RenameResult) usize {
+    var count usize = 0;
+    for file_edit in result.files {
+        count += vec.len(file_edit.edits);
+    }
+    return count;
+}
+
+func edits_of(result editornavigate.RenameResult,
+              snapshot usize) option.Option[Vec[model.Span]] {
+    for file_edit in result.files {
+        if file_edit.snapshot == snapshot {
+            return option.Option[Vec[model.Span]].Some(file_edit.edits);
+        }
+    }
+    return option.Option[Vec[model.Span]].None;
+}
+
+func edits_match(result editornavigate.RenameResult, snapshot usize,
+                 expected Vec[model.Span]) bool {
+    switch edits_of(result, snapshot) {
+        case option.Option.None: return false;
+        case option.Option.Some(edits): {
+            if vec.len(edits) != vec.len(expected) { return false; }
+            for var index usize = 0; index < vec.len(edits); index += 1 {
+                if !same_span(edits[index], expected[index]) { return false; }
+            }
+            return true;
+        }
+    }
+}
+
+// Every edit must be one identifier token with the old spelling, ordered by
+// ascending offset and never overlapping.
+func edits_well_formed(snapshot model.Source, edits Vec[model.Span],
+                       old_name string) bool {
+    var previous_end u64 = 0;
+    for var index usize = 0; index < vec.len(edits); index += 1 {
+        let edit = edits[index];
+        if edit.snapshot != snapshot.id { return false; }
+        if edit.end_byte <= edit.begin_byte { return false; }
+        if byte_text(snapshot, edit) != old_name { return false; }
+        if index != 0 && previous_end > edit.begin_byte { return false; }
+        previous_end = edit.end_byte;
+    }
+    return true;
+}
+
+func result_well_formed(result editornavigate.RenameResult) bool {
+    var previous_snapshot usize = 0;
+    var first = true;
+    for file_edit in result.files {
+        if vec.len(file_edit.edits) == 0 { return false; }
+        if !first && file_edit.snapshot <= previous_snapshot { return false; }
+        first = false;
+        previous_snapshot = file_edit.snapshot;
+    }
+    return true;
+}
+
+func error_diagnostics(result model.ResolveResult) usize {
+    var count usize = 0;
+    for diagnostic in result.diagnostics {
+        if diagnostic.severity == "error" { count += 1; }
+    }
+    return count;
+}
+
+func symbol_by_name(resolved model.ResolvedProject, name string,
+                    kind_id u32) option.Option[usize] {
+    for var index usize = 0; index < vec.len(resolved.symbols); index += 1 {
+        if resolved.symbols[index].name == name &&
+           model.symbol_kind_id(resolved.symbols[index].kind) == kind_id {
+            return option.Option[usize].Some(index);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func count_symbols_named(resolved model.ResolvedProject,
+                         name string) usize {
+    var count usize = 0;
+    for symbol in resolved.symbols {
+        if symbol.name == name { count += 1; }
+    }
+    return count;
+}
+
+func occurrence_count(resolved model.ResolvedProject, symbol usize) usize {
+    var count usize = 0;
+    for occurrence in resolved.occurrences {
+        if occurrence.symbol == symbol { count += 1; }
+    }
+    return count;
+}
+
+func test_rename_function_single_file(t inout Test) {
+    let contents = "package p; func add(a i32, b i32) i32 " +
+        "{ return a + b; } " +
+        "func use() i32 { return add(1, 2) + add(3, 4); }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "rename: function resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let add_spans = token_spans(parsed, "add");
+    check(inout t, vec.len(add_spans) == 3, "rename: function token count");
+
+    let result = rename_at(snapshot, add_spans[0].begin_byte, "total",
+        resolved.value);
+    check(inout t, result.ok, "rename: function ok");
+    check(inout t, result.new_name == "total", "rename: function new name");
+    check(inout t, vec.len(result.files) == 1, "rename: function one file");
+    check(inout t, result.files[0].snapshot == usize(snapshot.id),
+        "rename: function file snapshot");
+    check(inout t, edit_count(result) == 3, "rename: function edit count");
+    check(inout t, edits_match(result, usize(snapshot.id), add_spans),
+        "rename: function edits include declaration and uses");
+    let edits = result.files[0].edits;
+    check(inout t, edits_well_formed(snapshot, edits, "add"),
+        "rename: function edits are identifier tokens");
+    check(inout t, result_well_formed(result),
+        "rename: function groups ordered and non-empty");
+
+    let renamed = apply_edits(snapshot, edits, result.new_name);
+    check(inout t, renamed ==
+        "package p; func total(a i32, b i32) i32 " +
+        "{ return a + b; } " +
+        "func use() i32 { return total(1, 2) + total(3, 4); }",
+        "rename: function text applied");
+    check(inout t, parses(renamed), "rename: function result parses");
+
+    let from_call = rename_at(snapshot, add_spans[2].begin_byte, "total",
+        resolved.value);
+    check(inout t, from_call.ok, "rename: function from call site ok");
+    check(inout t, edits_match(from_call, usize(snapshot.id), add_spans),
+        "rename: function from call site same edits");
+
+    // The renamed text must resolve again, with every call bound to the
+    // renamed declaration and the old name gone.
+    let re_resolved = resolve.resolve_project(build([[renamed]]));
+    check(inout t, re_resolved.has_value,
+        "rename: function result re-resolves");
+    check(inout t, error_diagnostics(re_resolved) == 0,
+        "rename: function result has no resolve errors");
+    check(inout t, !option.is_some(symbol_by_name(re_resolved.value, "add",
+        2)), "rename: function old name is gone after rename");
+    let renamed_symbol = symbol_by_name(re_resolved.value, "total", 2);
+    check(inout t, option.is_some(renamed_symbol),
+        "rename: function renamed symbol exists");
+    switch renamed_symbol {
+        case option.Option.Some(id): {
+            check(inout t, occurrence_count(re_resolved.value, id) == 2,
+                "rename: function both call sites still bind");
+        }
+        case option.Option.None: {}
+    }
+}
+
+func test_rename_local_and_shadowing(t inout Test) {
+    let contents = "package p; func f() i32 { let a = 1; " +
+        "{ let a = 2; let b = a; } return a; }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "rename: shadow resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let a_spans = token_spans(parsed, "a");
+    check(inout t, vec.len(a_spans) == 4, "rename: shadow token count");
+
+    // Rename the inner shadowing binding: the outer binding stays untouched.
+    let inner = rename_at(snapshot, a_spans[1].begin_byte, "inner",
+        resolved.value);
+    check(inout t, inner.ok, "rename: inner shadow ok");
+    check(inout t, edit_count(inner) == 2, "rename: inner shadow edit count");
+    check(inout t, edits_well_formed(snapshot, inner.files[0].edits, "a"),
+        "rename: inner shadow identifier spans");
+    let inner_renamed = apply_edits(snapshot, inner.files[0].edits,
+        inner.new_name);
+    check(inout t, inner_renamed ==
+        "package p; func f() i32 { let a = 1; " +
+        "{ let inner = 2; let b = inner; } return a; }",
+        "rename: inner shadow text");
+    check(inout t, parses(inner_renamed), "rename: inner shadow parses");
+
+    let outer = rename_at(snapshot, a_spans[0].begin_byte, "outer",
+        resolved.value);
+    check(inout t, outer.ok, "rename: outer shadow ok");
+    check(inout t, edit_count(outer) == 2, "rename: outer shadow edit count");
+    let outer_renamed = apply_edits(snapshot, outer.files[0].edits,
+        outer.new_name);
+    check(inout t, outer_renamed ==
+        "package p; func f() i32 { let outer = 1; " +
+        "{ let a = 2; let b = a; } return outer; }",
+        "rename: outer shadow text");
+    check(inout t, parses(outer_renamed), "rename: outer shadow parses");
+
+    // Renaming from the inner use site resolves the same inner identity.
+    let from_use = rename_at(snapshot, a_spans[2].begin_byte, "inner",
+        resolved.value);
+    check(inout t, from_use.ok, "rename: shadow from use ok");
+    check(inout t, edits_match(from_use, usize(snapshot.id),
+        [a_spans[1], a_spans[2]]),
+        "rename: shadow from use edits");
+}
+
+func test_rename_struct_single_file(t inout Test) {
+    let contents = "package p; struct Point { x i32; } " +
+        "func make() Point { return Point(x: 1); } " +
+        "func get(p Point) i32 { return p.x; }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "rename: struct resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let spans = token_spans(parsed, "Point");
+    check(inout t, vec.len(spans) == 4, "rename: struct token count");
+
+    let result = rename_at(snapshot, spans[0].begin_byte, "Coord",
+        resolved.value);
+    check(inout t, result.ok, "rename: struct ok");
+    check(inout t, edits_match(result, usize(snapshot.id), spans),
+        "rename: struct edits");
+    check(inout t, edits_well_formed(snapshot, result.files[0].edits,
+        "Point"), "rename: struct identifier spans");
+    let renamed = apply_edits(snapshot, result.files[0].edits,
+        result.new_name);
+    check(inout t, renamed ==
+        "package p; struct Coord { x i32; } " +
+        "func make() Coord { return Coord(x: 1); } " +
+        "func get(p Coord) i32 { return p.x; }",
+        "rename: struct text");
+    check(inout t, parses(renamed), "rename: struct result parses");
+    // The field name is a different identity and is never touched.
+    check(inout t, text.contains(renamed, "p.x"),
+        "rename: struct keeps field access");
+}
+
+func test_rename_cross_file_function(t inout Test) {
+    var project = build([[
+        "package p; import \"dep\" as d; " +
+        "func use() i32 { return d.visible(); }"],
+        ["package q; pub func visible() i32 { return 1; }"]]);
+    wire_import(inout project, 0, 0, 1, "d");
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "rename: cross-file resolved");
+    let first = project.files[project.modules[0].files[0]];
+    let second = project.files[project.modules[1].files[0]];
+    let declaration = option_span(token_span(second, "visible", 0));
+    let use = option_span(token_span(first, "visible", 0));
+
+    let result = rename_at(second.lexed.source, declaration.begin_byte,
+        "hidden", resolved.value);
+    check(inout t, result.ok, "rename: cross-file function ok");
+    check(inout t, vec.len(result.files) == 2,
+        "rename: cross-file two files");
+    check(inout t, result.files[0].snapshot ==
+        usize(first.lexed.source.id) &&
+        result.files[1].snapshot == usize(second.lexed.source.id),
+        "rename: cross-file snapshot order");
+    check(inout t, edits_match(result, usize(first.lexed.source.id), [use]),
+        "rename: cross-file use edit");
+    check(inout t, edits_match(result, usize(second.lexed.source.id),
+        [declaration]), "rename: cross-file declaration edit");
+    let prepared = prepare_at(first.lexed.source, use.begin_byte,
+        resolved.value);
+    check(inout t, option.is_some(prepared),
+        "prepare: cross-file use renameable");
+    switch prepared {
+        case option.Option.Some(value): {
+            check(inout t, same_span(value.span, use) &&
+                value.placeholder == "visible",
+                "prepare: cross-file use span and placeholder");
+        }
+        case option.Option.None: {}
+    }
+    check(inout t, edits_well_formed(first.lexed.source,
+        result.files[0].edits, "visible"),
+        "rename: cross-file use is identifier");
+    check(inout t, edits_well_formed(second.lexed.source,
+        result.files[1].edits, "visible"),
+        "rename: cross-file declaration is identifier");
+
+    let renamed_use = apply_edits(first.lexed.source, result.files[0].edits,
+        result.new_name);
+    let renamed_declaration = apply_edits(second.lexed.source,
+        result.files[1].edits, result.new_name);
+    check(inout t, text.contains(renamed_use, "d.hidden()"),
+        "rename: cross-file use text");
+    check(inout t, text.contains(renamed_declaration, "pub func hidden"),
+        "rename: cross-file declaration text");
+    check(inout t, parses(renamed_use) && parses(renamed_declaration),
+        "rename: cross-file results parse");
+
+    // The old spelling is gone from both snapshots.
+    check(inout t, !text.contains(renamed_use, "visible") &&
+        !text.contains(renamed_declaration, "visible"),
+        "rename: cross-file old spelling removed");
+
+    var re_project = build([[renamed_use], [renamed_declaration]]);
+    wire_import(inout re_project, 0, 0, 1, "d");
+    let re_resolved = resolve.resolve_project(re_project);
+    check(inout t, re_resolved.has_value &&
+        error_diagnostics(re_resolved) == 0,
+        "rename: cross-file result re-resolves without errors");
+    let renamed_symbol = symbol_by_name(re_resolved.value, "hidden", 2);
+    check(inout t, option.is_some(renamed_symbol),
+        "rename: cross-file renamed declaration exists");
+    switch renamed_symbol {
+        case option.Option.Some(id): {
+            check(inout t, occurrence_count(re_resolved.value, id) == 1,
+                "rename: cross-file qualified use still binds");
+        }
+        case option.Option.None: {}
+    }
+}
+
+func test_rename_cross_file_struct(t inout Test) {
+    let project = build([[
+        "package p; struct Point { x i32; }",
+        "package p; func make() Point { return Point(x: 1); }"]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "rename: two-file struct resolved");
+    let first = project.files[project.modules[0].files[0]];
+    let second = project.files[project.modules[0].files[1]];
+    let declaration = option_span(token_span(first, "Point", 0));
+    let return_type = option_span(token_span(second, "Point", 0));
+    let init = option_span(token_span(second, "Point", 1));
+
+    let result = rename_at(first.lexed.source, declaration.begin_byte, "Coord",
+        resolved.value);
+    check(inout t, result.ok, "rename: two-file struct ok");
+    check(inout t, vec.len(result.files) == 2,
+        "rename: two-file struct two files");
+    check(inout t, edits_match(result, usize(first.lexed.source.id),
+        [declaration]), "rename: two-file struct declaration edit");
+    check(inout t, edits_match(result, usize(second.lexed.source.id),
+        [return_type, init]), "rename: two-file struct use edits");
+
+    let renamed_declaration = apply_edits(first.lexed.source,
+        result.files[0].edits, result.new_name);
+    let renamed_use = apply_edits(second.lexed.source, result.files[1].edits,
+        result.new_name);
+    check(inout t, text.contains(renamed_declaration, "struct Coord"),
+        "rename: two-file struct declaration text");
+    check(inout t, text.contains(renamed_use, "func make() Coord") &&
+        text.contains(renamed_use, "Coord(x: 1)"),
+        "rename: two-file struct use text");
+    check(inout t, parses(renamed_declaration) && parses(renamed_use),
+        "rename: two-file struct results parse");
+}
+
+func test_rename_decoys_and_conflicts(t inout Test) {
+    // A same-spelling declaration in an unrelated module is a different
+    // identity and must not be edited.
+    var project = build([[
+        "package p; func helper() i32 { return 1; } " +
+        "func use() i32 { return helper(); }"],
+        ["package q; pub func helper() i32 { return 2; }"]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "rename: decoy resolved");
+    let first = project.files[project.modules[0].files[0]];
+    let second = project.files[project.modules[1].files[0]];
+    let local = token_spans(first, "helper");
+    let result = rename_at(first.lexed.source, local[0].begin_byte, "assist",
+        resolved.value);
+    check(inout t, result.ok, "rename: decoy ok");
+    check(inout t, vec.len(result.files) == 1, "rename: decoy one file");
+    check(inout t, result.files[0].snapshot == usize(first.lexed.source.id),
+        "rename: decoy touches only its module");
+    check(inout t, edits_match(result, usize(first.lexed.source.id), local),
+        "rename: decoy edits");
+    check(inout t, !option.is_some(edits_of(result,
+        usize(second.lexed.source.id))),
+        "rename: decoy other module untouched");
+    let renamed = apply_edits(first.lexed.source, result.files[0].edits,
+        result.new_name);
+    check(inout t, text.contains(renamed, "func assist") &&
+        text.contains(renamed, "return assist()"),
+        "rename: decoy text");
+    check(inout t, byte_text(second.lexed.source, option_span(
+        token_span(second, "helper", 0))) == "helper",
+        "rename: decoy other module keeps its declaration");
+    check(inout t, parses(renamed), "rename: decoy result parses");
+
+    // A sibling top-level declaration already using the new name is a conflict.
+    let conflict_text = "package p; func alpha() i32 { return 1; } " +
+        "func beta() i32 { return 2; }";
+    let conflict_project = build([[conflict_text]]);
+    let conflict_resolved = resolve.resolve_project(conflict_project);
+    let conflict_parsed = conflict_project.files[0];
+    let alpha = option_span(token_span(conflict_parsed, "alpha", 0));
+    let conflict = rename_at(conflict_parsed.lexed.source, alpha.begin_byte,
+        "beta", conflict_resolved.value);
+    check(inout t, !conflict.ok, "rename: conflict rejected");
+    check(inout t, text.contains(conflict.error, "conflict"),
+        "rename: conflict message");
+    check(inout t, vec.len(conflict.files) == 0,
+        "rename: conflict returns no edits");
+
+    // A same-spelling local of another module is not a top-level conflict.
+    let local_text = "package p; func alpha() i32 { return 1; }";
+    let local_project = build([[local_text],
+        ["package q; pub func beta() i32 { return 2; }"]]);
+    let local_resolved = resolve.resolve_project(local_project);
+    let local_parsed = local_project.files[0];
+    let local_alpha = option_span(token_span(local_parsed, "alpha", 0));
+    let unaffected = rename_at(local_parsed.lexed.source,
+        local_alpha.begin_byte, "beta", local_resolved.value);
+    check(inout t, unaffected.ok,
+        "rename: other-module name is not a conflict");
+}
+
+// Scope analysis: a rename must not duplicate a declaration in one scope nor
+// change which declaration an existing reference binds to.
+func expect_conflict(t inout Test, label string, contents string,
+                     spelling string, occurrence usize, new_name string) {
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, label + ": resolved");
+    let parsed = project.files[0];
+    let span = option_span(token_span(parsed, spelling, occurrence));
+    check(inout t, span.end_byte > span.begin_byte, label + ": token found");
+    let result = rename_at(parsed.lexed.source, span.begin_byte, new_name,
+        resolved.value);
+    check(inout t, !result.ok, label + ": rejected");
+    check(inout t, text.contains(result.error, "conflict"),
+        label + ": conflict message");
+    check(inout t, vec.len(result.files) == 0, label + ": no edits");
+}
+
+func test_rename_scope_conflicts(t inout Test) {
+    expect_conflict(inout t, "conflict: duplicate parameter",
+        "package p; func f(a i32, b i32) i32 { return a + b; }",
+        "a", 0, "b");
+    expect_conflict(inout t, "conflict: same block local",
+        "package p; func f() i32 { let a = 1; let b = 2; " +
+        "return a + b; }", "a", 0, "b");
+    expect_conflict(inout t, "conflict: local into parameter",
+        "package p; func f(b i32) i32 { let a = 1; return a + b; }",
+        "a", 0, "b");
+    expect_conflict(inout t, "conflict: parameter into local",
+        "package p; func f(b i32) i32 { let a = 1; return a + b; }",
+        "b", 0, "a");
+    // Renaming the outer binding would be captured by the inner declaration.
+    expect_conflict(inout t, "conflict: outer captured by inner block",
+        "package p; func f() i32 { let a = 1; " +
+        "{ let b = 2; let c = a + b; } return a; }", "a", 0, "b");
+    // Renaming the inner binding would shadow a use of the outer one.
+    expect_conflict(inout t, "conflict: inner shadows outer use",
+        "package p; func f() i32 { let a = 1; " +
+        "{ let b = 2; let c = a + b; } return a; }", "b", 0, "a");
+    // Sibling members of one container share a member namespace.
+    expect_conflict(inout t, "conflict: struct fields",
+        "package p; struct P { x i32; y i32; }", "x", 0, "y");
+    expect_conflict(inout t, "conflict: enum variants",
+        "package p; enum Color { Red; Green; }", "Red", 0, "Green");
+    expect_conflict(inout t, "conflict: trait methods",
+        "package p; trait Shape { func area() i32; func size() i32; }",
+        "area", 0, "size");
+    // A declaration after the reference cannot capture it: this rename is safe.
+    let ordered_text = "package p; func f() i32 { let a = 1; " +
+        "{ let c = a; let b = 2; return c + b; } }";
+    let ordered_project = build([[ordered_text]]);
+    let ordered_resolved = resolve.resolve_project(ordered_project);
+    let ordered_parsed = ordered_project.files[0];
+    let ordered_span = option_span(token_span(ordered_parsed, "a", 0));
+    let ordered = rename_at(ordered_parsed.lexed.source,
+        ordered_span.begin_byte, "b", ordered_resolved.value);
+    check(inout t, ordered.ok,
+        "conflict: later inner declaration does not capture a use");
+    check(inout t, vec.len(ordered.files) == 1,
+        "conflict: later inner declaration rename has edits");
+}
+
+func test_rename_sibling_scopes(t inout Test) {
+    let contents = "package p; func f() i32 { " +
+        "{ let a = 1; let x = a; } { let b = 2; let y = b; } return 0; }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "sibling: resolved");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let declaration = option_span(token_span(parsed, "a", 0));
+    let use = option_span(token_span(parsed, "a", 1));
+
+    let result = rename_at(snapshot, declaration.begin_byte, "b",
+        resolved.value);
+    check(inout t, result.ok, "sibling: rename accepted");
+    check(inout t, vec.len(result.files) == 1, "sibling: one file");
+    check(inout t, edits_match(result, usize(snapshot.id),
+        [declaration, use]), "sibling: only its own block is edited");
+    let renamed = apply_edits(snapshot, result.files[0].edits,
+        result.new_name);
+    check(inout t, parses(renamed), "sibling: renamed source parses");
+
+    let re_resolved = resolve.resolve_project(build([[renamed]]));
+    check(inout t, re_resolved.has_value, "sibling: renamed source resolves");
+    check(inout t, error_diagnostics(re_resolved) == 0,
+        "sibling: renamed source has no resolve errors");
+    check(inout t, count_symbols_named(re_resolved.value, "b") == 2,
+        "sibling: two distinct b bindings remain");
+    var bound usize = 0;
+    for var index usize = 0; index < vec.len(re_resolved.value.symbols);
+        index += 1 {
+        if re_resolved.value.symbols[index].name != "b" { continue; }
+        bound += occurrence_count(re_resolved.value, index);
+    }
+    check(inout t, bound == 2,
+        "sibling: each b reference keeps its own binding");
+    check(inout t, count_symbols_named(re_resolved.value, "a") == 0,
+        "sibling: renamed block no longer declares a");
+
+    // A field access in the same scope is not a lexical binding, so naming a
+    // local after a field it also uses is safe.
+    let member_text = "package p; struct P { x i32; } " +
+        "func g(p P) i32 { let a = 1; return a + p.x; }";
+    let member_project = build([[member_text]]);
+    let member_resolved = resolve.resolve_project(member_project);
+    check(inout t, member_resolved.has_value, "sibling: member case resolved");
+    let member_parsed = member_project.files[0];
+    let local = option_span(token_span(member_parsed, "a", 0));
+    let member = rename_at(member_parsed.lexed.source, local.begin_byte, "x",
+        member_resolved.value);
+    check(inout t, member.ok,
+        "sibling: field name in the same scope is not a conflict");
+    let member_renamed = apply_edits(member_parsed.lexed.source,
+        member.files[0].edits, member.new_name);
+    check(inout t, parses(member_renamed), "sibling: member rename parses");
+    let member_again = resolve.resolve_project(build([[member_renamed]]));
+    check(inout t, member_again.has_value &&
+        error_diagnostics(member_again) == 0,
+        "sibling: member rename re-resolves without errors");
+
+    // A module-qualified access (`m.original()`) is also AST_MEMBER, not a
+    // lexical reference, so renaming a local to `original` must succeed;
+    // whereas an unqualified call `original()` in the same scope must reject.
+    let qual_text = "package p; import \"self\" as m; " +
+        "pub func original() i32 { return 1; } " +
+        "func f() i32 { let a = 2; return a + m.original(); }";
+    var qual_project = build([[qual_text]]);
+    wire_import(inout qual_project, 0, 0, 0, "m");
+    let qual_resolved = resolve.resolve_project(qual_project);
+    check(inout t, qual_resolved.has_value &&
+        error_diagnostics(qual_resolved) == 0,
+        "sibling: qualified call resolved");
+    let qual_parsed = qual_project.files[0];
+    let qual_local = option_span(token_span(qual_parsed, "a", 0));
+    let qual = rename_at(qual_parsed.lexed.source, qual_local.begin_byte,
+        "original", qual_resolved.value);
+    check(inout t, qual.ok,
+        "sibling: module-qualified access does not block local rename");
+    if qual.ok && vec.len(qual.files) == 1 {
+        let qual_renamed = apply_edits(qual_parsed.lexed.source,
+            qual.files[0].edits, qual.new_name);
+        check(inout t, parses(qual_renamed),
+            "sibling: module-qualified rename parses");
+        var qual_next = build([[qual_renamed]]);
+        wire_import(inout qual_next, 0, 0, 0, "m");
+        let qual_again = resolve.resolve_project(qual_next);
+        check(inout t, qual_again.has_value &&
+            error_diagnostics(qual_again) == 0,
+            "sibling: module-qualified rename re-resolves without errors");
+    }
+
+    let unqual_text = "package p; func original() i32 { return 1; } " +
+        "func f() i32 { let a = 2; return a + original(); }";
+    let unqual_project = build([[unqual_text]]);
+    let unqual_resolved = resolve.resolve_project(unqual_project);
+    check(inout t, unqual_resolved.has_value,
+        "sibling: unqualified call resolved");
+    let unqual_parsed = unqual_project.files[0];
+    let unqual_local = option_span(token_span(unqual_parsed, "a", 0));
+    let unqual = rename_at(unqual_parsed.lexed.source, unqual_local.begin_byte,
+        "original", unqual_resolved.value);
+    check(inout t, !unqual.ok,
+        "sibling: unqualified outer function call blocks local rename");
+}
+
+func test_rename_rejections(t inout Test) {
+    let contents = "package p; func add(a i32) i32 { return a + 1; }";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let declaration = option_span(token_span(parsed, "add", 0));
+
+    for invalid in ["", "_", "1abc", "a-b", "func", "struct", "let",
+                    "async", "switch", "throws", "class"] {
+        let result = rename_at(snapshot, declaration.begin_byte, invalid,
+            resolved.value);
+        check(inout t, !result.ok, "rename: invalid name rejected " + invalid);
+        check(inout t, vec.len(result.files) == 0,
+            "rename: invalid name returns no edits " + invalid);
+        check(inout t, text.contains(result.error, "invalid identifier"),
+            "rename: invalid name message " + invalid);
+    }
+
+    let keyword_position = rename_at(snapshot, 0, "value", resolved.value);
+    check(inout t, !keyword_position.ok,
+        "rename: keyword position rejected");
+    check(inout t, vec.len(keyword_position.files) == 0,
+        "rename: keyword position returns no edits");
+    let whitespace = rename_at(snapshot, declaration.begin_byte - 1, "value",
+        resolved.value);
+    check(inout t, !whitespace.ok, "rename: whitespace rejected");
+    check(inout t, text.contains(whitespace.error, "no renameable symbol"),
+        "rename: whitespace message");
+    let out_of_bounds = rename_at(snapshot,
+        u64(vec.len(snapshot.original)) + 40, "value", resolved.value);
+    check(inout t, !out_of_bounds.ok, "rename: out of bounds rejected");
+    let literal = option_span(token_span(parsed, "1", 0));
+    if literal.end_byte > literal.begin_byte {
+        let literal_result = rename_at(snapshot, literal.begin_byte, "value",
+            resolved.value);
+        check(inout t, !literal_result.ok, "rename: literal rejected");
+    } else {
+        check(inout t, false, "rename: literal token missing");
+    }
+
+    // Renaming to the current name is a successful, harmless edit set.
+    let same = rename_at(snapshot, declaration.begin_byte, "add",
+        resolved.value);
+    check(inout t, same.ok, "rename: same name ok");
+    check(inout t, edit_count(same) == 1, "rename: same name edit count");
+    let same_text = apply_edits(snapshot, same.files[0].edits, same.new_name);
+    check(inout t, same_text == contents, "rename: same name text unchanged");
+    check(inout t, parses(same_text), "rename: same name parses");
+}
+
+func test_rename_requires_resolved(t inout Test) {
+    let contents = "package p; func add() i32 { return 1; }";
+    let parsed = parse_text(42, "unresolved.wz", contents);
+    let span = option_span(token_span(parsed, "add", 0));
+    // The public entry point takes a resolved project; an unresolved document
+    // simply has no identity, which the LSP reports as a failed rename.
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    let result = rename_at(parsed.lexed.source, span.begin_byte, "total",
+        resolved.value);
+    check(inout t, !result.ok, "rename: foreign snapshot rejected");
+    check(inout t, text.contains(result.error, "no renameable symbol"),
+        "rename: foreign snapshot message");
+    let references = editornavigate.references(parsed.lexed.source,
+        span.begin_byte, true, resolved_none(), no_typed());
+    check(inout t, vec.len(references) == 0,
+        "rename: references need a resolved project");
+}
+
+// ---------------------------------------------------------------------------
+// workspace/symbol
+
+func find_workspace_symbol(symbols Vec[editornavigate.WorkspaceSymbol],
+                           name string, container string)
+    option.Option[editornavigate.WorkspaceSymbol] {
+    for symbol in symbols {
+        if symbol.name == name && symbol.container_name == container {
+            return option.Option[editornavigate.WorkspaceSymbol].Some(symbol);
+        }
+    }
+    return option.Option[editornavigate.WorkspaceSymbol].None;
+}
+
+func has_workspace_symbol(symbols Vec[editornavigate.WorkspaceSymbol],
+                          name string, container string) bool {
+    return option.is_some(find_workspace_symbol(symbols, name, container));
+}
+
+func workspace_names(symbols Vec[editornavigate.WorkspaceSymbol]) string {
+    var out = "";
+    for symbol in symbols {
+        if out != "" { out += ","; }
+        out += symbol.name;
+    }
+    return out;
+}
+
+func workspace_well_formed(snapshot model.Source,
+                           symbols Vec[editornavigate.WorkspaceSymbol]) bool {
+    for symbol in symbols {
+        if symbol.span.snapshot != snapshot.id { return false; }
+        if symbol.span.begin_byte > symbol.span.end_byte { return false; }
+        if symbol.span.end_byte > u64(vec.len(snapshot.original)) {
+            return false;
+        }
+        if !source.has_boundary(snapshot, symbol.span.begin_byte) ||
+           !source.has_boundary(snapshot, symbol.span.end_byte) {
+            return false;
+        }
+        if symbol.name == "" { return false; }
+    }
+    return true;
+}
+
+func test_workspace_symbols(t inout Test) {
+    let contents = "package p; func add(a i32) i32 { return a; } " +
+        "const LIMIT i32 = 3; " +
+        "struct Point { x i32; y i32; } " +
+        "enum Color { Red; Green(r i32); } " +
+        "trait Shape { func area() i32; } " +
+        "impl Point { func length() i32 { return 1; } }";
+    let parsed = parse_text(3, "symbols.wz", contents);
+    check(inout t, parsed.has_value, "workspace: parse");
+    let snapshot = parsed.lexed.source;
+    let all = editornavigate.workspace_symbols([snapshot], "");
+    check(inout t, vec.len(all) != 0, "workspace: empty query returns all");
+    check(inout t, workspace_well_formed(snapshot, all),
+        "workspace: spans well formed");
+    check(inout t, has_workspace_symbol(all, "add", ""),
+        "workspace: top-level function has empty container");
+    check(inout t, has_workspace_symbol(all, "LIMIT", ""),
+        "workspace: constant has empty container");
+    check(inout t, has_workspace_symbol(all, "Point", ""),
+        "workspace: struct");
+    check(inout t, has_workspace_symbol(all, "x", "Point") &&
+        has_workspace_symbol(all, "y", "Point"),
+        "workspace: struct fields carry the struct container");
+    check(inout t, has_workspace_symbol(all, "Red", "Color") &&
+        has_workspace_symbol(all, "Green", "Color"),
+        "workspace: enum variants carry the enum container");
+    check(inout t, has_workspace_symbol(all, "area", "Shape"),
+        "workspace: trait methods carry the trait container");
+    check(inout t, has_workspace_symbol(all, "length", "impl Point"),
+        "workspace: impl methods carry the impl header container");
+    check(inout t, has_workspace_symbol(all, "impl Point", ""),
+        "workspace: impl parent is top level");
+    check(inout t, !has_workspace_symbol(all, "x", ""),
+        "workspace: field is not flattened to the top level");
+    // Every selection range is the symbol's own identifier text; the impl
+    // parent is the exception because its name is its declaration header.
+    var names_match = true;
+    for symbol in all {
+        if symbol.kind == 19 { continue; }
+        if byte_text(snapshot, symbol.span) != symbol.name {
+            names_match = false;
+        }
+    }
+    check(inout t, names_match, "workspace: selection ranges hold the name");
+    switch find_workspace_symbol(all, "impl Point", "") {
+        case option.Option.Some(value): {
+            check(inout t, byte_text(snapshot, value.span) == "Point",
+                "workspace: impl parent selection is its target name");
+        }
+        case option.Option.None: {}
+    }
+
+    // Case-insensitive substring matching.
+    let lower = editornavigate.workspace_symbols([snapshot], "point");
+    check(inout t, vec.len(lower) != 0, "workspace: lowercase query matches");
+    check(inout t, has_workspace_symbol(lower, "Point", ""),
+        "workspace: lowercase query finds Point");
+    let upper = editornavigate.workspace_symbols([snapshot], "ADD");
+    check(inout t, has_workspace_symbol(upper, "add", ""),
+        "workspace: uppercase query finds add");
+    check(inout t, vec.len(editornavigate.workspace_symbols([snapshot],
+        "zzz")) == 0, "workspace: no match is empty");
+    check(inout t, vec.len(editornavigate.workspace_symbols([snapshot],
+        "   ")) == 0, "workspace: whitespace only query is empty");
+
+    // Deterministic rank order: exact, then prefix, then substring.
+    let ordered_text = "package p; func xab() i32 { return 1; } " +
+        "func abc() i32 { return 2; } func ab() i32 { return 3; }";
+    let ordered = parse_text(4, "ordered.wz", ordered_text);
+    let ranked = editornavigate.workspace_symbols([ordered.lexed.source],
+        "ab");
+    check(inout t, workspace_names(ranked) == "ab,abc,xab",
+        "workspace: exact then prefix then substring order");
+    check(inout t, workspace_well_formed(ordered.lexed.source, ranked),
+        "workspace: ranked spans well formed");
+
+    // Invalid and empty snapshots contribute nothing and do not panic.
+    let empty = parse_text(5, "empty.wz", "");
+    let invalid = source.snapshot(6, 6, 6, "invalid.wz",
+        [u8(0x70), u8(0)]);
+    check(inout t, !invalid.valid, "workspace: invalid snapshot");
+    let mixed = editornavigate.workspace_symbols([invalid, empty.lexed.source,
+        snapshot], "");
+    check(inout t, vec.len(mixed) == vec.len(all),
+        "workspace: invalid and empty snapshots add nothing");
+    check(inout t, vec.len(editornavigate.workspace_symbols(
+        vec.empty[model.Source](), "")) == 0,
+        "workspace: no snapshots is empty");
+
+    // Multiple snapshots are all searched.
+    let other = parse_text(7, "other.wz",
+        "package q; func remote() i32 { return 1; }");
+    let multi = editornavigate.workspace_symbols([snapshot,
+        other.lexed.source], "");
+    check(inout t, has_workspace_symbol(multi, "add", "") &&
+        has_workspace_symbol(multi, "remote", ""),
+        "workspace: multiple snapshots are searched");
+    check(inout t, workspace_well_formed(snapshot, all) &&
+        workspace_well_formed(other.lexed.source,
+            editornavigate.workspace_symbols([other.lexed.source], "")),
+        "workspace: each snapshot keeps its own span identity");
+}
+
+func main() i32 throws os.Error {
+    var test = Test(checks: 0, failures: 0, failed: vec.empty[string]());
+    test_identifier_validation(inout test);
+    test_prepare_rename(inout test);
+    test_rename_function_single_file(inout test);
+    test_rename_local_and_shadowing(inout test);
+    test_rename_struct_single_file(inout test);
+    test_rename_cross_file_function(inout test);
+    test_rename_cross_file_struct(inout test);
+    test_rename_decoys_and_conflicts(inout test);
+    test_rename_scope_conflicts(inout test);
+    test_rename_sibling_scopes(inout test);
+    test_rename_rejections(inout test);
+    test_rename_requires_resolved(inout test);
+    test_workspace_symbols(inout test);
+    for label in test.failed {
+        io.eprintln("editor-lsp-rename-test FAIL: " + label);
+    }
+    io.println("editor-lsp-rename-test checks");
+    io.println(test.checks);
+    io.println("editor-lsp-rename-test failures");
+    io.println(test.failures);
+    return i32(test.failures);
+}

@@ -1,0 +1,763 @@
+// Semantic rename and workspace symbol search over the editor frontend.
+//
+// Rename never searches the buffer for a spelling.  The target identity comes
+// from the resolver (or the typed HIR member/call payload) at the cursor, and
+// the edit set is the occurrence set of that identity, so a same-spelling
+// declaration in another module or an inner shadowing binding is left alone.
+//
+// Every span in the result is verified to be exactly one identifier token with
+// the current spelling: a whole declaration header, a qualified path prefix or
+// a node span is rejected instead of being used as an edit.  Spans are grouped
+// per snapshot in ascending (snapshot, begin_byte) order and must not overlap.
+//
+// Renaming a symbol to its current name succeeds and returns the same edit
+// set; applying it replaces each identifier with identical text, so the buffer
+// is unchanged.  A rename is refused with a conflict message when it would
+// duplicate a declaration in one scope (module, function parameter/body scope,
+// block, loop/catch body, or struct/enum/trait/impl member namespace) or when
+// it would change which declaration an existing reference binds to, in either
+// direction: a declaration of the new name inside the target's scope capturing
+// a use of the target, or the renamed declaration shadowing an enclosing
+// declaration of the new name at a use inside the target's scope.  Qualified
+// member accesses are never captured, so they do not cause conflicts.
+package editornavigate;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Frozen TokenKind ordinal from app/wzcc/model.
+const RENAME_TK_IDENTIFIER u32 = 1;
+
+pub func is_valid_rename_identifier(name string) bool {
+    let count = text.len(name);
+    if count == 0 { return false; }
+    if !rename_identifier_start(name[0]) { return false; }
+    for var index usize = 1; index < count; index += 1 {
+        if !rename_identifier_part(name[index]) { return false; }
+    }
+    // `_` is the discard wildcard, never a declaration that can be renamed.
+    if name == "_" { return false; }
+    return !rename_reserved(name);
+}
+
+func rename_identifier_start(value u32) bool {
+    return (value >= 65 && value <= 90) || (value >= 97 && value <= 122) ||
+        value == 95;
+}
+
+func rename_identifier_part(value u32) bool {
+    return rename_identifier_start(value) || (value >= 48 && value <= 57);
+}
+
+// Mirrors lexer.is_keyword plus the lexer's reserved words, which are rejected
+// as identifiers by the tokenizer just like keywords are.
+func rename_reserved(word string) bool {
+    if word == "as" { return true; }
+    if word == "break" { return true; }
+    if word == "case" { return true; }
+    if word == "catch" { return true; }
+    if word == "class" { return true; }
+    if word == "const" { return true; }
+    if word == "continue" { return true; }
+    if word == "default" { return true; }
+    if word == "defer" { return true; }
+    if word == "else" { return true; }
+    if word == "enum" { return true; }
+    if word == "extends" { return true; }
+    if word == "extern" { return true; }
+    if word == "false" { return true; }
+    if word == "for" { return true; }
+    if word == "func" { return true; }
+    if word == "if" { return true; }
+    if word == "impl" { return true; }
+    if word == "import" { return true; }
+    if word == "in" { return true; }
+    if word == "inout" { return true; }
+    if word == "let" { return true; }
+    if word == "move" { return true; }
+    if word == "operator" { return true; }
+    if word == "package" { return true; }
+    if word == "pub" { return true; }
+    if word == "return" { return true; }
+    if word == "struct" { return true; }
+    if word == "switch" { return true; }
+    if word == "throw" { return true; }
+    if word == "throws" { return true; }
+    if word == "trait" { return true; }
+    if word == "true" { return true; }
+    if word == "try" { return true; }
+    if word == "unsafe" { return true; }
+    if word == "var" { return true; }
+    if word == "async" { return true; }
+    if word == "await" { return true; }
+    return false;
+}
+
+pub struct PrepareRename {
+    pub span model.Span;
+    pub placeholder string;
+}
+
+// The resolver identity behind a rename request plus the identifier under the
+// cursor, kept together so rename does not resolve the position twice.
+struct RenameTarget {
+    symbol usize;
+    token model.Span;
+    declaration model.Span;
+    name string;
+}
+
+// The identifier token under the cursor, or None for keywords, literals,
+// punctuation, trivia and offsets outside the buffer.
+func rename_token_at(resolved model.ResolvedProject, snapshot model.Source,
+                     byte u64) option.Option[model.Span] {
+    let location_option = find_location(resolved, snapshot);
+    if !option.is_some(location_option) {
+        return option.Option[model.Span].None;
+    }
+    var location = Location(module: 0, file: 0, parse: 0);
+    switch location_option {
+        case option.Option.Some(value): location = value;
+        case option.Option.None: {}
+    }
+    let parsed = resolved.project.files[location.parse];
+    let token_option = token_at(parsed, byte);
+    if !option.is_some(token_option) {
+        return option.Option[model.Span].None;
+    }
+    let token = parsed.lexed.tokens[option_usize(token_option)];
+    if model.token_kind_id(token.kind) != RENAME_TK_IDENTIFIER {
+        return option.Option[model.Span].None;
+    }
+    if !is_valid_rename_identifier(token.spelling) {
+        return option.Option[model.Span].None;
+    }
+    return option.Option[model.Span].Some(token.span);
+}
+
+// A symbol is renameable only when its declaration is a real identifier span
+// inside the project.  Builtins and synthetics carry no declaration, and an
+// external declaration is not one of the snapshots this server may edit.
+func rename_declaration(resolved model.ResolvedProject,
+                        symbol usize) option.Option[model.Span] {
+    if symbol >= vec.len(resolved.symbols) {
+        return option.Option[model.Span].None;
+    }
+    switch resolved.symbols[symbol].declaration {
+        case option.Option.None: return option.Option[model.Span].None;
+        case option.Option.Some(_): {}
+    }
+    let declaration = definition_span(resolved, symbol);
+    if !option.is_some(declaration) {
+        return option.Option[model.Span].None;
+    }
+    let span = option_span_get(declaration);
+    if !span_in_project(resolved, span) {
+        return option.Option[model.Span].None;
+    }
+    return option.Option[model.Span].Some(span);
+}
+
+func rename_target_at(snapshot model.Source, byte u64,
+                      resolved model.ResolvedProject,
+                      typed option.Option[hir.HirModule])
+    option.Option[RenameTarget] {
+    if !snapshot.valid { return option.Option[RenameTarget].None; }
+    let token_option = rename_token_at(resolved, snapshot, byte);
+    if !option.is_some(token_option) {
+        return option.Option[RenameTarget].None;
+    }
+    let token = option_span_get(token_option);
+    let target_option = target_at(snapshot, byte, resolved, typed);
+    if !option.is_some(target_option) {
+        return option.Option[RenameTarget].None;
+    }
+    let symbol = option_usize(target_option);
+    let declaration_option = rename_declaration(resolved, symbol);
+    if !option.is_some(declaration_option) {
+        return option.Option[RenameTarget].None;
+    }
+    return option.Option[RenameTarget].Some(RenameTarget(symbol: symbol,
+        token: token, declaration: option_span_get(declaration_option),
+        name: rename_span_text(resolved, token)));
+}
+
+// The exact source text of a span, taken from the project snapshot rather than
+// from a resolver name so the placeholder always matches the buffer.
+func rename_span_text(resolved model.ResolvedProject,
+                      span model.Span) string {
+    switch parse_of_span(resolved, span) {
+        case option.Option.None: return "";
+        case option.Option.Some(parsed): {
+            for token in parsed.lexed.tokens {
+                if token.span.snapshot == span.snapshot &&
+                   token.span.begin_byte == span.begin_byte &&
+                   token.span.end_byte == span.end_byte {
+                    return token.spelling;
+                }
+            }
+        }
+    }
+    return "";
+}
+
+// Verifies that a span is exactly one identifier token with the expected
+// spelling, so a declaration block or a qualified prefix can never be edited.
+func rename_is_identifier_span(resolved model.ResolvedProject,
+                               span model.Span, expected string) bool {
+    if span.end_byte <= span.begin_byte {
+        return false;
+    }
+    switch parse_of_span(resolved, span) {
+        case option.Option.None: return false;
+        case option.Option.Some(parsed): {
+            for token in parsed.lexed.tokens {
+                if token.span.snapshot != span.snapshot ||
+                   token.span.begin_byte != span.begin_byte ||
+                   token.span.end_byte != span.end_byte {
+                    continue;
+                }
+                return model.token_kind_id(token.kind) == RENAME_TK_IDENTIFIER &&
+                    token.spelling == expected;
+            }
+        }
+    }
+    return false;
+}
+
+pub func prepare_rename(snapshot model.Source, byte u64,
+                        resolved model.ResolvedProject,
+                        typed option.Option[hir.HirModule])
+    option.Option[PrepareRename] {
+    let target_option = rename_target_at(snapshot, byte, resolved, typed);
+    if !option.is_some(target_option) {
+        return option.Option[PrepareRename].None;
+    }
+    var target = RenameTarget(symbol: 0, token: empty_span(),
+        declaration: empty_span(), name: "");
+    switch target_option {
+        case option.Option.Some(value): target = value;
+        case option.Option.None: {}
+    }
+    if target.name == "" {
+        return option.Option[PrepareRename].None;
+    }
+    return option.Option[PrepareRename].Some(PrepareRename(span: target.token,
+        placeholder: target.name));
+}
+
+pub struct FileEdit {
+    pub snapshot usize;
+    pub edits Vec[model.Span];
+}
+
+pub struct RenameResult {
+    pub ok bool;
+    pub error string;
+    pub new_name string;
+    pub files Vec[FileEdit];
+}
+
+func rename_failed(message string, new_name string) RenameResult {
+    return RenameResult(ok: false, error: message, new_name: new_name,
+        files: vec.empty[FileEdit]());
+}
+
+func rename_span_before(left model.Span, right model.Span) bool {
+    if left.snapshot != right.snapshot {
+        return left.snapshot < right.snapshot;
+    }
+    if left.begin_byte != right.begin_byte {
+        return left.begin_byte < right.begin_byte;
+    }
+    return left.end_byte < right.end_byte;
+}
+
+func rename_sort_spans(values Vec[model.Span]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && rename_span_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lexical scopes for rename conflicts
+//
+// The resolver builds one scope per function (holding parameters, generic
+// parameters and the body block's statements), one per block / for / case /
+// catch body, and one member namespace per struct, enum, trait and impl.  A
+// rename is a conflict when it would either declare the new name twice in one
+// scope or change which declaration an existing reference binds to.  Scopes are
+// identified by their owning AST node, so this mirrors the resolver without
+// re-running it.
+
+// Frozen AstKind ordinals used here (see app/wzcc/model).
+const RENAME_AST_BINDING u32 = 3;
+const RENAME_AST_FUNCTION u32 = 4;
+const RENAME_AST_TRAIT u32 = 7;
+const RENAME_AST_IMPL u32 = 8;
+const RENAME_AST_FIELD u32 = 9;
+const RENAME_AST_VARIANT u32 = 10;
+const RENAME_AST_GENERIC_PARAMETER u32 = 11;
+const RENAME_AST_PARAMETER u32 = 12;
+const RENAME_AST_BLOCK u32 = 18;
+const RENAME_AST_FORIN u32 = 23;
+const RENAME_AST_CATCH u32 = 27;
+const RENAME_AST_MEMBER u32 = 40;
+const RENAME_AST_FUNCTION_LITERAL u32 = 45;
+
+struct RenameScope {
+    found bool;
+    module_level bool;
+    // Member namespaces (fields, variants, methods, payload fields) are not
+    // lexically visible, so they can only collide with their own container.
+    member bool;
+    module usize;
+    snapshot u64;
+    node usize;
+    span model.Span;
+    // Offset where the declaration becomes visible, used to respect the source
+    // order of declarations inside one block.
+    begin_byte u64;
+}
+
+func rename_scope_missing() RenameScope {
+    return RenameScope(found: false, module_level: false, member: false,
+        module: 0, snapshot: 0, node: 0, span: empty_span(), begin_byte: 0);
+}
+
+func rename_scope_module(module usize) RenameScope {
+    return RenameScope(found: true, module_level: true, member: false,
+        module: module, snapshot: 0, node: 0, span: empty_span(),
+        begin_byte: 0);
+}
+
+func rename_parent(parsed model.ParseResult, node usize) usize {
+    if node >= vec.len(parsed.nodes) { return vec.len(parsed.nodes); }
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        for child in parsed.nodes[index].children {
+            if child == node { return index; }
+        }
+    }
+    return vec.len(parsed.nodes);
+}
+
+// The resolver visits a function body block's statements with the function's
+// own scope, and a for/catch body block's statements with the loop's scope, so
+// those bindings share the outer declaration's scope.
+func rename_binding_owner(parsed model.ParseResult, node usize) usize {
+    let parent = rename_parent(parsed, node);
+    if parent >= vec.len(parsed.nodes) { return parent; }
+    if model.ast_kind_id(parsed.nodes[parent].kind) != RENAME_AST_BLOCK {
+        return parent;
+    }
+    let grand = rename_parent(parsed, parent);
+    if grand >= vec.len(parsed.nodes) { return parent; }
+    let kind = model.ast_kind_id(parsed.nodes[grand].kind);
+    if kind == RENAME_AST_FUNCTION || kind == RENAME_AST_FUNCTION_LITERAL {
+        return grand;
+    }
+    if kind == RENAME_AST_FORIN || kind == RENAME_AST_CATCH {
+        let children = parsed.nodes[grand].children;
+        if vec.len(children) != 0 &&
+           children[vec.len(children) - 1] == parent {
+            return grand;
+        }
+    }
+    return parent;
+}
+
+func rename_scope_node(parsed model.ParseResult, node usize, module usize,
+                       member bool, begin u64) RenameScope {
+    let span = parsed.nodes[node].span;
+    return RenameScope(found: true, module_level: false, member: member,
+        module: module, snapshot: span.snapshot, node: node, span: span,
+        begin_byte: begin);
+}
+
+// The scope a symbol is declared in, or a missing scope when the declaration
+// has no AST node (builtins, synthetics, foreign exports).
+func rename_scope_of(resolved model.ResolvedProject,
+                     symbol usize) RenameScope {
+    if symbol >= vec.len(resolved.symbols) { return rename_scope_missing(); }
+    let declaration = resolved.symbols[symbol];
+    var reference = model.NodeRef(module: 0, file: 0, node: 0);
+    switch declaration.definition {
+        case option.Option.None: return rename_scope_missing();
+        case option.Option.Some(value): reference = value;
+    }
+    switch parse_of_ref(resolved, reference) {
+        case option.Option.None: return rename_scope_missing();
+        case option.Option.Some(parsed): {
+            if reference.node >= vec.len(parsed.nodes) {
+                return rename_scope_missing();
+            }
+            var begin = parsed.nodes[reference.node].span.begin_byte;
+            switch declaration.declaration {
+                case option.Option.Some(span): begin = span.begin_byte;
+                case option.Option.None: {}
+            }
+            let parent = rename_parent(parsed, reference.node);
+            if parent >= vec.len(parsed.nodes) {
+                return rename_scope_missing();
+            }
+            if parent == parsed.root {
+                return rename_scope_module(declaration.module);
+            }
+            let kind = model.ast_kind_id(parsed.nodes[reference.node].kind);
+            let parent_kind = model.ast_kind_id(parsed.nodes[parent].kind);
+            if kind == RENAME_AST_FIELD || kind == RENAME_AST_VARIANT {
+                return rename_scope_node(parsed, parent, declaration.module,
+                    true, begin);
+            }
+            if kind == RENAME_AST_FUNCTION &&
+               (parent_kind == RENAME_AST_TRAIT ||
+                parent_kind == RENAME_AST_IMPL) {
+                return rename_scope_node(parsed, parent, declaration.module,
+                    true, begin);
+            }
+            if kind == RENAME_AST_PARAMETER ||
+               kind == RENAME_AST_GENERIC_PARAMETER {
+                // Parameters and generic parameters live in the enclosing
+                // declaration's scope.
+                return rename_scope_node(parsed, parent, declaration.module,
+                    false, begin);
+            }
+            let owner = rename_binding_owner(parsed, reference.node);
+            if owner >= vec.len(parsed.nodes) {
+                return rename_scope_missing();
+            }
+            return rename_scope_node(parsed, owner, declaration.module,
+                false, begin);
+        }
+    }
+}
+
+func rename_scope_same(left RenameScope, right RenameScope) bool {
+    if !left.found || !right.found { return false; }
+    if left.module_level || right.module_level {
+        return left.module_level && right.module_level &&
+            left.module == right.module;
+    }
+    return left.snapshot == right.snapshot && left.node == right.node &&
+        left.member == right.member;
+}
+
+// True when outer names a scope that encloses inner (or is the same scope).
+func rename_scope_contains(outer RenameScope, inner RenameScope) bool {
+    if !outer.found || !inner.found { return false; }
+    if outer.member || inner.member {
+        return rename_scope_same(outer, inner);
+    }
+    if outer.module_level { return outer.module == inner.module; }
+    if inner.module_level { return false; }
+    if outer.snapshot != inner.snapshot { return false; }
+    return span_contains(outer.span, inner.span);
+}
+
+func rename_scope_holds(scope RenameScope, span model.Span) bool {
+    if !scope.found || scope.module_level || scope.member { return false; }
+    return span_contains(scope.span, span);
+}
+
+func rename_is_lexical_reference(resolved model.ResolvedProject,
+                                 reference model.NodeRef) bool {
+    switch parse_of_ref(resolved, reference) {
+        case option.Option.None: return true;
+        case option.Option.Some(parsed): {
+            if reference.node >= vec.len(parsed.nodes) { return true; }
+            return model.ast_kind_id(parsed.nodes[reference.node].kind) !=
+                RENAME_AST_MEMBER;
+        }
+    }
+}
+
+// The reference sites of the target that the resolver binds lexically.  A
+// qualified access like `m.name` resolves through the module or type, so a new
+// local binding can never capture it.  Occurrences are filtered by spelling
+// first so only the target's own sites are compared with the edit spans.
+func rename_lexical_spans(resolved model.ResolvedProject, name string,
+                          edits Vec[model.Span]) Vec[model.Span] {
+    let out = vec.empty[model.Span]();
+    for occurrence in resolved.occurrences {
+        if symbol_name(resolved, occurrence.symbol) != name { continue; }
+        var matched = false;
+        for edit in edits {
+            if same_span(edit, occurrence.span) { matched = true; }
+        }
+        if !matched { continue; }
+        if !rename_is_lexical_reference(resolved, occurrence.source) { continue; }
+        vec.push(out, occurrence.span);
+    }
+    return out;
+}
+
+// Renaming is unsafe when it would duplicate a declaration in one scope or
+// change the declaration an existing reference binds to:
+//   1. another declaration in the target's own scope already uses new_name;
+//   2. a declaration of new_name nested inside the target's scope captures a
+//      reference to the target (it must be declared before that reference);
+//   3. renaming shadows an enclosing declaration of new_name at a reference
+//      site inside the target's scope.
+// Member namespaces only participate in (1); they are not lexically visible.
+func rename_conflicts(resolved model.ResolvedProject, symbol usize,
+                      new_name string, edits Vec[model.Span]) bool {
+    if symbol >= vec.len(resolved.symbols) { return false; }
+    // A rename to the current name is a no-op edit set, not a self-conflict.
+    if resolved.symbols[symbol].name == new_name { return false; }
+    let target = rename_scope_of(resolved, symbol);
+    if !target.found { return false; }
+    let module_id = resolved.symbols[symbol].module;
+    let references = rename_lexical_spans(resolved,
+        resolved.symbols[symbol].name, edits);
+    var candidates = false;
+    for var index usize = 0; index < vec.len(resolved.symbols); index += 1 {
+        if index == symbol { continue; }
+        let other = resolved.symbols[index];
+        if other.module != module_id || other.name != new_name { continue; }
+        let scope = rename_scope_of(resolved, index);
+        if !scope.found { continue; }
+        candidates = true;
+        // 1. Same scope: the rename would declare new_name twice.
+        if rename_scope_same(target, scope) { return true; }
+        if target.member || scope.member { continue; }
+        // 2. Inner declaration of new_name captures a reference to the target.
+        if !rename_scope_contains(target, scope) { continue; }
+        for span in references {
+            if !rename_scope_holds(scope, span) { continue; }
+            if scope.begin_byte > span.begin_byte { continue; }
+            return true;
+        }
+    }
+    if !candidates || target.member || target.module_level { return false; }
+    // 3. The renamed declaration shadows new_name at an existing reference.
+    for occurrence in resolved.occurrences {
+        if symbol_name(resolved, occurrence.symbol) != new_name { continue; }
+        if !rename_is_lexical_reference(resolved, occurrence.source) { continue; }
+        if !rename_scope_holds(target, occurrence.span) { continue; }
+        if occurrence.span.begin_byte < target.begin_byte { continue; }
+        let scope = rename_scope_of(resolved, occurrence.symbol);
+        if !scope.found || scope.member { continue; }
+        if rename_scope_same(scope, target) { continue; }
+        if rename_scope_contains(scope, target) { return true; }
+    }
+    return false;
+}
+
+// Groups verified spans into one FileEdit per snapshot, ordered by ascending
+// snapshot id and ascending begin_byte, and rejects overlaps.
+func rename_group(resolved model.ResolvedProject, spans Vec[model.Span],
+                  expected string) option.Option[Vec[FileEdit]] {
+    let ordered = vec.empty[model.Span]();
+    for span in spans {
+        if !rename_is_identifier_span(resolved, span, expected) {
+            return option.Option[Vec[FileEdit]].None;
+        }
+        vec.push(ordered, span);
+    }
+    rename_sort_spans(ordered);
+    let files = vec.empty[FileEdit]();
+    var last_snapshot u64 = 0;
+    var has_last = false;
+    for span in ordered {
+        if !has_last || span.snapshot != last_snapshot {
+            vec.push(files, FileEdit(snapshot: usize(span.snapshot),
+                edits: vec.empty[model.Span]()));
+            last_snapshot = span.snapshot;
+            has_last = true;
+        }
+        let last = vec.len(files) - 1;
+        if vec.len(files[last].edits) != 0 {
+            let previous = files[last].edits[vec.len(files[last].edits) - 1];
+            if previous.end_byte > span.begin_byte {
+                return option.Option[Vec[FileEdit]].None;
+            }
+        }
+        vec.push(files[last].edits, span);
+    }
+    return option.Option[Vec[FileEdit]].Some(files);
+}
+
+pub func rename(snapshot model.Source, byte u64, new_name string,
+                resolved model.ResolvedProject,
+                typed option.Option[hir.HirModule]) RenameResult {
+    if !is_valid_rename_identifier(new_name) {
+        return rename_failed("invalid identifier: " + new_name, new_name);
+    }
+    let target_option = rename_target_at(snapshot, byte, resolved, typed);
+    if !option.is_some(target_option) {
+        return rename_failed("no renameable symbol at this position", new_name);
+    }
+    var target = RenameTarget(symbol: 0, token: empty_span(),
+        declaration: empty_span(), name: "");
+    switch target_option {
+        case option.Option.Some(value): target = value;
+        case option.Option.None: {}
+    }
+    let spans = references(snapshot, byte, true,
+        option.Option[model.ResolvedProject].Some(resolved), typed);
+    let grouped = rename_group(resolved, spans, target.name);
+    if !option.is_some(grouped) {
+        return rename_failed("reference span is not an identifier occurrence",
+            new_name);
+    }
+    var files = vec.empty[FileEdit]();
+    switch grouped {
+        case option.Option.Some(value): files = value;
+        case option.Option.None: {}
+    }
+    let edits = vec.empty[model.Span]();
+    var found_declaration = false;
+    for file_edit in files {
+        for span in file_edit.edits {
+            vec.push(edits, span);
+            if same_span(span, target.declaration) { found_declaration = true; }
+        }
+    }
+    if !found_declaration {
+        return rename_failed("declaration is outside the renameable project",
+            new_name);
+    }
+    if rename_conflicts(resolved, target.symbol, new_name, edits) {
+        return rename_failed("conflicts with an existing declaration: " +
+            new_name, new_name);
+    }
+    return RenameResult(ok: true, error: "", new_name: new_name, files: files);
+}
+
+pub struct WorkspaceSymbol {
+    pub name string;
+    pub kind i32;
+    pub container_name string;
+    pub span model.Span;
+}
+
+func workspace_collect(out Vec[WorkspaceSymbol],
+                       symbols Vec[DocumentSymbol], container string) {
+    for symbol in symbols {
+        vec.push(out, WorkspaceSymbol(name: symbol.name, kind: symbol.kind,
+            container_name: container, span: symbol.selection_range));
+        if vec.len(symbol.children) != 0 {
+            workspace_collect(out, symbol.children, symbol.name);
+        }
+    }
+}
+
+// Exact match first, then prefix match, then any other substring match.  An
+// empty query matches every symbol, as the protocol specifies.
+func workspace_rank(name string, query string) i32 {
+    if query == "" { return 2; }
+    let lowered = text.ascii_lower(name);
+    if lowered == query { return 0; }
+    if text.starts_with(lowered, query) { return 1; }
+    return 2;
+}
+
+func workspace_matches(name string, query string) bool {
+    if query == "" { return true; }
+    return text.contains(text.ascii_lower(name), query);
+}
+
+func workspace_symbol_before(left WorkspaceSymbol, left_rank i32,
+                             right WorkspaceSymbol, right_rank i32) bool {
+    if left_rank != right_rank { return left_rank < right_rank; }
+    if left.name != right.name { return left.name < right.name; }
+    if left.span.snapshot != right.span.snapshot {
+        return left.span.snapshot < right.span.snapshot;
+    }
+    return left.span.begin_byte < right.span.begin_byte;
+}
+
+func workspace_min(left usize, right usize) usize {
+    if left < right { return left; }
+    return right;
+}
+
+// Deterministic order: match rank, then name, then snapshot and offset.
+// Bottom-up merge sort, so a large workspace costs O(n log n) comparisons; the
+// merge keeps the values and their ranks adjacent and is stable on equal keys.
+func workspace_sort(values Vec[WorkspaceSymbol], ranks Vec[i32]) {
+    let count = vec.len(values);
+    if count < 2 { return; }
+    let buffer = vec.empty[WorkspaceSymbol]();
+    let buffer_ranks = vec.empty[i32]();
+    vec.reserve(buffer, count);
+    vec.reserve(buffer_ranks, count);
+    for var index usize = 0; index < count; index += 1 {
+        vec.push(buffer, values[index]);
+        vec.push(buffer_ranks, ranks[index]);
+    }
+    var width usize = 1;
+    for width < count {
+        var start usize = 0;
+        for start < count {
+            let middle = workspace_min(start + width, count);
+            let end = workspace_min(middle + width, count);
+            var left = start;
+            var right = middle;
+            var out = start;
+            for left < middle && right < end {
+                if workspace_symbol_before(values[right], ranks[right],
+                    values[left], ranks[left]) {
+                    buffer[out] = values[right];
+                    buffer_ranks[out] = ranks[right];
+                    right += 1;
+                } else {
+                    buffer[out] = values[left];
+                    buffer_ranks[out] = ranks[left];
+                    left += 1;
+                }
+                out += 1;
+            }
+            for left < middle {
+                buffer[out] = values[left];
+                buffer_ranks[out] = ranks[left];
+                left += 1;
+                out += 1;
+            }
+            for right < end {
+                buffer[out] = values[right];
+                buffer_ranks[out] = ranks[right];
+                right += 1;
+                out += 1;
+            }
+            start = end;
+        }
+        for var index usize = 0; index < count; index += 1 {
+            values[index] = buffer[index];
+            ranks[index] = buffer_ranks[index];
+        }
+        width = width * 2;
+    }
+}
+
+// Workspace symbol search flattens each snapshot's hierarchical document
+// symbols, recording the owning struct, enum, trait or impl header name as the
+// container.  The query is matched case-insensitively; a whitespace-only query
+// is a literal substring and therefore matches only names containing it.
+pub func workspace_symbols(snapshots Vec[model.Source],
+                           query string) Vec[WorkspaceSymbol] {
+    let lowered = text.ascii_lower(query);
+    let out = vec.empty[WorkspaceSymbol]();
+    for snapshot in snapshots {
+        if !snapshot.valid { continue; }
+        workspace_collect(out, document_symbols(snapshot), "");
+    }
+    let values = vec.empty[WorkspaceSymbol]();
+    let ranks = vec.empty[i32]();
+    for symbol in out {
+        if !workspace_matches(symbol.name, lowered) { continue; }
+        vec.push(values, symbol);
+        vec.push(ranks, workspace_rank(symbol.name, lowered));
+    }
+    workspace_sort(values, ranks);
+    return values;
+}

@@ -1,0 +1,17 @@
+// CLI wrapper for convention-based project microbenchmarks. All discovery,
+// harness generation, per-benchmark process isolation and reporting live in the
+// lightweight app/wzcc/projectbench module; this package only forwards the
+// parsed options, so the driver keeps the wiring and nothing else.
+package cli;
+
+import "app/wzcc/projectbench" as projectbench;
+import "app/wzcc/source" as source;
+import "std/os" as os;
+
+func project_bench_command(options Options, manager inout source.Manager) i32 throws os.Error {
+    return projectbench.run(projectbench.BenchOptions(
+        manifest: options.project, compiler: "", filter: options.filter,
+        list_only: options.list_only, json: options.json, opt: options.opt,
+        samples: options.samples, warmup_ms: options.warmup_ms,
+        measure_ms: options.measure_ms), inout manager);
+}

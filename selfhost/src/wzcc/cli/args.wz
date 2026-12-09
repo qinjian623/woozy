@@ -1,4 +1,5 @@
 package cli;
+import "app/wzcc/projectbench" as projectbench;
 import "std/strconv" as strconv;
 import "std/text" as text;
 import "std/vec" as vec;
@@ -27,6 +28,9 @@ pub struct Options {
     pub backend string;
     pub filter string;
     pub list_only bool;
+    pub samples usize;
+    pub warmup_ms u64;
+    pub measure_ms u64;
     pub init_name string;
     pub init_lib bool;
 }
@@ -43,13 +47,24 @@ func positive_decimal(value string) bool {
     return nonzero;
 }
 
+// Unsigned decimal that also accepts "0", used for the benchmark timing
+// windows where zero disables that window.
+func decimal(value string) bool {
+    if value == "" { return false; }
+    for byte in text.bytes(value) {
+        if byte < 48 || byte > 57 { return false; }
+    }
+    return true;
+}
+
 pub func arguments(args Vec[string]) Options {
     var options = Options(valid: false,
-        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, lock, fmt, doc, init, lsp or capabilities",
+        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, bench, lock, fmt, doc, init, lsp or capabilities",
         command: "", syntax: false, format_check: false, format_write: false, lock_check: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
         cache_directory: "", json: false,
         path: "", paths: vec.empty[string](), project: "", output: "", opt: "", debug_info: false, target: "", backend: "",
-        filter: "", list_only: false, init_name: "", init_lib: false);
+        filter: "", list_only: false, samples: 0, warmup_ms: 0, measure_ms: 0,
+        init_name: "", init_lib: false);
     if vec.len(args) < 2 { return options; }
     options.command = args[1];
     if options.command == "--help" || options.command == "--version" {
@@ -174,6 +189,80 @@ pub func arguments(args Vec[string]) Options {
         }
         options.path = directory;
         options.valid = true;
+        return options;
+    }
+    if options.command == "bench" {
+        options.error = "E_DRIVER_ARGUMENT: use bench --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--samples N] [--warmup-ms N] [--measure-ms N] [--format json]";
+        // The benchmark defaults live in projectbench; the CLI only has to
+        // reject duplicates and out-of-range values before the driver runs.
+        options.samples = projectbench.DEFAULT_SAMPLES;
+        options.warmup_ms = projectbench.DEFAULT_WARMUP_MS;
+        options.measure_ms = projectbench.DEFAULT_MEASURE_MS;
+        var samples_seen = false;
+        var warmup_seen = false;
+        var measure_seen = false;
+        var index usize = 2;
+        for index < vec.len(args) {
+            let argument = args[index];
+            var next = "";
+            if index + 1 < vec.len(args) { next = args[index + 1]; }
+            if argument == "--project" && options.project == "" && not_flag(next) {
+                options.project = next; index += 1;
+            } else if argument == "--filter" && options.filter == "" && not_flag(next) {
+                options.filter = next; index += 1;
+            } else if argument == "--list" && !options.list_only {
+                options.list_only = true;
+            } else if argument == "--opt" && options.opt == "" &&
+                      (next == "0" || next == "2") {
+                options.opt = next; index += 1;
+            } else if argument == "--samples" && !samples_seen && decimal(next) {
+                var count u64 = 0;
+                try { count = strconv.parse_u64(next); }
+                catch problem strconv.Error {
+                    options.error = "E_DRIVER_ARGUMENT: bench --samples must be between 1 and 1000";
+                    return options;
+                }
+                if count < 1 || count > u64(projectbench.MAX_SAMPLES) {
+                    options.error = "E_DRIVER_ARGUMENT: bench --samples must be between 1 and 1000";
+                    return options;
+                }
+                options.samples = usize(count);
+                samples_seen = true;
+                index += 1;
+            } else if argument == "--warmup-ms" && !warmup_seen && decimal(next) {
+                var value u64 = 0;
+                try { value = strconv.parse_u64(next); }
+                catch problem strconv.Error {
+                    options.error = "E_DRIVER_ARGUMENT: bench --warmup-ms must be at most " + strconv.format_u64(projectbench.MAX_DURATION_MS);
+                    return options;
+                }
+                if value > projectbench.MAX_DURATION_MS {
+                    options.error = "E_DRIVER_ARGUMENT: bench --warmup-ms must be at most " + strconv.format_u64(projectbench.MAX_DURATION_MS);
+                    return options;
+                }
+                options.warmup_ms = value;
+                warmup_seen = true;
+                index += 1;
+            } else if argument == "--measure-ms" && !measure_seen && decimal(next) {
+                var value u64 = 0;
+                try { value = strconv.parse_u64(next); }
+                catch problem strconv.Error {
+                    options.error = "E_DRIVER_ARGUMENT: bench --measure-ms must be at most " + strconv.format_u64(projectbench.MAX_DURATION_MS);
+                    return options;
+                }
+                if value > projectbench.MAX_DURATION_MS {
+                    options.error = "E_DRIVER_ARGUMENT: bench --measure-ms must be at most " + strconv.format_u64(projectbench.MAX_DURATION_MS);
+                    return options;
+                }
+                options.measure_ms = value;
+                measure_seen = true;
+                index += 1;
+            } else if argument == "--format" && next == "json" && !options.json {
+                options.json = true; index += 1;
+            } else { return options; }
+            index += 1;
+        }
+        options.valid = options.project != "";
         return options;
     }
     if options.command == "test" || options.command == "lock" {

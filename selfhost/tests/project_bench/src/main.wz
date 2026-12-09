@@ -1,0 +1,432 @@
+// Fast standalone tests for app/wzcc/projectbench.
+//
+// Every case creates a real temporary Woozy project under /tmp, so discovery
+// parses real files, list/filter modes go through the public entry point, and
+// execution builds one generated harness and runs each benchmark in its own
+// process. The only dependency is the lightweight projectbench package (plus
+// std/*); the compiler driver is not imported, so this project builds quickly
+// at O0 and O2.
+//
+// argv[1] is the woozyc compiler used for the generated harness. Without it the
+// discovery/list/escaping checks still run and execution is reported as
+// skipped, exactly like the project test runner.
+//
+// The probe project keeps the execution cost tiny (5 ms warmup, 20 ms measure,
+// 3 samples) so the harness build dominates and the whole run stays in the
+// minutes range instead of benchmarking for real.
+package app;
+
+import "compiler/wzcc/projectbench" as projectbench;
+import "compiler/wzcc/source" as source;
+import "std/fs" as fs;
+import "std/io" as io;
+import "std/os" as os;
+import "std/process" as process;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// The largest u64, used to prove that out-of-range windows are rejected.
+const U64_MAX u64 = 0xffffffffffffffff;
+
+func discovery_source() string {
+    return "package app;\n" +
+        "\n" +
+        "pub func bench_ok() {}\n" +
+        "\n" +
+        "func bench_private() {}\n" +
+        "\n" +
+        "pub func helper() {}\n" +
+        "\n" +
+        "pub func bench_with_arg(value i32) {}\n" +
+        "\n" +
+        "pub func bench_ret() i32 { return 0; }\n" +
+        "\n" +
+        "pub func bench_unit() Unit {}\n" +
+        "\n" +
+        "pub async func bench_async() {}\n" +
+        "\n" +
+        "pub func bench_generic[T]() {}\n" +
+        "\n" +
+        "pub func bench_boom() {}\n";
+}
+
+func discovery_nested() string {
+    return "package app;\n" +
+        "\n" +
+        "pub func bench_deep() {}\n";
+}
+
+// One plain CPU benchmark, one throwing CPU benchmark in a nested module, one
+// Panic and one thrown os.Error. The seed comes from the process id so the
+// loops cannot be folded away at -O2. The throwing benchmark also writes
+// control bytes so the JSON escaping is exercised with real subprocess output.
+func exec_source() string {
+    return "package app;\n" +
+        "\n" +
+        "import \"std/os\" as os;\n" +
+        "\n" +
+        "pub func bench_sum() {\n" +
+        "    let seed = i64(os.getpid()) % 1000;\n" +
+        "    var total = seed;\n" +
+        "    var index i64 = 0;\n" +
+        "    for index < 4096 {\n" +
+        "        total = (total * 31 + index) % 1000003;\n" +
+        "        index += 1;\n" +
+        "    }\n" +
+        "    if total < 0 { return; }\n" +
+        "}\n" +
+        "\n" +
+        "pub func bench_panic() {\n" +
+        "    let values Vec[i64] = [];\n" +
+        "    let first = values[0];\n" +
+        "    if first == 0 { return; }\n" +
+        "}\n" +
+        "\n" +
+        "pub func bench_throw() throws os.Error {\n" +
+        "    let noise Vec[u8] = [27, 7, 8, 12, 0, 1, 31];\n" +
+        "    os.write_all(os.stdout(), noise);\n" +
+        "    throw os.Error.System(5, 0);\n" +
+        "}\n";
+}
+
+func nested_source() string {
+    return "package nested;\n" +
+        "\n" +
+        "import \"std/os\" as os;\n" +
+        "\n" +
+        "pub func bench_work() throws os.Error {\n" +
+        "    let seed = i64(os.getpid()) % 997;\n" +
+        "    var total = seed;\n" +
+        "    var index i64 = 0;\n" +
+        "    for index < 2048 {\n" +
+        "        total = (total * 17 + index) % 1000033;\n" +
+        "        index += 1;\n" +
+        "    }\n" +
+        "    if total < 0 { throw os.Error.System(5, 0); }\n" +
+        "}\n";
+}
+
+struct Checks {
+    pub passed usize;
+    pub failed usize;
+}
+
+func check(state inout Checks, name string, condition bool) throws os.Error {
+    if condition {
+        state.passed += 1;
+    } else {
+        state.failed += 1;
+        io.println("FAIL\t" + name);
+    }
+}
+
+func manifest_text(name string) string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"" + name + "\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n";
+}
+
+func make_project(directory string, name string, source_text string) throws os.Error {
+    fs.create_dir_all(directory + "/src", 0o777);
+    fs.write_text(directory + "/lang.toml", manifest_text(name), 0o644);
+    fs.write_text(directory + "/src/main.wz", source_text, 0o644);
+}
+
+func remove_tree(name string) {
+    try {
+        let info = os.lstat(name);
+        if fs.is_dir(info) {
+            for entry in fs.read_dir(name) {
+                remove_tree(name + "/" + fs.name_text(entry));
+            }
+            os.rmdir(name);
+        } else {
+            os.unlink(name);
+        }
+    } catch problem os.Error {}
+}
+
+func has_bench(benches Vec[projectbench.DiscoveredBench], full_name string) bool {
+    for bench in benches {
+        if bench.full_name == full_name { return true; }
+    }
+    return false;
+}
+
+func has_throws(benches Vec[projectbench.DiscoveredBench], full_name string,
+                expected bool) bool {
+    for bench in benches {
+        if bench.full_name == full_name { return bench.throws_os == expected; }
+    }
+    return false;
+}
+
+func options(manifest string, compiler string, filter string, json bool,
+             list_only bool, opt string, samples usize, warmup_ms u64,
+             measure_ms u64) projectbench.BenchOptions {
+    return projectbench.BenchOptions(manifest: manifest, compiler: compiler,
+        filter: filter, list_only: list_only, json: json, opt: opt,
+        samples: samples, warmup_ms: warmup_ms, measure_ms: measure_ms);
+}
+
+func discovery_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/discovery";
+    make_project(directory, "discovery_probe", discovery_source());
+    fs.create_dir_all(directory + "/src/nested", 0o777);
+    fs.write_text(directory + "/src/nested/extra.wz", discovery_nested(), 0o644);
+    var manager = source.manager();
+    let manifest = directory + "/lang.toml";
+    let benches = projectbench.discover_benches(manifest, "", inout manager);
+    check(inout state, "discover count", vec.len(benches) == 4);
+    if vec.len(benches) == 4 {
+        check(inout state, "discover sorted nested",
+            benches[0].full_name == "discovery_probe/nested::bench_deep");
+        check(inout state, "discover sorted boom",
+            benches[1].full_name == "discovery_probe::bench_boom");
+        check(inout state, "discover sorted ok",
+            benches[2].full_name == "discovery_probe::bench_ok");
+        check(inout state, "discover sorted unit",
+            benches[3].full_name == "discovery_probe::bench_unit");
+        check(inout state, "discover root module",
+            benches[1].import_path == "discovery_probe");
+        check(inout state, "discover nested module",
+            benches[0].import_path == "discovery_probe/nested");
+        check(inout state, "discover non-throwing", !benches[2].throws_os);
+    }
+    check(inout state, "discover private ignored",
+        !has_bench(benches, "discovery_probe::bench_private"));
+    check(inout state, "discover helper ignored",
+        !has_bench(benches, "discovery_probe::helper"));
+    check(inout state, "discover parameter ignored",
+        !has_bench(benches, "discovery_probe::bench_with_arg"));
+    check(inout state, "discover result ignored",
+        !has_bench(benches, "discovery_probe::bench_ret"));
+    check(inout state, "discover async ignored",
+        !has_bench(benches, "discovery_probe::bench_async"));
+    check(inout state, "discover generic ignored",
+        !has_bench(benches, "discovery_probe::bench_generic"));
+    let filtered = projectbench.discover_benches(manifest, "boom", inout manager);
+    check(inout state, "filter boom",
+        vec.len(filtered) == 1 && filtered[0].func_name == "bench_boom");
+    let module_filtered = projectbench.discover_benches(manifest, "nested",
+        inout manager);
+    check(inout state, "filter module",
+        vec.len(module_filtered) == 1 &&
+        module_filtered[0].func_name == "bench_deep");
+    let none = projectbench.discover_benches(manifest, "missing", inout manager);
+    check(inout state, "filter no match", vec.len(none) == 0);
+    let selected = projectbench.select_benches(benches, "::bench_o");
+    check(inout state, "select filter",
+        vec.len(selected) == 1 && selected[0].func_name == "bench_ok");
+    let all = projectbench.select_benches(benches, "");
+    check(inout state, "select all", vec.len(all) == vec.len(benches));
+}
+
+func listing_checks(state inout Checks, root string,
+                    compiler string) throws os.Error {
+    let directory = root + "/discovery";
+    let manifest = directory + "/lang.toml";
+    var manager = source.manager();
+    let text_list = options(manifest, compiler, "", false, true, "0", 3, 5, 20);
+    check(inout state, "list text exit",
+        projectbench.run(text_list, inout manager) == 0);
+    let json_list = options(manifest, compiler, "", true, true, "0", 3, 5, 20);
+    check(inout state, "list json exit",
+        projectbench.run(json_list, inout manager) == 0);
+    let filtered_list = options(manifest, compiler, "bench_ok", true, true,
+        "0", 3, 5, 20);
+    check(inout state, "list filtered exit",
+        projectbench.run(filtered_list, inout manager) == 0);
+    let missing_list = options(manifest, compiler, "missing", true, true,
+        "0", 3, 5, 20);
+    check(inout state, "list no match exit",
+        projectbench.run(missing_list, inout manager) == 0);
+
+    let bounded_list = options(manifest, compiler, "", true, true, "0", 3,
+        projectbench.MAX_DURATION_MS, projectbench.MAX_DURATION_MS);
+    check(inout state, "list accepts the duration bound",
+        projectbench.run(bounded_list, inout manager) == 0);
+
+    // A project with no benchmark at all fails before filtering, in every mode.
+    let empty_directory = root + "/empty";
+    make_project(empty_directory, "empty_probe",
+        "package app;\n\npub func helper() {}\n\n" +
+        "pub func bench_with_arg(value i32) {}\n\nfunc bench_hidden() {}\n");
+    var empty_manager = source.manager();
+    let empty_manifest = empty_directory + "/lang.toml";
+    let empty_run = options(empty_manifest, compiler, "", false, false,
+        "0", 3, 5, 20);
+    check(inout state, "no benchmarks exit 2",
+        projectbench.run(empty_run, inout empty_manager) == 2);
+    let empty_json = options(empty_manifest, compiler, "", true, false,
+        "0", 3, 5, 20);
+    check(inout state, "no benchmarks json exit 2",
+        projectbench.run(empty_json, inout empty_manager) == 2);
+    let empty_list = options(empty_manifest, compiler, "", false, true,
+        "0", 3, 5, 20);
+    check(inout state, "no benchmarks list exit 2",
+        projectbench.run(empty_list, inout empty_manager) == 2);
+
+    // A filter that matches nothing is not an error and needs no harness build.
+    let directory_filtered = root + "/discovery";
+    let no_match_run = options(directory_filtered + "/lang.toml", compiler,
+        "missing", true, false, "0", 3, 5, 20);
+    check(inout state, "run no match exit 0",
+        projectbench.run(no_match_run, inout manager) == 0);
+}
+
+func escaping_checks(state inout Checks) throws os.Error {
+    let value = "a\n\t\"\\\u{1b}\u{7}\u{8}\u{c}\0\u{1}\u{1f}\u{7f}b";
+    let expected = "\"a\\n\\t\\\"\\\\\\u001b\\u0007\\b\\f\\u0000\\u0001\\u001f\u{7f}b\"";
+    let escaped = projectbench.json_string(value);
+    check(inout state, "json exact escaping", escaped == expected);
+    var raw_control = false;
+    for byte in text.bytes(escaped) {
+        if byte < 32 { raw_control = true; }
+    }
+    check(inout state, "json has no raw controls", !raw_control);
+    check(inout state, "json plain names",
+        projectbench.json_string("app/wzcc/x::bench_a") ==
+        "\"app/wzcc/x::bench_a\"");
+}
+
+func normalize_checks(state inout Checks) throws os.Error {
+    let defaults = projectbench.normalize(projectbench.default_options());
+    check(inout state, "default opt", defaults.opt == "2");
+    check(inout state, "default samples", defaults.samples == 5);
+    check(inout state, "default warmup", defaults.warmup_ms == 50);
+    check(inout state, "default measure", defaults.measure_ms == 100);
+    check(inout state, "default valid", projectbench.check_options(
+        projectbench.default_options()) == "");
+    let zeroed = projectbench.normalize(projectbench.BenchOptions(
+        manifest: "m", compiler: "", filter: "", list_only: false, json: false,
+        opt: "", samples: 0, warmup_ms: 0, measure_ms: 0));
+    check(inout state, "zero opt default", zeroed.opt == "2");
+    check(inout state, "zero samples clamped to one", zeroed.samples == 1);
+    let clamped = projectbench.normalize(projectbench.BenchOptions(
+        manifest: "m", compiler: "", filter: "", list_only: false, json: false,
+        opt: "0", samples: 5000, warmup_ms: 1, measure_ms: 1));
+    check(inout state, "samples clamped", clamped.samples == 1000);
+    check(inout state, "opt kept", clamped.opt == "0");
+    let bounded = projectbench.normalize(projectbench.BenchOptions(
+        manifest: "m", compiler: "", filter: "", list_only: false, json: false,
+        opt: "2", samples: 3, warmup_ms: 18446744073709551615,
+        measure_ms: 18446744073709551615));
+    check(inout state, "warmup clamped",
+        bounded.warmup_ms == projectbench.MAX_DURATION_MS);
+    check(inout state, "measure clamped",
+        bounded.measure_ms == projectbench.MAX_DURATION_MS);
+}
+
+// The timing windows are converted to i64 nanoseconds (value * 1_000_000), so
+// the accepted range must end far below i64::MAX and every out-of-range
+// spelling has to be rejected with exit code 2 before a project is read.
+func duration_checks(state inout Checks) throws os.Error {
+    check(inout state, "duration bound value",
+        projectbench.MAX_DURATION_MS == 86400000);
+    let accepted = projectbench.BenchOptions(manifest: "", compiler: "",
+        filter: "", list_only: false, json: false, opt: "0", samples: 3,
+        warmup_ms: projectbench.MAX_DURATION_MS,
+        measure_ms: projectbench.MAX_DURATION_MS);
+    check(inout state, "duration bound accepted",
+        projectbench.check_options(accepted) == "");
+    let over = projectbench.MAX_DURATION_MS + 1;
+    let samples = vec.empty[u64]();
+    vec.push(samples, over);
+    vec.push(samples, 9223372036855);
+    vec.push(samples, U64_MAX);
+    var manager = source.manager();
+    for value in samples {
+        let warm = projectbench.BenchOptions(manifest: "missing/lang.toml",
+            compiler: "", filter: "", list_only: false, json: false, opt: "0",
+            samples: 3, warmup_ms: value, measure_ms: 100);
+        check(inout state, "warmup rejected",
+            projectbench.check_options(warm) != "");
+        check(inout state, "warmup rejected exit 2",
+            projectbench.run(warm, inout manager) == 2);
+        let measure = projectbench.BenchOptions(manifest: "missing/lang.toml",
+            compiler: "", filter: "", list_only: false, json: false, opt: "0",
+            samples: 3, warmup_ms: 50, measure_ms: value);
+        check(inout state, "measure rejected",
+            projectbench.check_options(measure) != "");
+        check(inout state, "measure rejected exit 2",
+            projectbench.run(measure, inout manager) == 2);
+    }
+    let no_samples = projectbench.BenchOptions(manifest: "missing/lang.toml",
+        compiler: "", filter: "", list_only: false, json: false, opt: "0",
+        samples: 0, warmup_ms: 50, measure_ms: 100);
+    check(inout state, "samples zero rejected",
+        projectbench.check_options(no_samples) != "");
+    check(inout state, "samples zero exit 2",
+        projectbench.run(no_samples, inout manager) == 2);
+    let too_many = projectbench.BenchOptions(manifest: "missing/lang.toml",
+        compiler: "", filter: "", list_only: false, json: false, opt: "0",
+        samples: 1001, warmup_ms: 50, measure_ms: 100);
+    check(inout state, "samples high rejected",
+        projectbench.check_options(too_many) != "");
+    check(inout state, "samples high exit 2",
+        projectbench.run(too_many, inout manager) == 2);
+    let bad_opt = projectbench.BenchOptions(manifest: "missing/lang.toml",
+        compiler: "", filter: "", list_only: false, json: false, opt: "3",
+        samples: 3, warmup_ms: 50, measure_ms: 100);
+    check(inout state, "opt rejected", projectbench.check_options(bad_opt) != "");
+}
+
+func execution_checks(state inout Checks, root string,
+                      compiler string) throws os.Error {
+    if compiler == "" {
+        io.println("SKIP\texecution checks (pass a woozyc path as argv[1])");
+        return;
+    }
+    let directory = root + "/execute";
+    make_project(directory, "exec_probe", exec_source());
+    fs.create_dir_all(directory + "/src/nested", 0o777);
+    fs.write_text(directory + "/src/nested/work.wz", nested_source(), 0o644);
+    let manifest = directory + "/lang.toml";
+    var manager = source.manager();
+    let discovered = projectbench.discover_benches(manifest, "", inout manager);
+    check(inout state, "exec found", vec.len(discovered) == 4);
+    check(inout state, "exec throws flag",
+        has_throws(discovered, "exec_probe::bench_throw", true));
+    check(inout state, "exec no-throws flag",
+        has_throws(discovered, "exec_probe::bench_sum", false));
+    check(inout state, "exec panic no-throws flag",
+        has_throws(discovered, "exec_probe::bench_panic", false));
+
+    // The text run keeps every benchmark so panic isolation is observable.
+    let text_all = options(manifest, compiler, "", false, false, "0", 3, 5, 20);
+    check(inout state, "exec text exit 1",
+        projectbench.run(text_all, inout manager) == 1);
+    // The JSON run filters to the root module, so the nested benchmark must be
+    // absent while the failing rows and their escaped output stay present.
+    let json_root = options(manifest, compiler, "exec_probe::bench", true,
+        false, "0", 3, 5, 20);
+    check(inout state, "exec json exit 1",
+        projectbench.run(json_root, inout manager) == 1);
+}
+
+func main() i32 throws os.Error {
+    let arguments = process.args();
+    var compiler = "";
+    if vec.len(arguments) >= 2 { compiler = arguments[1]; }
+    let root = fs.create_temp_dir("/tmp", "wzbench-test");
+    defer { remove_tree(root); }
+    var state = Checks(passed: 0, failed: 0);
+    discovery_checks(inout state, root);
+    listing_checks(inout state, root, compiler);
+    escaping_checks(inout state);
+    normalize_checks(inout state);
+    duration_checks(inout state);
+    execution_checks(inout state, root, compiler);
+    io.println("PROJECT_BENCH passed=" +
+        strconv.format_i64(i64(state.passed)) + " failed=" +
+        strconv.format_i64(i64(state.failed)));
+    if state.failed != 0 { return 1; }
+    return 0;
+}

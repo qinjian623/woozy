@@ -64,6 +64,9 @@ func initialize_result() json.Value {
     vec.push(capabilities, member("definitionProvider", json_bool(true)));
     vec.push(capabilities, member("referencesProvider", json_bool(true)));
     vec.push(capabilities, member("documentSymbolProvider", json_bool(true)));
+    vec.push(capabilities, member("renameProvider",
+        json_object([member("prepareProvider", json_bool(true))])));
+    vec.push(capabilities, member("workspaceSymbolProvider", json_bool(true)));
     vec.push(capabilities, member("completionProvider",
         json_object([member("triggerCharacters", json_array([json_string(".")]))])));
 
@@ -462,6 +465,19 @@ func handle_message(service Service,
                                         field_or_null(message, "params")) {
                         return terminate(state, 1);
                     }
+                } else if method == "textDocument/prepareRename" ||
+                          method == "textDocument/rename" {
+                    if !rename_document(service, id, method,
+                                        field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "workspace/symbol" {
+                    if !workspace_symbols_query(service, id,
+                                                field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
                 } else if method == "textDocument/completion" ||
                           method == "textDocument/hover" ||
                           method == "textDocument/definition" ||

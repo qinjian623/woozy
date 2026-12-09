@@ -10,6 +10,7 @@ import "std/option" as option;
 import "std/os" as os;
 import "std/strconv" as strconv;
 import "std/sync" as sync;
+import "std/text" as text;
 import "std/time" as time;
 import "std/vec" as vec;
 
@@ -73,6 +74,318 @@ func definition_response(service Service, snapshots Vec[model.Source],
             }
         }
     }
+}
+
+func workspace_snapshot(snapshots Vec[model.Source], id u64)
+    option.Option[model.Source] {
+    for snapshot in snapshots {
+        if snapshot.id == id { return option.Option[model.Source].Some(snapshot); }
+    }
+    return option.Option[model.Source].None;
+}
+
+// One entry per file: two views of the same project must not list a file's
+// symbols twice.
+func workspace_has_path(snapshots Vec[model.Source], path string) bool {
+    for snapshot in snapshots {
+        if snapshot.path == path { return true; }
+        if snapshot.path != "" && path != "" &&
+           same_file_path(snapshot.path, path) { return true; }
+    }
+    return false;
+}
+
+func workspace_has_id(snapshots Vec[model.Source], id u64) bool {
+    if id == 0 { return true; }
+    for snapshot in snapshots {
+        if snapshot.id == id { return true; }
+    }
+    return false;
+}
+
+// workspace/symbol answers from the live open buffers first and from the
+// installed analyses afterwards.  An open document may hold unsaved edits that
+// the newest completed check has not seen yet, so its buffer wins over the
+// analysed snapshot of the same file: symbol names and positions must match
+// what the user sees.  Files that are not open still come from the analyses.
+func workspace_snapshots(service Service) Vec[model.Source] {
+    let out = vec.empty[model.Source]();
+    var next_id = u64(1);
+    for slot in service.slots {
+        switch slot.view {
+            case option.Option.None: {}
+            case option.Option.Some(view): {
+                for snapshot in view.analysis.sources {
+                    if snapshot.id >= next_id { next_id = snapshot.id + 1; }
+                }
+            }
+        }
+    }
+    for document in service.documents {
+        if workspace_has_path(out, document.filename) { continue; }
+        let snapshot = source.snapshot(next_id, next_id, next_id,
+            document.filename, text.bytes(document.text));
+        next_id += 1;
+        vec.push(out, snapshot);
+    }
+    for slot in service.slots {
+        switch slot.view {
+            case option.Option.None: {}
+            case option.Option.Some(view): {
+                for snapshot in view.analysis.sources {
+                    if workspace_has_id(out, snapshot.id) ||
+                       workspace_has_path(out, snapshot.path) { continue; }
+                    vec.push(out, snapshot);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+func snapshot_uri(service Service, snapshot model.Source) string {
+    var uri = file_uri(snapshot.path);
+    switch open_for_path(service.documents, snapshot.path) {
+        case option.Option.Some(document): uri = document.uri;
+        case option.Option.None: {}
+    }
+    return uri;
+}
+
+func symbol_information(service Service, snapshot model.Source,
+                        symbol editornavigate.WorkspaceSymbol) json.Value {
+    let range = span_range(snapshot, symbol.span);
+    switch range {
+        case json.Value.Null: return json_null();
+        case _: {
+            let location = json_object([
+                member("uri", json_string(snapshot_uri(service, snapshot))),
+                member("range", range)]);
+            return json_object([
+                member("name", json_string(symbol.name)),
+                member("kind",
+                    json_number(strconv.format_i64(i64(symbol.kind)))),
+                member("containerName",
+                    json_string(symbol.container_name)),
+                member("location", location)]);
+        }
+    }
+}
+
+func workspace_symbols_query(service Service, id json.Value,
+                             params json.Value) bool throws os.Error {
+    var query = "";
+    switch field_string(params, "query") {
+        case option.Option.Some(value): query = value;
+        case option.Option.None: {}
+    }
+    let snapshots = workspace_snapshots(service);
+    let items = vec.empty[json.Value]();
+    for symbol in editornavigate.workspace_symbols(snapshots, query) {
+        switch workspace_snapshot(snapshots, symbol.span.snapshot) {
+            case option.Option.None: {}
+            case option.Option.Some(snapshot): {
+                let uri = snapshot_uri(service, snapshot);
+                if uri != "" {
+                    let item = symbol_information(service, snapshot, symbol);
+                    switch item {
+                        case json.Value.Null: {}
+                        case _: vec.push(items, item);
+                    }
+                }
+            }
+        }
+    }
+    return respond(service.output, id, "result", json_array(items));
+}
+
+// A rename request either produces a result value or a JSON-RPC error; the
+// reply keeps both so rename_document can choose the envelope.
+struct RenameReply {
+    failed bool;
+    message string;
+    result json.Value;
+}
+
+func rename_failure(message string) RenameReply {
+    return RenameReply(failed: true, message: message, result: json_null());
+}
+
+func rename_reply(result json.Value) RenameReply {
+    return RenameReply(failed: false, message: "", result: result);
+}
+
+func rename_file_snapshot(snapshots Vec[model.Source],
+                          files Vec[model.ParseResult], id u64)
+    option.Option[model.Source] {
+    switch workspace_snapshot(snapshots, id) {
+        case option.Option.Some(value): {
+            return option.Option[model.Source].Some(value);
+        }
+        case option.Option.None: {}
+    }
+    for parsed in files {
+        if parsed.lexed.source.id == id {
+            return option.Option[model.Source].Some(parsed.lexed.source);
+        }
+    }
+    return option.Option[model.Source].None;
+}
+
+func rename_edit_json(service Service, snapshots Vec[model.Source],
+                      resolved model.ResolvedProject,
+                      outcome editornavigate.RenameResult) json.Value {
+    let changes = vec.empty[json.Member]();
+    for file_edit in outcome.files {
+        let found = rename_file_snapshot(snapshots, resolved.project.files,
+            u64(file_edit.snapshot));
+        switch found {
+            case option.Option.None: {}
+            case option.Option.Some(snapshot): {
+                let uri = snapshot_uri(service, snapshot);
+                if uri != "" {
+                    let edits = vec.empty[json.Value]();
+                    for span in file_edit.edits {
+                        let range = span_range(snapshot, span);
+                        switch range {
+                            case json.Value.Null: {}
+                            case _: vec.push(edits, json_object([
+                                member("range", range),
+                                member("newText",
+                                    json_string(outcome.new_name))]));
+                        }
+                    }
+                    if vec.len(edits) != 0 {
+                        vec.push(changes, member(uri, json_array(edits)));
+                    }
+                }
+            }
+        }
+    }
+    return json_object([member("changes", json_object(changes))]);
+}
+
+func rename_query(service Service, document Document, method string,
+                  line u64, character u64, new_name string)
+    RenameReply throws os.Error {
+    let slot = slot_index(service, work_key(document));
+    if slot >= vec.len(service.slots) {
+        return rename_failure("Rename needs a resolved project");
+    }
+    let view_option = wait_for_view(service, slot);
+    if service.failed[0] {
+        return rename_failure("Language server checks failed");
+    }
+    var current = option.Option[model.Source].None;
+    var snapshots = vec.empty[model.Source]();
+    var resolved = option.Option[model.ResolvedProject].None;
+    var typed = option.Option[hir.HirModule].None;
+    switch view_option {
+        case option.Option.Some(value): {
+            if value.generation == service.slots[slot].work.generation {
+                switch snapshot_for_path(value.analysis.sources,
+                                         document.filename) {
+                    case option.Option.Some(snapshot): {
+                        current = option.Option[model.Source].Some(snapshot);
+                        snapshots = value.analysis.sources;
+                        resolved = value.analysis.resolved;
+                        typed = value.analysis.typed;
+                    }
+                    case option.Option.None: {}
+                }
+            }
+        }
+        case option.Option.None: {}
+    }
+    let snapshot = query_snapshot(current, document);
+    switch position_byte(snapshot, line, character) {
+        case option.Option.None: {
+            return rename_failure("Expected a valid position");
+        }
+        case option.Option.Some(byte): {
+            switch resolved {
+                case option.Option.None: {
+                    return rename_failure("Rename needs a resolved project");
+                }
+                case option.Option.Some(project): {
+                    if method == "textDocument/prepareRename" {
+                        switch editornavigate.prepare_rename(snapshot, byte,
+                                                           project, typed) {
+                            case option.Option.None:
+                                return rename_reply(json_null());
+                            case option.Option.Some(value): {
+                                let range = span_range(snapshot, value.span);
+                                switch range {
+                                    case json.Value.Null:
+                                        return rename_reply(json_null());
+                                    case _: return rename_reply(json_object([
+                                        member("range", range),
+                                        member("placeholder",
+                                            json_string(value.placeholder))]));
+                                }
+                            }
+                        }
+                    }
+                    let outcome = editornavigate.rename(snapshot, byte,
+                        new_name, project, typed);
+                    if !outcome.ok { return rename_failure(outcome.error); }
+                    return rename_reply(rename_edit_json(service, snapshots,
+                        project, outcome));
+                }
+            }
+        }
+    }
+}
+
+func rename_document(service Service, id json.Value, method string,
+                     params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    var new_name = "";
+    if method == "textDocument/rename" {
+        switch field_string(params, "newName") {
+            case option.Option.Some(value): new_name = value;
+            case option.Option.None:
+                return respond_error(service.output, id, -32602,
+                    "Expected a new name");
+        }
+    }
+    let position = field_or_null(params, "position");
+    let line = option.unwrap_or(field_integer(position, "line"), -1);
+    let character = option.unwrap_or(field_integer(position, "character"), -1);
+    if line < 0 || character < 0 {
+        return respond_error(service.output, id, -32602,
+            "Expected a valid position");
+    }
+    var reply = rename_reply(json_null());
+    if method == "textDocument/rename" {
+        reply = rename_failure("Rename needs an open text document");
+    }
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            reply = rename_query(service, service.documents[index], method,
+                u64(line), u64(character), new_name);
+        }
+    }
+    if reply.failed {
+        if service.failed[0] {
+            return respond_error(service.output, id, -32603,
+                "Language server checks failed");
+        }
+        // prepareRename answers null for every unrenameable position; rename
+        // reports InvalidParams so the client can show why it was refused.
+        if method == "textDocument/prepareRename" {
+            return respond(service.output, id, "result", json_null());
+        }
+        return respond_error(service.output, id, -32602, reply.message);
+    }
+    return respond(service.output, id, "result", reply.result);
 }
 
 func query_document(service Service, id json.Value, method string,
