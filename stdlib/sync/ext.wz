@@ -1,0 +1,416 @@
+// Extended synchronization primitives built only from the core std/sync
+// runtime handles (Mutex, Condvar, AtomicI64) and ordinary shared Vec storage.
+//
+// Every public handle in this file follows the Mutex/Condvar/AtomicI64 value
+// rule: copying the struct copies the runtime handles, so all copies operate on
+// the same lock, condition variable and counter. Locking is not recursive and
+// normal lock operations do not throw; unlocking a lock the caller does not
+// hold is the existing runtime misuse Panic.
+//
+// AtomicBool and AtomicU64 are bit-preserving wrappers over the sequentially
+// consistent AtomicI64. Integer conversions in the language are range checked,
+// so the unsigned wrapper converts through the two's-complement bit pattern
+// instead of calling i64(value)/u64(value) directly; values with the high bit
+// set (>= 2^63) therefore keep every bit.
+package sync;
+
+import "std/os" as os;
+import "std/vec" as vec;
+
+const EXT_NANOSECONDS i64 = 1_000_000_000;
+const EXT_MAX_SECONDS i64 = 9_223_372_036_854_775_807;
+const EXT_MAX_WAIT_SECONDS i64 = 9_000_000_000;
+const EXT_I64_MAX i64 = 9_223_372_036_854_775_807;
+
+// 2^63: the first u64 value whose signed interpretation is negative.
+const EXT_U64_TOP_BIT u64 = 9_223_372_036_854_775_808;
+
+// ext_u64_to_i64 reinterprets the 64-bit unsigned pattern as signed without a
+// range check. Values below 2^63 convert directly; larger values are split at
+// 2^63 so the low part is representable and the addition lands exactly on the
+// corresponding negative two's-complement value.
+func ext_u64_to_i64(value u64) i64 {
+    if value <= u64(EXT_I64_MAX) { return i64(value); }
+    let excess = value - EXT_U64_TOP_BIT;
+    return i64(excess) + (-EXT_I64_MAX - 1);
+}
+
+// ext_i64_to_u64 reinterprets the signed pattern as unsigned. Non-negative
+// values convert directly. For a negative value, ~value is its non-negative
+// one's-complement in 0..=2^63-1, so subtracting it from u64::MAX reproduces
+// the exact two's-complement bit pattern (2^64 + value) with no unsigned
+// underflow and no conversion of a negative value to u64.
+func ext_i64_to_u64(value i64) u64 {
+    if value >= 0 { return u64(value); }
+    return u64(18_446_744_073_709_551_615) - u64(~value);
+}
+
+// ext_now_monotonic reads the monotonic clock. A failure is a runtime failure,
+// not a typed result, so keep the ordinary Panic path rather than inventing a
+// timeout or retrying forever.
+func ext_now_monotonic() os.Timespec {
+    try {
+        return os.clock_gettime(os.CLOCK_MONOTONIC);
+    } catch error os.Error {
+        let empty = vec.empty[i32]();
+        let index = usize(os.getpid());
+        let value = empty[index];
+        if value != 0 { }
+        return os.Timespec(seconds: 0,nanoseconds: 0);
+    }
+}
+
+func ext_deadline_after(timeout_ns i64) os.Timespec {
+    let now = ext_now_monotonic();
+    let whole = timeout_ns / EXT_NANOSECONDS;
+    let part = timeout_ns % EXT_NANOSECONDS;
+    if whole > EXT_MAX_SECONDS - now.seconds {
+        return os.Timespec(seconds: EXT_MAX_SECONDS,
+                           nanoseconds: EXT_NANOSECONDS - 1);
+    }
+    var seconds = now.seconds + whole;
+    var nanoseconds = now.nanoseconds + part;
+    if nanoseconds >= EXT_NANOSECONDS {
+        if seconds == EXT_MAX_SECONDS {
+            nanoseconds = EXT_NANOSECONDS - 1;
+        } else {
+            seconds += 1;
+            nanoseconds -= EXT_NANOSECONDS;
+        }
+    }
+    return os.Timespec(seconds: seconds,nanoseconds: nanoseconds);
+}
+
+func ext_deadline_remaining(end os.Timespec) i64 {
+    let now = ext_now_monotonic();
+    if now.seconds > end.seconds ||
+       (now.seconds == end.seconds && now.nanoseconds >= end.nanoseconds) {
+        return 0;
+    }
+    var seconds = end.seconds - now.seconds;
+    var nanoseconds = end.nanoseconds - now.nanoseconds;
+    if nanoseconds < 0 {
+        seconds -= 1;
+        nanoseconds += EXT_NANOSECONDS;
+    }
+    if seconds < 0 || (seconds == 0 && nanoseconds == 0) { return 0; }
+    if seconds > EXT_MAX_WAIT_SECONDS {
+        return EXT_MAX_WAIT_SECONDS * EXT_NANOSECONDS;
+    }
+    return seconds * EXT_NANOSECONDS + nanoseconds;
+}
+
+// ---------------------------------------------------------------------------
+// AtomicBool
+
+pub struct AtomicBool {
+    state AtomicI64;
+}
+
+// atomic_bool creates a shared sequentially consistent boolean.
+pub func atomic_bool(value bool) AtomicBool {
+    if value { return AtomicBool(state: atomic_i64(1)); }
+    return AtomicBool(state: atomic_i64(0));
+}
+
+pub func load_bool(a AtomicBool) bool {
+    return load(a.state) != 0;
+}
+
+pub func store_bool(a AtomicBool, value bool) {
+    if value {
+        store(a.state, 1);
+    } else {
+        store(a.state, 0);
+    }
+}
+
+// swap_bool stores value and returns the previous boolean. The compare-exchange
+// loop keeps the bit representation canonical (always 0 or 1).
+pub func swap_bool(a AtomicBool, value bool) bool {
+    var desired i64 = 0;
+    if value { desired = 1; }
+    var current = load(a.state);
+    for {
+        if compare_exchange(a.state, current, desired) {
+            return current != 0;
+        }
+        current = load(a.state);
+    }
+}
+
+// compare_exchange_bool replaces the value only when it currently equals
+// expected; a failed attempt leaves the value unchanged.
+pub func compare_exchange_bool(a AtomicBool, expected bool, desired bool) bool {
+    var expect i64 = 0;
+    if expected { expect = 1; }
+    var want i64 = 0;
+    if desired { want = 1; }
+    return compare_exchange(a.state, expect, want);
+}
+
+// ---------------------------------------------------------------------------
+// AtomicU64
+
+pub struct AtomicU64 {
+    state AtomicI64;
+}
+
+// atomic_u64 creates a shared sequentially consistent unsigned 64-bit integer.
+pub func atomic_u64(value u64) AtomicU64 {
+    return AtomicU64(state: atomic_i64(ext_u64_to_i64(value)));
+}
+
+pub func load_u64(a AtomicU64) u64 {
+    return ext_i64_to_u64(load(a.state));
+}
+
+pub func store_u64(a AtomicU64, value u64) {
+    store(a.state, ext_u64_to_i64(value));
+}
+
+// fetch_add_u64 adds value modulo 2^64 and returns the previous unsigned value.
+// AtomicI64 fetch_add already wraps in two's complement, which is the same bit
+// result as unsigned addition.
+pub func fetch_add_u64(a AtomicU64, value u64) u64 {
+    return ext_i64_to_u64(fetch_add(a.state, ext_u64_to_i64(value)));
+}
+
+pub func compare_exchange_u64(a AtomicU64, expected u64, desired u64) bool {
+    return compare_exchange(a.state,
+                            ext_u64_to_i64(expected),
+                            ext_u64_to_i64(desired));
+}
+
+// ---------------------------------------------------------------------------
+// Once
+
+// Once state values: 0 = never run, 1 = a thread is running the initializer,
+// 2 = finished. The atomic is the double-checked fast path; the mutex protects
+// the transition and the condition variable publishes completion.
+const EXT_ONCE_RUNNING i64 = 1;
+const EXT_ONCE_DONE i64 = 2;
+
+pub struct Once {
+    lock Mutex;
+    changed Condvar;
+    state AtomicI64;
+}
+
+pub func once() Once {
+    return Once(lock: mutex(), changed: condvar(), state: atomic_i64(0));
+}
+
+// call_once runs f at most once. A thread that finds another thread running f
+// blocks on the condition variable until that thread publishes completion.
+// call_once is not reentrant for the same Once: f must not call call_once on
+// the Once it is initializing.
+pub func call_once(o Once, f func() Unit) {
+    if load(o.state) == EXT_ONCE_DONE { return; }
+    lock(o.lock);
+    if load(o.state) == EXT_ONCE_DONE {
+        unlock(o.lock);
+        return;
+    }
+    if load(o.state) == EXT_ONCE_RUNNING {
+        for load(o.state) != EXT_ONCE_DONE {
+            wait(o.changed, o.lock);
+        }
+        unlock(o.lock);
+        return;
+    }
+    store(o.state, EXT_ONCE_RUNNING);
+    unlock(o.lock);
+
+    // Run the initializer without the lock so it cannot deadlock on ordinary
+    // work, then publish completion under the lock and wake every waiter.
+    f();
+
+    lock(o.lock);
+    store(o.state, EXT_ONCE_DONE);
+    notify_all(o.changed);
+    unlock(o.lock);
+}
+
+pub func is_done(o Once) bool {
+    return load(o.state) == EXT_ONCE_DONE;
+}
+
+// ---------------------------------------------------------------------------
+// Barrier
+
+struct BarrierState {
+    parties usize;
+    waiting usize;
+    generation i64;
+}
+
+pub struct Barrier {
+    lock Mutex;
+    changed Condvar;
+    state Vec[BarrierState];
+}
+
+// barrier creates a reusable barrier for exactly parties participants.
+// parties <= 1 makes every caller a leader without blocking.
+pub func barrier(parties usize) Barrier {
+    return Barrier(lock: mutex(),
+                   changed: condvar(),
+                   state: vec.make[BarrierState](1,
+                       BarrierState(parties: parties,
+                                    waiting: 0,
+                                    generation: 0)));
+}
+
+// barrier_wait blocks until all parties of the current generation arrive. It
+// returns true for exactly one leader per generation and false for the others.
+// The generation counter makes the barrier reusable for the next round.
+pub func barrier_wait(b Barrier) bool {
+    lock(b.lock);
+    defer { unlock(b.lock); }
+    if b.state[0].parties <= 1 { return true; }
+
+    let generation = b.state[0].generation;
+    b.state[0].waiting = b.state[0].waiting + 1;
+    if b.state[0].waiting == b.state[0].parties {
+        b.state[0].waiting = 0;
+        b.state[0].generation = generation + 1;
+        notify_all(b.changed);
+        return true;
+    }
+    for b.state[0].generation == generation {
+        wait(b.changed, b.lock);
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Semaphore
+
+struct SemaphoreState {
+    permits usize;
+}
+
+pub struct Semaphore {
+    lock Mutex;
+    changed Condvar;
+    state Vec[SemaphoreState];
+}
+
+// semaphore creates a counting semaphore holding permits available permits.
+pub func semaphore(permits usize) Semaphore {
+    return Semaphore(lock: mutex(),
+                     changed: condvar(),
+                     state: vec.make[SemaphoreState](1,
+                         SemaphoreState(permits: permits)));
+}
+
+// acquire blocks until a permit is available, then consumes one.
+pub func acquire(s Semaphore) {
+    lock(s.lock);
+    defer { unlock(s.lock); }
+    for s.state[0].permits == 0 {
+        wait(s.changed, s.lock);
+    }
+    s.state[0].permits = s.state[0].permits - 1;
+}
+
+// try_acquire consumes a permit without blocking and reports whether one was
+// available.
+pub func try_acquire(s Semaphore) bool {
+    lock(s.lock);
+    defer { unlock(s.lock); }
+    if s.state[0].permits == 0 { return false; }
+    s.state[0].permits = s.state[0].permits - 1;
+    return true;
+}
+
+// acquire_for waits for a permit until one absolute monotonic deadline.
+// timeout_ns 0 only checks once, -1 waits indefinitely, positive values are
+// nanoseconds. Waiting always continues toward the same deadline, so a
+// spurious wakeup cannot restart the timeout.
+pub func acquire_for(s Semaphore, timeout_ns i64) bool {
+    lock(s.lock);
+    defer { unlock(s.lock); }
+    if timeout_ns < -1 {
+        // `<-1` is synchronization misuse, matching sync.wait_for. Calling the
+        // runtime helper here Panics before it unlocks or waits.
+        let invalid = wait_for(s.changed, s.lock, timeout_ns);
+        if invalid { }
+    }
+    if s.state[0].permits > 0 {
+        s.state[0].permits = s.state[0].permits - 1;
+        return true;
+    }
+    if timeout_ns == 0 { return false; }
+    if timeout_ns < 0 {
+        for s.state[0].permits == 0 {
+            wait(s.changed, s.lock);
+        }
+        s.state[0].permits = s.state[0].permits - 1;
+        return true;
+    }
+
+    let deadline = ext_deadline_after(timeout_ns);
+    for s.state[0].permits == 0 {
+        let remaining = ext_deadline_remaining(deadline);
+        if remaining <= 0 { return false; }
+        let woken = wait_for(s.changed, s.lock, remaining);
+        if woken { }
+    }
+    s.state[0].permits = s.state[0].permits - 1;
+    return true;
+}
+
+// release returns one permit and wakes one waiter.
+pub func release(s Semaphore) {
+    lock(s.lock);
+    defer { unlock(s.lock); }
+    s.state[0].permits = s.state[0].permits + 1;
+    notify_one(s.changed);
+}
+
+pub func available_permits(s Semaphore) usize {
+    lock(s.lock);
+    defer { unlock(s.lock); }
+    return s.state[0].permits;
+}
+
+// ---------------------------------------------------------------------------
+// Locked[T]
+
+// Locked[T] is a shared mutable value protected by its own mutex. Copying the
+// cell copies the mutex handle and the one-element Vec, so every copy refers to
+// the same protected storage.
+pub struct Locked[T] {
+    lock Mutex;
+    slot Vec[T];
+}
+
+pub func locked[T](value T) Locked[T] {
+    return Locked[T](lock: mutex(), slot: vec.make[T](1, value));
+}
+
+pub func locked_get[T](cell Locked[T]) T {
+    lock(cell.lock);
+    defer { unlock(cell.lock); }
+    return cell.slot[0];
+}
+
+pub func locked_set[T](cell Locked[T], value T) {
+    lock(cell.lock);
+    defer { unlock(cell.lock); }
+    cell.slot[0] = value;
+}
+
+// locked_with runs f on a local copy of the value while holding the lock, then
+// stores the possibly modified value back and returns f's result. The lock is
+// released by defer even when f returns early.
+pub func locked_with[T,R](cell Locked[T], f func(inout T) R) R {
+    lock(cell.lock);
+    defer { unlock(cell.lock); }
+    var current = cell.slot[0];
+    let result = f(inout current);
+    cell.slot[0] = current;
+    return result;
+}

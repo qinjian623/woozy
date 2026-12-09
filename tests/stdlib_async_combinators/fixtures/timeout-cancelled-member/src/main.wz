@@ -1,0 +1,22 @@
+// The member is already cancelled on entry. The timer is cancelled and drained
+// and the cancellation propagates instead of a Completed/Failed/TimedOut value.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+
+async func coordinator() i32 throws os.Error {
+    let member = a.sleep(50);
+    a.cancel(member);
+    let outcome = await a.timeout[Unit,Unit](member, 100);
+    io.println("after.timeout");
+    return 0;
+}
+
+func main() i32 throws os.Error {
+    let task = coordinator();
+    a.spawn(task);
+    a.run_until(task);
+    io.println(a.finished(task));
+    return 0;
+}

@@ -1,0 +1,41 @@
+// A member that already completed wins immediately. The still-pending sibling
+// is cancelled without ever being activated, so its body never starts.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+async func value(item i32, delay i64) i32 {
+    await a.sleep(delay);
+    return item;
+}
+
+async func never(log Vec[string]) i32 {
+    vec.push(log, "never.start");
+    defer { vec.push(log, "never.cleanup"); }
+    await a.sleep(200);
+    vec.push(log, "never.after");
+    return 0;
+}
+
+async func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let early = value(1, 1);
+    a.spawn(early);
+    await a.sleep(10);
+
+    let late = never(log);
+    let outcome = await a.race[i32,Unit]([early, late]);
+    switch outcome {
+        case a.RaceOutcome.Won(index, item): {
+            io.println(index);
+            io.println(item);
+        }
+        case a.RaceOutcome.Failed(index, error): io.println("unexpected.error");
+        case a.RaceOutcome.Empty: io.println("unexpected.empty");
+    }
+    io.println(a.finished(late));
+    io.println(vec.len(log));
+    return 0;
+}

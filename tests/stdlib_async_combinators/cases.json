@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "contract": "compiler-dev/1",
+  "description": "O0/O2 Source cases for the pure-Wz std/async structured-concurrency combinators race, timeout and all_settled. Positive cases run on the native backend and are repeated so a hang or a tick-dependent outcome fails the run.",
+  "positive": [
+    {
+      "name": "race-fast-wins",
+      "stdout": "1\n7\n",
+      "checks": "the fastest member wins even when it is last in input order and its index is reported"
+    },
+    {
+      "name": "race-loser-cleanup",
+      "stdout": "7\nfast.cleanup\nslow.cleanup\nrace.returned\n",
+      "checks": "the losing sibling's defer cleanup has run before race returns; its post-sleep code never runs"
+    },
+    {
+      "name": "race-error-cancels-siblings",
+      "stdout": "caught\n1\nfail.throw\nfail.cleanup\nslow.cleanup\nrace.returned\n",
+      "checks": "a typed error wins the race, reports its index, and cancels-and-drains the slow sibling before returning"
+    },
+    {
+      "name": "race-empty",
+      "stdout": "empty\n",
+      "checks": "an empty batch returns RaceOutcome.Empty and completes"
+    },
+    {
+      "name": "race-outer-cancel",
+      "stdout_contains": ["true", "a.cleanup", "b.cleanup", "c.cleanup"],
+      "stdout_absent": ["a.after", "b.after", "c.after"],
+      "checks": "cancelling the race Task itself cancels and drains every enrolled member"
+    },
+    {
+      "name": "race-precompleted-wins",
+      "stdout": "0\n1\ntrue\n0\n",
+      "checks": "an already-completed member wins immediately and the pending sibling is cancelled without being activated"
+    },
+    {
+      "name": "race-tie-lowest-index",
+      "stdout": "0\n11\n",
+      "checks": "the lowest input index wins a same-tick tie"
+    },
+    {
+      "name": "race-member-cancelled-only",
+      "stdout": "true\n",
+      "checks": "when every member is cancelled and none settled, race propagates cancellation instead of an outcome"
+    },
+    {
+      "name": "timeout-completes",
+      "stdout": "42\n",
+      "checks": "a member that settles before the deadline reports Completed and the timer is cancelled"
+    },
+    {
+      "name": "timeout-expires",
+      "stdout": "timed-out\nslow.cleanup\ntimeout.returned\n",
+      "checks": "an expired deadline cancels the slow member and its defer cleanup runs before TimedOut is observed"
+    },
+    {
+      "name": "timeout-typed-error",
+      "stdout": "failed\nfail.throw\nfail.cleanup\n",
+      "checks": "a typed member error is propagated as Failed after its cleanup"
+    },
+    {
+      "name": "timeout-zero-completed",
+      "stdout": "5\n",
+      "checks": "an already-completed member reports Completed even with a zero budget"
+    },
+    {
+      "name": "timeout-zero-pending",
+      "stdout": "timed-out\ntrue\n0\n",
+      "checks": "a still-pending member with a zero budget is cancelled, reported as TimedOut and finished"
+    },
+    {
+      "name": "timeout-cancelled-member",
+      "stdout": "true\n",
+      "checks": "an already-cancelled member cancels and drains the timer and propagates cancellation instead of an outcome"
+    },
+    {
+      "name": "timeout-outer-cancel",
+      "stdout_contains": ["true", "slow.cleanup"],
+      "stdout_absent": ["slow.after"],
+      "checks": "cancelling the timeout Task itself cancels and drains the enrolled member and timer"
+    },
+    {
+      "name": "all-settled-mixed",
+      "stdout": "4\nok\n1\nerr\ncancelled\nok\n3\n",
+      "checks": "Ok, Err and pre-cancelled members keep input order and a typed error does not cancel a slow successful sibling"
+    }
+  ]
+}

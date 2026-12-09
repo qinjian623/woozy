@@ -1,0 +1,25 @@
+// A member that is already complete wins even with a zero budget: the timeout
+// reports Completed instead of TimedOut.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+
+async func value(item i32, delay i64) i32 {
+    await a.sleep(delay);
+    return item;
+}
+
+async func main() i32 throws os.Error {
+    let early = value(5, 1);
+    a.spawn(early);
+    await a.sleep(10);
+
+    let outcome = await a.timeout[i32,Unit](early, 0);
+    switch outcome {
+        case a.TimeoutOutcome.Completed(item): io.println(item);
+        case a.TimeoutOutcome.Failed(error): io.println("unexpected.failed");
+        case a.TimeoutOutcome.TimedOut: io.println("unexpected.timeout");
+    }
+    return 0;
+}

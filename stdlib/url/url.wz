@@ -1,0 +1,812 @@
+// RFC 3986 URL parsing, formatting, percent encoding and reference resolution.
+//
+// The module is pure Wz: it only uses string/Vec/Option operations and the
+// public std/text helpers. Storage rules:
+//   * scheme is normalized to ASCII lowercase;
+//   * host keeps its original case and is stored WITHOUT the brackets of an
+//     IPv6/IPvFuture literal ([::1] parses to host "::1");
+//   * host_is_ip_literal records that the host came from a bracketed
+//     IP-literal, so a reg-name such as "v1.a" is never mistaken for IPvFuture
+//     when formatting;
+//   * has_authority records whether the reference contained "//", so an empty
+//     authority such as "file:///etc" or "x://" survives format;
+//   * path, query and fragment keep their original percent-encoded bytes.
+//     parse validates them against the RFC 3986 pchar grammar; every '%' must
+//     begin a complete %HEXDIG HEXDIG triplet. parse does not decode them,
+//     percent_decode does.
+//
+// canonical form (format): "scheme:" then "//" when has_authority is set or
+// when userinfo, host or port is non-empty. A parsed "file:///etc" therefore
+// formats back as "file:///etc", while "mailto:user@example.com" keeps its
+// scheme:path form.
+package url;
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub enum Error {
+    Empty;
+    InvalidScheme;
+    InvalidAuthority;
+    InvalidPort;
+    InvalidHost;
+    // InvalidCharacter reports a byte outside the RFC 3986 grammar for the
+    // path, query or fragment component; offset is relative to parse input.
+    InvalidCharacter(offset usize);
+    InvalidPercentEncoding(offset usize);
+    InvalidUtf8;
+    InvalidRelativeBase;
+}
+
+pub struct Url {
+    pub scheme string;
+    pub userinfo string;
+    pub host string;
+    pub host_is_ip_literal bool;
+    pub port option.Option[u16];
+    pub has_authority bool;
+    pub path string;
+    pub query option.Option[string];
+    pub fragment option.Option[string];
+}
+
+pub struct QueryParam {
+    pub key string;
+    pub value string;
+}
+
+const SLASH u8 = 47;
+const PERCENT u8 = 37;
+const PLUS u8 = 43;
+const SPACE u8 = 32;
+const EQUALS u8 = 61;
+const AT u8 = 64;
+const COLON u8 = 58;
+const QUESTION u8 = 63;
+const HASH u8 = 35;
+const OPEN_BRACKET u8 = 91;
+const CLOSE_BRACKET u8 = 93;
+const DOT u8 = 46;
+const MISSING usize = ~usize(0);
+
+func byte_is_alpha(value u8) bool {
+    return (value >= 65 && value <= 90) || (value >= 97 && value <= 122);
+}
+
+func byte_is_digit(value u8) bool {
+    return value >= 48 && value <= 57;
+}
+
+func byte_is_hex(value u8) bool {
+    return byte_is_digit(value) || (value >= 65 && value <= 70) ||
+        (value >= 97 && value <= 102);
+}
+
+func hex_value(value u8) u8 {
+    if value >= 48 && value <= 57 { return value - 48; }
+    if value >= 65 && value <= 70 { return value - 55; }
+    if value >= 97 && value <= 102 { return value - 87; }
+    return 255;
+}
+
+func hex_digit(value u8) u8 {
+    if value < 10 { return 48 + value; }
+    return 55 + value;
+}
+
+// RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~".
+func byte_is_unreserved(value u8) bool {
+    return byte_is_alpha(value) || byte_is_digit(value) || value == 45 ||
+        value == 46 || value == 95 || value == 126;
+}
+
+// RFC 3986 sub-delims: "!" "$" "&" "'" "(" ")" "*" "+" "," ";" "=".
+func byte_is_sub_delim(value u8) bool {
+    return value == 33 || value == 36 || value == 38 || value == 39 ||
+        value == 40 || value == 41 || value == 42 || value == 43 ||
+        value == 44 || value == 59 || value == 61;
+}
+
+func slice_text(value string, first usize, end usize) string {
+    if first >= end { return ""; }
+    return text.compact_byte_slice(value, first, end);
+}
+
+func find_byte(value string, target u8, start usize) usize {
+    let length = text.byte_len(value);
+    for var index usize = start; index < length; index += 1 {
+        if text.byte_at(value, index) == target { return index; }
+    }
+    return length;
+}
+
+func find_byte_between(value string, target u8, start usize, end usize) usize {
+    for var index usize = start; index < end; index += 1 {
+        if text.byte_at(value, index) == target { return index; }
+    }
+    return MISSING;
+}
+
+func find_last_byte(value string, target u8, start usize, end usize) usize {
+    var index = end;
+    for index != start {
+        index -= 1;
+        if text.byte_at(value, index) == target { return index; }
+    }
+    return MISSING;
+}
+
+// find_special returns the first '/', '?' or '#' at or after start, or the
+// byte length when there is none.
+func find_special(value string, start usize) usize {
+    let length = text.byte_len(value);
+    for var index usize = start; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == SLASH || byte == QUESTION || byte == HASH { return index; }
+    }
+    return length;
+}
+
+func find_path_end(value string, start usize) usize {
+    let length = text.byte_len(value);
+    for var index usize = start; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == QUESTION || byte == HASH { return index; }
+    }
+    return length;
+}
+
+// buffer_text turns bytes that are already known to be valid UTF-8 into a
+// string. The unreachable catch keeps the builder total for percent_encode,
+// whose contract does not throw.
+func buffer_text(data move Vec[u8]) string {
+    try {
+        return text.from_bytes(data);
+    } catch error text.Error {
+        return "";
+    }
+}
+
+func append_text(out Vec[u8], value string) {
+    let size = text.byte_len(value);
+    if size != 0 { text.append_byte_range(out, value, 0, size); }
+}
+
+func append_byte(out Vec[u8], value u8) {
+    vec.push(out, value);
+}
+
+// percent_encode escapes every UTF-8 byte outside RFC 3986 unreserved.
+// Existing '%' bytes are escaped as "%25", so the result is unambiguous.
+pub func percent_encode(input string) string {
+    let length = text.byte_len(input);
+    let out = vec.empty[u8]();
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(input, index);
+        if byte_is_unreserved(byte) {
+            append_byte(out, byte);
+        } else {
+            append_byte(out, PERCENT);
+            append_byte(out, hex_digit(byte >> 4));
+            append_byte(out, hex_digit(byte & 0x0f));
+        }
+    }
+    return buffer_text(move out);
+}
+
+func decode_component(input string, plus_is_space bool) string throws Error {
+    let length = text.byte_len(input);
+    let out = vec.empty[u8]();
+    var index usize = 0;
+    for index < length {
+        let byte = text.byte_at(input, index);
+        if byte == PERCENT {
+            if index + 2 >= length {
+                throw Error.InvalidPercentEncoding(index);
+            }
+            let high = hex_value(text.byte_at(input, index + 1));
+            let low = hex_value(text.byte_at(input, index + 2));
+            if high == 255 || low == 255 {
+                throw Error.InvalidPercentEncoding(index);
+            }
+            append_byte(out, (high << 4) | low);
+            index += 3;
+        } else if plus_is_space && byte == PLUS {
+            append_byte(out, SPACE);
+            index += 1;
+        } else {
+            append_byte(out, byte);
+            index += 1;
+        }
+    }
+    try {
+        return text.from_bytes(out);
+    } catch error text.Error {
+        throw Error.InvalidUtf8;
+    }
+}
+
+// percent_decode decodes %XX case-insensitively. A malformed escape throws
+// InvalidPercentEncoding with the byte offset of '%'; bytes that do not form
+// valid UTF-8 throw InvalidUtf8.
+pub func percent_decode(input string) string throws Error {
+    return decode_component(input, false);
+}
+
+// encode_query_component is percent_encode. In particular a space becomes
+// "%20" (never "+"), so a query component containing a literal '+' survives.
+pub func encode_query_component(input string) string {
+    return percent_encode(input);
+}
+
+// decode_query_component decodes both %XX and the HTML form "+" spelling of a
+// space. Use percent_decode when "+" must stay a literal plus.
+pub func decode_query_component(input string) string throws Error {
+    return decode_component(input, true);
+}
+
+// parse_query splits on '&' and decodes each key/value. Empty segments are
+// skipped, so "a=1&&b=2&" yields two params. A segment without '=' has an
+// empty value; a segment with several '=' keeps the rest in the value.
+pub func parse_query(query string) Vec[QueryParam] throws Error {
+    let out = vec.empty[QueryParam]();
+    let length = text.byte_len(query);
+    if length == 0 { return out; }
+    var start usize = 0;
+    for true {
+        let end = find_byte(query, 38, start);
+        if end > start {
+            let equals = find_byte_between(query, EQUALS, start, end);
+            if equals == MISSING {
+                let key = decode_query_component(slice_text(query, start, end));
+                vec.push(out, QueryParam(key: key, value: ""));
+            } else {
+                let key = decode_query_component(slice_text(query, start, equals));
+                let value = decode_query_component(
+                    slice_text(query, equals + 1, end));
+                vec.push(out, QueryParam(key: key, value: value));
+            }
+        }
+        if end == length { break; }
+        start = end + 1;
+    }
+    return out;
+}
+
+// format_query always writes "key=value" for every param, joined by '&'.
+pub func format_query(params Vec[QueryParam]) string {
+    let out = vec.empty[u8]();
+    let count = vec.len(params);
+    for var index usize = 0; index < count; index += 1 {
+        if index != 0 { append_byte(out, 38); }
+        append_text(out, encode_query_component(params[index].key));
+        append_byte(out, EQUALS);
+        append_text(out, encode_query_component(params[index].value));
+    }
+    return buffer_text(move out);
+}
+
+// query_get returns the first matching key.
+pub func query_get(params Vec[QueryParam], key string) option.Option[string] {
+    let count = vec.len(params);
+    for var index usize = 0; index < count; index += 1 {
+        if params[index].key == key {
+            return option.Option[string].Some(params[index].value);
+        }
+    }
+    return option.Option[string].None;
+}
+
+// query_get_all returns every matching value in source order.
+pub func query_get_all(params Vec[QueryParam], key string) Vec[string] {
+    let out = vec.empty[string]();
+    let count = vec.len(params);
+    for var index usize = 0; index < count; index += 1 {
+        if params[index].key == key {
+            vec.push(out, params[index].value);
+        }
+    }
+    return out;
+}
+
+func valid_scheme(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    if !byte_is_alpha(text.byte_at(value, 0)) { return false; }
+    for var index usize = 1; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte_is_alpha(byte) || byte_is_digit(byte) || byte == 43 ||
+            byte == 45 || byte == DOT {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+func valid_reg_name(value string) bool {
+    let length = text.byte_len(value);
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte >= 128 { return false; }
+        if byte == PERCENT { continue; }
+        if byte_is_unreserved(byte) || byte_is_sub_delim(byte) { continue; }
+        return false;
+    }
+    return true;
+}
+
+func valid_userinfo(value string) bool {
+    let length = text.byte_len(value);
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte >= 128 { return false; }
+        if byte == PERCENT || byte == COLON { continue; }
+        if byte_is_unreserved(byte) || byte_is_sub_delim(byte) { continue; }
+        return false;
+    }
+    return true;
+}
+
+func valid_ipvfuture(value string) bool {
+    let length = text.byte_len(value);
+    var index usize = 1;
+    var digits usize = 0;
+    for index < length && byte_is_hex(text.byte_at(value, index)) {
+        index += 1;
+        digits += 1;
+    }
+    if digits == 0 { return false; }
+    if index >= length || text.byte_at(value, index) != DOT { return false; }
+    index += 1;
+    if index >= length { return false; }
+    for index < length {
+        let byte = text.byte_at(value, index);
+        if !byte_is_unreserved(byte) && !byte_is_sub_delim(byte) &&
+            byte != COLON {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+// valid_ipv4 accepts exactly four dec-octet components. Each octet is 0..255
+// and has no leading zero unless it is the single digit "0".
+func valid_ipv4(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    var index usize = 0;
+    var octets usize = 0;
+    for octets < 4 {
+        if index >= length { return false; }
+        if !byte_is_digit(text.byte_at(value, index)) { return false; }
+        if text.byte_at(value, index) == 48 && index + 1 < length &&
+            byte_is_digit(text.byte_at(value, index + 1)) {
+            return false;
+        }
+        var total u32 = 0;
+        var digits usize = 0;
+        for index < length && byte_is_digit(text.byte_at(value, index)) {
+            total = total * 10 + u32(text.byte_at(value, index) - 48);
+            index += 1;
+            digits += 1;
+            if digits > 3 || total > 255 { return false; }
+        }
+        octets += 1;
+        if octets == 4 { return index == length; }
+        if index >= length || text.byte_at(value, index) != DOT { return false; }
+        index += 1;
+    }
+    return false;
+}
+
+// valid_ipv6 implements RFC 3986 Section 3.2.2. Each h16 is 1..4 hex digits;
+// "::" may appear at most once; a trailing IPv4 ls32 consumes two 16-bit
+// groups. Without compression exactly 8 groups are required, with compression
+// fewer than 8 explicit groups are required.
+func valid_ipv6(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    var index usize = 0;
+    var groups usize = 0;
+    var compressed = false;
+    if text.byte_at(value, 0) == COLON {
+        if length < 2 || text.byte_at(value, 1) != COLON { return false; }
+        compressed = true;
+        index = 2;
+        if index == length { return true; }
+        if text.byte_at(value, index) == COLON { return false; }
+    }
+    for index < length {
+        let start = index;
+        var end = index;
+        for end < length && text.byte_at(value, end) != COLON { end += 1; }
+        if end == start { return false; }
+        let component = slice_text(value, start, end);
+        if find_byte(component, DOT, 0) < text.byte_len(component) {
+            if end != length { return false; }
+            if !valid_ipv4(component) { return false; }
+            groups += 2;
+        } else {
+            if text.byte_len(component) > 4 { return false; }
+            for var position usize = 0;
+                position < text.byte_len(component); position += 1 {
+                if !byte_is_hex(text.byte_at(component, position)) {
+                    return false;
+                }
+            }
+            groups += 1;
+        }
+        index = end;
+        if index == length { break; }
+        if index + 1 < length && text.byte_at(value, index + 1) == COLON {
+            if compressed { return false; }
+            compressed = true;
+            index += 2;
+            if index == length { break; }
+            if text.byte_at(value, index) == COLON { return false; }
+        } else {
+            index += 1;
+            if index == length { return false; }
+        }
+    }
+    if compressed { return groups < 8; }
+    return groups == 8;
+}
+
+func valid_ip_literal(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    let first = text.byte_at(value, 0);
+    if first == 118 || first == 86 { return valid_ipvfuture(value); }
+    return valid_ipv6(value);
+}
+
+func valid_component_byte(byte u8, allow_question bool) bool {
+    if byte_is_unreserved(byte) || byte_is_sub_delim(byte) { return true; }
+    if byte == COLON || byte == AT || byte == SLASH { return true; }
+    return allow_question && byte == QUESTION;
+}
+
+// validate_component enforces pchar / "/" (plus "?" for query and fragment)
+// and complete %XX escapes. InvalidCharacter and InvalidPercentEncoding
+// offsets are absolute positions in the original parse input.
+func validate_component(value string, start usize,
+    allow_question bool) throws Error {
+    let length = text.byte_len(value);
+    var index usize = 0;
+    for index < length {
+        let byte = text.byte_at(value, index);
+        if byte == PERCENT {
+            if index + 2 >= length {
+                throw Error.InvalidPercentEncoding(start + index);
+            }
+            if hex_value(text.byte_at(value, index + 1)) == 255 ||
+                hex_value(text.byte_at(value, index + 2)) == 255 {
+                throw Error.InvalidPercentEncoding(start + index);
+            }
+            index += 3;
+            continue;
+        }
+        if !valid_component_byte(byte, allow_question) {
+            throw Error.InvalidCharacter(start + index);
+        }
+        index += 1;
+    }
+}
+
+func parse_port(value string) u16 throws Error {
+    let length = text.byte_len(value);
+    if length == 0 { throw Error.InvalidPort; }
+    var total u32 = 0;
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if !byte_is_digit(byte) { throw Error.InvalidPort; }
+        total = total * 10 + u32(byte - 48);
+        if total > 65535 { throw Error.InvalidPort; }
+    }
+    return u16(total);
+}
+
+struct Authority {
+    userinfo string;
+    host string;
+    ip_literal bool;
+    port option.Option[u16];
+}
+
+func parse_authority(input string, start usize, end usize) Authority throws Error {
+    if start >= end {
+        return Authority(userinfo: "", host: "", ip_literal: false,
+            port: option.Option[u16].None);
+    }
+    var host_start = start;
+    var userinfo = "";
+    let at = find_last_byte(input, AT, start, end);
+    if at != MISSING {
+        userinfo = slice_text(input, start, at);
+        if !valid_userinfo(userinfo) { throw Error.InvalidAuthority; }
+        host_start = at + 1;
+    }
+    if host_start == end {
+        return Authority(userinfo: userinfo, host: "", ip_literal: false,
+            port: option.Option[u16].None);
+    }
+    if text.byte_at(input, host_start) == OPEN_BRACKET {
+        let close = find_byte_between(input, CLOSE_BRACKET, host_start + 1, end);
+        if close == MISSING { throw Error.InvalidHost; }
+        let literal = slice_text(input, host_start + 1, close);
+        if !valid_ip_literal(literal) { throw Error.InvalidHost; }
+        var port = option.Option[u16].None;
+        if close + 1 < end {
+            if text.byte_at(input, close + 1) != COLON {
+                throw Error.InvalidHost;
+            }
+            port = option.Option[u16].Some(
+                parse_port(slice_text(input, close + 2, end)));
+        }
+        return Authority(userinfo: userinfo, host: literal,
+            ip_literal: true, port: port);
+    }
+    var host_end = end;
+    var port = option.Option[u16].None;
+    let colon = find_last_byte(input, COLON, host_start, end);
+    if colon != MISSING {
+        host_end = colon;
+        port = option.Option[u16].Some(
+            parse_port(slice_text(input, colon + 1, end)));
+    }
+    let host = slice_text(input, host_start, host_end);
+    if !valid_reg_name(host) { throw Error.InvalidHost; }
+    return Authority(userinfo: userinfo, host: host, ip_literal: false,
+        port: port);
+}
+
+// parse accepts an absolute URI/URL. The scheme, authority, path, query and
+// fragment are each validated against RFC 3986; illegal component bytes throw
+// InvalidCharacter and incomplete or non-hex '%' escapes throw
+// InvalidPercentEncoding. An absent scheme throws InvalidScheme.
+pub func parse(input string) Url throws Error {
+    let length = text.byte_len(input);
+    if length == 0 { throw Error.Empty; }
+    let colon = find_byte(input, COLON, 0);
+    if colon == length { throw Error.InvalidScheme; }
+    let scheme_text = slice_text(input, 0, colon);
+    if !valid_scheme(scheme_text) { throw Error.InvalidScheme; }
+    let scheme = text.ascii_lower(scheme_text);
+    var cursor = colon + 1;
+    var userinfo = "";
+    var host = "";
+    var host_is_ip_literal = false;
+    var port = option.Option[u16].None;
+    var has_authority = false;
+    if cursor + 1 < length && text.byte_at(input, cursor) == SLASH &&
+        text.byte_at(input, cursor + 1) == SLASH {
+        has_authority = true;
+        let authority_start = cursor + 2;
+        let authority_end = find_special(input, authority_start);
+        let authority = parse_authority(input, authority_start, authority_end);
+        userinfo = authority.userinfo;
+        host = authority.host;
+        host_is_ip_literal = authority.ip_literal;
+        port = authority.port;
+        cursor = authority_end;
+    }
+    let path_end = find_path_end(input, cursor);
+    let path = slice_text(input, cursor, path_end);
+    validate_component(path, cursor, false);
+    var query = option.Option[string].None;
+    var fragment = option.Option[string].None;
+    var after = path_end;
+    if after < length && text.byte_at(input, after) == QUESTION {
+        let hash = find_byte(input, HASH, after + 1);
+        let query_text = slice_text(input, after + 1, hash);
+        validate_component(query_text, after + 1, true);
+        query = option.Option[string].Some(query_text);
+        if hash < length {
+            let fragment_text = slice_text(input, hash + 1, length);
+            validate_component(fragment_text, hash + 1, true);
+            fragment = option.Option[string].Some(fragment_text);
+        }
+    } else if after < length && text.byte_at(input, after) == HASH {
+        let fragment_text = slice_text(input, after + 1, length);
+        validate_component(fragment_text, after + 1, true);
+        fragment = option.Option[string].Some(fragment_text);
+    }
+    return Url(scheme: scheme, userinfo: userinfo, host: host,
+        host_is_ip_literal: host_is_ip_literal, port: port,
+        has_authority: has_authority, path: path, query: query,
+        fragment: fragment);
+}
+
+func authority_present(value Url) bool {
+    if value.has_authority { return true; }
+    if value.userinfo != "" || value.host != "" { return true; }
+    return option.is_some(value.port);
+}
+
+// host_requires_brackets uses the explicit parse flag, so a reg-name such as
+// "v1.a" is not mistaken for IPvFuture. A manually constructed IPv6 host is
+// still bracketed because a reg-name can never contain ':'.
+func host_requires_brackets(value Url) bool {
+    if value.host_is_ip_literal { return true; }
+    return find_byte(value.host, COLON, 0) < text.byte_len(value.host);
+}
+
+func format_port(value u16) string {
+    if value == 0 { return "0"; }
+    let digits = vec.make[u8](5, 0);
+    var count usize = 0;
+    var remaining = u32(value);
+    for remaining != 0 {
+        digits[count] = u8(48 + remaining % 10);
+        remaining = remaining / 10;
+        count += 1;
+    }
+    let out = vec.empty[u8]();
+    for var index = count; index != 0; index -= 1 {
+        append_byte(out, digits[index - 1]);
+    }
+    return buffer_text(move out);
+}
+
+// format reconstructs the canonical form described at the top of this file.
+pub func format(value Url) string {
+    let out = vec.empty[u8]();
+    append_text(out, value.scheme);
+    append_byte(out, COLON);
+    if authority_present(value) {
+        append_byte(out, SLASH);
+        append_byte(out, SLASH);
+        if value.userinfo != "" {
+            append_text(out, value.userinfo);
+            append_byte(out, AT);
+        }
+        if host_requires_brackets(value) {
+            append_byte(out, OPEN_BRACKET);
+            append_text(out, value.host);
+            append_byte(out, CLOSE_BRACKET);
+        } else {
+            append_text(out, value.host);
+        }
+        switch value.port {
+            case option.Option.Some(port): {
+                append_byte(out, COLON);
+                append_text(out, format_port(port));
+            }
+            case option.Option.None: {}
+        }
+    }
+    append_text(out, value.path);
+    switch value.query {
+        case option.Option.Some(query): {
+            append_byte(out, QUESTION);
+            append_text(out, query);
+        }
+        case option.Option.None: {}
+    }
+    switch value.fragment {
+        case option.Option.Some(fragment): {
+            append_byte(out, HASH);
+            append_text(out, fragment);
+        }
+        case option.Option.None: {}
+    }
+    return buffer_text(move out);
+}
+
+pub func effective_port(value Url) option.Option[u16] {
+    switch value.port {
+        case option.Option.Some(port): return option.Option[u16].Some(port);
+        case option.Option.None: {}
+    }
+    if value.scheme == "http" || value.scheme == "ws" {
+        return option.Option[u16].Some(80);
+    }
+    if value.scheme == "https" || value.scheme == "wss" {
+        return option.Option[u16].Some(443);
+    }
+    if value.scheme == "ftp" { return option.Option[u16].Some(21); }
+    return option.Option[u16].None;
+}
+
+func remove_last_segment(out Vec[u8]) {
+    var index = vec.len(out);
+    for index != 0 {
+        index -= 1;
+        if out[index] == SLASH {
+            vec.resize(out, index, 0);
+            return;
+        }
+    }
+    vec.resize(out, 0, 0);
+}
+
+// remove_dot_segments is RFC 3986 Section 5.2.4.
+pub func remove_dot_segments(path string) string {
+    var input = path;
+    let out = vec.empty[u8]();
+    for text.byte_len(input) != 0 {
+        if text.starts_with(input, "../") {
+            input = slice_text(input, 3, text.byte_len(input));
+        } else if text.starts_with(input, "./") {
+            input = slice_text(input, 2, text.byte_len(input));
+        } else if text.starts_with(input, "/./") {
+            input = slice_text(input, 2, text.byte_len(input));
+        } else if input == "/." {
+            input = "/";
+        } else if text.starts_with(input, "/../") {
+            input = slice_text(input, 3, text.byte_len(input));
+            remove_last_segment(out);
+        } else if input == "/.." {
+            input = "/";
+            remove_last_segment(out);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            let length = text.byte_len(input);
+            var start usize = 0;
+            if text.byte_at(input, 0) == SLASH { start = 1; }
+            let end = find_byte(input, SLASH, start);
+            if end > 0 { text.append_byte_range(out, input, 0, end); }
+            input = slice_text(input, end, length);
+        }
+    }
+    return buffer_text(move out);
+}
+
+func merge_paths(base Url, path string) string {
+    if authority_present(base) && base.path == "" { return "/" + path; }
+    let length = text.byte_len(base.path);
+    let slash = find_last_byte(base.path, SLASH, 0, length);
+    if slash == MISSING { return path; }
+    return slice_text(base.path, 0, slash + 1) + path;
+}
+
+// resolve applies RFC 3986 Section 5.2.2. A relative reference that contains
+// ASCII controls or whitespace is rejected through parse (InvalidScheme).
+// An empty base scheme throws InvalidRelativeBase.
+pub func resolve(base Url, relative string) Url throws Error {
+    if base.scheme == "" { throw Error.InvalidRelativeBase; }
+    let length = text.byte_len(relative);
+    let colon = find_byte(relative, COLON, 0);
+    let special = find_special(relative, 0);
+    if colon < length && (special >= length || colon < special) {
+        let absolute = parse(relative);
+        return Url(scheme: absolute.scheme, userinfo: absolute.userinfo,
+            host: absolute.host,
+            host_is_ip_literal: absolute.host_is_ip_literal,
+            port: absolute.port, has_authority: absolute.has_authority,
+            path: remove_dot_segments(absolute.path),
+            query: absolute.query, fragment: absolute.fragment);
+    }
+    let reference = parse("x:" + relative);
+    if text.starts_with(relative, "//") {
+        return Url(scheme: base.scheme, userinfo: reference.userinfo,
+            host: reference.host,
+            host_is_ip_literal: reference.host_is_ip_literal,
+            port: reference.port, has_authority: true,
+            path: remove_dot_segments(reference.path),
+            query: reference.query, fragment: reference.fragment);
+    }
+    if reference.path == "" {
+        var query = reference.query;
+        if option.is_none(query) { query = base.query; }
+        return Url(scheme: base.scheme, userinfo: base.userinfo,
+            host: base.host,
+            host_is_ip_literal: base.host_is_ip_literal, port: base.port,
+            has_authority: base.has_authority, path: base.path,
+            query: query, fragment: reference.fragment);
+    }
+    var path = "";
+    if text.starts_with(reference.path, "/") {
+        path = remove_dot_segments(reference.path);
+    } else {
+        path = remove_dot_segments(merge_paths(base, reference.path));
+    }
+    return Url(scheme: base.scheme, userinfo: base.userinfo,
+        host: base.host, host_is_ip_literal: base.host_is_ip_literal,
+        port: base.port, has_authority: base.has_authority, path: path,
+        query: reference.query, fragment: reference.fragment);
+}

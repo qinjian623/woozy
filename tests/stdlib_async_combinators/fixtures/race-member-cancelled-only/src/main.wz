@@ -1,0 +1,24 @@
+// Every member is already cancelled and none settled, so race propagates the
+// cancellation to its awaiter instead of returning an outcome.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+
+async func coordinator() i32 throws os.Error {
+    let first = a.sleep(50);
+    let second = a.sleep(50);
+    a.cancel(first);
+    a.cancel(second);
+    let outcome = await a.race[Unit,Unit]([first, second]);
+    io.println("after.race");
+    return 0;
+}
+
+func main() i32 throws os.Error {
+    let task = coordinator();
+    a.spawn(task);
+    a.run_until(task);
+    io.println(a.finished(task));
+    return 0;
+}

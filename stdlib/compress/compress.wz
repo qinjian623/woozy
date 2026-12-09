@@ -1,0 +1,775 @@
+// CRC-32, Adler-32, and RFC 1951/1950/1952 compression.
+//
+// deflate_compress emits a raw RFC 1951 stream. It uses greedy LZ77 matching
+// over a 32 KiB window and a single fixed-Huffman block, and falls back to
+// stored block(s) when those are shorter. deflate_decompress accepts stored,
+// fixed-Huffman, and dynamic-Huffman blocks, so it decodes streams produced by
+// zlib, gzip, and other standard encoders.
+//
+// zlib wraps a raw deflate stream in the RFC 1950 header/trailer and verifies
+// Adler-32. gzip wraps one member in the RFC 1952 header/trailer, parses the
+// optional FEXTRA, FNAME, FCOMMENT, and FHCRC fields, and verifies CRC-32 and
+// ISIZE. The *_limited decompressors reject output larger than max_output with
+// Error.OutputLimitExceeded before growing the output.
+//
+// All errors are typed. Truncated means the input ended before a complete
+// header, block, or trailer; InvalidHeader means a container header is
+// malformed; InvalidData means the deflate stream is malformed; checksum and
+// length trailers are reported separately.
+package compress;
+
+import "std/vec" as vec;
+
+pub enum Error {
+    InvalidHeader;
+    InvalidData;
+    Truncated;
+    ChecksumMismatch;
+    LengthMismatch;
+    OutputLimitExceeded;
+}
+
+const NO_LIMIT usize = ~usize(0);
+
+// CRC-32 (IEEE 802.3), reflected polynomial 0xEDB88320.
+pub func crc32(data Vec[u8]) u32 {
+    var crc u32 = 0xFFFFFFFF;
+    for byte in data {
+        crc ^= u32(byte);
+        for var bit u32 = 0; bit < 8; bit += 1 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+// Adler-32 as specified by RFC 1950.
+pub func adler32(data Vec[u8]) u32 {
+    var low u64 = 1;
+    var high u64 = 0;
+    for byte in data {
+        low = (low + u64(byte)) % 65521;
+        high = (high + low) % 65521;
+    }
+    return u32((high << 16) | low);
+}
+
+func push_u32_le(out Vec[u8], value u32) {
+    vec.push(out, u8(value & 255));
+    vec.push(out, u8((value >> 8) & 255));
+    vec.push(out, u8((value >> 16) & 255));
+    vec.push(out, u8((value >> 24) & 255));
+}
+
+func push_u32_be(out Vec[u8], value u32) {
+    vec.push(out, u8((value >> 24) & 255));
+    vec.push(out, u8((value >> 16) & 255));
+    vec.push(out, u8((value >> 8) & 255));
+    vec.push(out, u8(value & 255));
+}
+
+func u32_le(data Vec[u8], offset usize) u32 throws Error {
+    if offset + 4 > vec.len(data) { throw Error.Truncated; }
+    return u32(data[offset]) | (u32(data[offset + 1]) << 8) |
+        (u32(data[offset + 2]) << 16) | (u32(data[offset + 3]) << 24);
+}
+
+func u32_be(data Vec[u8], offset usize) u32 throws Error {
+    if offset + 4 > vec.len(data) { throw Error.Truncated; }
+    return (u32(data[offset]) << 24) | (u32(data[offset + 1]) << 16) |
+        (u32(data[offset + 2]) << 8) | u32(data[offset + 3]);
+}
+
+// ---------------------------------------------------------------------------
+// Bit output and fixed Huffman encoding
+// ---------------------------------------------------------------------------
+
+struct BitWriter {
+    bytes Vec[u8];
+    // state[0] is the pending low-order bits, state[1] their count (< 8).
+    state Vec[u32];
+}
+
+func bit_writer() BitWriter {
+    return BitWriter(bytes: vec.empty[u8](), state: vec.make[u32](2, 0));
+}
+
+// write_bits appends count low-order bits of value, least-significant first,
+// which is the bit order used by RFC 1951 outside Huffman codes.
+func write_bits(writer BitWriter, value u32, count u32) {
+    if count == 0 { return; }
+    let mask = (u32(1) << count) - 1;
+    var pending = writer.state[0] | ((value & mask) << writer.state[1]);
+    var bits = writer.state[1] + count;
+    for bits >= 8 {
+        vec.push(writer.bytes, u8(pending & 255));
+        pending >>= 8;
+        bits -= 8;
+    }
+    writer.state[0] = pending;
+    writer.state[1] = bits;
+}
+
+func reverse_bits(value u32, count u32) u32 {
+    var reversed u32 = 0;
+    var remaining = value;
+    for var bit u32 = 0; bit < count; bit += 1 {
+        reversed = (reversed << 1) | (remaining & 1);
+        remaining >>= 1;
+    }
+    return reversed;
+}
+
+// Huffman codes are packed most-significant code bit first, for write_bits
+// packs low-order bits first. Reversing the canonical code bridges the two.
+func write_code(writer BitWriter, code u32, count u32) {
+    write_bits(writer, reverse_bits(code, count), count);
+}
+
+func bit_align(writer BitWriter) {
+    if writer.state[1] != 0 {
+        vec.push(writer.bytes, u8(writer.state[0] & 255));
+        writer.state[0] = 0;
+        writer.state[1] = 0;
+    }
+}
+
+func bit_finish(writer BitWriter) Vec[u8] {
+    bit_align(writer);
+    return writer.bytes;
+}
+
+func fixed_literal_code(symbol u32) u32 {
+    if symbol <= 143 { return 0x30 + symbol; }
+    if symbol <= 255 { return 0x190 + (symbol - 144); }
+    if symbol <= 279 { return symbol - 256; }
+    return 0xC0 + (symbol - 280);
+}
+
+func fixed_literal_size(symbol u32) u32 {
+    if symbol <= 143 { return 8; }
+    if symbol <= 255 { return 9; }
+    if symbol <= 279 { return 7; }
+    return 8;
+}
+
+func write_literal(writer BitWriter, symbol u32) {
+    write_code(writer, fixed_literal_code(symbol), fixed_literal_size(symbol));
+}
+
+func write_fixed_distance(writer BitWriter, symbol u32) {
+    write_code(writer, symbol, 5);
+}
+
+const MIN_MATCH usize = 3;
+const MAX_MATCH usize = 258;
+const WINDOW_SIZE usize = 32768;
+const HASH_BITS u32 = 15;
+const HASH_SIZE usize = 32768;
+const MAX_CHAIN usize = 128;
+
+func hash3(data Vec[u8], index usize) usize {
+    let first = u32(data[index]);
+    let second = u32(data[index + 1]);
+    let third = u32(data[index + 2]);
+    let mixed = (first * 251 + second) * 251 + third;
+    return usize(mixed & 32767);
+}
+
+func length_symbol(length u32) u32 {
+    if length <= 10 { return 257 + (length - 3); }
+    if length == 258 { return 285; }
+    if length <= 18 { return 265 + (length - 11) / 2; }
+    if length <= 34 { return 269 + (length - 19) / 4; }
+    if length <= 66 { return 273 + (length - 35) / 8; }
+    if length <= 130 { return 277 + (length - 67) / 16; }
+    return 281 + (length - 131) / 32;
+}
+
+func length_base(symbol u32) u32 {
+    if symbol <= 264 { return symbol - 254; }
+    if symbol <= 268 { return 11 + (symbol - 265) * 2; }
+    if symbol <= 272 { return 19 + (symbol - 269) * 4; }
+    if symbol <= 276 { return 35 + (symbol - 273) * 8; }
+    if symbol <= 280 { return 67 + (symbol - 277) * 16; }
+    if symbol <= 284 { return 131 + (symbol - 281) * 32; }
+    return 258;
+}
+
+func length_extra(symbol u32) u32 {
+    if symbol <= 264 { return 0; }
+    if symbol <= 268 { return 1; }
+    if symbol <= 272 { return 2; }
+    if symbol <= 276 { return 3; }
+    if symbol <= 280 { return 4; }
+    if symbol <= 284 { return 5; }
+    return 0;
+}
+
+func distance_symbol(distance u32) u32 {
+    if distance <= 4 { return distance - 1; }
+    if distance <= 8 { return 4 + (distance - 5) / 2; }
+    if distance <= 16 { return 6 + (distance - 9) / 4; }
+    if distance <= 32 { return 8 + (distance - 17) / 8; }
+    if distance <= 64 { return 10 + (distance - 33) / 16; }
+    if distance <= 128 { return 12 + (distance - 65) / 32; }
+    if distance <= 256 { return 14 + (distance - 129) / 64; }
+    if distance <= 512 { return 16 + (distance - 257) / 128; }
+    if distance <= 1024 { return 18 + (distance - 513) / 256; }
+    if distance <= 2048 { return 20 + (distance - 1025) / 512; }
+    if distance <= 4096 { return 22 + (distance - 2049) / 1024; }
+    if distance <= 8192 { return 24 + (distance - 4097) / 2048; }
+    if distance <= 16384 { return 26 + (distance - 8193) / 4096; }
+    return 28 + (distance - 16385) / 8192;
+}
+
+func distance_base(symbol u32) u32 {
+    if symbol <= 3 { return symbol + 1; }
+    if symbol == 4 { return 5; }
+    if symbol == 5 { return 7; }
+    if symbol <= 7 { return 9 + (symbol - 6) * 4; }
+    if symbol <= 9 { return 17 + (symbol - 8) * 8; }
+    if symbol <= 11 { return 33 + (symbol - 10) * 16; }
+    if symbol <= 13 { return 65 + (symbol - 12) * 32; }
+    if symbol <= 15 { return 129 + (symbol - 14) * 64; }
+    if symbol <= 17 { return 257 + (symbol - 16) * 128; }
+    if symbol <= 19 { return 513 + (symbol - 18) * 256; }
+    if symbol <= 21 { return 1025 + (symbol - 20) * 512; }
+    if symbol <= 23 { return 2049 + (symbol - 22) * 1024; }
+    if symbol <= 25 { return 4097 + (symbol - 24) * 2048; }
+    if symbol <= 27 { return 8193 + (symbol - 26) * 4096; }
+    if symbol <= 29 { return 16385 + (symbol - 28) * 8192; }
+    return 24577;
+}
+
+func distance_extra(symbol u32) u32 {
+    if symbol <= 3 { return 0; }
+    if symbol <= 5 { return 1; }
+    if symbol <= 7 { return 2; }
+    if symbol <= 9 { return 3; }
+    if symbol <= 11 { return 4; }
+    if symbol <= 13 { return 5; }
+    if symbol <= 15 { return 6; }
+    if symbol <= 17 { return 7; }
+    if symbol <= 19 { return 8; }
+    if symbol <= 21 { return 9; }
+    if symbol <= 23 { return 10; }
+    if symbol <= 25 { return 11; }
+    if symbol <= 27 { return 12; }
+    if symbol <= 29 { return 13; }
+    return 13;
+}
+
+func insert_hash(data Vec[u8], index usize, heads Vec[i64], previous Vec[i64]) {
+    if index + 2 >= vec.len(data) { return; }
+    let slot = hash3(data, index);
+    previous[index] = heads[slot];
+    heads[slot] = i64(index);
+}
+
+func fixed_deflate(data Vec[u8]) Vec[u8] {
+    let writer = bit_writer();
+    let count = vec.len(data);
+    let heads = vec.make[i64](HASH_SIZE, -1);
+    let previous = vec.make[i64](count, -1);
+    write_bits(writer, 1, 1);
+    write_bits(writer, 1, 2);
+    var index usize = 0;
+    for index < count {
+        var best_length usize = 0;
+        var best_distance usize = 0;
+        var limit = count - index;
+        if limit > MAX_MATCH { limit = MAX_MATCH; }
+        if limit >= MIN_MATCH {
+            let slot = hash3(data, index);
+            var candidate = heads[slot];
+            var chain usize = 0;
+            for candidate >= 0 && chain < MAX_CHAIN {
+                let start = usize(candidate);
+                let distance = index - start;
+                if distance > WINDOW_SIZE { break; }
+                if best_length < limit && data[start + best_length] == data[index + best_length] {
+                    var length usize = 0;
+                    for length < limit && data[start + length] == data[index + length] {
+                        length += 1;
+                    }
+                    if length > best_length {
+                        best_length = length;
+                        best_distance = distance;
+                        if length == limit { break; }
+                    }
+                }
+                candidate = previous[start];
+                chain += 1;
+            }
+        }
+        if best_length >= MIN_MATCH {
+            let symbol = length_symbol(u32(best_length));
+            write_literal(writer, symbol);
+            let extra = length_extra(symbol);
+            if extra != 0 { write_bits(writer, u32(best_length) - length_base(symbol), extra); }
+            let distance_code = distance_symbol(u32(best_distance));
+            write_fixed_distance(writer, distance_code);
+            let distance_bits = distance_extra(distance_code);
+            if distance_bits != 0 {
+                write_bits(writer, u32(best_distance) - distance_base(distance_code), distance_bits);
+            }
+            for var offset usize = 0; offset < best_length; offset += 1 {
+                insert_hash(data, index + offset, heads, previous);
+            }
+            index += best_length;
+        } else {
+            write_literal(writer, u32(data[index]));
+            insert_hash(data, index, heads, previous);
+            index += 1;
+        }
+    }
+    write_literal(writer, 256);
+    return bit_finish(writer);
+}
+
+func stored_deflate(data Vec[u8]) Vec[u8] {
+    let writer = bit_writer();
+    let count = vec.len(data);
+    if count == 0 {
+        write_bits(writer, 1, 1);
+        write_bits(writer, 0, 2);
+        bit_align(writer);
+        write_bits(writer, 0, 16);
+        write_bits(writer, 65535, 16);
+        return bit_finish(writer);
+    }
+    var offset usize = 0;
+    for offset < count {
+        var chunk = count - offset;
+        if chunk > 65535 { chunk = 65535; }
+        let final = offset + chunk == count;
+        if final { write_bits(writer, 1, 1); } else { write_bits(writer, 0, 1); }
+        write_bits(writer, 0, 2);
+        bit_align(writer);
+        write_bits(writer, u32(chunk), 16);
+        write_bits(writer, u32(chunk) ^ 65535, 16);
+        for var index usize = 0; index < chunk; index += 1 {
+            write_bits(writer, u32(data[offset + index]), 8);
+        }
+        offset += chunk;
+    }
+    return bit_finish(writer);
+}
+
+pub func deflate_compress(data Vec[u8]) Vec[u8] {
+    let compressed = fixed_deflate(data);
+    let stored = stored_deflate(data);
+    if vec.len(stored) < vec.len(compressed) { return stored; }
+    return compressed;
+}
+
+// ---------------------------------------------------------------------------
+// Bit input and Huffman decoding
+// ---------------------------------------------------------------------------
+
+struct BitReader {
+    data Vec[u8];
+    // state[0] pending low-order bits, state[1] their count, state[2] next byte.
+    state Vec[u64];
+}
+
+func bit_reader(data Vec[u8]) BitReader {
+    return BitReader(data: data, state: vec.make[u64](3, 0));
+}
+
+func read_bits(reader BitReader, count u32) u32 throws Error {
+    if count == 0 { return 0; }
+    var pending = reader.state[0];
+    var bits = reader.state[1];
+    var position = reader.state[2];
+    for bits < u64(count) {
+        if position >= u64(vec.len(reader.data)) { throw Error.Truncated; }
+        pending |= u64(reader.data[usize(position)]) << bits;
+        position += 1;
+        bits += 8;
+    }
+    let mask = (u64(1) << count) - 1;
+    let value = u32(pending & mask);
+    pending >>= count;
+    bits -= u64(count);
+    reader.state[0] = pending;
+    reader.state[1] = bits;
+    reader.state[2] = position;
+    return value;
+}
+
+func read_align(reader BitReader) {
+    let drop = u32(reader.state[1] % 8);
+    reader.state[0] >>= drop;
+    reader.state[1] -= u64(drop);
+}
+
+// Huffman stores one three-entry node per trie node: left child, right child,
+// and symbol (-1 for an internal node). Nodes are traversed with one input bit
+// at a time; this does not require peeking beyond the final partial byte.
+struct Huffman {
+    nodes Vec[i32];
+    max_bits u32;
+}
+
+const TREE_CODE_LENGTH u32 = 0;
+const TREE_LITERAL u32 = 1;
+const TREE_DISTANCE u32 = 2;
+
+// huffman builds a canonical decoding trie and enforces the completeness rules
+// from RFC 1951 and zlib's inflate_table. A negative "left" is an oversubscribed
+// tree. The code-length tree must be complete. A literal/length tree may be
+// incomplete only for the single one-bit-code exception, and symbol 256 must
+// still be present (dynamic_trees checks that separately). A distance tree may
+// also be empty when the block contains only literals. If it is empty and a
+// back-reference is decoded, decode_symbol throws InvalidData.
+func huffman(lengths Vec[u32], kind u32) Huffman throws Error {
+    let counts = vec.make[u32](16, 0);
+    var used u32 = 0;
+    for length in lengths {
+        if length > 15 { throw Error.InvalidData; }
+        if length != 0 {
+            counts[length] += 1;
+            used += 1;
+        }
+    }
+    let next_code = vec.make[u32](16, 0);
+    var code u32 = 0;
+    for var bits u32 = 1; bits <= 15; bits += 1 {
+        code = (code + counts[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    var left i64 = 1;
+    for var bits u32 = 1; bits <= 15; bits += 1 {
+        left <<= 1;
+        left -= i64(counts[bits]);
+        if left < 0 { throw Error.InvalidData; }
+    }
+    if kind == TREE_CODE_LENGTH {
+        if left != 0 { throw Error.InvalidData; }
+    } else if kind == TREE_LITERAL {
+        if left > 0 && !(used == 1 && max_length(counts) == 1) {
+            throw Error.InvalidData;
+        }
+    } else {
+        if left > 0 && !(used == 0 || (used == 1 && max_length(counts) == 1)) {
+            throw Error.InvalidData;
+        }
+    }
+    let nodes = vec.make[i32](3, -1);
+    var max_bits u32 = 0;
+    for var symbol usize = 0; symbol < vec.len(lengths); symbol += 1 {
+        let length = lengths[symbol];
+        if length == 0 { continue; }
+        if length > max_bits { max_bits = length; }
+        let current = next_code[length];
+        next_code[length] += 1;
+        if current >= (u32(1) << length) { throw Error.InvalidData; }
+        var node usize = 0;
+        for var bit_index i32 = i32(length) - 1; bit_index >= 0; bit_index -= 1 {
+            let bit = (current >> u32(bit_index)) & 1;
+            let slot = node * 3 + usize(bit);
+            var next = nodes[slot];
+            if next < 0 {
+                let created = vec.len(nodes) / 3;
+                vec.push(nodes, -1);
+                vec.push(nodes, -1);
+                vec.push(nodes, -1);
+                nodes[slot] = i32(created);
+                next = i32(created);
+            }
+            node = usize(next);
+        }
+        nodes[node * 3 + 2] = i32(symbol);
+    }
+    return Huffman(nodes: nodes, max_bits: max_bits);
+}
+
+func max_length(counts Vec[u32]) u32 {
+    var maximum u32 = 0;
+    for var bits u32 = 1; bits <= 15; bits += 1 {
+        if counts[bits] != 0 { maximum = bits; }
+    }
+    return maximum;
+}
+
+func decode_symbol(tree Huffman, reader BitReader) u32 throws Error {
+    var node usize = 0;
+    for var depth u32 = 0; depth <= tree.max_bits; depth += 1 {
+        let symbol = tree.nodes[node * 3 + 2];
+        if symbol >= 0 { return u32(symbol); }
+        if depth == tree.max_bits { break; }
+        let bit = read_bits(reader, 1);
+        let next = tree.nodes[node * 3 + usize(bit)];
+        if next < 0 { throw Error.InvalidData; }
+        node = usize(next);
+    }
+    throw Error.InvalidData;
+}
+
+struct CodeTrees {
+    literal Huffman;
+    distance Huffman;
+}
+
+func code_length_order(index u32) u32 {
+    switch index {
+        case 0: return 16;
+        case 1: return 17;
+        case 2: return 18;
+        case 3: return 0;
+        case 4: return 8;
+        case 5: return 7;
+        case 6: return 9;
+        case 7: return 6;
+        case 8: return 10;
+        case 9: return 5;
+        case 10: return 11;
+        case 11: return 4;
+        case 12: return 12;
+        case 13: return 3;
+        case 14: return 13;
+        case 15: return 2;
+        case 16: return 14;
+        case 17: return 1;
+        default: return 15;
+    }
+}
+
+func fixed_trees() CodeTrees throws Error {
+    let literal = vec.make[u32](288, 0);
+    for var symbol usize = 0; symbol < 288; symbol += 1 {
+        if symbol <= 143 { literal[symbol] = 8; }
+        else if symbol <= 255 { literal[symbol] = 9; }
+        else if symbol <= 279 { literal[symbol] = 7; }
+        else { literal[symbol] = 8; }
+    }
+    let distance = vec.make[u32](32, 5);
+    return CodeTrees(literal: huffman(literal, TREE_LITERAL),
+        distance: huffman(distance, TREE_DISTANCE));
+}
+
+func dynamic_trees(reader BitReader) CodeTrees throws Error {
+    let literal_count = usize(read_bits(reader, 5)) + 257;
+    let distance_count = usize(read_bits(reader, 5)) + 1;
+    // RFC 1951 section 3.2.7: HLIT is 257..286 and HDIST is 1..30. Raw field
+    // values 30/31 for HLIT and 30/31 for HDIST are forbidden; codes 30/31 of
+    // the distance alphabet must never be emitted.
+    if literal_count > 286 { throw Error.InvalidData; }
+    if distance_count > 30 { throw Error.InvalidData; }
+    let code_count = usize(read_bits(reader, 4)) + 4;
+    let code_lengths = vec.make[u32](19, 0);
+    for var index usize = 0; index < code_count; index += 1 {
+        code_lengths[code_length_order(u32(index))] = read_bits(reader, 3);
+    }
+    let code_tree = huffman(code_lengths, TREE_CODE_LENGTH);
+    let total = literal_count + distance_count;
+    let lengths = vec.make[u32](total, 0);
+    var index usize = 0;
+    for index < total {
+        let symbol = decode_symbol(code_tree, reader);
+        if symbol <= 15 {
+            lengths[index] = symbol;
+            index += 1;
+        } else if symbol == 16 {
+            if index == 0 { throw Error.InvalidData; }
+            let repeat = usize(read_bits(reader, 2)) + 3;
+            if repeat > total - index { throw Error.InvalidData; }
+            let value = lengths[index - 1];
+            for var offset usize = 0; offset < repeat; offset += 1 {
+                lengths[index + offset] = value;
+            }
+            index += repeat;
+        } else if symbol == 17 {
+            let repeat = usize(read_bits(reader, 3)) + 3;
+            if repeat > total - index { throw Error.InvalidData; }
+            index += repeat;
+        } else if symbol == 18 {
+            let repeat = usize(read_bits(reader, 7)) + 11;
+            if repeat > total - index { throw Error.InvalidData; }
+            index += repeat;
+        } else {
+            throw Error.InvalidData;
+        }
+    }
+    if lengths[256] == 0 { throw Error.InvalidData; }
+    return CodeTrees(literal: huffman(lengths[0:literal_count], TREE_LITERAL),
+        distance: huffman(lengths[literal_count:total], TREE_DISTANCE));
+}
+
+func append_checked(out Vec[u8], value u8, maximum usize) throws Error {
+    if vec.len(out) >= maximum { throw Error.OutputLimitExceeded; }
+    vec.push(out, value);
+}
+
+func inflate_stored(reader BitReader, out Vec[u8], maximum usize) throws Error {
+    read_align(reader);
+    let length = read_bits(reader, 16);
+    let inverse = read_bits(reader, 16);
+    if (length ^ 65535) != inverse { throw Error.InvalidData; }
+    if usize(length) > maximum - vec.len(out) { throw Error.OutputLimitExceeded; }
+    for var index u32 = 0; index < length; index += 1 {
+        append_checked(out, u8(read_bits(reader, 8)), maximum);
+    }
+}
+
+func inflate_block(reader BitReader, trees CodeTrees, out Vec[u8],
+    maximum usize) throws Error {
+    for true {
+        let symbol = decode_symbol(trees.literal, reader);
+        if symbol < 256 {
+            append_checked(out, u8(symbol), maximum);
+            continue;
+        }
+        if symbol == 256 { return; }
+        if symbol > 285 { throw Error.InvalidData; }
+        let length = u32(length_base(symbol)) + read_bits(reader, length_extra(symbol));
+        let distance_code = decode_symbol(trees.distance, reader);
+        if distance_code > 29 { throw Error.InvalidData; }
+        let distance = u32(distance_base(distance_code)) +
+            read_bits(reader, distance_extra(distance_code));
+        if distance == 0 || usize(distance) > vec.len(out) {
+            throw Error.InvalidData;
+        }
+        if usize(length) > maximum - vec.len(out) {
+            throw Error.OutputLimitExceeded;
+        }
+        for var offset u32 = 0; offset < length; offset += 1 {
+            let source = vec.len(out) - usize(distance);
+            vec.push(out, out[source]);
+        }
+    }
+    return;
+}
+
+func inflate(data Vec[u8], maximum usize) Vec[u8] throws Error {
+    let reader = bit_reader(data);
+    let out = vec.empty[u8]();
+    var final = false;
+    for !final {
+        final = read_bits(reader, 1) != 0;
+        let block_type = read_bits(reader, 2);
+        if block_type == 0 {
+            inflate_stored(reader, out, maximum);
+        } else if block_type == 1 {
+            let trees = fixed_trees();
+            inflate_block(reader, trees, out, maximum);
+        } else if block_type == 2 {
+            let trees = dynamic_trees(reader);
+            inflate_block(reader, trees, out, maximum);
+        } else {
+            throw Error.InvalidData;
+        }
+    }
+    return out;
+}
+
+pub func deflate_decompress(data Vec[u8]) Vec[u8] throws Error {
+    return inflate(data, NO_LIMIT);
+}
+
+pub func deflate_decompress_limited(data Vec[u8], max_output usize) Vec[u8] throws Error {
+    return inflate(data, max_output);
+}
+
+// ---------------------------------------------------------------------------
+// zlib (RFC 1950)
+// ---------------------------------------------------------------------------
+
+pub func zlib_compress(data Vec[u8]) Vec[u8] {
+    let out = vec.empty[u8]();
+    vec.push(out, 0x78);
+    vec.push(out, 0x01);
+    let body = deflate_compress(data);
+    for byte in body { vec.push(out, byte); }
+    push_u32_be(out, adler32(data));
+    return out;
+}
+
+pub func zlib_decompress_limited(data Vec[u8], max_output usize) Vec[u8] throws Error {
+    let count = vec.len(data);
+    if count < 6 { throw Error.Truncated; }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 { throw Error.InvalidHeader; }
+    if (cmf >> 4) > 7 { throw Error.InvalidHeader; }
+    if (u32(cmf) * 256 + u32(flg)) % 31 != 0 { throw Error.InvalidHeader; }
+    if (flg & 0x20) != 0 { throw Error.InvalidHeader; }
+    let out = deflate_decompress_limited(data[2:count - 4], max_output);
+    if adler32(out) != u32_be(data, count - 4) { throw Error.ChecksumMismatch; }
+    return out;
+}
+
+pub func zlib_decompress(data Vec[u8]) Vec[u8] throws Error {
+    return zlib_decompress_limited(data, NO_LIMIT);
+}
+
+// ---------------------------------------------------------------------------
+// gzip (RFC 1952)
+// ---------------------------------------------------------------------------
+
+pub func gzip_compress(data Vec[u8]) Vec[u8] {
+    let out = vec.empty[u8]();
+    vec.push(out, 0x1F);
+    vec.push(out, 0x8B);
+    vec.push(out, 8);
+    vec.push(out, 0);
+    push_u32_le(out, 0);
+    vec.push(out, 0);
+    vec.push(out, 255);
+    let body = deflate_compress(data);
+    for byte in body { vec.push(out, byte); }
+    push_u32_le(out, crc32(data));
+    push_u32_le(out, u32(vec.len(data) % 4294967296));
+    return out;
+}
+
+func skip_cstring(data Vec[u8], offset usize, limit usize) usize throws Error {
+    var index = offset;
+    for index < limit && data[index] != 0 { index += 1; }
+    if index >= limit { throw Error.Truncated; }
+    return index + 1;
+}
+
+pub func gzip_decompress_limited(data Vec[u8], max_output usize) Vec[u8] throws Error {
+    let count = vec.len(data);
+    if count < 18 { throw Error.Truncated; }
+    if data[0] != 0x1F || data[1] != 0x8B { throw Error.InvalidHeader; }
+    if data[2] != 8 { throw Error.InvalidHeader; }
+    let flags = data[3];
+    if (flags & 0xE0) != 0 { throw Error.InvalidHeader; }
+    let trailer = count - 8;
+    var offset usize = 10;
+    if offset > trailer { throw Error.Truncated; }
+    if (flags & 0x04) != 0 {
+        if offset + 2 > trailer { throw Error.Truncated; }
+        let extra_length = usize(data[offset]) | (usize(data[offset + 1]) << 8);
+        offset += 2;
+        if extra_length > trailer - offset { throw Error.Truncated; }
+        offset += extra_length;
+    }
+    if (flags & 0x08) != 0 { offset = skip_cstring(data, offset, trailer); }
+    if (flags & 0x10) != 0 { offset = skip_cstring(data, offset, trailer); }
+    if (flags & 0x02) != 0 {
+        if offset + 2 > trailer { throw Error.Truncated; }
+        let stored = u32(data[offset]) | (u32(data[offset + 1]) << 8);
+        if (crc32(data[0:offset]) & 65535) != stored { throw Error.ChecksumMismatch; }
+        offset += 2;
+    }
+    if offset > trailer { throw Error.Truncated; }
+    let out = deflate_decompress_limited(data[offset:trailer], max_output);
+    if crc32(out) != u32_le(data, trailer) { throw Error.ChecksumMismatch; }
+    if u32(vec.len(out) % 4294967296) != u32_le(data, trailer + 4) {
+        throw Error.LengthMismatch;
+    }
+    return out;
+}
+
+pub func gzip_decompress(data Vec[u8]) Vec[u8] throws Error {
+    return gzip_decompress_limited(data, NO_LIMIT);
+}

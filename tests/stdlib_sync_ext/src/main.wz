@@ -1,0 +1,597 @@
+// Multi-threaded conformance tests for the extended std/sync primitives in
+// stdlib/sync/ext.wz: AtomicBool, AtomicU64, Once, Barrier, Semaphore and
+// Locked[T]. Every section returns a distinct non-zero code on failure.
+package app;
+
+import "std/os" as os;
+import "std/sync" as sync;
+import "std/thread" as thread;
+import "std/time" as time;
+import "std/vec" as vec;
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+func bump_i64(value inout i64) i64 {
+    value += 1;
+    return value;
+}
+
+func add_ten(value inout i64) i64 {
+    value += 10;
+    return value;
+}
+
+func drop_i64(value inout i64) i64 {
+    value -= 1;
+    return value;
+}
+
+func push_seven(values inout Vec[i64]) i64 {
+    vec.push(values, 7);
+    return i64(vec.len(values));
+}
+
+func push_one(values inout Vec[i64]) i64 {
+    vec.push(values, 1);
+    return i64(vec.len(values));
+}
+
+// wait_value spins until the shared flag becomes non-zero. It is only used to
+// release a start gate or to observe a worker's readiness; the test binary is
+// always run under an external timeout.
+func wait_value(flag sync.AtomicI64) bool {
+    for var spin i64 = 0; spin < 200_000_000; spin += 1 {
+        if sync.load(flag) != 0 { return true; }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// AtomicBool
+
+struct BoolClaimWork {
+    flag sync.AtomicBool;
+}
+
+func claim_false(work BoolClaimWork) i64 {
+    if sync.compare_exchange_bool(work.flag, false, true) { return 1; }
+    return 0;
+}
+
+struct BoolSwapWork {
+    flag sync.AtomicBool;
+}
+
+func swap_true(work BoolSwapWork) i64 {
+    if sync.swap_bool(work.flag, true) { return 0; }
+    return 1;
+}
+
+func atomic_bool_test() i32 throws os.Error {
+    let flag = sync.atomic_bool(false);
+    if sync.load_bool(flag) { return 1; }
+    sync.store_bool(flag, true);
+    if !sync.load_bool(flag) { return 2; }
+    sync.store_bool(flag, false);
+    if sync.load_bool(flag) { return 3; }
+
+    // swap returns the previous value and stores the new one.
+    sync.store_bool(flag, true);
+    if !sync.swap_bool(flag, false) { return 4; }
+    if sync.swap_bool(flag, false) { return 5; }
+    if sync.load_bool(flag) { return 6; }
+    if sync.swap_bool(flag, true) { return 7; }
+    if !sync.load_bool(flag) { return 8; }
+
+    // compare_exchange only replaces on a match and never changes on failure.
+    sync.store_bool(flag, false);
+    if !sync.compare_exchange_bool(flag, false, true) { return 9; }
+    if !sync.load_bool(flag) { return 10; }
+    if sync.compare_exchange_bool(flag, false, true) { return 11; }
+    if !sync.load_bool(flag) { return 12; }
+    if !sync.compare_exchange_bool(flag, true, false) { return 13; }
+    if sync.load_bool(flag) { return 14; }
+
+    // Exactly one of four threads may claim the false -> true transition.
+    let claimed = sync.atomic_bool(false);
+    let claim_work = BoolClaimWork(flag: claimed);
+    let claimants = [
+        thread.spawn[BoolClaimWork](claim_false, claim_work),
+        thread.spawn[BoolClaimWork](claim_false, claim_work),
+        thread.spawn[BoolClaimWork](claim_false, claim_work),
+        thread.spawn[BoolClaimWork](claim_false, claim_work)
+    ];
+    var winners i64 = 0;
+    for worker in claimants {
+        let won = thread.join(worker);
+        if won < 0 { return 15; }
+        winners += won;
+    }
+    if winners != 1 { return 16; }
+    if !sync.load_bool(claimed) { return 17; }
+
+    // Exactly one thread observes false as the previous value of swap.
+    let swapped = sync.atomic_bool(false);
+    let swap_work = BoolSwapWork(flag: swapped);
+    let swappers = [
+        thread.spawn[BoolSwapWork](swap_true, swap_work),
+        thread.spawn[BoolSwapWork](swap_true, swap_work),
+        thread.spawn[BoolSwapWork](swap_true, swap_work),
+        thread.spawn[BoolSwapWork](swap_true, swap_work)
+    ];
+    var observers i64 = 0;
+    for worker in swappers {
+        let saw = thread.join(worker);
+        if saw < 0 { return 18; }
+        observers += saw;
+    }
+    if observers != 1 { return 19; }
+    if !sync.load_bool(swapped) { return 20; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// AtomicU64
+
+const U64_I64_MAX u64 = 9_223_372_036_854_775_807;
+const U64_TOP_BIT u64 = 9_223_372_036_854_775_808;
+const U64_MAX u64 = 18_446_744_073_709_551_615;
+
+struct U64Work {
+    value sync.AtomicU64;
+    rounds i64;
+}
+
+func add_one_u64(work U64Work) i64 {
+    for var index i64 = 0; index < work.rounds; index += 1 {
+        let previous = sync.fetch_add_u64(work.value, u64(1));
+        if previous == u64(1) { return -1; }
+    }
+    return work.rounds;
+}
+
+func atomic_u64_test() i32 throws os.Error {
+    let number = sync.atomic_u64(u64(0));
+    if sync.load_u64(number) != u64(0) { return 21; }
+    sync.store_u64(number, u64(123));
+    if sync.load_u64(number) != u64(123) { return 22; }
+
+    // 2^63 - 1 stays exactly representable.
+    sync.store_u64(number, U64_I64_MAX);
+    if sync.load_u64(number) != U64_I64_MAX { return 23; }
+    if sync.fetch_add_u64(number, u64(1)) != U64_I64_MAX { return 24; }
+    if sync.load_u64(number) != U64_TOP_BIT { return 25; }
+
+    // 2^63 keeps its high bit through store, load and compare-exchange.
+    sync.store_u64(number, U64_TOP_BIT);
+    if sync.load_u64(number) != U64_TOP_BIT { return 26; }
+    if !sync.compare_exchange_u64(number, U64_TOP_BIT, U64_I64_MAX) { return 27; }
+    if sync.load_u64(number) != U64_I64_MAX { return 28; }
+    if sync.compare_exchange_u64(number, U64_TOP_BIT, u64(0)) { return 29; }
+    if sync.load_u64(number) != U64_I64_MAX { return 30; }
+
+    // A value with the high bit set still adds correctly.
+    sync.store_u64(number, U64_TOP_BIT);
+    if sync.fetch_add_u64(number, u64(2)) != U64_TOP_BIT { return 31; }
+    if sync.load_u64(number) != u64(9_223_372_036_854_775_810) { return 32; }
+
+    // u64::MAX wraps to zero and fetch_add returns the previous maximum.
+    sync.store_u64(number, U64_MAX);
+    if sync.load_u64(number) != U64_MAX { return 33; }
+    if sync.fetch_add_u64(number, u64(1)) != U64_MAX { return 34; }
+    if sync.load_u64(number) != u64(0) { return 35; }
+
+    // Four threads each add one thousand times starting above 2^63.
+    let rounds i64 = 2500;
+    let shared = sync.atomic_u64(U64_TOP_BIT);
+    let work = U64Work(value: shared, rounds: rounds);
+    let workers = [
+        thread.spawn[U64Work](add_one_u64, work),
+        thread.spawn[U64Work](add_one_u64, work),
+        thread.spawn[U64Work](add_one_u64, work),
+        thread.spawn[U64Work](add_one_u64, work)
+    ];
+    for worker in workers {
+        if thread.join(worker) != rounds { return 36; }
+    }
+    let expected = U64_TOP_BIT + u64(10_000);
+    if sync.load_u64(shared) != expected { return 37; }
+    if sync.load_u64(shared) != u64(9_223_372_036_854_785_808) { return 38; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Once
+
+struct OnceWork {
+    once sync.Once;
+    count sync.Locked[i64];
+    published sync.Locked[i64];
+    entered sync.AtomicI64;
+    start sync.AtomicI64;
+}
+
+func once_worker(work OnceWork) i64 {
+    let previous = sync.fetch_add(work.entered, 1);
+    if previous < 0 { return 1; }
+    if !wait_value(work.start) { return 2; }
+
+    // Each thread creates its own closure over the same shared handles. The
+    // initializer sleeps long enough that the other threads really wait on the
+    // Once condition variable instead of serializing by luck.
+    let initializer = func() Unit {
+        let count = sync.locked_with[i64,i64](work.count, bump_i64);
+        if count <= 0 { }
+        try {
+            let request = os.Timespec(seconds: 0, nanoseconds: 20_000_000);
+            var remaining = os.Timespec(seconds: 0, nanoseconds: 0);
+            os.nanosleep(request, inout remaining);
+        } catch error os.Error { }
+        sync.locked_set(work.published, 42);
+    };
+    sync.call_once(work.once, initializer);
+    if !sync.is_done(work.once) { return 3; }
+    if sync.locked_get(work.published) != 42 { return 4; }
+    return 0;
+}
+
+func once_test() i32 throws os.Error {
+    let once_cell = sync.once();
+    if sync.is_done(once_cell) { return 50; }
+    let count = sync.locked[i64](0);
+    let published = sync.locked[i64](0);
+    let entered = sync.atomic_i64(0);
+    let start = sync.atomic_i64(0);
+    let work = OnceWork(once: once_cell,
+                        count: count,
+                        published: published,
+                        entered: entered,
+                        start: start);
+    let workers = [
+        thread.spawn[OnceWork](once_worker, work),
+        thread.spawn[OnceWork](once_worker, work),
+        thread.spawn[OnceWork](once_worker, work),
+        thread.spawn[OnceWork](once_worker, work),
+        thread.spawn[OnceWork](once_worker, work),
+        thread.spawn[OnceWork](once_worker, work),
+        thread.spawn[OnceWork](once_worker, work),
+        thread.spawn[OnceWork](once_worker, work)
+    ];
+    if !wait_value(entered) { return 51; }
+    for var spin i64 = 0; spin < 200_000_000; spin += 1 {
+        if sync.load(entered) == 8 { break; }
+    }
+    sync.store(start, 1);
+    for worker in workers {
+        if thread.join(worker) != 0 { return 52; }
+    }
+    if sync.locked_get(count) != 1 { return 53; }
+    if sync.locked_get(published) != 42 { return 54; }
+    if !sync.is_done(once_cell) { return 55; }
+
+    // A second call after completion must not run the initializer again.
+    let follow_up = func() Unit {
+        let extra = sync.locked_with[i64,i64](count, bump_i64);
+        if extra < 0 { }
+    };
+    sync.call_once(once_cell, follow_up);
+    if sync.locked_get(count) != 1 { return 56; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Barrier
+
+struct BarrierWork {
+    barrier sync.Barrier;
+    arrived sync.AtomicI64;
+    parties i64;
+    rounds i64;
+}
+
+func barrier_worker(work BarrierWork) i64 {
+    var leader_mask i64 = 0;
+    for var round i64 = 0; round < work.rounds; round += 1 {
+        let arrived = sync.fetch_add(work.arrived, 1);
+        if arrived < 0 { return -1; }
+        let leader = sync.barrier_wait(work.barrier);
+        let reached = sync.load(work.arrived);
+        // After the barrier every party of this generation must have arrived;
+        // an early return from the leader is detected here.
+        if reached < (round + 1) * work.parties { return -1; }
+        if leader { leader_mask = leader_mask | (i64(1) << round); }
+    }
+    return leader_mask;
+}
+
+func barrier_test() i32 throws os.Error {
+    // parties 0 and 1 must return as leaders immediately, without blocking.
+    let empty = sync.barrier(0);
+    if !sync.barrier_wait(empty) { return 70; }
+    if !sync.barrier_wait(empty) { return 71; }
+    let solo = sync.barrier(1);
+    if !sync.barrier_wait(solo) { return 72; }
+    if !sync.barrier_wait(solo) { return 73; }
+
+    let rounds i64 = 3;
+    let parties i64 = 4;
+    let gate = sync.barrier(usize(parties));
+    let arrived = sync.atomic_i64(0);
+    let work = BarrierWork(barrier: gate,
+                           arrived: arrived,
+                           parties: parties,
+                           rounds: rounds);
+    let workers = [
+        thread.spawn[BarrierWork](barrier_worker, work),
+        thread.spawn[BarrierWork](barrier_worker, work),
+        thread.spawn[BarrierWork](barrier_worker, work),
+        thread.spawn[BarrierWork](barrier_worker, work)
+    ];
+    var per_round = vec.make[i64](usize(rounds), 0);
+    for worker in workers {
+        let mask = thread.join(worker);
+        if mask < 0 { return 74; }
+        for var round i64 = 0; round < rounds; round += 1 {
+            if ((mask >> round) & i64(1)) == i64(1) {
+                per_round[usize(round)] = per_round[usize(round)] + 1;
+            }
+        }
+    }
+    for var round i64 = 0; round < rounds; round += 1 {
+        if per_round[usize(round)] != 1 { return 75; }
+    }
+    if sync.load(arrived) != parties * rounds { return 76; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Semaphore
+
+struct SemStat {
+    active sync.Locked[i64];
+    peak sync.Locked[i64];
+}
+
+struct SemWork {
+    sem sync.Semaphore;
+    stat SemStat;
+}
+
+func enter_active(stat SemStat) i64 {
+    let current = sync.locked_with[i64,i64](stat.active, bump_i64);
+    let observe = func(value inout i64) i64 {
+        if current > value { value = current; }
+        return value;
+    };
+    return sync.locked_with[i64,i64](stat.peak, observe);
+}
+
+func leave_active(stat SemStat) {
+    let current = sync.locked_with[i64,i64](stat.active, drop_i64);
+    if current < 0 { }
+}
+
+func semaphore_worker(work SemWork) i64 {
+    sync.acquire(work.sem);
+    let peak = enter_active(work.stat);
+    if peak > 2 { return 1; }
+    // With two total permits, at most one remains available after acquiring.
+    if sync.available_permits(work.sem) > 1 { return 2; }
+    try { time.sleep_ms(60); } catch error os.Error { return 3; }
+    leave_active(work.stat);
+    sync.release(work.sem);
+    return 0;
+}
+
+struct TimedWork {
+    sem sync.Semaphore;
+    timeout i64;
+    outcome sync.Locked[i64];
+    ready sync.AtomicI64;
+}
+
+func timed_worker(work TimedWork) i64 {
+    sync.store(work.ready, 1);
+    if sync.acquire_for(work.sem, work.timeout) {
+        sync.locked_set(work.outcome, 1);
+        sync.release(work.sem);
+        return 0;
+    }
+    sync.locked_set(work.outcome, 2);
+    return 0;
+}
+
+func semaphore_test() i32 throws os.Error {
+    let sem = sync.semaphore(2);
+    if sync.available_permits(sem) != 2 { return 100; }
+    if !sync.try_acquire(sem) { return 101; }
+    if !sync.try_acquire(sem) { return 102; }
+    if sync.try_acquire(sem) { return 103; }
+    if sync.available_permits(sem) != 0 { return 104; }
+
+    // Zero-timeout acquire only checks once.
+    if sync.acquire_for(sem, 0) { return 105; }
+
+    // A positive timeout on an exhausted semaphore really waits and then
+    // reports timeout.
+    let start = time.monotonic();
+    let acquired = sync.acquire_for(sem, 5_000_000);
+    let end = time.monotonic();
+    if acquired { return 106; }
+    let elapsed = (end.seconds - start.seconds) * 1_000_000_000 +
+                  (end.nanoseconds - start.nanoseconds);
+    if elapsed < 3_000_000 { return 107; }
+    if elapsed > 2_000_000_000 { return 108; }
+
+    sync.release(sem);
+    if sync.available_permits(sem) != 1 { return 109; }
+    if !sync.acquire_for(sem, 1_000_000_000) { return 110; }
+    if sync.available_permits(sem) != 0 { return 111; }
+    sync.release(sem);
+    sync.acquire(sem);
+    if sync.available_permits(sem) != 0 { return 112; }
+    sync.release(sem);
+    if sync.available_permits(sem) != 1 { return 113; }
+    sync.release(sem);
+    if sync.available_permits(sem) != 2 { return 114; }
+
+    // acquire_for with a long timeout wakes and succeeds when another thread
+    // releases a permit.
+    let empty = sync.semaphore(0);
+    if sync.available_permits(empty) != 0 { return 115; }
+    let outcome = sync.locked[i64](0);
+    let ready = sync.atomic_i64(0);
+    let timed = TimedWork(sem: empty,
+                          timeout: 500_000_000,
+                          outcome: outcome,
+                          ready: ready);
+    let waiter = thread.spawn[TimedWork](timed_worker, timed);
+    if !wait_value(ready) { return 116; }
+    try { time.sleep_ms(20); } catch error os.Error { return 117; }
+    sync.release(empty);
+    if thread.join(waiter) != 0 { return 118; }
+    if sync.locked_get(outcome) != 1 { return 119; }
+    if sync.available_permits(empty) != 1 { return 120; }
+
+    // Six threads with two permits: active concurrency is capped at two and
+    // both permits are actually used.
+    let bounded = sync.semaphore(2);
+    let stat = SemStat(active: sync.locked[i64](0), peak: sync.locked[i64](0));
+    let work = SemWork(sem: bounded, stat: stat);
+    let workers = [
+        thread.spawn[SemWork](semaphore_worker, work),
+        thread.spawn[SemWork](semaphore_worker, work),
+        thread.spawn[SemWork](semaphore_worker, work),
+        thread.spawn[SemWork](semaphore_worker, work),
+        thread.spawn[SemWork](semaphore_worker, work),
+        thread.spawn[SemWork](semaphore_worker, work)
+    ];
+    for worker in workers {
+        if thread.join(worker) != 0 { return 121; }
+    }
+    if sync.locked_get(stat.active) != 0 { return 122; }
+    if sync.locked_get(stat.peak) != 2 { return 123; }
+    if sync.available_permits(bounded) != 2 { return 124; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Locked[T]
+
+struct CounterWork {
+    cell sync.Locked[i64];
+    rounds i64;
+}
+
+func counter_worker(work CounterWork) i64 {
+    for var index i64 = 0; index < work.rounds; index += 1 {
+        let seen = sync.locked_with[i64,i64](work.cell, bump_i64);
+        if seen <= 0 { return -1; }
+    }
+    return sync.locked_get(work.cell);
+}
+
+struct PushWork {
+    cell sync.Locked[Vec[i64]];
+    rounds i64;
+}
+
+func vec_len_i64(values inout Vec[i64]) i64 {
+    return i64(vec.len(values));
+}
+
+func push_worker(work PushWork) i64 {
+    for var index i64 = 0; index < work.rounds; index += 1 {
+        let length = sync.locked_with[Vec[i64],i64](work.cell, push_one);
+        if length <= 0 { return -1; }
+    }
+    return sync.locked_with[Vec[i64],i64](work.cell, vec_len_i64);
+}
+
+func locked_test() i32 throws os.Error {
+    let cell = sync.locked[i64](5);
+    if sync.locked_get(cell) != 5 { return 140; }
+    if sync.locked_with[i64,i64](cell, bump_i64) != 6 { return 141; }
+    if sync.locked_get(cell) != 6 { return 142; }
+    sync.locked_set(cell, 10);
+    if sync.locked_get(cell) != 10 { return 143; }
+    if sync.locked_with[i64,i64](cell, add_ten) != 20 { return 144; }
+    if sync.locked_get(cell) != 20 { return 145; }
+
+    // Copying the cell aliases the same protected storage.
+    let alias = cell;
+    sync.locked_set(alias, 30);
+    if sync.locked_get(cell) != 30 { return 146; }
+
+    let values = sync.locked[Vec[i64]](vec.empty[i64]());
+    if vec.len(sync.locked_get(values)) != 0 { return 147; }
+    if sync.locked_with[Vec[i64],i64](values, push_seven) != 1 { return 148; }
+    if sync.locked_with[Vec[i64],i64](values, push_seven) != 2 { return 149; }
+    let stored = sync.locked_get(values);
+    if vec.len(stored) != 2 { return 150; }
+    if stored[0] != 7 || stored[1] != 7 { return 151; }
+
+    let replacement = vec.make[i64](3, 4);
+    sync.locked_set(values, replacement);
+    let replaced = sync.locked_get(values);
+    if vec.len(replaced) != 3 { return 152; }
+    if replaced[0] != 4 || replaced[1] != 4 || replaced[2] != 4 { return 153; }
+
+    // Four threads, two thousand locked increments each: no lost updates.
+    let rounds i64 = 2000;
+    let counter = sync.locked[i64](0);
+    let counter_work = CounterWork(cell: counter, rounds: rounds);
+    let counters = [
+        thread.spawn[CounterWork](counter_worker, counter_work),
+        thread.spawn[CounterWork](counter_worker, counter_work),
+        thread.spawn[CounterWork](counter_worker, counter_work),
+        thread.spawn[CounterWork](counter_worker, counter_work)
+    ];
+    for worker in counters {
+        let seen = thread.join(worker);
+        if seen < rounds { return 154; }
+    }
+    if sync.locked_get(counter) != rounds * 4 { return 155; }
+
+    // The same guarantee for a Vec payload: every push is retained.
+    let vector = sync.locked[Vec[i64]](vec.empty[i64]());
+    let push_work = PushWork(cell: vector, rounds: 100);
+    let pushers = [
+        thread.spawn[PushWork](push_worker, push_work),
+        thread.spawn[PushWork](push_worker, push_work),
+        thread.spawn[PushWork](push_worker, push_work),
+        thread.spawn[PushWork](push_worker, push_work)
+    ];
+    for worker in pushers {
+        let seen = thread.join(worker);
+        if seen < 100 { return 156; }
+    }
+    let gathered = sync.locked_get(vector);
+    if vec.len(gathered) != 400 { return 157; }
+    var total i64 = 0;
+    for value in gathered {
+        if value != 1 { return 158; }
+        total += value;
+    }
+    if total != 400 { return 159; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+func main() i32 throws os.Error {
+    var code = atomic_bool_test();
+    if code != 0 { return code; }
+    code = atomic_u64_test();
+    if code != 0 { return code + 200; }
+    code = once_test();
+    if code != 0 { return code + 400; }
+    code = barrier_test();
+    if code != 0 { return code + 600; }
+    code = semaphore_test();
+    if code != 0 { return code + 800; }
+    code = locked_test();
+    if code != 0 { return code + 1000; }
+    return 0;
+}

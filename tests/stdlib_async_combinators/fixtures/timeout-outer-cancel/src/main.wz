@@ -1,0 +1,28 @@
+// Cancelling the timeout Task itself cancels and drains both enrolled members
+// (the slow member and the timer) before it reports finished.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+async func slow(log Vec[string]) i32 {
+    defer { vec.push(log, "slow.cleanup"); }
+    await a.sleep(500);
+    vec.push(log, "slow.after");
+    return 9;
+}
+
+func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let group = a.timeout[i32,Unit](slow(log), 1000);
+    a.spawn(group);
+    a.run_until(a.sleep(5));
+
+    a.cancel(group);
+    a.run_until(group);
+
+    io.println(a.finished(group));
+    for line in log { io.println(line); }
+    return 0;
+}

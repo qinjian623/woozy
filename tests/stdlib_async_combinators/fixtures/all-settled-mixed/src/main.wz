@@ -1,0 +1,43 @@
+// Ok, Err and pre-cancelled members are reported in input order. The typed
+// error does not cancel the slow successful sibling, which still runs to
+// completion.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+enum Failure { Bad; }
+
+async func value(item i32, delay i64) i32 throws Failure {
+    await a.sleep(delay);
+    return item;
+}
+
+async func fail(delay i64) i32 throws Failure {
+    await a.sleep(delay);
+    throw Failure.Bad;
+}
+
+async func main() i32 throws os.Error {
+    let cancelled = value(99, 1000);
+    a.cancel(cancelled);
+
+    let outcomes = await a.all_settled[i32,Failure]([
+        value(1, 20),
+        fail(5),
+        cancelled,
+        value(3, 40)]);
+    io.println(vec.len(outcomes));
+    for item in outcomes {
+        switch item {
+            case a.Settled.Ok(value): {
+                io.println("ok");
+                io.println(value);
+            }
+            case a.Settled.Err(error): io.println("err");
+            case a.Settled.Cancelled: io.println("cancelled");
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,385 @@
+// Structured-concurrency combinators built only from the runtime scope
+// primitives that `gather` uses: `__woozy_async_scope_begin`,
+// `__woozy_async_scope_add`, `__woozy_async_scope_activate`,
+// `__woozy_async_scope_wait` and `__woozy_async_task_status`.
+//
+// Every combinator is a normal function, not an async declaration, so it
+// snapshots its input and enrolls every member in the returned group Task
+// before the caller can hold, cancel or mutate anything. The group body then
+// activates members, waits on a runtime completion notification instead of a
+// periodic status scan, and drains every member to a terminal state before it
+// returns, so losing siblings have already run their `defer` cleanup when the
+// caller observes the outcome.
+package asynclib;
+
+import "std/option" as option;
+import "std/vec" as vec;
+
+// Outcome of `race`. `Won` and `Failed` carry the input index of the winning
+// member, so callers can tell which Task produced the value or typed error.
+pub enum RaceOutcome[T,E] {
+    Won(index usize, value T);
+    Failed(index usize, error E);
+    Empty;
+}
+
+// Outcome of `timeout`: the member settled before (or independently of) the
+// deadline, or the deadline expired first and the member was cancelled.
+pub enum TimeoutOutcome[T,E] {
+    Completed(value T);
+    Failed(error E);
+    TimedOut;
+}
+
+// Per-member outcome of `all_settled`, in the original input order.
+pub enum Settled[T,E] {
+    Ok(value T);
+    Err(error E);
+    Cancelled;
+}
+
+// Settle a terminal member observed by a group body. The member is already
+// Done or Error, so both awaits are immediate; the try/catch only separates the
+// two terminal states. The async declaration has no `throws E` because this
+// compiler rejects an async function whose declared error is a type parameter.
+async func settled_outcome[T,E](task Task[T,E]) TimeoutOutcome[T,E] {
+    try {
+        let value = await task;
+        return TimeoutOutcome[T,E].Completed(value);
+    } catch error E {
+        return TimeoutOutcome[T,E].Failed(error);
+    }
+}
+
+// Build the race outcome from the captured winner slot. The index is always
+// present when a value or error was captured; the fallback only satisfies the
+// non-optional parameter type.
+func race_outcome[T,E](index option.Option[usize], value option.Option[T],
+                       failure option.Option[E]) RaceOutcome[T,E] {
+    switch failure {
+        case option.Option.Some(error): {
+            return RaceOutcome[T,E].Failed(option.unwrap_or(index, 0), error);
+        }
+        case option.Option.None: {}
+    }
+    switch value {
+        case option.Option.Some(item): {
+            return RaceOutcome[T,E].Won(option.unwrap_or(index, 0), item);
+        }
+        case option.Option.None: {}
+    }
+    return RaceOutcome[T,E].Empty;
+}
+
+// The first member to reach Done or Error wins; the lowest input index wins a
+// same-tick tie. Every other member is cancelled, and the body waits until all
+// of them are terminal so their `defer` cleanup has run before this Task
+// completes. An already-terminal winner cancels pending siblings instead of
+// starting work whose result cannot be observed. When every member is
+// Cancelled and none settled, the first cancelled member is awaited so the
+// cancellation propagates to the caller of `race`.
+pub func race[T,E](tasks Vec[Task[T,E]]) Task[RaceOutcome[T,E],Unit] {
+    // Snapshot the handles synchronously; the caller's Vec is a shared handle
+    // that may be cleared or overwritten before the returned Task runs. Scope
+    // enrollment and the body must use this exact snapshot.
+    let snapshot = vec.empty[Task[T,E]]();
+    for task in tasks { vec.push(snapshot, task); }
+    let operation = race_body(snapshot);
+    __woozy_async_scope_begin[RaceOutcome[T,E],Unit](operation);
+    for task in snapshot {
+        __woozy_async_scope_add[RaceOutcome[T,E],Unit,T,E](operation, task);
+    }
+    return operation;
+}
+
+async func race_body[T,E](tasks Vec[Task[T,E]]) RaceOutcome[T,E] {
+    let total = vec.len(tasks);
+    let done = vec.empty[bool]();
+    for var index usize = 0; index < total; index += 1 {
+        vec.push(done, false);
+    }
+
+    var winner = option.Option[usize].None;
+    var winner_value = option.Option[T].None;
+    var winner_error = option.Option[E].None;
+    var cancelled_member = option.Option[usize].None;
+    var remaining = total;
+
+    // A member that is already terminal is observed before anything starts. A
+    // same-scan tie is resolved by input index because this scan ascends.
+    for var index usize = 0; index < total; index += 1 {
+        let state = __woozy_async_task_status[T,E](tasks[index]);
+        if state == task_status_pending { continue; }
+        done[index] = true;
+        remaining -= 1;
+        if state == task_status_cancelled {
+            if option.is_none(cancelled_member) {
+                cancelled_member = option.Option[usize].Some(index);
+            }
+            continue;
+        }
+        if option.is_some(winner) { continue; }
+        winner = option.Option[usize].Some(index);
+        try {
+            let value = await tasks[index];
+            winner_value = option.Option[T].Some(value);
+        } catch error E {
+            winner_error = option.Option[E].Some(error);
+        }
+    }
+
+    // A terminal winner means unstarted siblings can no longer change the
+    // outcome: cancel them instead of running work nobody can observe, then
+    // drain them so their cleanup finishes before race returns.
+    if option.is_some(winner) {
+        for var index usize = 0; index < total; index += 1 {
+            if !done[index] { cancel(tasks[index]); }
+        }
+        for {
+            if remaining == 0 { break; }
+            for var index usize = 0; index < total; index += 1 {
+                if done[index] { continue; }
+                let state = __woozy_async_task_status[T,E](tasks[index]);
+                if state == task_status_pending { continue; }
+                done[index] = true;
+                remaining -= 1;
+            }
+            if remaining == 0 { break; }
+            await __woozy_async_scope_wait();
+        }
+        return race_outcome(winner, winner_value, winner_error);
+    }
+
+    // No terminal winner yet: start the pending members. Nothing is cancelled
+    // here because the race is still undecided.
+    if remaining > 0 {
+        for var index usize = 0; index < total; index += 1 {
+            if !done[index] {
+                __woozy_async_scope_activate[T,E](tasks[index]);
+            }
+        }
+    }
+
+    // Drain completions until every member is terminal. The first Done/Error
+    // selects the winner and cancels the still-unfinished siblings; the loop
+    // keeps waiting so their cancellation cleanup completes first.
+    for {
+        if remaining == 0 { break; }
+        for var index usize = 0; index < total; index += 1 {
+            if done[index] { continue; }
+            let state = __woozy_async_task_status[T,E](tasks[index]);
+            if state == task_status_pending { continue; }
+            done[index] = true;
+            remaining -= 1;
+            if state == task_status_cancelled {
+                if option.is_none(cancelled_member) {
+                    cancelled_member = option.Option[usize].Some(index);
+                }
+                continue;
+            }
+            if option.is_some(winner) { continue; }
+            winner = option.Option[usize].Some(index);
+            try {
+                let value = await tasks[index];
+                winner_value = option.Option[T].Some(value);
+            } catch error E {
+                winner_error = option.Option[E].Some(error);
+            }
+            for var other usize = 0; other < total; other += 1 {
+                if !done[other] { cancel(tasks[other]); }
+            }
+        }
+        if remaining == 0 { break; }
+        await __woozy_async_scope_wait();
+    }
+
+    if option.is_some(winner) {
+        return race_outcome(winner, winner_value, winner_error);
+    }
+
+    // Every member ended Cancelled and none settled: propagate cancellation.
+    // Status is already terminal, so this await cannot produce E; cancellation
+    // exits through the separate cancel path, exactly like gather's idiom.
+    switch cancelled_member {
+        case option.Option.Some(index): {
+            try { await tasks[index]; } catch error E {}
+        }
+        case option.Option.None: {}
+    }
+    return RaceOutcome[T,E].Empty;
+}
+
+// Complete with the member's outcome when it settles within the budget, or
+// `TimedOut` after cancelling a member that is still pending. Both members are
+// enrolled in this Task's scope, so cancelling the returned Task cancels and
+// drains the member and the timer as well.
+pub func timeout[T,E](task Task[T,E], milliseconds i64) Task[TimeoutOutcome[T,E],Unit] {
+    // A non-positive budget still gets a real timer handle so the scope owns
+    // exactly two members; negative delays are clamped because the runtime
+    // treats a negative delay as invalid.
+    var delay = milliseconds;
+    if delay < 0 { delay = 0; }
+    let timer = sleep(delay);
+    let operation = timeout_body(task, timer, milliseconds);
+    __woozy_async_scope_begin[TimeoutOutcome[T,E],Unit](operation);
+    __woozy_async_scope_add[TimeoutOutcome[T,E],Unit,T,E](operation, task);
+    __woozy_async_scope_add[TimeoutOutcome[T,E],Unit,Unit,Unit](operation, timer);
+    return operation;
+}
+
+async func timeout_body[T,E](task Task[T,E], timer Task[Unit,Unit],
+                             milliseconds i64) TimeoutOutcome[T,E] {
+    let initial = __woozy_async_task_status[T,E](task);
+
+    // A member that is already terminal wins regardless of the budget; the
+    // timer only has to be cancelled and drained.
+    if initial != task_status_pending {
+        cancel(timer);
+        for {
+            if __woozy_async_task_status[Unit,Unit](timer) != task_status_pending {
+                break;
+            }
+            await __woozy_async_scope_wait();
+        }
+        if initial == task_status_cancelled {
+            try { await task; } catch error E {}
+            // Unreachable after a real cancellation propagation; it keeps the
+            // function total for the type checker.
+            return TimeoutOutcome[T,E].TimedOut;
+        }
+        return await settled_outcome(task);
+    }
+
+    // A non-positive budget cannot wait: cancel the pending member and report
+    // it only if it managed to settle while its cancellation drained.
+    if milliseconds <= 0 {
+        cancel(task);
+        cancel(timer);
+        for {
+            if __woozy_async_task_status[T,E](task) != task_status_pending
+                && __woozy_async_task_status[Unit,Unit](timer) != task_status_pending {
+                break;
+            }
+            await __woozy_async_scope_wait();
+        }
+        let state = __woozy_async_task_status[T,E](task);
+        if state == task_status_done || state == task_status_error {
+            return await settled_outcome(task);
+        }
+        return TimeoutOutcome[T,E].TimedOut;
+    }
+
+    __woozy_async_scope_activate[T,E](task);
+    __woozy_async_scope_activate[Unit,Unit](timer);
+
+    // The member is checked before the timer so a member that reaches a
+    // terminal state in the same notification tick wins over an expiring
+    // deadline.
+    for {
+        let task_state = __woozy_async_task_status[T,E](task);
+        if task_state != task_status_pending {
+            cancel(timer);
+            for {
+                if __woozy_async_task_status[Unit,Unit](timer) != task_status_pending {
+                    break;
+                }
+                await __woozy_async_scope_wait();
+            }
+            if task_state == task_status_cancelled {
+                try { await task; } catch error E {}
+                return TimeoutOutcome[T,E].TimedOut;
+            }
+            return await settled_outcome(task);
+        }
+
+        let timer_state = __woozy_async_task_status[Unit,Unit](timer);
+        if timer_state != task_status_pending {
+            cancel(task);
+            for {
+                if __woozy_async_task_status[T,E](task) != task_status_pending {
+                    break;
+                }
+                await __woozy_async_scope_wait();
+            }
+            let state = __woozy_async_task_status[T,E](task);
+            if state == task_status_done || state == task_status_error {
+                return await settled_outcome(task);
+            }
+            return TimeoutOutcome[T,E].TimedOut;
+        }
+
+        await __woozy_async_scope_wait();
+    }
+}
+
+// Wait for every member without short-circuiting. One member settling with a
+// typed error or a cancellation never cancels its siblings; every member is
+// drained to a terminal state and reported in the original input order.
+pub func all_settled[T,E](tasks Vec[Task[T,E]]) Task[Vec[Settled[T,E]],Unit] {
+    let snapshot = vec.empty[Task[T,E]]();
+    for task in tasks { vec.push(snapshot, task); }
+    let operation = all_settled_body(snapshot);
+    __woozy_async_scope_begin[Vec[Settled[T,E]],Unit](operation);
+    for task in snapshot {
+        __woozy_async_scope_add[Vec[Settled[T,E]],Unit,T,E](operation, task);
+    }
+    return operation;
+}
+
+async func all_settled_body[T,E](tasks Vec[Task[T,E]]) Vec[Settled[T,E]] {
+    let total = vec.len(tasks);
+    let done = vec.empty[bool]();
+    let results = vec.empty[Settled[T,E]]();
+    for var index usize = 0; index < total; index += 1 {
+        vec.push(done, false);
+        vec.push(results, Settled[T,E].Cancelled);
+    }
+    var remaining = total;
+
+    // Record every member that is already terminal before starting anything.
+    for var index usize = 0; index < total; index += 1 {
+        let state = __woozy_async_task_status[T,E](tasks[index]);
+        if state == task_status_pending { continue; }
+        done[index] = true;
+        remaining -= 1;
+        if state == task_status_cancelled { continue; }
+        try {
+            let value = await tasks[index];
+            results[index] = Settled[T,E].Ok(value);
+        } catch error E {
+            results[index] = Settled[T,E].Err(error);
+        }
+    }
+
+    // Start the pending members; a settled error or cancellation never cancels
+    // a sibling, so every pending member is activated.
+    if remaining > 0 {
+        for var index usize = 0; index < total; index += 1 {
+            if !done[index] {
+                __woozy_async_scope_activate[T,E](tasks[index]);
+            }
+        }
+    }
+
+    for {
+        if remaining == 0 { break; }
+        for var index usize = 0; index < total; index += 1 {
+            if done[index] { continue; }
+            let state = __woozy_async_task_status[T,E](tasks[index]);
+            if state == task_status_pending { continue; }
+            done[index] = true;
+            remaining -= 1;
+            if state == task_status_cancelled { continue; }
+            try {
+                let value = await tasks[index];
+                results[index] = Settled[T,E].Ok(value);
+            } catch error E {
+                results[index] = Settled[T,E].Err(error);
+            }
+        }
+        if remaining == 0 { break; }
+        await __woozy_async_scope_wait();
+    }
+
+    return results;
+}

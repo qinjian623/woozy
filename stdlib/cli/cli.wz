@@ -1,0 +1,416 @@
+// Explicit, typed command-line parsing.
+//
+// A CommandSpec describes the accepted long/short flags and optional
+// subcommands; parse turns argv into a Parsed value. The parser never guesses:
+// every unknown flag, missing value, unexpected value and unknown subcommand is
+// a typed Error.
+//
+// Grammar rules implemented here:
+//   * "--long", "--long value", "--long=value";
+//   * "-s", "-s value", "-s=value", "-sVALUE";
+//   * short boolean clusters ("-abc");
+//   * a value-taking short flag in a cluster consumes the rest of the cluster
+//     as its value ("-vfout.txt"), or the next argument when it is last
+//     ("-vf out.txt"). This is deterministic: a value flag is never followed by
+//     another option letter in the same cluster;
+//   * "--" ends option processing; every later argument is positional;
+//   * "-h" and "--help" always request help and stop parsing immediately, so
+//     a missing value later on the command line is not reported;
+//   * flags declared on a parent command stay available after descending into
+//     a subcommand; a child declaration with the same name wins.
+//
+// A command that declares subcommands requires the first positional token to
+// name one of them; anything else throws UnknownCommand. Leaf commands collect
+// positionals in order.
+package cli;
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Error payload conventions: flag payloads keep the spelling the user typed,
+// including leading dashes ("--nope", "-z", "--output"); InvalidInt names the
+// declared long option ("count") and the rejected value; UnknownCommand keeps
+// the unmatched positional token.
+pub enum Error {
+    UnknownFlag(name string);
+    MissingValue(flag string);
+    UnexpectedValue(flag string);
+    InvalidInt(flag string, value string);
+    UnknownCommand(name string);
+}
+
+pub struct FlagSpec {
+    pub long_name string;
+    pub short_name string;
+    pub takes_value bool;
+    pub value_name string;
+    pub description string;
+}
+
+pub struct CommandSpec {
+    pub name string;
+    pub summary string;
+    pub flags Vec[FlagSpec];
+    pub subcommands Vec[CommandSpec];
+}
+
+pub struct FlagValue {
+    pub name string;
+    pub value string;
+}
+
+pub struct Parsed {
+    pub command_path Vec[string];
+    pub flags Vec[FlagValue];
+    pub positionals Vec[string];
+    pub help_requested bool;
+}
+
+const EQUALS u8 = 61;
+const HELP_BYTE u8 = 104;
+
+func buffer_text(data move Vec[u8]) string {
+    try {
+        return text.from_bytes(data);
+    } catch error text.Error {
+        return "";
+    }
+}
+
+func append_text(out Vec[u8], value string) {
+    let size = text.byte_len(value);
+    if size != 0 { text.append_byte_range(out, value, 0, size); }
+}
+
+func slice_text(value string, first usize, end usize) string {
+    if first >= end { return ""; }
+    return text.compact_byte_slice(value, first, end);
+}
+
+func find_byte(value string, target u8, start usize) usize {
+    let length = text.byte_len(value);
+    for var index usize = start; index < length; index += 1 {
+        if text.byte_at(value, index) == target { return index; }
+    }
+    return length;
+}
+
+func spaces(count usize) string {
+    let out = vec.empty[u8]();
+    for var index usize = 0; index < count; index += 1 {
+        vec.push(out, 32);
+    }
+    return buffer_text(move out);
+}
+
+pub func bool_flag(long_name string, short_name string,
+    description string) FlagSpec {
+    return FlagSpec(long_name: long_name, short_name: short_name,
+        takes_value: false, value_name: "", description: description);
+}
+
+pub func value_flag(long_name string, short_name string, value_name string,
+    description string) FlagSpec {
+    return FlagSpec(long_name: long_name, short_name: short_name,
+        takes_value: true, value_name: value_name, description: description);
+}
+
+pub func command(name string, summary string, flags Vec[FlagSpec],
+    subcommands Vec[CommandSpec]) CommandSpec {
+    return CommandSpec(name: name, summary: summary, flags: flags,
+        subcommands: subcommands);
+}
+
+func merge_flags(parent Vec[FlagSpec], child Vec[FlagSpec]) Vec[FlagSpec] {
+    let out = vec.empty[FlagSpec]();
+    for var index usize = 0; index < vec.len(parent); index += 1 {
+        vec.push(out, parent[index]);
+    }
+    for var index usize = 0; index < vec.len(child); index += 1 {
+        vec.push(out, child[index]);
+    }
+    return out;
+}
+
+// find_long searches from the end so a child flag overrides a parent flag
+// with the same long name.
+func find_long(flags Vec[FlagSpec], name string) option.Option[FlagSpec] {
+    var index = vec.len(flags);
+    for index != 0 {
+        index -= 1;
+        if flags[index].long_name == name {
+            return option.Option[FlagSpec].Some(flags[index]);
+        }
+    }
+    return option.Option[FlagSpec].None;
+}
+
+func find_short(flags Vec[FlagSpec], value u8) option.Option[FlagSpec] {
+    var index = vec.len(flags);
+    for index != 0 {
+        index -= 1;
+        let short = flags[index].short_name;
+        if text.byte_len(short) == 1 && text.byte_at(short, 0) == value {
+            return option.Option[FlagSpec].Some(flags[index]);
+        }
+    }
+    return option.Option[FlagSpec].None;
+}
+
+func find_command(spec CommandSpec, name string) option.Option[CommandSpec] {
+    for var index usize = 0; index < vec.len(spec.subcommands); index += 1 {
+        if spec.subcommands[index].name == name {
+            return option.Option[CommandSpec].Some(spec.subcommands[index]);
+        }
+    }
+    return option.Option[CommandSpec].None;
+}
+
+pub func parse(spec CommandSpec, args Vec[string]) Parsed throws Error {
+    var parsed = Parsed(command_path: vec.empty[string](),
+        flags: vec.empty[FlagValue](), positionals: vec.empty[string](),
+        help_requested: false);
+    var current = spec;
+    var active = spec.flags;
+    var options = true;
+    var index usize = 0;
+    let total = vec.len(args);
+    for index < total {
+        let arg = args[index];
+        if options && arg == "--" {
+            options = false;
+            index += 1;
+            continue;
+        }
+        if options && text.starts_with(arg, "--") {
+            let body = slice_text(arg, 2, text.byte_len(arg));
+            let equals = find_byte(body, EQUALS, 0);
+            var name = body;
+            var inline_value = option.Option[string].None;
+            if equals < text.byte_len(body) {
+                name = slice_text(body, 0, equals);
+                inline_value = option.Option[string].Some(
+                    slice_text(body, equals + 1, text.byte_len(body)));
+            }
+            if name == "help" {
+                switch inline_value {
+                    case option.Option.Some(value): {
+                        throw Error.UnexpectedValue("--help");
+                    }
+                    case option.Option.None: {
+                        parsed.help_requested = true;
+                        return parsed;
+                    }
+                }
+            }
+            switch find_long(active, name) {
+                case option.Option.Some(flag): {
+                    if flag.takes_value {
+                        switch inline_value {
+                            case option.Option.Some(value): {
+                                vec.push(parsed.flags, FlagValue(
+                                    name: flag.long_name, value: value));
+                            }
+                            case option.Option.None: {
+                                if index + 1 >= total {
+                                    throw Error.MissingValue("--" + name);
+                                }
+                                vec.push(parsed.flags, FlagValue(
+                                    name: flag.long_name, value: args[index + 1]));
+                                index += 1;
+                            }
+                        }
+                    } else {
+                        switch inline_value {
+                            case option.Option.Some(value): {
+                                throw Error.UnexpectedValue("--" + name);
+                            }
+                            case option.Option.None: {}
+                        }
+                        vec.push(parsed.flags, FlagValue(
+                            name: flag.long_name, value: ""));
+                    }
+                }
+                case option.Option.None: throw Error.UnknownFlag("--" + name);
+            }
+            index += 1;
+            continue;
+        }
+        if options && text.starts_with(arg, "-") && arg != "-" {
+            let body = slice_text(arg, 1, text.byte_len(arg));
+            let body_length = text.byte_len(body);
+            var position usize = 0;
+            for position < body_length {
+                let byte = text.byte_at(body, position);
+                if byte >= 128 { throw Error.UnknownFlag(arg); }
+                if byte == HELP_BYTE {
+                    parsed.help_requested = true;
+                    return parsed;
+                }
+                let short = slice_text(body, position, position + 1);
+                switch find_short(active, byte) {
+                    case option.Option.Some(flag): {
+                        if flag.takes_value {
+                            let rest_start = position + 1;
+                            if rest_start < body_length {
+                                var value = slice_text(body, rest_start,
+                                    body_length);
+                                if text.starts_with(value, "=") {
+                                    value = slice_text(value, 1,
+                                        text.byte_len(value));
+                                }
+                                vec.push(parsed.flags, FlagValue(
+                                    name: flag.long_name, value: value));
+                                position = body_length;
+                            } else {
+                                if index + 1 >= total {
+                                    throw Error.MissingValue("-" + short);
+                                }
+                                vec.push(parsed.flags, FlagValue(
+                                    name: flag.long_name, value: args[index + 1]));
+                                index += 1;
+                                position = body_length;
+                            }
+                        } else {
+                            if position + 1 < body_length &&
+                                text.byte_at(body, position + 1) == EQUALS {
+                                throw Error.UnexpectedValue("-" + short);
+                            }
+                            vec.push(parsed.flags, FlagValue(
+                                name: flag.long_name, value: ""));
+                            position += 1;
+                        }
+                    }
+                    case option.Option.None: throw Error.UnknownFlag("-" + short);
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if options && vec.len(current.subcommands) != 0 {
+            switch find_command(current, arg) {
+                case option.Option.Some(child): {
+                    vec.push(parsed.command_path, child.name);
+                    active = merge_flags(active, child.flags);
+                    current = child;
+                }
+                case option.Option.None: throw Error.UnknownCommand(arg);
+            }
+            index += 1;
+            continue;
+        }
+        vec.push(parsed.positionals, arg);
+        index += 1;
+    }
+    return parsed;
+}
+
+pub func has_flag(parsed Parsed, long_name string) bool {
+    return option.is_some(flag_value(parsed, long_name));
+}
+
+// flag_value returns the last occurrence, so repeated options follow the usual
+// "last one wins" convention.
+pub func flag_value(parsed Parsed, long_name string) option.Option[string] {
+    var index = vec.len(parsed.flags);
+    for index != 0 {
+        index -= 1;
+        if parsed.flags[index].name == long_name {
+            return option.Option[string].Some(parsed.flags[index].value);
+        }
+    }
+    return option.Option[string].None;
+}
+
+// flag_values returns every occurrence in command-line order.
+pub func flag_values(parsed Parsed, long_name string) Vec[string] {
+    let out = vec.empty[string]();
+    for var index usize = 0; index < vec.len(parsed.flags); index += 1 {
+        if parsed.flags[index].name == long_name {
+            vec.push(out, parsed.flags[index].value);
+        }
+    }
+    return out;
+}
+
+pub func flag_i64(parsed Parsed, long_name string) option.Option[i64]
+    throws Error {
+    switch flag_value(parsed, long_name) {
+        case option.Option.Some(text_value): {
+            try {
+                return option.Option[i64].Some(
+                    strconv.parse_i64(text_value));
+            } catch error strconv.Error {
+                throw Error.InvalidInt(long_name, text_value);
+            }
+        }
+        case option.Option.None: return option.Option[i64].None;
+    }
+    return option.Option[i64].None;
+}
+
+func flag_label(flag FlagSpec) string {
+    var label = "";
+    if text.byte_len(flag.short_name) == 1 {
+        label = "-" + flag.short_name + ", --" + flag.long_name;
+    } else {
+        label = "    --" + flag.long_name;
+    }
+    if flag.takes_value {
+        var value_name = flag.value_name;
+        if value_name == "" { value_name = "VALUE"; }
+        label = label + " <" + value_name + ">";
+    }
+    return label;
+}
+
+// render_help builds a deterministic help page: one usage line, an optional
+// summary, the Options list aligned on the longest label, and the Subcommands
+// list when the spec has any. "-h, --help" is always listed.
+pub func render_help(spec CommandSpec) string {
+    let out = vec.empty[u8]();
+    append_text(out, "Usage: ");
+    append_text(out, spec.name);
+    append_text(out, " [OPTIONS]");
+    if vec.len(spec.subcommands) != 0 { append_text(out, " <COMMAND>"); }
+    append_text(out, "\n");
+    if spec.summary != "" {
+        append_text(out, spec.summary);
+        append_text(out, "\n");
+    }
+    append_text(out, "\nOptions:\n");
+    var width usize = text.len("-h, --help");
+    for var index usize = 0; index < vec.len(spec.flags); index += 1 {
+        let label_width = text.len(flag_label(spec.flags[index]));
+        if label_width > width { width = label_width; }
+    }
+    for var index usize = 0; index < vec.len(spec.flags); index += 1 {
+        let label = flag_label(spec.flags[index]);
+        append_text(out, "  ");
+        append_text(out, label);
+        append_text(out, spaces(width - text.len(label) + 2));
+        append_text(out, spec.flags[index].description);
+        append_text(out, "\n");
+    }
+    append_text(out, "  -h, --help");
+    append_text(out, spaces(width - text.len("-h, --help") + 2));
+    append_text(out, "Show this help\n");
+    if vec.len(spec.subcommands) != 0 {
+        append_text(out, "\nSubcommands:\n");
+        var name_width usize = 0;
+        for var index usize = 0; index < vec.len(spec.subcommands); index += 1 {
+            let width_here = text.len(spec.subcommands[index].name);
+            if width_here > name_width { name_width = width_here; }
+        }
+        for var index usize = 0; index < vec.len(spec.subcommands); index += 1 {
+            let name = spec.subcommands[index].name;
+            append_text(out, "  ");
+            append_text(out, name);
+            append_text(out, spaces(name_width - text.len(name) + 2));
+            append_text(out, spec.subcommands[index].summary);
+            append_text(out, "\n");
+        }
+    }
+    return buffer_text(move out);
+}

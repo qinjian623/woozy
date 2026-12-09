@@ -1,0 +1,40 @@
+// A typed error wins the race and cancels the unfinished siblings. The error
+// is reported with the failing member's index, and the slow sibling's defer
+// cleanup has already run when the caller observes the outcome.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+enum Failure { Bad; }
+
+async func slow(log Vec[string]) i32 throws Failure {
+    defer { vec.push(log, "slow.cleanup"); }
+    await a.sleep(200);
+    vec.push(log, "slow.after");
+    return 1;
+}
+
+async func fail(log Vec[string]) i32 throws Failure {
+    defer { vec.push(log, "fail.cleanup"); }
+    await a.sleep(5);
+    vec.push(log, "fail.throw");
+    throw Failure.Bad;
+}
+
+async func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let outcome = await a.race[i32,Failure]([slow(log), fail(log)]);
+    vec.push(log, "race.returned");
+    switch outcome {
+        case a.RaceOutcome.Won(index, item): io.println("unexpected.ok");
+        case a.RaceOutcome.Failed(index, error): {
+            io.println("caught");
+            io.println(index);
+        }
+        case a.RaceOutcome.Empty: io.println("unexpected.empty");
+    }
+    for line in log { io.println(line); }
+    return 0;
+}

@@ -1,0 +1,18 @@
+// An empty batch has nothing to race, so the outcome is Empty and the group
+// completes without waiting.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+async func main() i32 throws os.Error {
+    let tasks = vec.empty[Task[i32,Unit]]();
+    let outcome = await a.race[i32,Unit](tasks);
+    switch outcome {
+        case a.RaceOutcome.Won(index, item): io.println("unexpected.won");
+        case a.RaceOutcome.Failed(index, error): io.println("unexpected.failed");
+        case a.RaceOutcome.Empty: io.println("empty");
+    }
+    return 0;
+}

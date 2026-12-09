@@ -1,0 +1,28 @@
+// A typed error from the member is propagated as Failed, the timer is
+// cancelled, and the member's defer cleanup is already done.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+enum Failure { Bad; }
+
+async func fail(log Vec[string]) i32 throws Failure {
+    defer { vec.push(log, "fail.cleanup"); }
+    await a.sleep(5);
+    vec.push(log, "fail.throw");
+    throw Failure.Bad;
+}
+
+async func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let outcome = await a.timeout[i32,Failure](fail(log), 200);
+    switch outcome {
+        case a.TimeoutOutcome.Completed(item): io.println("unexpected.completed");
+        case a.TimeoutOutcome.Failed(error): io.println("failed");
+        case a.TimeoutOutcome.TimedOut: io.println("unexpected.timeout");
+    }
+    for line in log { io.println(line); }
+    return 0;
+}

@@ -1,0 +1,29 @@
+// A still-pending member with a zero budget is cancelled and reported as
+// TimedOut; because it was never started, its body and defer never run.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+async func slow(log Vec[string]) i32 {
+    vec.push(log, "slow.start");
+    defer { vec.push(log, "slow.cleanup"); }
+    await a.sleep(200);
+    vec.push(log, "slow.after");
+    return 9;
+}
+
+async func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let pending = slow(log);
+    let outcome = await a.timeout[i32,Unit](pending, 0);
+    switch outcome {
+        case a.TimeoutOutcome.Completed(item): io.println("unexpected.completed");
+        case a.TimeoutOutcome.Failed(error): io.println("unexpected.failed");
+        case a.TimeoutOutcome.TimedOut: io.println("timed-out");
+    }
+    io.println(a.finished(pending));
+    io.println(vec.len(log));
+    return 0;
+}

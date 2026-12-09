@@ -1,0 +1,24 @@
+// Two members become terminal in the same notification tick; the lowest input
+// index wins the race.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+
+async func value(item i32) i32 {
+    await a.sleep(5);
+    return item;
+}
+
+async func main() i32 throws os.Error {
+    let outcome = await a.race[i32,Unit]([value(11), value(22)]);
+    switch outcome {
+        case a.RaceOutcome.Won(index, item): {
+            io.println(index);
+            io.println(item);
+        }
+        case a.RaceOutcome.Failed(index, error): io.println("unexpected.error");
+        case a.RaceOutcome.Empty: io.println("unexpected.empty");
+    }
+    return 0;
+}

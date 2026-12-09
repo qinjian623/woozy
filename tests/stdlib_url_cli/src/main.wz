@@ -1,0 +1,1104 @@
+// Pure std/url and std/cli behaviour checks. main returns 0 on success and 1
+// when any group recorded a failure; each failure prints its name and, for
+// text comparisons, the actual and expected values.
+package app;
+import "std/cli" as cli;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/url" as url;
+import "std/vec" as vec;
+
+func say(value string) {
+    try {
+        io.println(value);
+    } catch error os.Error {}
+}
+
+func check(failures inout usize, name string, condition bool) {
+    if condition { return; }
+    say("FAIL " + name);
+    failures += 1;
+}
+
+func check_text(failures inout usize, name string, actual string,
+    expected string) {
+    if actual == expected { return; }
+    say("FAIL " + name + ": got [" + actual + "] want [" + expected + "]");
+    failures += 1;
+}
+
+func same_strings(left Vec[string], right Vec[string]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func option_u16_is(value option.Option[u16], expected u16) bool {
+    switch value {
+        case option.Option.Some(actual): return actual == expected;
+        case option.Option.None: return false;
+    }
+}
+
+func option_i64_is(value option.Option[i64], expected i64) bool {
+    switch value {
+        case option.Option.Some(actual): return actual == expected;
+        case option.Option.None: return false;
+    }
+}
+
+func option_string_is(value option.Option[string], expected string) bool {
+    switch value {
+        case option.Option.Some(actual): return actual == expected;
+        case option.Option.None: return false;
+    }
+}
+
+func parse_kind(value string) string {
+    try {
+        let parsed = url.parse(value);
+        return "ok";
+    } catch error url.Error {
+        switch error {
+            case url.Error.Empty: return "empty";
+            case url.Error.InvalidScheme: return "scheme";
+            case url.Error.InvalidAuthority: return "authority";
+            case url.Error.InvalidPort: return "port";
+            case url.Error.InvalidHost: return "host";
+            case url.Error.InvalidCharacter(offset): return "character";
+            case url.Error.InvalidPercentEncoding(offset): return "percent";
+            case url.Error.InvalidUtf8: return "utf8";
+            case url.Error.InvalidRelativeBase: return "relative";
+        }
+    }
+}
+
+func decode_kind(value string) string {
+    try {
+        let decoded = url.percent_decode(value);
+        return "ok";
+    } catch error url.Error {
+        switch error {
+            case url.Error.Empty: return "empty";
+            case url.Error.InvalidScheme: return "scheme";
+            case url.Error.InvalidAuthority: return "authority";
+            case url.Error.InvalidPort: return "port";
+            case url.Error.InvalidHost: return "host";
+            case url.Error.InvalidCharacter(offset): return "character";
+            case url.Error.InvalidPercentEncoding(offset): return "percent";
+            case url.Error.InvalidUtf8: return "utf8";
+            case url.Error.InvalidRelativeBase: return "relative";
+        }
+    }
+}
+
+func decode_offset(value string) i64 {
+    try {
+        let decoded = url.percent_decode(value);
+        return -1;
+    } catch error url.Error {
+        switch error {
+            case url.Error.InvalidPercentEncoding(offset): return i64(offset);
+            case url.Error.InvalidUtf8: return -2;
+            case url.Error.Empty: return -3;
+            case url.Error.InvalidScheme: return -4;
+            case url.Error.InvalidAuthority: return -5;
+            case url.Error.InvalidPort: return -6;
+            case url.Error.InvalidHost: return -7;
+            case url.Error.InvalidRelativeBase: return -8;
+            case url.Error.InvalidCharacter(offset): return -9;
+        }
+    }
+}
+
+func query_kind(value string) string {
+    try {
+        let parsed = url.parse_query(value);
+        return "ok";
+    } catch error url.Error {
+        switch error {
+            case url.Error.InvalidPercentEncoding(offset): return "percent";
+            case url.Error.InvalidUtf8: return "utf8";
+            case url.Error.Empty: return "empty";
+            case url.Error.InvalidScheme: return "scheme";
+            case url.Error.InvalidAuthority: return "authority";
+            case url.Error.InvalidPort: return "port";
+            case url.Error.InvalidHost: return "host";
+            case url.Error.InvalidCharacter(offset): return "character";
+            case url.Error.InvalidRelativeBase: return "relative";
+        }
+    }
+}
+
+func resolved(base url.Url, reference string) string {
+    try {
+        return url.format(url.resolve(base, reference));
+    } catch error url.Error {
+        return "ERROR";
+    }
+}
+
+func resolve_kind(base url.Url, reference string) string {
+    try {
+        let target = url.resolve(base, reference);
+        return "ok";
+    } catch error url.Error {
+        switch error {
+            case url.Error.InvalidRelativeBase: return "relative";
+            case url.Error.Empty: return "empty";
+            case url.Error.InvalidScheme: return "scheme";
+            case url.Error.InvalidAuthority: return "authority";
+            case url.Error.InvalidPort: return "port";
+            case url.Error.InvalidHost: return "host";
+            case url.Error.InvalidCharacter(offset): return "character";
+            case url.Error.InvalidPercentEncoding(offset): return "percent";
+            case url.Error.InvalidUtf8: return "utf8";
+        }
+    }
+}
+
+func cli_kind(spec cli.CommandSpec, args Vec[string]) string {
+    try {
+        let parsed = cli.parse(spec, args);
+        return "ok";
+    } catch error cli.Error {
+        switch error {
+            case cli.Error.UnknownFlag(name): return "unknown_flag:" + name;
+            case cli.Error.MissingValue(flag): return "missing_value:" + flag;
+            case cli.Error.UnexpectedValue(flag): {
+                return "unexpected_value:" + flag;
+            }
+            case cli.Error.InvalidInt(flag, value): {
+                return "invalid_int:" + flag + ":" + value;
+            }
+            case cli.Error.UnknownCommand(name): {
+                return "unknown_command:" + name;
+            }
+        }
+    }
+}
+
+func cli_i64_kind(spec cli.CommandSpec, args Vec[string]) string {
+    try {
+        let parsed = cli.parse(spec, args);
+        let value = cli.flag_i64(parsed, "count");
+        return "ok";
+    } catch error cli.Error {
+        switch error {
+            case cli.Error.UnknownFlag(name): return "unknown_flag:" + name;
+            case cli.Error.MissingValue(flag): return "missing_value:" + flag;
+            case cli.Error.UnexpectedValue(flag): {
+                return "unexpected_value:" + flag;
+            }
+            case cli.Error.InvalidInt(flag, value): {
+                return "invalid_int:" + flag + ":" + value;
+            }
+            case cli.Error.UnknownCommand(name): {
+                return "unknown_command:" + name;
+            }
+        }
+    }
+}
+
+func parse_ok(spec cli.CommandSpec, args Vec[string]) cli.Parsed
+    throws cli.Error {
+    return cli.parse(spec, args);
+}
+
+func check_percent(failures inout usize) {
+    try {
+    check_text(inout failures, "encode-empty", url.percent_encode(""), "");
+    check_text(inout failures, "encode-unreserved",
+        url.percent_encode("AZaz09-._~"), "AZaz09-._~");
+    check_text(inout failures, "encode-space",
+        url.percent_encode("a b"), "a%20b");
+    check_text(inout failures, "encode-reserved",
+        url.percent_encode("a/b?c=d&e=f"), "a%2Fb%3Fc%3Dd%26e%3Df");
+    check_text(inout failures, "encode-percent",
+        url.percent_encode("%"), "%25");
+    check_text(inout failures, "encode-plus",
+        url.percent_encode("+"), "%2B");
+    check_text(inout failures, "encode-utf8-2",
+        url.percent_encode("é"), "%C3%A9");
+    check_text(inout failures, "encode-utf8-3",
+        url.percent_encode("中"), "%E4%B8%AD");
+    check_text(inout failures, "encode-uppercase-hex",
+        url.percent_encode("\u{01}"), "%01");
+    check_text(inout failures, "encode-nul",
+        url.percent_encode("\0"), "%00");
+
+    check_text(inout failures, "decode-empty",
+        url.percent_decode(""), "");
+    check_text(inout failures, "decode-upper",
+        url.percent_decode("%41%42"), "AB");
+    check_text(inout failures, "decode-lower",
+        url.percent_decode("%c3%a9"), "é");
+    check_text(inout failures, "decode-mixed",
+        url.percent_decode("%C3%a9"), "é");
+    check_text(inout failures, "decode-plus-literal",
+        url.percent_decode("a+b"), "a+b");
+    check_text(inout failures, "decode-space",
+        url.percent_decode("%20"), " ");
+    check_text(inout failures, "decode-nul",
+        url.percent_decode("%00"), "\0");
+
+    check_text(inout failures, "decode-%",
+        decode_kind("%"), "percent");
+    check(inout failures, "decode-%-offset",
+        decode_offset("%") == 0);
+    check(inout failures, "decode-truncated-offset",
+        decode_offset("a%2") == 1);
+    check(inout failures, "decode-bad-hex-offset",
+        decode_offset("a%zz") == 1);
+    check(inout failures, "decode-bad-hex-high",
+        decode_offset("%2G") == 0);
+    check_text(inout failures, "decode-invalid-utf8",
+        decode_kind("%FF"), "utf8");
+    check_text(inout failures, "decode-truncated-utf8",
+        decode_kind("%C3"), "utf8");
+    check_text(inout failures, "decode-surrogate",
+        decode_kind("%ED%A0%80"), "utf8");
+    check_text(inout failures, "decode-overlong",
+        decode_kind("%C0%AF"), "utf8");
+
+    check_text(inout failures, "query-encode-component",
+        url.encode_query_component("a b+c"), "a%20b%2Bc");
+    check_text(inout failures, "query-decode-component",
+        url.decode_query_component("a+b%2Bc"), "a b+c");
+    check_text(inout failures, "query-decode-both",
+        url.decode_query_component("%41+b"), "A b");
+    } catch error url.Error {
+        say("FAIL percent-group-unexpected-error");
+        failures += 1;
+    }
+}
+
+func check_query(failures inout usize) {
+    try {
+    let empty = url.parse_query("");
+    check(inout failures, "query-empty-len", vec.len(empty) == 0);
+
+    let pairs = url.parse_query("a=1&b=two+words&a=3");
+    check(inout failures, "query-count", vec.len(pairs) == 3);
+    check(inout failures, "query-first-key", pairs[0].key == "a");
+    check(inout failures, "query-first-value", pairs[0].value == "1");
+    check(inout failures, "query-second-value",
+        pairs[1].value == "two words");
+    check(inout failures, "query-get-first",
+        option_string_is(url.query_get(pairs, "a"), "1"));
+    check(inout failures, "query-get-second",
+        option_string_is(url.query_get(pairs, "b"), "two words"));
+    check(inout failures, "query-get-absent",
+        option.is_none(url.query_get(pairs, "z")));
+    check(inout failures, "query-get-all",
+        same_strings(url.query_get_all(pairs, "a"), ["1", "3"]));
+    check(inout failures, "query-get-all-absent",
+        vec.len(url.query_get_all(pairs, "z")) == 0);
+
+    let no_value = url.parse_query("flag");
+    check(inout failures, "query-no-value-key",
+        no_value[0].key == "flag");
+    check(inout failures, "query-no-value-value",
+        no_value[0].value == "");
+
+    let empty_key = url.parse_query("=x");
+    check(inout failures, "query-empty-key", empty_key[0].key == "");
+    check(inout failures, "query-empty-key-value",
+        empty_key[0].value == "x");
+
+    let equals = url.parse_query("a=b=c");
+    check(inout failures, "query-equals-in-value",
+        equals[0].value == "b=c");
+
+    let separators = url.parse_query("a=1&&b=2&");
+    check(inout failures, "query-skip-empty-segments",
+        vec.len(separators) == 2);
+
+    let encoded = url.parse_query("%41=%42");
+    check(inout failures, "query-decode-key", encoded[0].key == "A");
+    check(inout failures, "query-decode-value", encoded[0].value == "B");
+
+    check_text(inout failures, "query-invalid",
+        query_kind("%zz=1"), "percent");
+    check_text(inout failures, "query-invalid-value",
+        query_kind("a=%4"), "percent");
+    check_text(inout failures, "query-invalid-utf8",
+        query_kind("a=%FF"), "utf8");
+
+    check_text(inout failures, "query-format-empty",
+        url.format_query(vec.empty[url.QueryParam]()), "");
+    let round_trip = url.parse_query("a=1&b=two+words");
+    check_text(inout failures, "query-format-round-trip",
+        url.format_query(round_trip), "a=1&b=two%20words");
+    let manual = [url.QueryParam(key: "a", value: ""),
+        url.QueryParam(key: "b", value: "c d")];
+    check_text(inout failures, "query-format-values",
+        url.format_query(manual), "a=&b=c%20d");
+    let reserved = [url.QueryParam(key: "a&b", value: "c=d")];
+    check_text(inout failures, "query-format-reserved",
+        url.format_query(reserved), "a%26b=c%3Dd");
+    } catch error url.Error {
+        say("FAIL query-group-unexpected-error");
+        failures += 1;
+    }
+}
+
+func check_parse(failures inout usize) {
+    try {
+        let full = url.parse("http://user:pass@example.com:8080/a/b?x=1&y=2#frag");
+        check(inout failures, "parse-scheme", full.scheme == "http");
+        check(inout failures, "parse-userinfo", full.userinfo == "user:pass");
+        check(inout failures, "parse-host", full.host == "example.com");
+        check(inout failures, "parse-port",
+            option_u16_is(full.port, 8080));
+        check(inout failures, "parse-path", full.path == "/a/b");
+        check(inout failures, "parse-query",
+            option_string_is(full.query, "x=1&y=2"));
+        check(inout failures, "parse-fragment",
+            option_string_is(full.fragment, "frag"));
+        check_text(inout failures, "parse-format-round-trip",
+            url.format(full),
+            "http://user:pass@example.com:8080/a/b?x=1&y=2#frag");
+
+        let mixed = url.parse("HtTp://Example.COM/Path");
+        check(inout failures, "parse-scheme-lower", mixed.scheme == "http");
+        check(inout failures, "parse-host-case", mixed.host == "Example.COM");
+        check_text(inout failures, "parse-host-case-format",
+            url.format(mixed), "http://Example.COM/Path");
+
+        let simple = url.parse("https://example.com/");
+        check(inout failures, "parse-no-port",
+            option.is_none(simple.port));
+        check(inout failures, "effective-https",
+            option_u16_is(url.effective_port(simple), 443));
+        check_text(inout failures, "format-simple",
+            url.format(simple), "https://example.com/");
+
+        let no_path = url.parse("http://example.com");
+        check(inout failures, "parse-empty-path", no_path.path == "");
+        check_text(inout failures, "format-no-path",
+            url.format(no_path), "http://example.com");
+
+        let http = url.parse("http://h/");
+        let ws = url.parse("ws://h/");
+        let wss = url.parse("wss://h/");
+        let ftp = url.parse("ftp://h/");
+        let custom = url.parse("gopher://h/");
+        check(inout failures, "effective-http",
+            option_u16_is(url.effective_port(http), 80));
+        check(inout failures, "effective-ws",
+            option_u16_is(url.effective_port(ws), 80));
+        check(inout failures, "effective-wss",
+            option_u16_is(url.effective_port(wss), 443));
+        check(inout failures, "effective-ftp",
+            option_u16_is(url.effective_port(ftp), 21));
+        check(inout failures, "effective-custom",
+            option.is_none(url.effective_port(custom)));
+        let explicit = url.parse("https://h:8443/");
+        check(inout failures, "effective-explicit",
+            option_u16_is(url.effective_port(explicit), 8443));
+
+        let zero = url.parse("http://h:0/");
+        let maximum = url.parse("http://h:65535/");
+        check(inout failures, "parse-port-zero",
+            option_u16_is(zero.port, 0));
+        check(inout failures, "parse-port-max",
+            option_u16_is(maximum.port, 65535));
+        check_text(inout failures, "parse-port-too-big",
+            parse_kind("http://h:65536/"), "port");
+        check_text(inout failures, "parse-port-empty",
+            parse_kind("http://h:/"), "port");
+        check_text(inout failures, "parse-port-alpha",
+            parse_kind("http://h:80a/"), "port");
+        check_text(inout failures, "parse-port-negative",
+            parse_kind("http://h:-1/"), "port");
+        check_text(inout failures, "parse-port-huge",
+            parse_kind("http://h:99999999999999999999/"), "port");
+
+        let ipv6 = url.parse("http://[::1]/");
+        check(inout failures, "parse-ipv6-host", ipv6.host == "::1");
+        check_text(inout failures, "format-ipv6", url.format(ipv6),
+            "http://[::1]/");
+        let ipv6_port = url.parse("http://[2001:db8::1]:443/x");
+        check(inout failures, "parse-ipv6-host-long",
+            ipv6_port.host == "2001:db8::1");
+        check(inout failures, "parse-ipv6-port",
+            option_u16_is(ipv6_port.port, 443));
+        check_text(inout failures, "format-ipv6-port",
+            url.format(ipv6_port), "http://[2001:db8::1]:443/x");
+        let ipvfuture = url.parse("http://[v1.a]/");
+        check(inout failures, "parse-ipvfuture", ipvfuture.host == "v1.a");
+        check_text(inout failures, "format-ipvfuture",
+            url.format(ipvfuture), "http://[v1.a]/");
+        let vhost = url.parse("http://vhost.example/");
+        check(inout failures, "parse-vhost", vhost.host == "vhost.example");
+        check_text(inout failures, "format-vhost",
+            url.format(vhost), "http://vhost.example/");
+        let v1_reg_name = url.parse("http://v1.a/");
+        check(inout failures, "parse-v1-reg-name",
+            v1_reg_name.host == "v1.a");
+        check_text(inout failures, "format-v1-reg-name",
+            url.format(v1_reg_name), "http://v1.a/");
+
+        let ipv4_embedded = url.parse("http://[::ffff:192.0.2.128]/");
+        check(inout failures, "parse-ipv4-embedded", 
+            ipv4_embedded.host == "::ffff:192.0.2.128");
+        check_text(inout failures, "format-ipv4-embedded",
+            url.format(ipv4_embedded), "http://[::ffff:192.0.2.128]/");
+        let ipv6_full = url.parse(
+            "http://[2001:0db8:0000:0000:0000:ff00:0042:8329]/");
+        check(inout failures, "parse-ipv6-full",
+            ipv6_full.host ==
+                "2001:0db8:0000:0000:0000:ff00:0042:8329");
+        check_text(inout failures, "format-ipv6-full", url.format(ipv6_full),
+            "http://[2001:0db8:0000:0000:0000:ff00:0042:8329]/");
+        let ipv4_tail = url.parse("http://[1:2:3:4:5:6:192.0.2.1]/");
+        check(inout failures, "parse-ipv4-tail",
+            ipv4_tail.host == "1:2:3:4:5:6:192.0.2.1");
+        check_text(inout failures, "format-ipv4-tail",
+            url.format(ipv4_tail), "http://[1:2:3:4:5:6:192.0.2.1]/");
+
+        let bad_ipv6 = [
+            "http://[:]/",
+            "http://[1::2::3]/",
+            "http://[12345::]/",
+            "http://[1:2:3]/",
+            "http://[1:2:3:4:5:6:7:8:9]/",
+            "http://[::1:256.0.0.1]/",
+            "http://[1:2:3:4:5:6:7:8::]/",
+            "http://[1:2:3:4:5:6:7::8]/",
+            "http://[::ffff:192.0.02.1]/",
+            "http://[::1::]/",
+            "http://[1:::]/"
+        ];
+        for value in bad_ipv6 {
+            check_text(inout failures, "parse-ipv6-invalid " + value,
+                parse_kind(value), "host");
+        }
+        check_text(inout failures, "parse-ipv6-unclosed",
+            parse_kind("http://[::1/"), "host");
+        check_text(inout failures, "parse-ipv6-bad",
+            parse_kind("http://[zz]/"), "host");
+        check_text(inout failures, "parse-ipv6-trailing",
+            parse_kind("http://[::1]x/"), "host");
+
+        let userinfo = url.parse("http://user@example.com/");
+        check(inout failures, "parse-userinfo-simple",
+            userinfo.userinfo == "user");
+        check(inout failures, "parse-userinfo-host",
+            userinfo.host == "example.com");
+        check_text(inout failures, "parse-userinfo-invalid",
+            parse_kind("http://a\\b@h/"), "authority");
+        let empty_userinfo = url.parse("http://@h/");
+        check(inout failures, "parse-empty-userinfo",
+            empty_userinfo.userinfo == "");
+        check_text(inout failures, "format-empty-userinfo",
+            url.format(empty_userinfo), "http://h/");
+
+        let mailto = url.parse("mailto:user@example.com");
+        check(inout failures, "parse-mailto-scheme", mailto.scheme == "mailto");
+        check(inout failures, "parse-mailto-path",
+            mailto.path == "user@example.com");
+        check(inout failures, "parse-mailto-no-host", mailto.host == "");
+        check(inout failures, "parse-mailto-no-authority",
+            !mailto.has_authority);
+        check_text(inout failures, "format-mailto", url.format(mailto),
+            "mailto:user@example.com");
+
+        let urn = url.parse("urn:isbn:0451450523");
+        check(inout failures, "parse-urn-scheme", urn.scheme == "urn");
+        check(inout failures, "parse-urn-path",
+            urn.path == "isbn:0451450523");
+        check(inout failures, "parse-urn-no-authority",
+            !urn.has_authority);
+        check_text(inout failures, "format-urn", url.format(urn),
+            "urn:isbn:0451450523");
+
+        let file = url.parse("file:///etc/hosts");
+        check(inout failures, "parse-file-host", file.host == "");
+        check(inout failures, "parse-file-authority", file.has_authority);
+        check(inout failures, "parse-file-path", file.path == "/etc/hosts");
+        check_text(inout failures, "format-file-round-trip",
+            url.format(file), "file:///etc/hosts");
+        check_text(inout failures, "format-file-exact",
+            url.format(url.parse("file:///etc")), "file:///etc");
+        let empty_authority = url.parse("x://");
+        check(inout failures, "parse-empty-authority",
+            empty_authority.has_authority);
+        check(inout failures, "parse-empty-authority-host",
+            empty_authority.host == "");
+        check_text(inout failures, "format-empty-authority",
+            url.format(empty_authority), "x://");
+        check_text(inout failures, "resolve-empty-authority-base",
+            resolved(empty_authority, "g"), "x:///g");
+
+        let empty_query = url.parse("http://h/p?");
+        check(inout failures, "parse-empty-query",
+            option_string_is(empty_query.query, ""));
+        check_text(inout failures, "format-empty-query",
+            url.format(empty_query), "http://h/p?");
+        let empty_fragment = url.parse("http://h/p#");
+        check(inout failures, "parse-empty-fragment",
+            option_string_is(empty_fragment.fragment, ""));
+        check_text(inout failures, "format-empty-fragment",
+            url.format(empty_fragment), "http://h/p#");
+        let both = url.parse("http://h/p?#");
+        check(inout failures, "parse-both-empty-query",
+            option_string_is(both.query, ""));
+        check(inout failures, "parse-both-empty-fragment",
+            option_string_is(both.fragment, ""));
+        check_text(inout failures, "format-both-empty",
+            url.format(both), "http://h/p?#");
+
+        let multiple = url.parse("http://h/p?q?a=b#f");
+        check(inout failures, "parse-query-multi",
+            option_string_is(multiple.query, "q?a=b"));
+        check(inout failures, "parse-fragment-multi",
+            option_string_is(multiple.fragment, "f"));
+
+        let no_authority = url.parse("http:/x");
+        check(inout failures, "parse-no-authority-host",
+            no_authority.host == "");
+        check(inout failures, "parse-no-authority-path",
+            no_authority.path == "/x");
+        check_text(inout failures, "format-no-authority",
+            url.format(no_authority), "http:/x");
+        let opaque = url.parse("http:path");
+        check(inout failures, "parse-opaque-path", opaque.path == "path");
+        check_text(inout failures, "format-opaque", url.format(opaque),
+            "http:path");
+
+        check_text(inout failures, "parse-empty-error",
+            parse_kind(""), "empty");
+        check_text(inout failures, "parse-no-colon",
+            parse_kind("http"), "scheme");
+        check_text(inout failures, "parse-empty-scheme",
+            parse_kind("://h/"), "scheme");
+        check_text(inout failures, "parse-digit-scheme",
+            parse_kind("1http://h/"), "scheme");
+        check_text(inout failures, "parse-underscore-scheme",
+            parse_kind("h_ttp://h/"), "scheme");
+        check_text(inout failures, "parse-space-path",
+            parse_kind("http://h/a b"), "character");
+        check_text(inout failures, "parse-tab-path",
+            parse_kind("http://h/a\tb"), "character");
+        check_text(inout failures, "parse-control-path",
+            parse_kind("http://h/a\u{01}b"), "character");
+        check_text(inout failures, "parse-bad-host",
+            parse_kind("http://exa<mple/"), "host");
+        check_text(inout failures, "parse-space-host",
+            parse_kind("http://exa mple/"), "host");
+        check_text(inout failures, "parse-backslash-path",
+            parse_kind("http://h/a\\b"), "character");
+        check_text(inout failures, "parse-hash-in-fragment",
+            parse_kind("http://h/#a#b"), "character");
+        check_text(inout failures, "parse-angle-in-query",
+            parse_kind("http://h/?a<b"), "character");
+        check_text(inout failures, "parse-truncated-percent-path",
+            parse_kind("http://h/bad%2"), "percent");
+        check_text(inout failures, "parse-bad-percent-query",
+            parse_kind("http://h/?a=%zz"), "percent");
+        check_text(inout failures, "parse-bad-percent-fragment",
+            parse_kind("http://h/#a%4"), "percent");
+        check_text(inout failures, "parse-brace-path",
+            parse_kind("http://h/a{b}"), "character");
+        check_text(inout failures, "parse-pipe-query",
+            parse_kind("http://h/?a|b"), "character");
+        check_text(inout failures, "parse-caret-fragment",
+            parse_kind("http://h/#a^b"), "character");
+        check_text(inout failures, "parse-space-fragment",
+            parse_kind("http://h/#a b"), "character");
+
+        let manual = url.Url(scheme: "x", userinfo: "", host: "",
+            host_is_ip_literal: false, port: option.Option[u16].None,
+            has_authority: false, path: "p",
+            query: option.Option[string].None,
+            fragment: option.Option[string].None);
+        check_text(inout failures, "format-manual-no-authority",
+            url.format(manual), "x:p");
+        let manual_authority = url.Url(scheme: "x", userinfo: "u", host: "h",
+            host_is_ip_literal: false, port: option.Option[u16].Some(7),
+            has_authority: true, path: "/p",
+            query: option.Option[string].None,
+            fragment: option.Option[string].None);
+        check_text(inout failures, "format-manual-authority",
+            url.format(manual_authority), "x://u@h:7/p");
+
+        let round_trips = [
+            "http://example.com/",
+            "http://example.com:80/a/b?c=d#e",
+            "https://user:pass@[2001:db8::1]:8443/x%20y?q=%41#f",
+            "mailto:user@example.com",
+            "urn:isbn:0451450523",
+            "ws://h:80/",
+            "file:/etc/hosts",
+            "file:///etc/hosts",
+            "x://",
+            "http://v1.a/",
+            "http://h/?#",
+            "http://h/p?x=a%20b#c%2Fd"
+        ];
+        for value in round_trips {
+            check_text(inout failures, "format-round-trip " + value,
+                url.format(url.parse(value)), value);
+        }
+    } catch error url.Error {
+        say("FAIL parse-group-unexpected-error");
+        failures += 1;
+    }
+}
+
+func check_dot_segments(failures inout usize) {
+    check_text(inout failures, "dots-ab-c",
+        url.remove_dot_segments("/a/b/c/./../../g"), "/a/g");
+    check_text(inout failures, "dots-relative",
+        url.remove_dot_segments("mid/content=5/../6"), "mid/6");
+    check_text(inout failures, "dots-leading-parent",
+        url.remove_dot_segments("/../g"), "/g");
+    check_text(inout failures, "dots-leading-current",
+        url.remove_dot_segments("/./g"), "/g");
+    check_text(inout failures, "dots-trailing-current",
+        url.remove_dot_segments("/a/."), "/a/");
+    check_text(inout failures, "dots-trailing-parent",
+        url.remove_dot_segments("/a/.."), "/");
+    check_text(inout failures, "dots-trailing-parent-slash",
+        url.remove_dot_segments("/a/../"), "/");
+    check_text(inout failures, "dots-single",
+        url.remove_dot_segments("."), "");
+    check_text(inout failures, "dots-double",
+        url.remove_dot_segments(".."), "");
+    check_text(inout failures, "dots-empty",
+        url.remove_dot_segments(""), "");
+    check_text(inout failures, "dots-relative-current",
+        url.remove_dot_segments("a/./b"), "a/b");
+    check_text(inout failures, "dots-relative-parent",
+        url.remove_dot_segments("a/../b"), "/b");
+    check_text(inout failures, "dots-double-slash",
+        url.remove_dot_segments("/a//b/./c/../"), "/a//b/");
+}
+
+func check_resolve(failures inout usize) {
+    try {
+        let base = url.parse("http://a/b/c/d;p?q");
+        check_text(inout failures, "resolve-scheme",
+            resolved(base, "g:h"), "g:h");
+        check_text(inout failures, "resolve-relative",
+            resolved(base, "g"), "http://a/b/c/g");
+        check_text(inout failures, "resolve-dot-relative",
+            resolved(base, "./g"), "http://a/b/c/g");
+        check_text(inout failures, "resolve-dir",
+            resolved(base, "g/"), "http://a/b/c/g/");
+        check_text(inout failures, "resolve-absolute-path",
+            resolved(base, "/g"), "http://a/g");
+        check_text(inout failures, "resolve-network-path",
+            resolved(base, "//g"), "http://g");
+        check_text(inout failures, "resolve-query",
+            resolved(base, "?y"), "http://a/b/c/d;p?y");
+        check_text(inout failures, "resolve-path-query",
+            resolved(base, "g?y"), "http://a/b/c/g?y");
+        check_text(inout failures, "resolve-fragment",
+            resolved(base, "#s"), "http://a/b/c/d;p?q#s");
+        check_text(inout failures, "resolve-path-fragment",
+            resolved(base, "g#s"), "http://a/b/c/g#s");
+        check_text(inout failures, "resolve-path-query-fragment",
+            resolved(base, "g?y#s"), "http://a/b/c/g?y#s");
+        check_text(inout failures, "resolve-semicolon",
+            resolved(base, ";x"), "http://a/b/c/;x");
+        check_text(inout failures, "resolve-semicolon-path",
+            resolved(base, "g;x"), "http://a/b/c/g;x");
+        check_text(inout failures, "resolve-semicolon-query",
+            resolved(base, "g;x?y#s"), "http://a/b/c/g;x?y#s");
+        check_text(inout failures, "resolve-empty",
+            resolved(base, ""), "http://a/b/c/d;p?q");
+        check_text(inout failures, "resolve-current",
+            resolved(base, "."), "http://a/b/c/");
+        check_text(inout failures, "resolve-current-slash",
+            resolved(base, "./"), "http://a/b/c/");
+        check_text(inout failures, "resolve-parent",
+            resolved(base, ".."), "http://a/b/");
+        check_text(inout failures, "resolve-parent-slash",
+            resolved(base, "../"), "http://a/b/");
+        check_text(inout failures, "resolve-parent-path",
+            resolved(base, "../g"), "http://a/b/g");
+        check_text(inout failures, "resolve-parent-parent",
+            resolved(base, "../.."), "http://a/");
+        check_text(inout failures, "resolve-parent-parent-slash",
+            resolved(base, "../../"), "http://a/");
+        check_text(inout failures, "resolve-parent-parent-path",
+            resolved(base, "../../g"), "http://a/g");
+        check_text(inout failures, "resolve-abnormal-1",
+            resolved(base, "../../../g"), "http://a/g");
+        check_text(inout failures, "resolve-abnormal-2",
+            resolved(base, "../../../../g"), "http://a/g");
+        check_text(inout failures, "resolve-abnormal-3",
+            resolved(base, "/./g"), "http://a/g");
+        check_text(inout failures, "resolve-abnormal-4",
+            resolved(base, "/../g"), "http://a/g");
+        check_text(inout failures, "resolve-dot-name",
+            resolved(base, "g."), "http://a/b/c/g.");
+        check_text(inout failures, "resolve-leading-dot",
+            resolved(base, ".g"), "http://a/b/c/.g");
+        check_text(inout failures, "resolve-double-dot-name",
+            resolved(base, "g.."), "http://a/b/c/g..");
+        check_text(inout failures, "resolve-dot-dot-name",
+            resolved(base, "..g"), "http://a/b/c/..g");
+        check_text(inout failures, "resolve-mixed-1",
+            resolved(base, "./../g"), "http://a/b/g");
+        check_text(inout failures, "resolve-mixed-2",
+            resolved(base, "./g/."), "http://a/b/c/g/");
+        check_text(inout failures, "resolve-mixed-3",
+            resolved(base, "g/./h"), "http://a/b/c/g/h");
+        check_text(inout failures, "resolve-mixed-4",
+            resolved(base, "g/../h"), "http://a/b/c/h");
+        check_text(inout failures, "resolve-mixed-5",
+            resolved(base, "g;x=1/./y"), "http://a/b/c/g;x=1/y");
+        check_text(inout failures, "resolve-mixed-6",
+            resolved(base, "g;x=1/../y"), "http://a/b/c/y");
+        check_text(inout failures, "resolve-query-dots",
+            resolved(base, "g?y/./x"), "http://a/b/c/g?y/./x");
+        check_text(inout failures, "resolve-query-parent",
+            resolved(base, "g?y/../x"), "http://a/b/c/g?y/../x");
+        check_text(inout failures, "resolve-fragment-dots",
+            resolved(base, "g#s/./x"), "http://a/b/c/g#s/./x");
+        check_text(inout failures, "resolve-fragment-parent",
+            resolved(base, "g#s/../x"), "http://a/b/c/g#s/../x");
+        check_text(inout failures, "resolve-strict-http",
+            resolved(base, "http:g"), "http:g");
+
+        let with_fragment = url.parse("http://a/b?q#f");
+        check_text(inout failures, "resolve-empty-clears-fragment",
+            resolved(with_fragment, ""), "http://a/b?q");
+        check_text(inout failures, "resolve-query-clears-fragment",
+            resolved(with_fragment, "?y"), "http://a/b?y");
+        check_text(inout failures, "resolve-absolute-normalizes",
+            resolved(base, "https://h/a/../b"), "https://h/b");
+        check_text(inout failures, "resolve-userinfo-port",
+            resolved(base, "//u@h:9/x"), "http://u@h:9/x");
+        let root = url.parse("http://a");
+        check_text(inout failures, "resolve-root-base",
+            resolved(root, "g"), "http://a/g");
+
+        let no_scheme = url.Url(scheme: "", userinfo: "", host: "h",
+            host_is_ip_literal: false, port: option.Option[u16].None,
+            has_authority: true, path: "/",
+            query: option.Option[string].None,
+            fragment: option.Option[string].None);
+        check_text(inout failures, "resolve-invalid-base",
+            resolve_kind(no_scheme, "x"), "relative");
+    } catch error url.Error {
+        say("FAIL resolve-group-unexpected-error");
+        failures += 1;
+    }
+}
+
+func demo_spec() cli.CommandSpec {
+    return cli.command("tool", "A demo tool.", [
+        cli.bool_flag("verbose", "v", "Verbose output"),
+        cli.bool_flag("quiet", "q", "Quiet output"),
+        cli.value_flag("output", "o", "FILE", "Write output"),
+        cli.value_flag("count", "c", "N", "Repeat count")
+    ], [
+        cli.command("add", "Add an item", [
+            cli.bool_flag("force", "f", "Force the add"),
+            cli.value_flag("message", "m", "TEXT", "Message text")
+        ], []),
+        cli.command("run", "Run it", [], [])
+    ]);
+}
+
+func leaf_spec() cli.CommandSpec {
+    return cli.command("leaf", "A leaf command.", [
+        cli.bool_flag("verbose", "v", "Verbose"),
+        cli.value_flag("output", "o", "FILE", "Output")
+    ], []);
+}
+
+func check_cli_constructors(failures inout usize) {
+    let boolean = cli.bool_flag("verbose", "v", "Verbose");
+    check(inout failures, "flag-bool-long", boolean.long_name == "verbose");
+    check(inout failures, "flag-bool-short", boolean.short_name == "v");
+    check(inout failures, "flag-bool-takes", !boolean.takes_value);
+    check(inout failures, "flag-bool-value-name", boolean.value_name == "");
+    check(inout failures, "flag-bool-description", boolean.description == "Verbose");
+    let valued = cli.value_flag("output", "o", "FILE", "Output");
+    check(inout failures, "flag-value-takes", valued.takes_value);
+    check(inout failures, "flag-value-name", valued.value_name == "FILE");
+    let spec = cli.command("x", "Summary", [valued], []);
+    check(inout failures, "command-name", spec.name == "x");
+    check(inout failures, "command-summary", spec.summary == "Summary");
+    check(inout failures, "command-flags", vec.len(spec.flags) == 1);
+    check(inout failures, "command-subcommands",
+        vec.len(spec.subcommands) == 0);
+}
+
+func check_cli_parse(failures inout usize) {
+    let spec = demo_spec();
+    try {
+        let long_bool = parse_ok(spec, ["--verbose"]);
+        check(inout failures, "cli-long-bool",
+            cli.has_flag(long_bool, "verbose"));
+        check(inout failures, "cli-long-bool-value",
+            option_string_is(cli.flag_value(long_bool, "verbose"), ""));
+
+        let long_value = parse_ok(spec, ["--output", "out.txt"]);
+        check(inout failures, "cli-long-value",
+            option_string_is(cli.flag_value(long_value, "output"), "out.txt"));
+
+        let long_equals = parse_ok(spec, ["--output=out.txt"]);
+        check(inout failures, "cli-long-equals",
+            option_string_is(cli.flag_value(long_equals, "output"), "out.txt"));
+
+        let long_empty = parse_ok(spec, ["--output="]);
+        check(inout failures, "cli-long-empty-value",
+            option_string_is(cli.flag_value(long_empty, "output"), ""));
+
+        let long_equals_equals = parse_ok(spec, ["--output==x"]);
+        check(inout failures, "cli-long-equals-value",
+            option_string_is(cli.flag_value(long_equals_equals, "output"), "=x"));
+
+        let repeated = parse_ok(spec, ["--output", "a", "--output=b"]);
+        check(inout failures, "cli-repeated-count",
+            vec.len(cli.flag_values(repeated, "output")) == 2);
+        check(inout failures, "cli-repeated-values",
+            same_strings(cli.flag_values(repeated, "output"), ["a", "b"]));
+        check(inout failures, "cli-last-wins",
+            option_string_is(cli.flag_value(repeated, "output"), "b"));
+
+        let short_bool = parse_ok(spec, ["-v"]);
+        check(inout failures, "cli-short-bool",
+            cli.has_flag(short_bool, "verbose"));
+        let cluster = parse_ok(spec, ["-vq"]);
+        check(inout failures, "cli-cluster-v",
+            cli.has_flag(cluster, "verbose"));
+        check(inout failures, "cli-cluster-q",
+            cli.has_flag(cluster, "quiet"));
+
+        let short_value = parse_ok(spec, ["-o", "f"]);
+        check(inout failures, "cli-short-value",
+            option_string_is(cli.flag_value(short_value, "output"), "f"));
+        let short_equals = parse_ok(spec, ["-o=f"]);
+        check(inout failures, "cli-short-equals",
+            option_string_is(cli.flag_value(short_equals, "output"), "f"));
+        let short_attached = parse_ok(spec, ["-of"]);
+        check(inout failures, "cli-short-attached",
+            option_string_is(cli.flag_value(short_attached, "output"), "f"));
+        let cluster_trailing = parse_ok(spec, ["-vo", "g"]);
+        check(inout failures, "cli-cluster-trailing-bool",
+            cli.has_flag(cluster_trailing, "verbose"));
+        check(inout failures, "cli-cluster-trailing-value",
+            option_string_is(cli.flag_value(cluster_trailing, "output"), "g"));
+        let cluster_attached = parse_ok(spec, ["-vog"]);
+        check(inout failures, "cli-cluster-attached",
+            option_string_is(cli.flag_value(cluster_attached, "output"), "g"));
+        let cluster_eq = parse_ok(spec, ["-vo=g"]);
+        check(inout failures, "cli-cluster-equals",
+            option_string_is(cli.flag_value(cluster_eq, "output"), "g"));
+        let value_mid = parse_ok(spec, ["-ov"]);
+        check(inout failures, "cli-value-mid-cluster",
+            option_string_is(cli.flag_value(value_mid, "output"), "v"));
+        check(inout failures, "cli-value-mid-not-bool",
+            !cli.has_flag(value_mid, "verbose"));
+
+        check_text(inout failures, "cli-unknown-long",
+            cli_kind(spec, ["--nope"]), "unknown_flag:--nope");
+        check_text(inout failures, "cli-missing-long",
+            cli_kind(spec, ["--output"]), "missing_value:--output");
+        check_text(inout failures, "cli-unexpected-long",
+            cli_kind(spec, ["--verbose=yes"]), "unexpected_value:--verbose");
+        check_text(inout failures, "cli-unexpected-short",
+            cli_kind(spec, ["-v=yes"]), "unexpected_value:-v");
+        check_text(inout failures, "cli-unknown-short",
+            cli_kind(spec, ["-z"]), "unknown_flag:-z");
+        check_text(inout failures, "cli-unknown-cluster",
+            cli_kind(spec, ["-vz"]), "unknown_flag:-z");
+        check_text(inout failures, "cli-missing-short",
+            cli_kind(spec, ["-o"]), "missing_value:-o");
+        check_text(inout failures, "cli-unknown-command",
+            cli_kind(spec, ["bogus"]), "unknown_command:bogus");
+        check_text(inout failures, "cli-child-flag-too-early",
+            cli_kind(spec, ["--force", "add"]), "unknown_flag:--force");
+
+        let end_options = parse_ok(spec, ["--", "--verbose", "-v", "add"]);
+        check(inout failures, "cli-end-options-flags",
+            vec.len(end_options.flags) == 0);
+        check(inout failures, "cli-end-options-command",
+            vec.len(end_options.command_path) == 0);
+        check(inout failures, "cli-end-options-positionals",
+            same_strings(end_options.positionals,
+                ["--verbose", "-v", "add"]));
+
+        let leaf = leaf_spec();
+        let dash = parse_ok(leaf, ["-"]);
+        check(inout failures, "cli-single-dash",
+            same_strings(dash.positionals, ["-"]));
+        let value_flag_like = parse_ok(leaf, ["--output", "--verbose"]);
+        check(inout failures, "cli-value-looks-like-flag",
+            option_string_is(cli.flag_value(value_flag_like, "output"),
+                "--verbose"));
+        check(inout failures, "cli-value-looks-like-flag-not-bool",
+            !cli.has_flag(value_flag_like, "verbose"));
+        let positionals = parse_ok(leaf, ["a", "b"]);
+        check(inout failures, "cli-positionals",
+            same_strings(positionals.positionals, ["a", "b"]));
+        check(inout failures, "cli-positionals-flags-empty",
+            vec.len(positionals.flags) == 0);
+
+        let help_short = parse_ok(spec, ["-h"]);
+        check(inout failures, "cli-help-short",
+            help_short.help_requested);
+        let help_long = parse_ok(spec, ["--help"]);
+        check(inout failures, "cli-help-long",
+            help_long.help_requested);
+        let help_cluster = parse_ok(spec, ["-vh"]);
+        check(inout failures, "cli-help-cluster",
+            help_cluster.help_requested);
+        let help_before_missing = parse_ok(spec, ["-h", "--output"]);
+        check(inout failures, "cli-help-before-missing",
+            help_before_missing.help_requested);
+        let help_subcommand = parse_ok(spec, ["add", "--help"]);
+        check(inout failures, "cli-help-subcommand",
+            help_subcommand.help_requested);
+        check(inout failures, "cli-help-subcommand-path",
+            same_strings(help_subcommand.command_path, ["add"]));
+        check_text(inout failures, "cli-help-equals",
+            cli_kind(spec, ["--help=yes"]), "unexpected_value:--help");
+
+        let sub = parse_ok(spec, ["add", "-f", "x"]);
+        check(inout failures, "cli-subcommand-path",
+            same_strings(sub.command_path, ["add"]));
+        check(inout failures, "cli-subcommand-flag",
+            cli.has_flag(sub, "force"));
+        check(inout failures, "cli-subcommand-positionals",
+            same_strings(sub.positionals, ["x"]));
+        let inherited = parse_ok(spec, ["add", "--verbose"]);
+        check(inout failures, "cli-inherited-parent-flag",
+            cli.has_flag(inherited, "verbose"));
+        let child_value = parse_ok(spec, ["add", "-m", "hello"]);
+        check(inout failures, "cli-child-value",
+            option_string_is(cli.flag_value(child_value, "message"),
+                "hello"));
+        let end_before_sub = parse_ok(spec, ["--", "add"]);
+        check(inout failures, "cli-end-before-subcommand",
+            same_strings(end_before_sub.positionals, ["add"]));
+        check(inout failures, "cli-end-before-subcommand-path",
+            vec.len(end_before_sub.command_path) == 0);
+
+        let count = parse_ok(spec, ["--count", "42"]);
+        check(inout failures, "cli-i64",
+            option_i64_is(cli.flag_i64(count, "count"), 42));
+        let negative = parse_ok(spec, ["--count=-7"]);
+        check(inout failures, "cli-i64-negative",
+            option_i64_is(cli.flag_i64(negative, "count"), -7));
+        let leaf_parsed = parse_ok(leaf, []);
+        check(inout failures, "cli-i64-absent",
+            option.is_none(cli.flag_i64(leaf_parsed, "count")));
+        check_text(inout failures, "cli-i64-invalid",
+            cli_i64_kind(spec, ["--count", "abc"]),
+            "invalid_int:count:abc");
+        check_text(inout failures, "cli-i64-overflow",
+            cli_i64_kind(spec, ["--count", "9223372036854775808"]),
+            "invalid_int:count:9223372036854775808");
+        check_text(inout failures, "cli-i64-suffix",
+            cli_i64_kind(spec, ["--count", "12x"]),
+            "invalid_int:count:12x");
+    } catch error cli.Error {
+        say("FAIL cli-parse-unexpected-error");
+        failures += 1;
+    }
+}
+
+func check_nested_subcommands(failures inout usize) {
+    let nested = cli.command("tool", "", [cli.bool_flag("verbose", "v", "V")],
+        [cli.command("remote", "Remote", [cli.bool_flag("global", "g", "G")],
+            [cli.command("add", "Add", [cli.value_flag("name", "n", "NAME",
+                "Name")], [])])]);
+    try {
+        let parsed = parse_ok(nested, ["-v", "remote", "add", "-n", "origin"]);
+        check(inout failures, "nested-path",
+            same_strings(parsed.command_path, ["remote", "add"]));
+        check(inout failures, "nested-root-flag",
+            cli.has_flag(parsed, "verbose"));
+        check(inout failures, "nested-value",
+            option_string_is(cli.flag_value(parsed, "name"), "origin"));
+        check_text(inout failures, "nested-unknown-command",
+            cli_kind(nested, ["remote", "bogus"]),
+            "unknown_command:bogus");
+    } catch error cli.Error {
+        say("FAIL nested-unexpected-error");
+        failures += 1;
+    }
+}
+
+func check_help(failures inout usize) {
+    let help_spec = cli.command("tool", "A demo tool.", [
+        cli.value_flag("output", "o", "FILE", "Write output"),
+        cli.bool_flag("verbose", "v", "Verbose")
+    ], [
+        cli.command("add", "Add an item", [], []),
+        cli.command("run", "Run it", [], [])
+    ]);
+    let expected = "Usage: tool [OPTIONS] <COMMAND>\n" +
+        "A demo tool.\n" +
+        "\n" +
+        "Options:\n" +
+        "  -o, --output <FILE>  Write output\n" +
+        "  -v, --verbose        Verbose\n" +
+        "  -h, --help           Show this help\n" +
+        "\n" +
+        "Subcommands:\n" +
+        "  add  Add an item\n" +
+        "  run  Run it\n";
+    check_text(inout failures, "help-full", cli.render_help(help_spec),
+        expected);
+
+    let simple = cli.command("simple", "", [], []);
+    check_text(inout failures, "help-empty", cli.render_help(simple),
+        "Usage: simple [OPTIONS]\n" +
+        "\n" +
+        "Options:\n" +
+        "  -h, --help  Show this help\n");
+
+    let default_value_name = cli.command("tool", "S", [
+        cli.value_flag("output", "o", "", "Output")
+    ], []);
+    check_text(inout failures, "help-default-value-name",
+        cli.render_help(default_value_name),
+        "Usage: tool [OPTIONS]\n" +
+        "S\n" +
+        "\n" +
+        "Options:\n" +
+        "  -o, --output <VALUE>  Output\n" +
+        "  -h, --help            Show this help\n");
+
+    let long_only = cli.command("tool", "", [
+        cli.bool_flag("very-long-flag-name", "", "Long only")
+    ], []);
+    check_text(inout failures, "help-long-only",
+        cli.render_help(long_only),
+        "Usage: tool [OPTIONS]\n" +
+        "\n" +
+        "Options:\n" +
+        "      --very-long-flag-name  Long only\n" +
+        "  -h, --help                 Show this help\n");
+}
+
+func main() i32 {
+    var failures usize = 0;
+    check_percent(inout failures);
+    check_query(inout failures);
+    check_parse(inout failures);
+    check_dot_segments(inout failures);
+    check_resolve(inout failures);
+    check_cli_constructors(inout failures);
+    check_cli_parse(inout failures);
+    check_nested_subcommands(inout failures);
+    check_help(inout failures);
+    if failures != 0 {
+        say("failures recorded");
+        return 1;
+    }
+    return 0;
+}

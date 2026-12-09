@@ -1,0 +1,336 @@
+// Behaviour checks for std/hex, std/base64 and std/crypto.
+//
+// main returns 0 when every check passes. A non-zero result identifies the
+// first failing group. The vectors are from RFC 4648, FIPS 180-4 and
+// RFC 4231, plus roundtrips over every byte value 0x00..0xff.
+package app;
+
+import "std/base64" as base64;
+import "std/crypto" as crypto;
+import "std/hex" as hex;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func must_hex(value string) Vec[u8] {
+    try { return hex.decode(value); }
+    catch error hex.Error { return vec.make[u8](0,0); }
+}
+
+func bytes_match_hex(value Vec[u8], expected string) bool {
+    return same_bytes(value,must_hex(expected));
+}
+
+func repeated(value u8, count usize) Vec[u8] {
+    return vec.make[u8](count,value);
+}
+
+// 0 success, 1 InvalidLength, 2 InvalidPadding, 100+offset InvalidByte.
+func base64_status(input string) i32 {
+    try {
+        let decoded = base64.decode(input);
+        return 0;
+    } catch error base64.Error {
+        switch error {
+            case base64.Error.InvalidLength: return 1;
+            case base64.Error.InvalidByte(offset): return 100 + i32(offset);
+            case base64.Error.InvalidPadding: return 2;
+        }
+    }
+}
+
+func base64_url_status(input string) i32 {
+    try {
+        let decoded = base64.decode_url(input);
+        return 0;
+    } catch error base64.Error {
+        switch error {
+            case base64.Error.InvalidLength: return 1;
+            case base64.Error.InvalidByte(offset): return 100 + i32(offset);
+            case base64.Error.InvalidPadding: return 2;
+        }
+    }
+}
+
+func base64_raw_url_status(input string) i32 {
+    try {
+        let decoded = base64.decode_raw_url(input);
+        return 0;
+    } catch error base64.Error {
+        switch error {
+            case base64.Error.InvalidLength: return 1;
+            case base64.Error.InvalidByte(offset): return 100 + i32(offset);
+            case base64.Error.InvalidPadding: return 2;
+        }
+    }
+}
+
+// 0 success, -1 InvalidLength, 100+offset InvalidDigit.
+func hex_status(input string) i32 {
+    try {
+        let decoded = hex.decode(input);
+        return 0;
+    } catch error hex.Error {
+        switch error {
+            case hex.Error.InvalidLength: return -1;
+            case hex.Error.InvalidDigit(offset): return 100 + i32(offset);
+        }
+    }
+}
+
+func check_hex() i32 {
+    if hex.encode(vec.empty[u8]()) != "" { return 1; }
+    if hex.encode_upper(vec.empty[u8]()) != "" { return 2; }
+
+    let sample = must_hex("000f10ffdeadbeef");
+    if hex.encode(sample) != "000f10ffdeadbeef" { return 3; }
+    if hex.encode_upper(sample) != "000F10FFDEADBEEF" { return 4; }
+    if !same_bytes(must_hex("000f10ffdeadbeef"),sample) { return 5; }
+    try {
+        if !same_bytes(hex.decode("000F10FFDEADBEEF"),sample) { return 6; }
+        if !same_bytes(hex.decode(""),vec.empty[u8]()) { return 7; }
+    } catch error hex.Error { return 8; }
+
+    // Rejected inputs and their reported byte offsets.
+    if hex_status("0") != -1 { return 9; }
+    if hex_status("abc") != -1 { return 10; }
+    if hex_status("0g") != 101 { return 11; }
+    if hex_status("g0") != 100 { return 12; }
+    if hex_status("00zz") != 102 { return 13; }
+    if hex_status("00  ") != 102 { return 14; }
+    if hex_status("é") != 100 { return 15; }
+    return 0;
+}
+
+func check_base64_vectors() i32 {
+    let inputs Vec[string] = ["","f","fo","foo","foob","fooba","foobar"];
+    let expected Vec[string] = ["","Zg==","Zm8=","Zm9v","Zm9vYg==","Zm9vYmE=","Zm9vYmFy"];
+    for var index usize = 0; index < vec.len(inputs); index += 1 {
+        let encoded = base64.encode(text.bytes(inputs[index]));
+        if encoded != expected[index] { return 1 + i32(index); }
+        try {
+            if !same_bytes(base64.decode(expected[index]),text.bytes(inputs[index])) {
+                return 20 + i32(index);
+            }
+            let raw = base64.encode_raw_url(text.bytes(inputs[index]));
+            if !same_bytes(base64.decode_raw_url(raw),text.bytes(inputs[index])) {
+                return 40 + i32(index);
+            }
+        } catch error base64.Error { return 60 + i32(index); }
+    }
+    return 0;
+}
+
+func check_base64_binary_roundtrip() i32 {
+    let binary = vec.make[u8](256,0);
+    for var index usize = 0; index < 256; index += 1 {
+        binary[index] = u8(index);
+    }
+    let standard = base64.encode(binary);
+    let url = base64.encode_url(binary);
+    let raw_url = base64.encode_raw_url(binary);
+    if standard == "" || url == "" || raw_url == "" { return 1; }
+    try { if !same_bytes(base64.decode(standard),binary) { return 2; } }
+    catch error base64.Error { return 12; }
+    try { if !same_bytes(base64.decode_url(url),binary) { return 3; } }
+    catch error base64.Error { return 13; }
+    try { if !same_bytes(base64.decode_raw_url(raw_url),binary) { return 4; } }
+    catch error base64.Error { return 14; }
+
+    let high = vec.make[u8](2,0);
+    high[0] = 0xfb;
+    high[1] = 0xff;
+    if base64.encode(high) != "+/8=" { return 6; }
+    if base64.encode_url(high) != "-_8=" { return 7; }
+    if base64.encode_raw_url(high) != "-_8" { return 8; }
+    try { if !same_bytes(base64.decode("+/8="),high) { return 9; } }
+    catch error base64.Error { return 19; }
+    try { if !same_bytes(base64.decode_url("-_8="),high) { return 10; } }
+    catch error base64.Error { return 20; }
+    try { if !same_bytes(base64.decode_raw_url("-_8"),high) { return 12; } }
+    catch error base64.Error { return 22; }
+    try { if !same_bytes(base64.decode_raw_url("Zg"),text.bytes("f")) { return 13; } }
+    catch error base64.Error { return 23; }
+    try { if !same_bytes(base64.decode_raw_url("Zm8"),text.bytes("fo")) { return 14; } }
+    catch error base64.Error { return 24; }
+    return 0;
+}
+
+func check_base64_errors() i32 {
+    // Invalid lengths, padding placement and alphabet bytes.
+    if base64_status("Z") != 1 { return 1; }
+    if base64_status("Zg") != 1 { return 2; }
+    if base64_status("Zg=") != 1 { return 3; }
+    if base64_status("Zm9vYg") != 1 { return 4; }
+    if base64_status("Zg===") != 1 { return 5; }
+    if base64_status("Zg======") != 2 { return 30; }
+    if base64_status("Z===") != 2 { return 6; }
+    if base64_status("====") != 2 { return 7; }
+    if base64_status("AAAA====") != 2 { return 8; }
+    if base64_status("Zg=A") != 2 { return 9; }
+    if base64_status("=Zg=") != 2 { return 10; }
+    if base64_status("Zm9v Yg=") != 104 { return 11; }
+    if base64_status("Zm9v!g==") != 104 { return 12; }
+
+    // Non-zero trailing pad bits are not canonical.
+    if base64_status("Zh==") != 2 { return 13; }
+    if base64_status("Zm9=") != 2 { return 14; }
+    if base64_raw_url_status("Zh") != 2 { return 15; }
+    if base64_raw_url_status("Zm9") != 2 { return 16; }
+
+    // URL-safe decoder rejects the standard alphabet and vice versa.
+    if base64_url_status("Zm9v+G==") != 104 { return 17; }
+    if base64_url_status("Zm9v/g==") != 104 { return 18; }
+    if base64_status("-_8=") != 100 { return 19; }
+    if base64_raw_url_status("+/8") != 100 { return 20; }
+
+    // Raw URL-safe form never accepts padding.
+    if base64_raw_url_status("Zg==") != 2 { return 21; }
+    if base64_raw_url_status("Zg=") != 2 { return 22; }
+    if base64_raw_url_status("Z") != 1 { return 23; }
+    if base64_url_status("-_8") != 1 { return 29; }
+
+    // Non-ASCII UTF-8 bytes are rejected without panicking.
+    if base64_status("éé") != 100 { return 30; }
+    if base64_url_status("éé") != 100 { return 31; }
+    if base64_raw_url_status("éé") != 100 { return 32; }
+
+    // Valid boundary cases still decode.
+    if base64_status("AA==") != 0 { return 24; }
+    if base64_status("AAA=") != 0 { return 25; }
+    if base64_status("AAAA") != 0 { return 26; }
+    if base64_url_status("-_8=") != 0 { return 27; }
+    if base64_raw_url_status("-_8") != 0 { return 28; }
+    return 0;
+}
+
+func check_sha256() i32 {
+    let messages Vec[string] = [
+        "",
+        "abc",
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+        text.repeat("a",55),
+        text.repeat("a",56),
+        text.repeat("a",63),
+        text.repeat("a",64),
+        text.repeat("a",65),
+        text.repeat("a",1_000_000),
+    ];
+    let expected Vec[string] = [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+        "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+        "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+        "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0",
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+    ];
+    for var index usize = 0; index < vec.len(messages); index += 1 {
+        let bytes = text.bytes(messages[index]);
+        let digest = crypto.sha256(bytes);
+        if vec.len(digest) != 32 { return 1 + i32(index); }
+        if crypto.sha256_hex(bytes) != expected[index] {
+            return 10 + i32(index);
+        }
+        if !bytes_match_hex(digest,expected[index]) { return 20 + i32(index); }
+    }
+    return 0;
+}
+
+func check_hmac() i32 {
+    // RFC 4231 Test Cases 1, 2, 3, 4, 6 and 7.
+    let case1 = crypto.hmac_sha256_hex(repeated(0x0b,20),text.bytes("Hi There"));
+    if case1 != "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" {
+        return 1;
+    }
+    let case2 = crypto.hmac_sha256_hex(text.bytes("Jefe"),
+        text.bytes("what do ya want for nothing?"));
+    if case2 != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" {
+        return 2;
+    }
+    let key3 = repeated(0xaa,20);
+    let message3 = repeated(0xdd,50);
+    if crypto.hmac_sha256_hex(key3,message3) !=
+       "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe" {
+        return 3;
+    }
+    let key4 = must_hex("0102030405060708090a0b0c0d0e0f10111213141516171819");
+    let message4 = repeated(0xcd,50);
+    if crypto.hmac_sha256_hex(key4,message4) !=
+       "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b" {
+        return 4;
+    }
+    let long_key = repeated(0xaa,131);
+    if crypto.hmac_sha256_hex(long_key,
+        text.bytes("Test Using Larger Than Block-Size Key - Hash Key First")) !=
+       "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54" {
+        return 5;
+    }
+    let long_message = text.bytes("This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.");
+    if crypto.hmac_sha256_hex(long_key,long_message) !=
+       "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2" {
+        return 6;
+    }
+
+    // Keys exactly one block long and empty inputs.
+    if crypto.hmac_sha256_hex(repeated(0x5a,64),text.bytes("equal block size key")) !=
+       "50bfac47b11440c54fd1ca28013c48d5314fb792355b0a6e2b524ada2fd08fa2" {
+        return 7;
+    }
+    if crypto.hmac_sha256_hex(vec.empty[u8](),vec.empty[u8]()) !=
+       "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad" {
+        return 8;
+    }
+
+    // The raw result is 32 bytes matching the hex form.
+    if vec.len(crypto.hmac_sha256(key3,message3)) != 32 { return 9; }
+    if !bytes_match_hex(crypto.hmac_sha256(key3,message3),
+       "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe") {
+        return 10;
+    }
+    return 0;
+}
+
+func check_constant_time_equal() i32 {
+    if !crypto.constant_time_equal(vec.empty[u8](),vec.empty[u8]()) { return 1; }
+    let first = must_hex("01020304aabbccdd");
+    let same = must_hex("01020304aabbccdd");
+    let different = must_hex("01020304aabbccde");
+    if !crypto.constant_time_equal(first,same) { return 2; }
+    if crypto.constant_time_equal(first,different) { return 3; }
+    if crypto.constant_time_equal(first,must_hex("01020304aabbcc")) { return 4; }
+    if crypto.constant_time_equal(vec.empty[u8](),first) { return 5; }
+    if crypto.constant_time_equal(first,vec.empty[u8]()) { return 6; }
+    if !crypto.constant_time_equal(repeated(0,4096),repeated(0,4096)) { return 7; }
+    if crypto.constant_time_equal(repeated(0,4096),repeated(1,4096)) { return 8; }
+    return 0;
+}
+
+func main() i32 {
+    let hex_result = check_hex();
+    if hex_result != 0 { return 10 + hex_result; }
+    let vectors = check_base64_vectors();
+    if vectors != 0 { return 100 + vectors; }
+    let binary = check_base64_binary_roundtrip();
+    if binary != 0 { return 200 + binary; }
+    let errors = check_base64_errors();
+    if errors != 0 { return 300 + errors; }
+    let sha = check_sha256();
+    if sha != 0 { return 400 + sha; }
+    let hmac = check_hmac();
+    if hmac != 0 { return 500 + hmac; }
+    let constant = check_constant_time_equal();
+    if constant != 0 { return 600 + constant; }
+    return 0;
+}

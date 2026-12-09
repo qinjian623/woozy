@@ -1,6 +1,6 @@
 # Woozy 标准库
 
-标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
+标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set`、`std/hex`、`std/base64`、`std/crypto`、`std/url`、`std/cli`、`std/log`、`std/compress` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
 
 `std/algo`、`std/deque`、`std/heap`、`std/fmt`、`std/regex` 和 `std/csv` 有 Linux Native 用例。`std/csv_io` 和 `std/json_io` 提供 Linux Native 文件读写接口。`std/ffi` 提供托管原生 C FFI 辅助接口，说明见 [FFI 文档](FFI.md)。
 
@@ -385,6 +385,8 @@ Slice 可索引、修改已有元素和遍历；修改会被原 Vec 及其他视
 异步函数返回 `Task[R,E]`，调用时不执行函数体。`spawn` 把任务加入就绪队列，`run`/`run_until` 推进执行器；`await` 只能写在 async 函数里，等待并驱动目标任务，未 spawn 的任务会直接启动，同一个 Task 可重复等待。`sleep`、`readable` 和 `writable` 返回可等待任务，`cancel`、`shutdown`、`finished`、`join` 和 `join_all` 控制等待与取消。完整规则见[async 与 await](CONCURRENCY.md#async-与-await)。
 
 在 Linux Native，`gather(tasks)` 按输入顺序收集结果，成员失败时取消余下任务并等待清理。`or_throw(await group)` 取得成功结果，或把组返回的有类型错误抛给调用者。 [任务组示例](CONCURRENCY.md#等待一组任务)
+
+此外提供基于同一结构化并发 scope 原语实现的组合子：`race(tasks)` 返回最先完成或出错成员的 `RaceOutcome[T, E]`（`Won`/`Failed`/`Empty`），同时取消并等待所有未完成成员清理完毕；`timeout(task, milliseconds)` 返回 `TimeoutOutcome[T, E]`（`Completed`/`Failed`/`TimedOut`），超时取消任务并等待清理；`all_settled(tasks)` 并发执行全部成员并按输入顺序返回 `Vec[Settled[T, E]]`（`Ok`/`Err`/`Cancelled`），不因单个失败取消其他成员。
 
 ## std/option 和 std/result
 
@@ -847,7 +849,7 @@ macOS arm64 上用生成的 Darwin 绑定，将 `stdc++` 换成 `c++`，并把 O
 
 `std/thread.spawn[A](entry func(A) i64, argument A) Thread throws os.Error` 创建线程，`join(worker Thread) i64 throws os.Error` 等待并取得结果。入口必须是无捕获函数，局部变量不能通过闭包带入；需要的数据用参数传入。Thread 不 join 也能继续运行，main 返回会结束整个进程。
 
-`std/sync` 提供 `mutex`、`lock`、`unlock`、`condvar`、`wait`、`notify_one`、`notify_all`，以及 `atomic_i64`、`load`、`store`、`fetch_add`、`compare_exchange`。Mutex 不可递归；错误解锁等误用产生 Panic。共享 Vec 等可变数据仍由程序员用这些同步工具保护，原子引用计数只保护对象存活。
+`std/sync` 提供 `mutex`、`lock`、`unlock`、`condvar`、`wait`、`notify_one`、`notify_all`，以及 `atomic_i64`、`load`、`store`、`fetch_add`、`compare_exchange`。此外还在纯 Woozy 中提供扩展原语：`AtomicBool`（`atomic_bool`、`load_bool`、`store_bool`、`swap_bool`、`compare_exchange_bool`）、`AtomicU64`（`atomic_u64`、`load_u64`、`store_u64`、`fetch_add_u64`、`compare_exchange_u64`）、`Once`（`once`、`call_once`、`is_done`）、`Barrier`（`barrier`、`barrier_wait`）、`Semaphore`（`semaphore`、`acquire`、`try_acquire`、`acquire_for`、`release`、`available_permits`）与 `Locked[T]`（`locked`、`locked_get`、`locked_set`、`locked_with`）。Mutex 不可递归；错误解锁等误用产生 Panic。共享 Vec 等可变数据仍由程序员用这些同步工具保护，原子引用计数只保护对象存活。
 
 两个模块还提供限时等待，时间单位为纳秒，正数使用单调时钟计算等待时限：
 
@@ -1257,6 +1259,23 @@ func main() throws os.Error {
 ## std/json_io
 
 Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, value, mode)` 写紧凑 JSON，`write_file_pretty(path, value, mode)` 写缩进格式。三者负责关闭自己打开的文件。错误为 `Error.Io(os.Error)` 或 `Error.Json(json.Error)`。写入前先完成序列化，编码错误时原文件保持原样。文件写入沿用 `fs.write_text` 的截断方式。
+
+## std/hex、std/base64 和 std/crypto
+
+三者均为纯 Woozy 实现，零额外运行时依赖：
+
+- `std/hex`：`encode(data Vec[u8]) string`、`encode_upper(data Vec[u8]) string`、`decode(input string) Vec[u8] throws Error`（`Error.OddLength`、`Error.InvalidCharacter(usize)`）。
+- `std/base64`：`encode`、`decode`、`encode_url`、`decode_url`、`encode_url_no_pad`、`decode_url_no_pad`（RFC 4648 严格校验填充与非规范尾位，`Error.InvalidLength`、`Error.InvalidCharacter(usize)`、`Error.InvalidPadding`）。
+- `std/crypto`：`sha256(data Vec[u8]) Vec[u8]`、`sha256_hex(data Vec[u8]) string`、`Sha256` 增量流式接口（`sha256_new`、`sha256_update`、`sha256_finalize`）、`hmac_sha256(key Vec[u8], data Vec[u8]) Vec[u8]`、`hmac_sha256_hex(key Vec[u8], data Vec[u8]) string`、`constant_time_equal(a Vec[u8], b Vec[u8]) bool`。
+
+## std/url、std/cli、std/log 和 std/compress
+
+四者均为纯 Woozy 实现，零额外运行时依赖：
+
+- `std/url`：RFC 3986 URL 解析与格式化（`parse`、`format`、`effective_port`、`remove_dot_segments`、`resolve`，支持 IPv6/IPvFuture、空 authority 保留与严格字符校验）、百分号编解码（`percent_encode`、`percent_decode`、`encode_query_component`、`decode_query_component`）及查询串读写（`parse_query`、`format_query`、`query_get`、`query_get_all`）。
+- `std/cli`：显式类型命令行参数、长短选项（含短布尔选项组合与 `--` 终止）、子命令分发与帮助渲染（`FlagSpec`、`CommandSpec`、`Parsed`、`bool_flag`、`value_flag`、`command`、`parse`、`has_flag`、`flag_value`、`flag_values`、`flag_i64`、`render_help`）。
+- `std/log`：分级结构化日志（`Level`、`Format.Text`/`Format.Json`、`Field`/`FieldValue`、`format_record`、`Logger`、`logger`、`stderr_logger`、`set_level`、`enabled`、`log`/`debug`/`info`/`warn`/`error`），支持键值转义与 `sync.Mutex` 线程安全写入。
+- `std/compress`：IEEE `crc32`、RFC 1950 `adler32`、RFC 1951 `deflate_compress`/`deflate_decompress`（支持 Stored/Fixed/Dynamic Huffman 及严格树校验）、RFC 1950 `zlib_*`、RFC 1952 `gzip_*`（支持 `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`），以及带最大输出上限的 `*_decompress_limited` 防解压炸弹接口。
 
 ## 尚未提供
 

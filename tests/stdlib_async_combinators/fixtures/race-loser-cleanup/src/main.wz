@@ -1,0 +1,34 @@
+// A losing member must finish its defer cleanup before race returns. The slow
+// member's sleep is cancelled, so "slow.after" never appears, but
+// "slow.cleanup" is already in the log by the time the caller resumes.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+async func slow(log Vec[string]) i32 {
+    defer { vec.push(log, "slow.cleanup"); }
+    await a.sleep(200);
+    vec.push(log, "slow.after");
+    return 3;
+}
+
+async func fast(log Vec[string]) i32 {
+    defer { vec.push(log, "fast.cleanup"); }
+    await a.sleep(5);
+    return 7;
+}
+
+async func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let outcome = await a.race[i32,Unit]([slow(log), fast(log)]);
+    vec.push(log, "race.returned");
+    switch outcome {
+        case a.RaceOutcome.Won(index, item): io.println(item);
+        case a.RaceOutcome.Failed(index, error): io.println("unexpected.error");
+        case a.RaceOutcome.Empty: io.println("unexpected.empty");
+    }
+    for line in log { io.println(line); }
+    return 0;
+}

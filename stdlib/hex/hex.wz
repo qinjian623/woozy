@@ -1,0 +1,63 @@
+// Hexadecimal encoding and decoding.
+//
+// encode/encode_upper accept arbitrary bytes and never inspect UTF-8.
+// decode accepts both lower- and upper-case ASCII hex digits. It reports bad
+// input through Error instead of Panicking: an odd number of bytes is
+// InvalidLength and the first non-hex byte is InvalidDigit with its byte
+// offset in the input string.
+package hex;
+
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub enum Error { InvalidLength; InvalidDigit(offset usize); }
+
+const LOWER string = "0123456789abcdef";
+const UPPER string = "0123456789ABCDEF";
+
+func encode_digit(value u8, upper bool) string {
+    let index = usize(value);
+    if upper { return UPPER[index:index+1]; }
+    return LOWER[index:index+1];
+}
+
+func decode_digit(value u8) u8 {
+    if value >= 48 && value <= 57 { return value - 48; }
+    if value >= 97 && value <= 102 { return value - 97 + 10; }
+    if value >= 65 && value <= 70 { return value - 65 + 10; }
+    return 0xff;
+}
+
+pub func encode(bytes Vec[u8]) string {
+    return encode_with(bytes,false);
+}
+
+pub func encode_upper(bytes Vec[u8]) string {
+    return encode_with(bytes,true);
+}
+
+func encode_with(bytes Vec[u8], upper bool) string {
+    var output = "";
+    for var index usize = 0; index < vec.len(bytes); index += 1 {
+        let byte = bytes[index];
+        output += encode_digit((byte >> 4) & 0xf,upper);
+        output += encode_digit(byte & 0xf,upper);
+    }
+    return output;
+}
+
+pub func decode(input string) Vec[u8] throws Error {
+    let source = text.bytes(input);
+    let length = vec.len(source);
+    if length % 2 != 0 { throw Error.InvalidLength; }
+    var output = vec.empty[u8]();
+    vec.reserve(output,length / 2);
+    for var index usize = 0; index < length; index += 2 {
+        let high = decode_digit(source[index]);
+        if high == 0xff { throw Error.InvalidDigit(index); }
+        let low = decode_digit(source[index + 1]);
+        if low == 0xff { throw Error.InvalidDigit(index + 1); }
+        vec.push(output,u8((u32(high) << 4) | u32(low)));
+    }
+    return output;
+}

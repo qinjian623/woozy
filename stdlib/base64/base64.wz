@@ -1,0 +1,154 @@
+// Base64 encoding and decoding from RFC 4648.
+//
+// Standard and URL-safe alphabets are separate. The padded forms require the
+// canonical padded length (a multiple of four) and only accept '=' at the end
+// of the final quantum. The raw URL-safe form rejects '=' entirely. Decoding
+// rejects non-zero trailing pad bits, so every accepted input maps back to
+// exactly the bytes that encode would produce. Malformed input is reported as
+// Error and never Panics.
+package base64;
+
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub enum Error { InvalidLength; InvalidByte(offset usize); InvalidPadding; }
+
+const STANDARD string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_SAFE string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const PAD u8 = 61;
+
+func encode_symbol(url bool, value u8) string {
+    let index = usize(value);
+    if url { return URL_SAFE[index:index+1]; }
+    return STANDARD[index:index+1];
+}
+
+pub func encode(bytes Vec[u8]) string {
+    return encode_with(bytes,false,true);
+}
+
+pub func encode_url(bytes Vec[u8]) string {
+    return encode_with(bytes,true,true);
+}
+
+pub func encode_raw_url(bytes Vec[u8]) string {
+    return encode_with(bytes,true,false);
+}
+
+func encode_with(bytes Vec[u8], url bool, padded bool) string {
+    let length = vec.len(bytes);
+    var output = "";
+    let remaining = length % 3;
+    let complete = length - remaining;
+    for var index usize = 0; index < complete; index += 3 {
+        let first = bytes[index];
+        let second = bytes[index + 1];
+        let third = bytes[index + 2];
+        output += encode_symbol(url,first >> 2);
+        output += encode_symbol(url,u8(((u32(first) & 0x03) << 4) |
+                                      (u32(second) >> 4)));
+        output += encode_symbol(url,u8(((u32(second) & 0x0f) << 2) |
+                                      (u32(third) >> 6)));
+        output += encode_symbol(url,third & 0x3f);
+    }
+    if remaining == 1 {
+        let first = bytes[complete];
+        output += encode_symbol(url,first >> 2);
+        output += encode_symbol(url,u8((u32(first) & 0x03) << 4));
+        if padded { output += "=="; }
+    } else if remaining == 2 {
+        let first = bytes[complete];
+        let second = bytes[complete + 1];
+        output += encode_symbol(url,first >> 2);
+        output += encode_symbol(url,u8(((u32(first) & 0x03) << 4) |
+                                      (u32(second) >> 4)));
+        output += encode_symbol(url,u8((u32(second) & 0x0f) << 2));
+        if padded { output += "="; }
+    }
+    return output;
+}
+
+func decode_symbol(value u8, url bool, offset usize) u32 throws Error {
+    if value >= 65 && value <= 90 { return u32(value - 65); }
+    if value >= 97 && value <= 122 { return u32(value - 97) + 26; }
+    if value >= 48 && value <= 57 { return u32(value - 48) + 52; }
+    if url {
+        if value == 45 { return 62; }
+        if value == 95 { return 63; }
+    } else {
+        if value == 43 { return 62; }
+        if value == 47 { return 63; }
+    }
+    throw Error.InvalidByte(offset);
+}
+
+pub func decode(input string) Vec[u8] throws Error {
+    return decode_with(input,false,true);
+}
+
+pub func decode_url(input string) Vec[u8] throws Error {
+    return decode_with(input,true,true);
+}
+
+pub func decode_raw_url(input string) Vec[u8] throws Error {
+    return decode_with(input,true,false);
+}
+
+func decode_with(input string, url bool, padded bool) Vec[u8] throws Error {
+    let source = text.bytes(input);
+    let length = vec.len(source);
+    if length == 0 { return vec.empty[u8](); }
+
+    var padding usize = 0;
+    if padded {
+        if length % 4 != 0 { throw Error.InvalidLength; }
+        if source[length - 1] == PAD {
+            padding = 1;
+            if length >= 2 && source[length - 2] == PAD { padding = 2; }
+        }
+    } else if length % 4 == 1 {
+        throw Error.InvalidLength;
+    }
+
+    let data_end = length - padding;
+    for var index usize = 0; index < data_end; index += 1 {
+        if source[index] == PAD { throw Error.InvalidPadding; }
+    }
+    let remainder = data_end % 4;
+    if remainder == 1 { throw Error.InvalidLength; }
+
+    var output = vec.empty[u8]();
+    vec.reserve(output,(data_end / 4) * 3 + 3);
+    let left = remainder;
+    let complete = data_end - left;
+    for var index usize = 0; index < complete; index += 4 {
+        let first = decode_symbol(source[index],url,index);
+        let second = decode_symbol(source[index + 1],url,index + 1);
+        let third = decode_symbol(source[index + 2],url,index + 2);
+        let fourth = decode_symbol(source[index + 3],url,index + 3);
+        let combined = (first << 18) | (second << 12) |
+                       (third << 6) | fourth;
+        vec.push(output,u8((combined >> 16) & 0xff));
+        vec.push(output,u8((combined >> 8) & 0xff));
+        vec.push(output,u8(combined & 0xff));
+    }
+
+    if left == 2 {
+        let first = decode_symbol(source[complete],url,complete);
+        let second = decode_symbol(source[complete + 1],url,complete + 1);
+        let combined = (first << 6) | second;
+        if (combined & 0x0f) != 0 { throw Error.InvalidPadding; }
+        vec.push(output,u8((combined >> 4) & 0xff));
+    } else if left == 3 {
+        let first = decode_symbol(source[complete],url,complete);
+        let second = decode_symbol(source[complete + 1],url,complete + 1);
+        let third = decode_symbol(source[complete + 2],url,complete + 2);
+        let combined = (first << 12) | (second << 6) | third;
+        if (combined & 0x03) != 0 { throw Error.InvalidPadding; }
+        vec.push(output,u8((combined >> 10) & 0xff));
+        vec.push(output,u8((combined >> 2) & 0xff));
+    }
+    return output;
+}

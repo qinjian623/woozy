@@ -1,0 +1,543 @@
+// Behaviour checks for std/log and std/compress.
+//
+// main returns 0 only when every check passes. A failure returns a unique
+// non-zero code. The program also writes Woozy-produced compressed files so
+// run.py can verify them with CPython's independent zlib/gzip implementation.
+package app;
+
+import "std/compress" as compress;
+import "std/io" as io;
+import "std/log" as log;
+import "std/os" as os;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const E_INVALID_HEADER i32 = 1;
+const E_INVALID_DATA i32 = 2;
+const E_TRUNCATED i32 = 3;
+const E_CHECKSUM i32 = 4;
+const E_LENGTH i32 = 5;
+const E_LIMIT i32 = 6;
+
+func check(actual string, expected string, code i32) i32 {
+    if actual != expected { return code; }
+    return 0;
+}
+
+func bytes_eq(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func text_of(value Vec[u8]) string {
+    try { return text.from_bytes(value); }
+    catch error text.Error { return ""; }
+}
+
+func clone_bytes(source Vec[u8]) Vec[u8] {
+    let out = vec.empty[u8]();
+    for byte in source { vec.push(out, byte); }
+    return out;
+}
+
+func push_bytes(out Vec[u8], values Vec[u8]) {
+    for value in values { vec.push(out, value); }
+}
+
+func error_code(problem compress.Error) i32 {
+    switch problem {
+        case compress.Error.InvalidHeader: return E_INVALID_HEADER;
+        case compress.Error.InvalidData: return E_INVALID_DATA;
+        case compress.Error.Truncated: return E_TRUNCATED;
+        case compress.Error.ChecksumMismatch: return E_CHECKSUM;
+        case compress.Error.LengthMismatch: return E_LENGTH;
+        case compress.Error.OutputLimitExceeded: return E_LIMIT;
+    }
+}
+
+func expect_deflate(data Vec[u8], expected i32) bool {
+    try {
+        let ignored = compress.deflate_decompress(data);
+    } catch error compress.Error {
+        return error_code(error) == expected;
+    }
+    return false;
+}
+
+func expect_zlib(data Vec[u8], expected i32) bool {
+    try {
+        let ignored = compress.zlib_decompress(data);
+    } catch error compress.Error {
+        return error_code(error) == expected;
+    }
+    return false;
+}
+
+func expect_gzip(data Vec[u8], expected i32) bool {
+    try {
+        let ignored = compress.gzip_decompress(data);
+    } catch error compress.Error {
+        return error_code(error) == expected;
+    }
+    return false;
+}
+
+func write_file(path string, data Vec[u8]) throws os.Error {
+    let file = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600);
+    try {
+        os.write_all(file, data);
+    } catch error os.Error {
+        os.close(file);
+        throw error;
+    }
+    os.close(file);
+}
+
+// ---------------------------------------------------------------------------
+// std/log
+// ---------------------------------------------------------------------------
+
+func test_log_levels() i32 {
+    if log.level_name(log.Level.Debug) != "DEBUG" { return 10; }
+    if log.level_name(log.Level.Info) != "INFO" { return 11; }
+    if log.level_name(log.Level.Warn) != "WARN" { return 12; }
+    if log.level_name(log.Level.Error) != "ERROR" { return 13; }
+    if log.level_rank(log.Level.Debug) != 0 { return 14; }
+    if log.level_rank(log.Level.Info) != 1 { return 15; }
+    if log.level_rank(log.Level.Warn) != 2 { return 16; }
+    if log.level_rank(log.Level.Error) != 3 { return 17; }
+    return 0;
+}
+
+func sample_fields() Vec[log.Field] {
+    let fields = vec.empty[log.Field]();
+    vec.push(fields, log.str_field("name", "woozy"));
+    vec.push(fields, log.int_field("n", -42));
+    vec.push(fields, log.uint_field("big", 18446744073709551615));
+    vec.push(fields, log.bool_field("ok", true));
+    return fields;
+}
+
+func test_log_format() i32 {
+    let fields = sample_fields();
+    var code = check(log.format_record(log.Format.Text, log.Level.Info,
+        "hello", fields),
+        "level=INFO msg=hello name=woozy n=-42 big=18446744073709551615 ok=true",
+        20);
+    if code != 0 { return code; }
+    code = check(log.format_record(log.Format.Json, log.Level.Info,
+        "hello world", fields),
+        "{\"level\":\"INFO\",\"msg\":\"hello world\",\"fields\":{\"name\":\"woozy\",\"n\":-42,\"big\":18446744073709551615,\"ok\":true}}",
+        21);
+    if code != 0 { return code; }
+
+    let tricky = "a b\\c\"d\ne\tf\u{01}g\u{e9}";
+    let empty = vec.empty[log.Field]();
+    code = check(log.format_record(log.Format.Text, log.Level.Debug, tricky, empty),
+        "level=DEBUG msg=\"a b\\\\c\\\"d\\ne\\tf\\u0001g\u{e9}\"", 22);
+    if code != 0 { return code; }
+    code = check(log.format_record(log.Format.Json, log.Level.Debug, tricky, empty),
+        "{\"level\":\"DEBUG\",\"msg\":\"a b\\\\c\\\"d\\ne\\tf\\u0001g\u{e9}\",\"fields\":{}}",
+        23);
+    if code != 0 { return code; }
+
+    let controls = vec.empty[log.Field]();
+    code = check(log.format_record(log.Format.Json, log.Level.Warn,
+        "x\u{08}y\u{0c}z", controls),
+        "{\"level\":\"WARN\",\"msg\":\"x\\u0008y\\u000cz\",\"fields\":{}}", 24);
+    if code != 0 { return code; }
+
+    code = check(log.format_record(log.Format.Text, log.Level.Warn, "", controls),
+        "level=WARN msg=\"\"", 25);
+    if code != 0 { return code; }
+
+    let sparse = vec.empty[log.Field]();
+    vec.push(sparse, log.str_field("", ""));
+    vec.push(sparse, log.str_field("quoted", "two words"));
+    code = check(log.format_record(log.Format.Text, log.Level.Error, "x", sparse),
+        "level=ERROR msg=x \"\"=\"\" quoted=\"two words\"", 26);
+    if code != 0 { return code; }
+    code = check(log.format_record(log.Format.Json, log.Level.Error, "x", sparse),
+        "{\"level\":\"ERROR\",\"msg\":\"x\",\"fields\":{\"\":\"\",\"quoted\":\"two words\"}}",
+        27);
+    if code != 0 { return code; }
+
+    let keys = vec.empty[log.Field]();
+    vec.push(keys, log.str_field("a\nb", "x"));
+    vec.push(keys, log.str_field("a b", "x"));
+    vec.push(keys, log.str_field("a=b", "x"));
+    vec.push(keys, log.str_field("a\"b", "x"));
+    vec.push(keys, log.str_field("a\\b", "x"));
+    vec.push(keys, log.str_field("", "x"));
+    vec.push(keys, log.str_field("http.method", "GET"));
+    vec.push(keys, log.str_field("user_id", "7"));
+    let keyed = log.format_record(log.Format.Text, log.Level.Info, "m", keys);
+    code = check(keyed,
+        "level=INFO msg=m \"a\\nb\"=x \"a b\"=x \"a=b\"=x \"a\\\"b\"=x \"a\\\\b\"=x \"\"=x http.method=GET user_id=7",
+        28);
+    if code != 0 { return code; }
+    if text.contains(keyed, "\n") { return 29; }
+    if text.contains(keyed, "\t") { return 29; }
+    return 0;
+}
+
+func test_log_pipe() i32 throws os.Error {
+    let empty = vec.empty[log.Field]();
+    let pipe = os.pipe(0);
+    let logger = log.logger(pipe.write_end, log.Level.Debug, log.Format.Text);
+    log.debug(logger, "first", empty);
+    log.info(logger, "second", empty);
+    let alias = logger;
+    log.set_level(alias, log.Level.Warn);
+    if log.enabled(logger, log.Level.Info) { return 30; }
+    if !log.enabled(logger, log.Level.Warn) { return 31; }
+    log.info(logger, "filtered", empty);
+    log.warn(logger, "third", empty);
+    log.set_level(logger, log.Level.Error);
+    log.warn(logger, "filtered-too", empty);
+    log.error(logger, "fourth", empty);
+    os.close(pipe.write_end);
+    let actual = io.read_text(pipe.read_end);
+    os.close(pipe.read_end);
+    let expected = "level=DEBUG msg=first\nlevel=INFO msg=second\nlevel=WARN msg=third\nlevel=ERROR msg=fourth\n";
+    if actual != expected { return 32; }
+    return 0;
+}
+
+func test_log_json_pipe() i32 throws os.Error {
+    let fields = vec.empty[log.Field]();
+    vec.push(fields, log.str_field("text", "a b"));
+    vec.push(fields, log.int_field("n", 7));
+    let pipe = os.pipe(0);
+    let logger = log.stderr_logger(log.Level.Info, log.Format.Json);
+    log.set_level(logger, log.Level.Info);
+    let sink = log.logger(pipe.write_end, log.Level.Info, log.Format.Json);
+    log.info(sink, "line\nbreak", fields);
+    os.close(pipe.write_end);
+    let actual = io.read_text(pipe.read_end);
+    os.close(pipe.read_end);
+    let expected = "{\"level\":\"INFO\",\"msg\":\"line\\nbreak\",\"fields\":{\"text\":\"a b\",\"n\":7}}\n";
+    if actual != expected { return 40; }
+    if !log.enabled(logger, log.Level.Error) { return 41; }
+    if log.enabled(logger, log.Level.Debug) { return 42; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// std/compress
+// ---------------------------------------------------------------------------
+
+func test_hashes() i32 {
+    let digits = text.bytes("123456789");
+    if compress.crc32(digits) != 0xCBF43926 { return 50; }
+    let empty = vec.empty[u8]();
+    if compress.crc32(empty) != 0 { return 51; }
+    let wiki = text.bytes("Wikipedia");
+    if compress.adler32(wiki) != 0x11E60398 { return 52; }
+    if compress.adler32(empty) != 1 { return 53; }
+    return 0;
+}
+
+func roundtrip(data Vec[u8], code i32) i32 {
+    let deflated = compress.deflate_compress(data);
+    try {
+        if !bytes_eq(compress.deflate_decompress(deflated), data) { return code; }
+        let zlibbed = compress.zlib_compress(data);
+        if !bytes_eq(compress.zlib_decompress(zlibbed), data) { return code + 1; }
+        let gzipped = compress.gzip_compress(data);
+        if !bytes_eq(compress.gzip_decompress(gzipped), data) { return code + 2; }
+    } catch error compress.Error { return code + 100; }
+    return 0;
+}
+
+func pseudo_block(size usize) Vec[u8] {
+    let out = vec.empty[u8]();
+    var state u64 = 0x123456789ABCDEF;
+    for var index usize = 0; index < size; index += 1 {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        vec.push(out, u8((state >> 33) & 255));
+    }
+    return out;
+}
+
+func repeated_text(count usize) Vec[u8] {
+    let out = vec.empty[u8]();
+    for var index usize = 0; index < count; index += 1 {
+        vec.push(out, u8(97 + (index % 7)));
+    }
+    return out;
+}
+
+func binary_payload() Vec[u8] {
+    let out = vec.empty[u8]();
+    for var index usize = 0; index < 4096; index += 1 {
+        vec.push(out, u8(index & 255));
+    }
+    return out;
+}
+
+func test_roundtrips() i32 {
+    let empty = vec.empty[u8]();
+    var code = roundtrip(empty, 60);
+    if code != 0 { return code; }
+    code = roundtrip(text.bytes("a"), 70);
+    if code != 0 { return code; }
+    code = roundtrip(text.bytes("the quick brown fox jumps over the lazy dog"), 80);
+    if code != 0 { return code; }
+
+    let big = repeated_text(12000);
+    let deflated = compress.deflate_compress(big);
+    if vec.len(deflated) >= vec.len(big) / 4 { return 90; }
+    let zlibbed = compress.zlib_compress(big);
+    if vec.len(zlibbed) >= vec.len(big) / 4 { return 91; }
+    let gzipped = compress.gzip_compress(big);
+    if vec.len(gzipped) >= vec.len(big) / 4 { return 92; }
+    code = roundtrip(big, 93);
+    if code != 0 { return code; }
+
+    code = roundtrip(binary_payload(), 100);
+    if code != 0 { return code; }
+
+    let noise = pseudo_block(8192);
+    let noise_deflated = compress.deflate_compress(noise);
+    if vec.len(noise_deflated) > vec.len(noise) + 64 { return 110; }
+    code = roundtrip(noise, 111);
+    if code != 0 { return code; }
+    return 0;
+}
+
+func test_vectors() i32 {
+    let payload = text.bytes(text.repeat("abcdefghij", 1000));
+    let fixed_payload = text.bytes("hello world");
+    let stored_payload = text.bytes("stored block payload");
+    try {
+        if !bytes_eq(compress.deflate_decompress(raw_dynamic()), payload) { return 120; }
+        if !bytes_eq(compress.zlib_decompress(zlib_dynamic()), payload) { return 121; }
+        if !bytes_eq(compress.gzip_decompress(gzip_fname()), payload) { return 122; }
+        if !bytes_eq(compress.gzip_decompress(gzip_all_optional()), payload) { return 123; }
+        if !bytes_eq(compress.deflate_decompress(raw_stored()), stored_payload) { return 124; }
+        if !bytes_eq(compress.zlib_decompress(zlib_stored()), stored_payload) { return 125; }
+        if !bytes_eq(compress.deflate_decompress(raw_fixed()), fixed_payload) { return 126; }
+        let one_zero = vec.empty[u8]();
+        vec.push(one_zero, 0);
+        if !bytes_eq(compress.deflate_decompress(dynamic_zero_distance()),
+            one_zero) { return 127; }
+        if !bytes_eq(compress.deflate_decompress(dynamic_single_distance()),
+            text.bytes("AAAA")) { return 128; }
+    } catch error compress.Error { return 129; }
+    return 0;
+}
+
+func test_errors() i32 {
+    let payload = text.bytes(text.repeat("abcdefghij", 1000));
+    let dynamic = raw_dynamic();
+    let gzip_all = gzip_all_optional();
+    let bad_hcrc = gzip_bad_hcrc();
+
+    let empty = vec.empty[u8]();
+    if !expect_deflate(empty, E_TRUNCATED) { return 130; }
+    let invalid_type = vec.empty[u8]();
+    vec.push(invalid_type, 7);
+    if !expect_deflate(invalid_type, E_INVALID_DATA) { return 131; }
+    if !expect_deflate(dynamic[0:vec.len(dynamic) / 2], E_TRUNCATED) { return 132; }
+    if !expect_deflate(dynamic_bad_hlit(), E_INVALID_DATA) { return 133; }
+    if !expect_deflate(dynamic_bad_hdist(), E_INVALID_DATA) { return 134; }
+    if !expect_deflate(dynamic_no_end_of_block(), E_INVALID_DATA) { return 135; }
+    if !expect_deflate(dynamic_incomplete_literal(), E_INVALID_DATA) { return 136; }
+    if !expect_deflate(dynamic_incomplete_code_length(), E_INVALID_DATA) { return 137; }
+
+    let zlib_source = compress.zlib_compress(payload);
+    let bad_header = clone_bytes(zlib_source);
+    bad_header[0] = 0x79;
+    if !expect_zlib(bad_header, E_INVALID_HEADER) { return 140; }
+    let bad_fcheck = clone_bytes(zlib_source);
+    bad_fcheck[1] = bad_fcheck[1] ^ 1;
+    if !expect_zlib(bad_fcheck, E_INVALID_HEADER) { return 141; }
+    let bad_adler = clone_bytes(zlib_source);
+    let adler_index = vec.len(bad_adler) - 1;
+    bad_adler[adler_index] = bad_adler[adler_index] ^ 1;
+    if !expect_zlib(bad_adler, E_CHECKSUM) { return 142; }
+    if !expect_zlib(zlib_source[0:4], E_TRUNCATED) { return 143; }
+    let dictionary = clone_bytes(zlib_source);
+    dictionary[1] = 0x20;
+    if !expect_zlib(dictionary, E_INVALID_HEADER) { return 144; }
+
+    let gzip_source = compress.gzip_compress(payload);
+    let bad_magic = clone_bytes(gzip_source);
+    bad_magic[0] = 0;
+    if !expect_gzip(bad_magic, E_INVALID_HEADER) { return 150; }
+    let bad_method = clone_bytes(gzip_source);
+    bad_method[2] = 9;
+    if !expect_gzip(bad_method, E_INVALID_HEADER) { return 151; }
+    let bad_flags = clone_bytes(gzip_source);
+    bad_flags[3] = bad_flags[3] | 0x20;
+    if !expect_gzip(bad_flags, E_INVALID_HEADER) { return 152; }
+    if !expect_gzip(gzip_source[0:8], E_TRUNCATED) { return 153; }
+    let bad_crc = clone_bytes(gzip_source);
+    let crc_index = vec.len(bad_crc) - 8;
+    bad_crc[crc_index] = bad_crc[crc_index] ^ 1;
+    if !expect_gzip(bad_crc, E_CHECKSUM) { return 154; }
+    let bad_size = clone_bytes(gzip_source);
+    let size_index = vec.len(bad_size) - 4;
+    bad_size[size_index] = bad_size[size_index] ^ 1;
+    if !expect_gzip(bad_size, E_LENGTH) { return 155; }
+    if !expect_gzip(bad_hcrc, E_CHECKSUM) { return 156; }
+    try {
+        if !bytes_eq(compress.gzip_decompress(gzip_all), payload) { return 157; }
+    } catch error compress.Error { return 158; }
+    return 0;
+}
+
+func test_limits() i32 {
+    let payload = repeated_text(12000);
+    let deflated = compress.deflate_compress(payload);
+    let zlibbed = compress.zlib_compress(payload);
+    let gzipped = compress.gzip_compress(payload);
+    try {
+        if !bytes_eq(compress.deflate_decompress_limited(deflated,
+            vec.len(payload)), payload) { return 160; }
+        if !bytes_eq(compress.zlib_decompress_limited(zlibbed,
+            vec.len(payload)), payload) { return 161; }
+        if !bytes_eq(compress.gzip_decompress_limited(gzipped,
+            vec.len(payload)), payload) { return 162; }
+    } catch error compress.Error { return 163; }
+    if !expect_deflate_limited(deflated, 100, E_LIMIT) { return 164; }
+    if !expect_zlib_limited(zlibbed, 100, E_LIMIT) { return 165; }
+    if !expect_gzip_limited(gzipped, 100, E_LIMIT) { return 166; }
+    return 0;
+}
+
+func expect_deflate_limited(data Vec[u8], maximum usize, expected i32) bool {
+    try {
+        let ignored = compress.deflate_decompress_limited(data, maximum);
+    } catch error compress.Error {
+        return error_code(error) == expected;
+    }
+    return false;
+}
+
+func expect_zlib_limited(data Vec[u8], maximum usize, expected i32) bool {
+    try {
+        let ignored = compress.zlib_decompress_limited(data, maximum);
+    } catch error compress.Error {
+        return error_code(error) == expected;
+    }
+    return false;
+}
+
+func expect_gzip_limited(data Vec[u8], maximum usize, expected i32) bool {
+    try {
+        let ignored = compress.gzip_decompress_limited(data, maximum);
+    } catch error compress.Error {
+        return error_code(error) == expected;
+    }
+    return false;
+}
+
+func mixed_payload() Vec[u8] {
+    let block = pseudo_block(1024);
+    let out = vec.empty[u8]();
+    for var round usize = 0; round < 20; round += 1 {
+        push_bytes(out, block);
+    }
+    return out;
+}
+
+
+func pseudo_low_block(size usize) Vec[u8] {
+    let out = vec.empty[u8]();
+    var state u64 = 0x123456789ABCDEF;
+    for var index usize = 0; index < size; index += 1 {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        vec.push(out, u8((state >> 33) & 127));
+    }
+    return out;
+}
+
+func distance_payload() Vec[u8] {
+    let out = pseudo_low_block(33000);
+    let distances Vec[usize] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49,
+        65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073,
+        4097, 6145, 8193, 12289, 16385, 24577, 32768];
+    let lengths Vec[usize] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17,
+        19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195,
+        227, 258];
+    for var index usize = 0; index < vec.len(distances); index += 1 {
+        let distance = distances[index];
+        let length = lengths[index % vec.len(lengths)];
+        for var offset usize = 0; offset < length; offset += 1 {
+            let source = vec.len(out) - distance;
+            vec.push(out, out[source]);
+        }
+        for var marker usize = 0; marker < 5; marker += 1 {
+            vec.push(out, u8((index * 17 + marker * 31 + 7) & 255));
+        }
+    }
+    return out;
+}
+
+func write_woozy_outputs(name string, payload Vec[u8]) i32 throws os.Error {
+    let deflated = compress.deflate_compress(payload);
+    let zlibbed = compress.zlib_compress(payload);
+    let gzipped = compress.gzip_compress(payload);
+    try {
+        if !bytes_eq(compress.deflate_decompress(deflated), payload) { return 170; }
+        if !bytes_eq(compress.zlib_decompress(zlibbed), payload) { return 171; }
+        if !bytes_eq(compress.gzip_decompress(gzipped), payload) { return 172; }
+    } catch error compress.Error { return 173; }
+    write_file(name + ".payload", payload);
+    write_file(name + ".deflate", deflated);
+    write_file(name + ".zlib", zlibbed);
+    write_file(name + ".gz", gzipped);
+    return 0;
+}
+
+func test_cross_tool_output() i32 throws os.Error {
+    let first = repeated_text(12000);
+    var code = write_woozy_outputs("woozy_A", first);
+    if code != 0 { return code; }
+    let second = mixed_payload();
+    code = write_woozy_outputs("woozy_B", second);
+    if code != 0 { return code; }
+    let third = vec.empty[u8]();
+    for var round usize = 0; round < 50; round += 1 {
+        push_bytes(third, binary_payload());
+    }
+    code = write_woozy_outputs("woozy_C", third);
+    if code != 0 { return code; }
+    let fourth = distance_payload();
+    let fourth_deflated = compress.deflate_compress(fourth);
+    if vec.len(fourth_deflated) + 1000 >= vec.len(fourth) { return 174; }
+    code = write_woozy_outputs("woozy_D", fourth);
+    if code != 0 { return code; }
+    return 0;
+}
+
+func main() i32 {
+    try {
+        var code = test_log_levels();
+        if code != 0 { return code; }
+        code = test_log_format();
+        if code != 0 { return code; }
+        code = test_log_pipe();
+        if code != 0 { return code; }
+        code = test_log_json_pipe();
+        if code != 0 { return code; }
+        code = test_hashes();
+        if code != 0 { return code; }
+        code = test_roundtrips();
+        if code != 0 { return code; }
+        code = test_vectors();
+        if code != 0 { return code; }
+        code = test_errors();
+        if code != 0 { return code; }
+        code = test_limits();
+        if code != 0 { return code; }
+        code = test_cross_tool_output();
+        if code != 0 { return code; }
+    } catch error os.Error { return 900; }
+    return 0;
+}

@@ -1,0 +1,26 @@
+// The fastest member wins the race even when it is last in input order. The
+// winner index is reported so the caller knows which Task settled first.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+
+async func value(item i32, delay i64) i32 {
+    await a.sleep(delay);
+    return item;
+}
+
+async func main() i32 throws os.Error {
+    let outcome = await a.race[i32,Unit]([
+        value(3, 200),
+        value(7, 5)]);
+    switch outcome {
+        case a.RaceOutcome.Won(index, item): {
+            io.println(index);
+            io.println(item);
+        }
+        case a.RaceOutcome.Failed(index, error): io.println("unexpected.error");
+        case a.RaceOutcome.Empty: io.println("unexpected.empty");
+    }
+    return 0;
+}

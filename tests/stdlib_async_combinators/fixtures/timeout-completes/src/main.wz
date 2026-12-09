@@ -1,0 +1,21 @@
+// The member finishes before the deadline, so the timeout reports its value
+// and cancels the timer instead of waiting for it.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+
+async func value(item i32, delay i64) i32 {
+    await a.sleep(delay);
+    return item;
+}
+
+async func main() i32 throws os.Error {
+    let outcome = await a.timeout[i32,Unit](value(42, 5), 200);
+    switch outcome {
+        case a.TimeoutOutcome.Completed(item): io.println(item);
+        case a.TimeoutOutcome.Failed(error): io.println("unexpected.failed");
+        case a.TimeoutOutcome.TimedOut: io.println("unexpected.timeout");
+    }
+    return 0;
+}

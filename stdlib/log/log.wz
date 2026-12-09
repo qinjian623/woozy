@@ -1,0 +1,308 @@
+// Structured, leveled logging with text and RFC 8259 JSON encodings.
+//
+// A Logger is a copy-shared handle: copies of one Logger value refer to the
+// same mutex, file, minimum level slot, and format. Concurrent writers are
+// serialized, so each record is written with one os.write_all_text call while
+// holding the mutex and records never interleave.
+//
+// format_record never adds a trailing newline and never mutates the logger.
+// log writes exactly one record followed by LF. The Text format quotes a
+// message or string value when it is empty or contains a space, quote,
+// backslash, or control byte; inside quotes backslash, quote, LF, CR, and TAB
+// use the conventional escapes and other control bytes use \u00XX. The JSON
+// format always emits a single-line object and escapes every code point below
+// U+0020 as required by RFC 8259.
+package log;
+
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/sync" as sync;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub enum Level {
+    Debug;
+    Info;
+    Warn;
+    Error;
+}
+
+pub enum Format {
+    Text;
+    Json;
+}
+
+pub enum FieldValue {
+    Str(value string);
+    Int(value i64);
+    Uint(value u64);
+    Bool(value bool);
+}
+
+pub struct Field {
+    pub key string;
+    pub value FieldValue;
+}
+
+pub func str_field(key string, value string) Field {
+    return Field(key: key, value: FieldValue.Str(value));
+}
+
+pub func int_field(key string, value i64) Field {
+    return Field(key: key, value: FieldValue.Int(value));
+}
+
+pub func uint_field(key string, value u64) Field {
+    return Field(key: key, value: FieldValue.Uint(value));
+}
+
+pub func bool_field(key string, value bool) Field {
+    return Field(key: key, value: FieldValue.Bool(value));
+}
+
+pub func level_name(level Level) string {
+    switch level {
+        case Level.Debug: return "DEBUG";
+        case Level.Info: return "INFO";
+        case Level.Warn: return "WARN";
+        case Level.Error: return "ERROR";
+    }
+}
+
+pub func level_rank(level Level) i32 {
+    switch level {
+        case Level.Debug: return 0;
+        case Level.Info: return 1;
+        case Level.Warn: return 2;
+        case Level.Error: return 3;
+    }
+}
+
+func append_bytes(out Vec[u8], value string) {
+    let count = text.byte_len(value);
+    if count != 0 { text.append_byte_range(out, value, 0, count); }
+}
+
+func append_byte(out Vec[u8], value u8) {
+    vec.push(out, value);
+}
+
+const CHAR_QUOTE u8 = 34;
+const CHAR_BACKSLASH u8 = 92;
+const CHAR_LF u8 = 10;
+const CHAR_CR u8 = 13;
+const CHAR_TAB u8 = 9;
+const HEX_DIGITS string = "0123456789abcdef";
+
+func append_hex_byte(out Vec[u8], value u8) {
+    append_byte(out, text.byte_at(HEX_DIGITS, usize(value >> 4)));
+    append_byte(out, text.byte_at(HEX_DIGITS, usize(value & 15)));
+}
+
+func text_needs_quotes(value string) bool {
+    let count = text.byte_len(value);
+    if count == 0 { return true; }
+    for var index usize = 0; index < count; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte <= 32 || byte == CHAR_QUOTE || byte == CHAR_BACKSLASH || byte == 127 {
+            return true;
+        }
+    }
+    return false;
+}
+
+func append_text_escaped(out Vec[u8], value string) {
+    let count = text.byte_len(value);
+    append_byte(out, CHAR_QUOTE);
+    for var index usize = 0; index < count; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == CHAR_BACKSLASH {
+            append_bytes(out, "\\\\");
+        } else if byte == CHAR_QUOTE {
+            append_bytes(out, "\\\"");
+        } else if byte == CHAR_LF {
+            append_bytes(out, "\\n");
+        } else if byte == CHAR_CR {
+            append_bytes(out, "\\r");
+        } else if byte == CHAR_TAB {
+            append_bytes(out, "\\t");
+        } else if byte < 32 || byte == 127 {
+            append_bytes(out, "\\u00");
+            append_hex_byte(out, byte);
+        } else {
+            append_byte(out, byte);
+        }
+    }
+    append_byte(out, CHAR_QUOTE);
+}
+
+func append_text_value(out Vec[u8], value string) {
+    if !text_needs_quotes(value) {
+        append_bytes(out, value);
+        return;
+    }
+    append_text_escaped(out, value);
+}
+
+// Field keys use the same quoting/escaping as text values, plus '=' because a
+// raw '=' would make the key/value boundary ambiguous. Normal identifiers and
+// dotted names remain unquoted.
+func text_key_needs_quotes(value string) bool {
+    if text_needs_quotes(value) { return true; }
+    let count = text.byte_len(value);
+    for var index usize = 0; index < count; index += 1 {
+        if text.byte_at(value, index) == 61 { return true; }
+    }
+    return false;
+}
+
+func append_text_key(out Vec[u8], value string) {
+    if !text_key_needs_quotes(value) {
+        append_bytes(out, value);
+        return;
+    }
+    append_text_escaped(out, value);
+}
+
+func append_json_escaped(out Vec[u8], value string) {
+    let count = text.byte_len(value);
+    append_byte(out, CHAR_QUOTE);
+    for var index usize = 0; index < count; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == CHAR_BACKSLASH {
+            append_bytes(out, "\\\\");
+        } else if byte == CHAR_QUOTE {
+            append_bytes(out, "\\\"");
+        } else if byte == CHAR_LF {
+            append_bytes(out, "\\n");
+        } else if byte == CHAR_CR {
+            append_bytes(out, "\\r");
+        } else if byte == CHAR_TAB {
+            append_bytes(out, "\\t");
+        } else if byte < 32 {
+            append_bytes(out, "\\u00");
+            append_hex_byte(out, byte);
+        } else {
+            append_byte(out, byte);
+        }
+    }
+    append_byte(out, CHAR_QUOTE);
+}
+
+func append_bool(out Vec[u8], value bool) {
+    if value { append_bytes(out, "true"); } else { append_bytes(out, "false"); }
+}
+
+func append_field_text(out Vec[u8], field Field) {
+    append_text_key(out, field.key);
+    append_byte(out, 61);
+    switch field.value {
+        case FieldValue.Str(value): append_text_value(out, value);
+        case FieldValue.Int(value): append_bytes(out, strconv.format_i64(value));
+        case FieldValue.Uint(value): append_bytes(out, strconv.format_u64(value));
+        case FieldValue.Bool(value): append_bool(out, value);
+    }
+}
+
+func append_field_json(out Vec[u8], field Field) {
+    append_json_escaped(out, field.key);
+    append_byte(out, 58);
+    switch field.value {
+        case FieldValue.Str(value): append_json_escaped(out, value);
+        case FieldValue.Int(value): append_bytes(out, strconv.format_i64(value));
+        case FieldValue.Uint(value): append_bytes(out, strconv.format_u64(value));
+        case FieldValue.Bool(value): append_bool(out, value);
+    }
+}
+
+func finish(out Vec[u8]) string {
+    try { return text.from_bytes(out); }
+    catch error text.Error { return ""; }
+}
+
+// format_record renders one record without a trailing newline. Text records
+// look like `level=INFO msg=started count=3`; JSON records always look like
+// {"level":"INFO","msg":"started","fields":{"count":3}}.
+pub func format_record(format Format, level Level, message string, fields Vec[Field]) string {
+    let out = vec.empty[u8]();
+    switch format {
+        case Format.Text: {
+            append_bytes(out, "level=");
+            append_bytes(out, level_name(level));
+            append_bytes(out, " msg=");
+            append_text_value(out, message);
+            for field in fields {
+                append_byte(out, 32);
+                append_field_text(out, field);
+            }
+        }
+        case Format.Json: {
+            append_bytes(out, "{\"level\":");
+            append_json_escaped(out, level_name(level));
+            append_bytes(out, ",\"msg\":");
+            append_json_escaped(out, message);
+            append_bytes(out, ",\"fields\":{");
+            var first = true;
+            for field in fields {
+                if first { first = false; } else { append_byte(out, 44); }
+                append_field_json(out, field);
+            }
+            append_bytes(out, "}}");
+        }
+    }
+    return finish(out);
+}
+
+pub struct Logger {
+    mutex sync.Mutex;
+    file os.File;
+    // A one-element Vec is the shared minimum-level slot. Vec handles are
+    // shared by copies, unlike a plain scalar field.
+    level_slot Vec[Level];
+    format Format;
+}
+
+pub func logger(file os.File, min_level Level, format Format) Logger {
+    return Logger(mutex: sync.mutex(), file: file,
+        level_slot: vec.make[Level](1, min_level), format: format);
+}
+
+pub func stderr_logger(min_level Level, format Format) Logger {
+    return logger(os.stderr(), min_level, format);
+}
+
+pub func set_level(l Logger, min_level Level) {
+    sync.lock(l.mutex);
+    defer { sync.unlock(l.mutex); }
+    l.level_slot[0] = min_level;
+}
+
+pub func enabled(l Logger, level Level) bool {
+    sync.lock(l.mutex);
+    defer { sync.unlock(l.mutex); }
+    return level_rank(level) >= level_rank(l.level_slot[0]);
+}
+
+pub func log(l Logger, level Level, message string, fields Vec[Field]) throws os.Error {
+    sync.lock(l.mutex);
+    defer { sync.unlock(l.mutex); }
+    if level_rank(level) < level_rank(l.level_slot[0]) { return; }
+    let line = format_record(l.format, level, message, fields);
+    os.write_all_text(l.file, line + "\n");
+}
+
+pub func debug(l Logger, message string, fields Vec[Field]) throws os.Error {
+    log(l, Level.Debug, message, fields);
+}
+
+pub func info(l Logger, message string, fields Vec[Field]) throws os.Error {
+    log(l, Level.Info, message, fields);
+}
+
+pub func warn(l Logger, message string, fields Vec[Field]) throws os.Error {
+    log(l, Level.Warn, message, fields);
+}
+
+pub func error(l Logger, message string, fields Vec[Field]) throws os.Error {
+    log(l, Level.Error, message, fields);
+}

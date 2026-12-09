@@ -1,0 +1,27 @@
+// The deadline expires first. The slow member is cancelled and its defer
+// cleanup has run before the caller observes TimedOut.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+async func slow(log Vec[string]) i32 {
+    defer { vec.push(log, "slow.cleanup"); }
+    await a.sleep(300);
+    vec.push(log, "slow.after");
+    return 9;
+}
+
+async func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let outcome = await a.timeout[i32,Unit](slow(log), 10);
+    vec.push(log, "timeout.returned");
+    switch outcome {
+        case a.TimeoutOutcome.Completed(item): io.println("unexpected.completed");
+        case a.TimeoutOutcome.Failed(error): io.println("unexpected.failed");
+        case a.TimeoutOutcome.TimedOut: io.println("timed-out");
+    }
+    for line in log { io.println(line); }
+    return 0;
+}

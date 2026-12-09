@@ -1,0 +1,31 @@
+// Cancelling the race Task itself must cancel and drain every enrolled member,
+// then propagate cancellation instead of a race outcome.
+package app;
+import "std/async" as a;
+import "std/io" as io;
+import "std/os" as os;
+import "std/vec" as vec;
+
+async func child(name string, delay i64, log Vec[string]) i32 {
+    defer { vec.push(log, name + ".cleanup"); }
+    await a.sleep(delay);
+    vec.push(log, name + ".after");
+    return 0;
+}
+
+func main() i32 throws os.Error {
+    let log = vec.empty[string]();
+    let group = a.race[i32,Unit]([
+        child("a", 100, log),
+        child("b", 100, log),
+        child("c", 100, log)]);
+    a.spawn(group);
+    a.run_until(a.sleep(5));
+
+    a.cancel(group);
+    a.run_until(group);
+
+    io.println(a.finished(group));
+    for line in log { io.println(line); }
+    return 0;
+}
