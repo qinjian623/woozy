@@ -1,0 +1,1115 @@
+// Public API documentation generator over the shared front end.
+//
+// This package is deliberately lightweight: it imports the shared lexer,
+// parser, model, source and manifest modules plus std/*, so a documentation
+// build never needs sema, HIR, native lowering or the CLI package.
+//
+// Documented items are exactly the public surface of one package:
+// * `pub` top-level func/async func, struct, enum, trait, const and var,
+// * `pub` fields of public structs (private fields stay hidden),
+// * every enum variant, because variants of a public enum are its surface,
+// * every method of a public trait, because trait members are the contract,
+// * `pub` methods inside any impl block, with the block header as the owner.
+//
+// Doc comments come from the token trivia, never from a spelling search:
+// a `///` or `//` comment line attaches only when the comment block ends on
+// the line directly above the declaration. A blank line, a block comment, or
+// a comment that follows code on the same line detaches the block. One space
+// after the comment marker is removed; the remaining indentation is kept so
+// fenced code samples survive.
+//
+// Package documentation is the leading `//!` block of the first token, and
+// falls back to plain comments attached directly above `package`.
+package docgen;
+
+import "app/wzcc/lexer" as lexer;
+import "app/wzcc/manifest" as manifest;
+import "app/wzcc/model" as model;
+import "app/wzcc/parser" as parser;
+import "app/wzcc/source" as source;
+import "std/fs" as fs;
+import "std/option" as option;
+import "std/os" as os;
+import "std/sort" as sort;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Frozen AstKind ordinals published by app/wzcc/model.
+const AST_PACKAGE u32 = 1;
+const AST_BINDING u32 = 3;
+const AST_FUNCTION u32 = 4;
+const AST_STRUCT u32 = 5;
+const AST_ENUM u32 = 6;
+const AST_TRAIT u32 = 7;
+const AST_IMPL u32 = 8;
+const AST_FIELD u32 = 9;
+const AST_VARIANT u32 = 10;
+const AST_ASYNC u32 = 13;
+
+// Frozen TriviaKind ordinals: 0 whitespace, 1 line comment, 2 block comment.
+const TRIVIA_WHITESPACE u32 = 0;
+const TRIVIA_LINE_COMMENT u32 = 1;
+
+// Token kind ordinal for identifiers.
+const TOKEN_IDENTIFIER u32 = 1;
+
+pub struct DocField {
+    pub name string;
+    pub signature string;
+    pub doc string;
+    pub is_public bool;
+    pub line usize;
+}
+
+pub struct DocVariant {
+    pub name string;
+    pub signature string;
+    pub doc string;
+    pub line usize;
+}
+
+pub struct DocMethod {
+    pub name string;
+    pub signature string;
+    pub doc string;
+    pub is_async bool;
+    pub is_public bool;
+    pub line usize;
+}
+
+pub struct DocItem {
+    pub kind string;
+    pub name string;
+    pub signature string;
+    pub doc string;
+    pub is_async bool;
+    pub line usize;
+    pub fields Vec[DocField];
+    pub variants Vec[DocVariant];
+    pub methods Vec[DocMethod];
+}
+
+pub struct FileDoc {
+    pub path string;
+    pub package_name string;
+    pub package_doc string;
+    pub items Vec[DocItem];
+    pub diagnostics Vec[string];
+    pub valid bool;
+}
+
+pub struct ModuleDoc {
+    pub name string;
+    pub package_name string;
+    pub doc string;
+    pub files Vec[FileDoc];
+    pub items Vec[DocItem];
+}
+
+pub struct ProjectDoc {
+    pub package_name string;
+    pub modules Vec[ModuleDoc];
+    pub module_count usize;
+    pub item_count usize;
+}
+
+pub struct DocSummary {
+    pub ok bool;
+    pub error string;
+    pub module_count usize;
+    pub item_count usize;
+    pub written_files Vec[string];
+}
+
+// One discovered source file and the directory, relative to package
+// source_root, that names its logical module.
+struct SourceFile {
+    dir string;
+    path string;
+}
+
+func os_text(problem os.Error) string {
+    switch problem {
+        case os.Error.Interrupted(code, completed):
+            return "os error " + format_usize(usize(code));
+        case os.Error.WouldBlock(code, completed):
+            return "os error " + format_usize(usize(code));
+        case os.Error.System(code, completed):
+            return "os error " + format_usize(usize(code));
+        case os.Error.NoProgress(completed):
+            return "no progress";
+    }
+}
+
+func new_item(kind string, name string, signature string, doc string,
+              is_async bool, line usize) DocItem {
+    return DocItem(kind: kind, name: name, signature: signature, doc: doc,
+        is_async: is_async, line: line, fields: vec.empty[DocField](),
+        variants: vec.empty[DocVariant](), methods: vec.empty[DocMethod]());
+}
+
+func new_file_doc(path string) FileDoc {
+    return FileDoc(path: path, package_name: "", package_doc: "",
+        items: vec.empty[DocItem](), diagnostics: vec.empty[string](),
+        valid: false);
+}
+
+func token_text(parsed model.ParseResult, index usize) string {
+    if index >= vec.len(parsed.lexed.tokens) { return ""; }
+    return parsed.lexed.tokens[index].spelling;
+}
+
+func token_is(parsed model.ParseResult, index usize, value string) bool {
+    if index >= vec.len(parsed.lexed.tokens) { return false; }
+    return parsed.lexed.tokens[index].spelling == value;
+}
+
+func node_kind(parsed model.ParseResult, index usize) u32 {
+    if index >= vec.len(parsed.nodes) { return 0; }
+    return model.ast_kind_id(parsed.nodes[index].kind);
+}
+
+func newline_count(value string) usize {
+    var count usize = 0;
+    for byte in text.bytes(value) {
+        if byte == 10 { count += 1; }
+    }
+    return count;
+}
+
+// Raw line-comment spellings attached above the token, nearest first.
+//
+// Walking the leading trivia backwards keeps whole-line comments and stops at
+// the first separation that would make the block belong to a different
+// declaration: a blank line, a block comment, or a comment that shares a line
+// with the code before it.
+func attached_comments(parsed model.ParseResult, token_index usize) Vec[string] {
+    let out = vec.empty[string]();
+    if token_index >= vec.len(parsed.lexed.tokens) { return out; }
+    let trivia = parsed.lexed.tokens[token_index].leading_trivia;
+    var cursor = vec.len(trivia);
+    for cursor > 0 {
+        cursor -= 1;
+        let item = trivia[cursor];
+        let trivia_kind = model.trivia_kind_id(item.kind);
+        if trivia_kind == TRIVIA_LINE_COMMENT {
+            var standalone = true;
+            if cursor > 0 {
+                let previous = trivia[cursor - 1];
+                if model.trivia_kind_id(previous.kind) == TRIVIA_WHITESPACE &&
+                   newline_count(previous.spelling) == 0 {
+                    // The comment follows code on the same line.
+                    standalone = false;
+                }
+            }
+            if !standalone { break; }
+            vec.push(out, item.spelling);
+            continue;
+        }
+        if trivia_kind == TRIVIA_WHITESPACE {
+            if newline_count(item.spelling) != 1 { break; }
+            continue;
+        }
+        break;
+    }
+    return out;
+}
+
+func strip_one_space(value string) string {
+    if text.len(value) != 0 && value[0] == 32 { return value[1:]; }
+    return value;
+}
+
+// Comment body after `///`, `//!` or `//`, minus at most one leading space.
+func comment_body(value string) option.Option[string] {
+    if text.starts_with(value, "///") {
+        return option.Option[string].Some(strip_one_space(value[3:]));
+    }
+    if text.starts_with(value, "//!") {
+        return option.Option[string].Some(strip_one_space(value[3:]));
+    }
+    if text.starts_with(value, "//") {
+        return option.Option[string].Some(strip_one_space(value[2:]));
+    }
+    return option.Option[string].None;
+}
+
+// Join the collected comment block in source order. package_level prefers
+// `//!` lines and falls back to plain `///`/`//` lines when no inner doc line
+// exists.
+func doc_from_comments(lines Vec[string], package_level bool) string {
+    let chosen = vec.empty[string]();
+    for line in lines {
+        if package_level {
+            if text.starts_with(line, "//!") { vec.push(chosen, line); }
+        } else {
+            if !text.starts_with(line, "//!") { vec.push(chosen, line); }
+        }
+    }
+    if package_level && vec.len(chosen) == 0 {
+        for line in lines {
+            if !text.starts_with(line, "//!") { vec.push(chosen, line); }
+        }
+    }
+    let out = vec.empty[string]();
+    var index = vec.len(chosen);
+    for index > 0 {
+        index -= 1;
+        switch comment_body(chosen[index]) {
+            case option.Option.Some(value): vec.push(out, value);
+            case option.Option.None: {}
+        }
+    }
+    return text.join(out, "\n");
+}
+
+func doc_at(parsed model.ParseResult, token_index usize) string {
+    return doc_from_comments(attached_comments(parsed, token_index), false);
+}
+
+// Leading `//!` block of the file, or comments attached directly to
+// `package` when no inner doc line exists.
+func package_doc(parsed model.ParseResult) string {
+    let lines = vec.empty[string]();
+    if vec.len(parsed.lexed.tokens) != 0 {
+        // Walk the leading trivia backwards so the block is nearest first,
+        // the order doc_from_comments consumes.
+        let trivia = parsed.lexed.tokens[0].leading_trivia;
+        var cursor = vec.len(trivia);
+        for cursor > 0 {
+            cursor -= 1;
+            let item = trivia[cursor];
+            if model.trivia_kind_id(item.kind) == TRIVIA_LINE_COMMENT &&
+               text.starts_with(item.spelling, "//!") {
+                vec.push(lines, item.spelling);
+            }
+        }
+    }
+    if vec.len(lines) != 0 {
+        return doc_from_comments(lines, true);
+    }
+    return doc_from_comments(attached_comments(parsed, 0), true);
+}
+
+// One-line spelling for a declaration: collapses every whitespace run to a
+// single space so a multi-line signature still fits one fenced line.
+func normalize_space(value string) string {
+    let out = vec.empty[u8]();
+    var pending = false;
+    for byte in text.bytes(value) {
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            pending = vec.len(out) != 0;
+            continue;
+        }
+        if pending {
+            vec.push(out, 32);
+            pending = false;
+        }
+        vec.push(out, byte);
+    }
+    try { return text.from_bytes(out); }
+    catch problem text.Error { return ""; }
+}
+
+// Index of the token that ends the declaration prefix: `{`, `;` or `=` at
+// bracket depth zero. Function types and generic parameters keep their own
+// brackets balanced, so only a real body/terminator stops the scan.
+func signature_end(parsed model.ParseResult, node_index usize) usize {
+    let node = parsed.nodes[node_index];
+    let tokens = parsed.lexed.tokens;
+    var depth usize = 0;
+    var index = node.token_begin;
+    for index < node.token_end && index < vec.len(tokens) {
+        let spelling = tokens[index].spelling;
+        if spelling == "[" || spelling == "(" {
+            depth += 1;
+        } else if spelling == "]" || spelling == ")" {
+            if depth != 0 { depth -= 1; }
+        } else if depth == 0 {
+            if spelling == "{" || spelling == ";" || spelling == "=" {
+                return index;
+            }
+        }
+        index += 1;
+    }
+    return index;
+}
+
+func signature_text(snapshot model.Source, parsed model.ParseResult,
+                    node_index usize) string {
+    if node_index >= vec.len(parsed.nodes) { return ""; }
+    let node = parsed.nodes[node_index];
+    let tokens = parsed.lexed.tokens;
+    if node.token_begin >= vec.len(tokens) || node.token_begin >= node.token_end {
+        return "";
+    }
+    let stop = signature_end(parsed, node_index);
+    var end_byte = tokens[node.token_begin].span.end_byte;
+    if stop < node.token_end {
+        end_byte = tokens[stop].span.begin_byte;
+    } else if node.token_end - 1 < vec.len(tokens) {
+        end_byte = tokens[node.token_end - 1].span.end_byte;
+    }
+    let begin_byte = tokens[node.token_begin].span.begin_byte;
+    if end_byte <= begin_byte ||
+       end_byte > u64(vec.len(snapshot.original)) {
+        return "";
+    }
+    var raw = "";
+    try {
+        raw = text.from_bytes(
+            snapshot.original[usize(begin_byte):usize(end_byte)]);
+    } catch problem text.Error {
+        return "";
+    }
+    return normalize_space(raw);
+}
+
+func line_of(snapshot model.Source, span model.Span) usize {
+    if !snapshot.valid { return 0; }
+    if span.begin_byte > u64(vec.len(snapshot.original)) { return 0; }
+    return usize(source.position(snapshot, span.begin_byte).line + 1);
+}
+
+func item_line(snapshot model.Source, parsed model.ParseResult,
+               node_index usize) usize {
+    if node_index >= vec.len(parsed.nodes) { return 0; }
+    return line_of(snapshot, parsed.nodes[node_index].span);
+}
+
+// A declared name is the identifier following the keyword inside the node.
+func name_after(parsed model.ParseResult, node_index usize,
+                keyword string) string {
+    if node_index >= vec.len(parsed.nodes) { return ""; }
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    for index < node.token_end && index < vec.len(parsed.lexed.tokens) {
+        if parsed.lexed.tokens[index].spelling == keyword {
+            let next = index + 1;
+            if next < node.token_end &&
+               next < vec.len(parsed.lexed.tokens) &&
+               model.token_kind_id(parsed.lexed.tokens[next].kind) ==
+                   TOKEN_IDENTIFIER {
+                return parsed.lexed.tokens[next].spelling;
+            }
+            return "";
+        }
+        index += 1;
+    }
+    return "";
+}
+
+func has_child_kind(parsed model.ParseResult, node_index usize,
+                    child_kind u32) bool {
+    if node_index >= vec.len(parsed.nodes) { return false; }
+    for child in parsed.nodes[node_index].children {
+        if node_kind(parsed, child) == child_kind { return true; }
+    }
+    return false;
+}
+
+func field_doc(snapshot model.Source, parsed model.ParseResult,
+               node_index usize) DocField {
+    let node = parsed.nodes[node_index];
+    let is_public = token_is(parsed, node.token_begin, "pub");
+    var name_index = node.token_begin;
+    if is_public { name_index += 1; }
+    var signature = signature_text(snapshot, parsed, node_index);
+    if is_public && text.starts_with(signature, "pub ") {
+        signature = signature[4:];
+    }
+    return DocField(name: token_text(parsed, name_index),
+        signature: signature, doc: doc_at(parsed, node.token_begin),
+        is_public: is_public, line: item_line(snapshot, parsed, node_index));
+}
+
+func variant_doc(snapshot model.Source, parsed model.ParseResult,
+                 node_index usize) DocVariant {
+    let node = parsed.nodes[node_index];
+    return DocVariant(name: token_text(parsed, node.token_begin),
+        signature: signature_text(snapshot, parsed, node_index),
+        doc: doc_at(parsed, node.token_begin),
+        line: item_line(snapshot, parsed, node_index));
+}
+
+func method_doc(snapshot model.Source, parsed model.ParseResult,
+                node_index usize) DocMethod {
+    let node = parsed.nodes[node_index];
+    let name = name_after(parsed, node_index, "func");
+    return DocMethod(name: name,
+        signature: signature_text(snapshot, parsed, node_index),
+        doc: doc_at(parsed, node.token_begin),
+        is_async: has_child_kind(parsed, node_index, AST_ASYNC),
+        is_public: token_is(parsed, node.token_begin, "pub"),
+        line: item_line(snapshot, parsed, node_index));
+}
+
+func struct_item(snapshot model.Source, parsed model.ParseResult,
+                 node_index usize) DocItem {
+    let node = parsed.nodes[node_index];
+    var mut_item = new_item("struct",
+        name_after(parsed, node_index, "struct"),
+        signature_text(snapshot, parsed, node_index),
+        doc_at(parsed, node.token_begin), false,
+        item_line(snapshot, parsed, node_index));
+    for child in node.children {
+        if node_kind(parsed, child) != AST_FIELD { continue; }
+        // Private fields are never part of the public surface.
+        if !token_is(parsed, parsed.nodes[child].token_begin, "pub") { continue; }
+        vec.push(mut_item.fields, field_doc(snapshot, parsed, child));
+    }
+    return mut_item;
+}
+
+func enum_item(snapshot model.Source, parsed model.ParseResult,
+               node_index usize) DocItem {
+    let node = parsed.nodes[node_index];
+    var mut_item = new_item("enum",
+        name_after(parsed, node_index, "enum"),
+        signature_text(snapshot, parsed, node_index),
+        doc_at(parsed, node.token_begin), false,
+        item_line(snapshot, parsed, node_index));
+    for child in node.children {
+        if node_kind(parsed, child) != AST_VARIANT { continue; }
+        vec.push(mut_item.variants, variant_doc(snapshot, parsed, child));
+    }
+    return mut_item;
+}
+
+func trait_item(snapshot model.Source, parsed model.ParseResult,
+                node_index usize) DocItem {
+    let node = parsed.nodes[node_index];
+    var mut_item = new_item("trait",
+        name_after(parsed, node_index, "trait"),
+        signature_text(snapshot, parsed, node_index),
+        doc_at(parsed, node.token_begin), false,
+        item_line(snapshot, parsed, node_index));
+    for child in node.children {
+        if node_kind(parsed, child) != AST_FUNCTION { continue; }
+        vec.push(mut_item.methods, method_doc(snapshot, parsed, child));
+    }
+    return mut_item;
+}
+
+// An impl block is documented by its header; only `pub` methods are part of
+// the public surface, private helpers stay out of the output.
+func impl_item(snapshot model.Source, parsed model.ParseResult,
+               node_index usize) DocItem {
+    let node = parsed.nodes[node_index];
+    let header = signature_text(snapshot, parsed, node_index);
+    var mut_item = new_item("impl", header, header,
+        doc_at(parsed, node.token_begin), false,
+        item_line(snapshot, parsed, node_index));
+    for child in node.children {
+        if node_kind(parsed, child) != AST_FUNCTION { continue; }
+        if !token_is(parsed, parsed.nodes[child].token_begin, "pub") { continue; }
+        vec.push(mut_item.methods, method_doc(snapshot, parsed, child));
+    }
+    return mut_item;
+}
+
+func function_item(snapshot model.Source, parsed model.ParseResult,
+                   node_index usize) DocItem {
+    let node = parsed.nodes[node_index];
+    return new_item("func", name_after(parsed, node_index, "func"),
+        signature_text(snapshot, parsed, node_index),
+        doc_at(parsed, node.token_begin),
+        has_child_kind(parsed, node_index, AST_ASYNC),
+        item_line(snapshot, parsed, node_index));
+}
+
+func binding_item(snapshot model.Source, parsed model.ParseResult,
+                  node_index usize) DocItem {
+    let node = parsed.nodes[node_index];
+    var kind = "var";
+    if token_is(parsed, node.token_begin, "const") ||
+       token_is(parsed, node.token_begin + 1, "const") {
+        kind = "const";
+    }
+    var name = "";
+    var index = node.token_begin;
+    for index < node.token_end && index < vec.len(parsed.lexed.tokens) {
+        let spelling = parsed.lexed.tokens[index].spelling;
+        if spelling == "const" || spelling == "let" || spelling == "var" {
+            name = token_text(parsed, index + 1);
+            break;
+        }
+        index += 1;
+    }
+    return new_item(kind, name, signature_text(snapshot, parsed, node_index),
+        doc_at(parsed, node.token_begin), false,
+        item_line(snapshot, parsed, node_index));
+}
+
+// Extract the public surface and doc comments of one parsed source file.
+// Invalid, empty and recovered inputs never panic: they return the diagnostics
+// the front end produced and whatever declarations still parsed.
+pub func extract_file(snapshot model.Source) FileDoc {
+    var mut_file = new_file_doc(snapshot.path);
+    if !snapshot.valid {
+        var message = "invalid source";
+        if snapshot.error_message != "" { message = snapshot.error_message; }
+        vec.push(mut_file.diagnostics, message);
+        return mut_file;
+    }
+    let lexed = lexer.lex(snapshot);
+    if !lexed.has_value {
+        for diagnostic in lexed.diagnostics {
+            vec.push(mut_file.diagnostics, diagnostic.message);
+        }
+        return mut_file;
+    }
+    let parsed = parser.parse(lexed);
+    mut_file.valid = parsed.has_value;
+    for diagnostic in parsed.diagnostics {
+        vec.push(mut_file.diagnostics, diagnostic.message);
+    }
+    if !parsed.has_value { return mut_file; }
+    if parsed.root >= vec.len(parsed.nodes) { return mut_file; }
+    for child in parsed.nodes[parsed.root].children {
+        if node_kind(parsed, child) != AST_PACKAGE { continue; }
+        mut_file.package_name =
+            token_text(parsed, parsed.nodes[child].token_begin + 1);
+        mut_file.package_doc = package_doc(parsed);
+        break;
+    }
+    for child in parsed.nodes[parsed.root].children {
+        let kind = node_kind(parsed, child);
+        let is_public = token_is(parsed, parsed.nodes[child].token_begin, "pub");
+        if kind == AST_FUNCTION {
+            if !is_public { continue; }
+            vec.push(mut_file.items, function_item(snapshot, parsed, child));
+        } else if kind == AST_STRUCT {
+            if !is_public { continue; }
+            vec.push(mut_file.items, struct_item(snapshot, parsed, child));
+        } else if kind == AST_ENUM {
+            if !is_public { continue; }
+            vec.push(mut_file.items, enum_item(snapshot, parsed, child));
+        } else if kind == AST_TRAIT {
+            if !is_public { continue; }
+            vec.push(mut_file.items, trait_item(snapshot, parsed, child));
+        } else if kind == AST_IMPL {
+            vec.push(mut_file.items, impl_item(snapshot, parsed, child));
+        } else if kind == AST_BINDING {
+            if !is_public { continue; }
+            vec.push(mut_file.items, binding_item(snapshot, parsed, child));
+        }
+    }
+    return mut_file;
+}
+
+// --- Markdown rendering ---------------------------------------------------
+
+func items_of(module ModuleDoc, kind string) Vec[DocItem] {
+    let out = vec.empty[DocItem]();
+    for item in module.items {
+        if item.kind == kind { vec.push(out, item); }
+    }
+    return out;
+}
+
+func item_markdown(item DocItem) string {
+    var out = "### `" + item.name + "`\n\n";
+    if item.signature != "" {
+        out += "```wz\n" + item.signature + "\n```\n\n";
+    }
+    if item.doc != "" { out += item.doc + "\n\n"; }
+    if vec.len(item.fields) != 0 {
+        out += "**Fields**\n\n";
+        for field in item.fields {
+            out += "#### `" + field.name + "`\n\n";
+            if field.signature != "" {
+                out += "```wz\n" + field.signature + "\n```\n\n";
+            }
+            if field.doc != "" { out += field.doc + "\n\n"; }
+        }
+    }
+    if vec.len(item.variants) != 0 {
+        out += "**Variants**\n\n";
+        for variant in item.variants {
+            out += "#### `" + variant.name + "`\n\n";
+            if variant.signature != "" {
+                out += "```wz\n" + variant.signature + "\n```\n\n";
+            }
+            if variant.doc != "" { out += variant.doc + "\n\n"; }
+        }
+    }
+    if vec.len(item.methods) != 0 {
+        out += "**Methods**\n\n";
+        for method in item.methods {
+            out += "#### `" + method.name + "`\n\n";
+            if method.signature != "" {
+                out += "```wz\n" + method.signature + "\n```\n\n";
+            }
+            if method.doc != "" { out += method.doc + "\n\n"; }
+        }
+    }
+    return out;
+}
+
+func section_markdown(title string, items Vec[DocItem]) string {
+    if vec.len(items) == 0 { return ""; }
+    var out = "## " + title + "\n\n";
+    for item in items { out += item_markdown(item); }
+    return out;
+}
+
+func ensure_trailing_newline(value string) string {
+    var end = text.len(value);
+    for end > 0 && value[end - 1] == 10 { end -= 1; }
+    if end == 0 { return ""; }
+    return value[:end] + "\n";
+}
+
+// Render one module as a standalone Markdown document.
+pub func render_markdown(module ModuleDoc) string {
+    var out = "# Module `" + module.name + "`\n\n";
+    if module.package_name != "" {
+        out += "_Package `" + module.package_name + "`_\n\n";
+    }
+    if module.doc != "" { out += module.doc + "\n\n"; }
+    let structs = items_of(module, "struct");
+    let enums = items_of(module, "enum");
+    let traits = items_of(module, "trait");
+    let impls = items_of(module, "impl");
+    let functions = items_of(module, "func");
+    let constants = items_of(module, "const");
+    let variables = items_of(module, "var");
+    var contents = "";
+    if vec.len(structs) != 0 { contents += "- [Structs](#structs)\n"; }
+    if vec.len(enums) != 0 { contents += "- [Enums](#enums)\n"; }
+    if vec.len(traits) != 0 { contents += "- [Traits](#traits)\n"; }
+    if vec.len(impls) != 0 { contents += "- [Implementations](#implementations)\n"; }
+    if vec.len(functions) != 0 { contents += "- [Functions](#functions)\n"; }
+    if vec.len(constants) != 0 || vec.len(variables) != 0 {
+        contents += "- [Constants & Variables](#constants--variables)\n";
+    }
+    if contents != "" { out += "## Contents\n\n" + contents + "\n"; }
+    out += section_markdown("Structs", structs);
+    out += section_markdown("Enums", enums);
+    out += section_markdown("Traits", traits);
+    out += section_markdown("Implementations", impls);
+    out += section_markdown("Functions", functions);
+    if vec.len(constants) != 0 || vec.len(variables) != 0 {
+        out += "## Constants & Variables\n\n";
+        for item in constants { out += item_markdown(item); }
+        for item in variables { out += item_markdown(item); }
+    }
+    return ensure_trailing_newline(out);
+}
+
+// --- JSON rendering -------------------------------------------------------
+
+func format_usize(value usize) string {
+    if value == 0 { return "0"; }
+    let digits = vec.empty[u8]();
+    var rest = value;
+    for rest > 0 {
+        vec.push(digits, u8(48 + rest % 10));
+        rest /= 10;
+    }
+    let out = vec.empty[u8]();
+    var index = vec.len(digits);
+    for index > 0 {
+        index -= 1;
+        vec.push(out, digits[index]);
+    }
+    try { return text.from_bytes(out); }
+    catch problem text.Error { return "0"; }
+}
+
+func push_hex_digit(out Vec[u8], value u8) {
+    vec.push(out, text.byte_at("0123456789abcdef", usize(value)));
+}
+
+func push_hex_byte(out Vec[u8], value u8) {
+    push_hex_digit(out, u8((value >> 4) & 15));
+    push_hex_digit(out, u8(value & 15));
+}
+
+func json_bytes_string(out Vec[u8]) string {
+    try { return text.from_bytes(out); }
+    catch problem text.Error { return "\"\""; }
+}
+
+// RFC 8259 JSON string: quote, backslash and every control byte U+0000..U+001F
+// are escaped; DEL and valid UTF-8 bytes stay literal.
+pub func json_string(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 {
+            vec.push(out, 92); vec.push(out, 34);
+        } else if byte == 92 {
+            vec.push(out, 92); vec.push(out, 92);
+        } else if byte == 8 {
+            vec.push(out, 92); vec.push(out, 98);
+        } else if byte == 12 {
+            vec.push(out, 92); vec.push(out, 102);
+        } else if byte == 10 {
+            vec.push(out, 92); vec.push(out, 110);
+        } else if byte == 13 {
+            vec.push(out, 92); vec.push(out, 114);
+        } else if byte == 9 {
+            vec.push(out, 92); vec.push(out, 116);
+        } else if byte < 32 {
+            vec.push(out, 92); vec.push(out, 117);
+            vec.push(out, 48); vec.push(out, 48);
+            push_hex_byte(out, byte);
+        } else {
+            vec.push(out, byte);
+        }
+    }
+    vec.push(out, 34);
+    return json_bytes_string(out);
+}
+
+func bool_text(value bool) string {
+    if value { return "true"; }
+    return "false";
+}
+
+func field_json(field DocField) string {
+    return "{\"name\":" + json_string(field.name) +
+        ",\"signature\":" + json_string(field.signature) +
+        ",\"doc\":" + json_string(field.doc) +
+        ",\"is_public\":" + bool_text(field.is_public) +
+        ",\"line\":" + format_usize(field.line) + "}";
+}
+
+func variant_json(variant DocVariant) string {
+    return "{\"name\":" + json_string(variant.name) +
+        ",\"signature\":" + json_string(variant.signature) +
+        ",\"doc\":" + json_string(variant.doc) +
+        ",\"line\":" + format_usize(variant.line) + "}";
+}
+
+func method_json(method DocMethod) string {
+    return "{\"name\":" + json_string(method.name) +
+        ",\"signature\":" + json_string(method.signature) +
+        ",\"doc\":" + json_string(method.doc) +
+        ",\"is_async\":" + bool_text(method.is_async) +
+        ",\"is_public\":" + bool_text(method.is_public) +
+        ",\"line\":" + format_usize(method.line) + "}";
+}
+
+func item_json(item DocItem) string {
+    var out = "{\"kind\":" + json_string(item.kind) +
+        ",\"name\":" + json_string(item.name) +
+        ",\"signature\":" + json_string(item.signature) +
+        ",\"doc\":" + json_string(item.doc) +
+        ",\"is_async\":" + bool_text(item.is_async) +
+        ",\"line\":" + format_usize(item.line) +
+        ",\"fields\":[";
+    for var index usize = 0; index < vec.len(item.fields); index += 1 {
+        if index != 0 { out += ","; }
+        out += field_json(item.fields[index]);
+    }
+    out += "],\"variants\":[";
+    for var index usize = 0; index < vec.len(item.variants); index += 1 {
+        if index != 0 { out += ","; }
+        out += variant_json(item.variants[index]);
+    }
+    out += "],\"methods\":[";
+    for var index usize = 0; index < vec.len(item.methods); index += 1 {
+        if index != 0 { out += ","; }
+        out += method_json(item.methods[index]);
+    }
+    return out + "]}";
+}
+
+func file_json(file FileDoc) string {
+    var out = "{\"path\":" + json_string(file.path) +
+        ",\"package\":" + json_string(file.package_name) +
+        ",\"doc\":" + json_string(file.package_doc) +
+        ",\"valid\":" + bool_text(file.valid) +
+        ",\"diagnostics\":[";
+    for var index usize = 0; index < vec.len(file.diagnostics); index += 1 {
+        if index != 0 { out += ","; }
+        out += json_string(file.diagnostics[index]);
+    }
+    out += "],\"items\":[";
+    for var index usize = 0; index < vec.len(file.items); index += 1 {
+        if index != 0 { out += ","; }
+        out += item_json(file.items[index]);
+    }
+    return out + "]}";
+}
+
+func module_json(module ModuleDoc) string {
+    var out = "{\"name\":" + json_string(module.name) +
+        ",\"package\":" + json_string(module.package_name) +
+        ",\"doc\":" + json_string(module.doc) + ",\"files\":[";
+    for var index usize = 0; index < vec.len(module.files); index += 1 {
+        if index != 0 { out += ","; }
+        out += file_json(module.files[index]);
+    }
+    return out + "]}";
+}
+
+func project_item_count(project ProjectDoc) usize {
+    var total usize = 0;
+    for module in project.modules {
+        for file in module.files {
+            total += vec.len(file.items);
+        }
+    }
+    return total;
+}
+
+// Render the whole catalog as one RFC 8259 JSON document.
+pub func render_json(project ProjectDoc) string {
+    var out = "{\"package\":" + json_string(project.package_name) +
+        ",\"module_count\":" + format_usize(vec.len(project.modules)) +
+        ",\"item_count\":" + format_usize(project_item_count(project)) +
+        ",\"modules\":[";
+    for var index usize = 0; index < vec.len(project.modules); index += 1 {
+        if index != 0 { out += ","; }
+        out += module_json(project.modules[index]);
+    }
+    return out + "]}";
+}
+
+// --- Project generation ---------------------------------------------------
+
+func join_path(left string, right string) string {
+    if left == "" { return right; }
+    if text.ends_with(left, "/") { return left + right; }
+    return left + "/" + right;
+}
+
+// Deterministic walk over `source_root`; directory entries are sorted and real
+// directories/files are the only things followed, so discovery cannot depend
+// on filesystem order and cannot loop through a symlink.
+func collect_sources(directory string, relative string, files Vec[SourceFile])
+    throws os.Error {
+    let names = vec.empty[string]();
+    for entry in fs.read_dir(directory) {
+        vec.push(names, fs.name_text(entry));
+    }
+    sort.sort_by(names, func(left string, right string) bool {
+        return left < right;
+    });
+    for name in names {
+        let candidate = join_path(directory, name);
+        let info = os.lstat(candidate);
+        if fs.is_dir(info) {
+            var child = name;
+            if relative != "" { child = relative + "/" + name; }
+            collect_sources(candidate, child, files);
+        } else if fs.is_file(info) && text.ends_with(name, ".wz") {
+            vec.push(files, SourceFile(dir: relative, path: candidate));
+        }
+    }
+}
+
+func module_name(package_name string, relative string) string {
+    if relative == "" { return package_name; }
+    return package_name + "/" + relative;
+}
+
+// Injective relative Markdown path for one module. The module hierarchy is
+// preserved below modules/, so `pkg/a/b` -> modules/pkg/a/b.md and
+// `pkg/a__b` -> modules/pkg/a__b.md can never name the same file, and a
+// module file can never sit at the same path as another module's directory.
+// Every segment must be a real path component: empty, "." and ".." are
+// rejected instead of silently escaping out_dir.
+func module_markdown_path(module_name_text string) option.Option[string] {
+    if module_name_text == "" { return option.Option[string].None; }
+    var out = "modules";
+    for part in text.split(module_name_text, "/") {
+        if part == "" || part == "." || part == ".." {
+            return option.Option[string].None;
+        }
+        out += "/" + part;
+    }
+    return option.Option[string].Some(out + ".md");
+}
+
+func relative_parent(value string) string {
+    switch text.find_last(value, "/") {
+        case option.Option.Some(index): return value[:index];
+        case option.Option.None: return "";
+    }
+}
+
+// Detect exact duplicates AND file-vs-directory prefix collisions (e.g.,
+// `modules/pkg/a.md` vs `modules/pkg/a.md/b.md`) before writing any file.
+func find_path_conflict(paths Vec[string], value string) option.Option[string] {
+    for path in paths {
+        if path == value || text.starts_with(path, value + "/") ||
+           text.starts_with(value, path + "/") {
+            return option.Option[string].Some(path);
+        }
+    }
+    return option.Option[string].None;
+}
+
+func index_link(module_name_text string) string {
+    switch module_markdown_path(module_name_text) {
+        case option.Option.Some(relative): return relative;
+        case option.Option.None: return module_name_text;
+    }
+}
+
+func first_line(value string) string {
+    switch text.find(value, "\n") {
+        case option.Option.Some(index): return value[:index];
+        case option.Option.None: return value;
+    }
+}
+
+func read_file_doc(file_path string, manager inout source.Manager) FileDoc
+    throws os.Error {
+    let bytes = fs.read_file(file_path);
+    let file_id = source.add_file(inout manager, file_path);
+    let snapshot = source.update(inout manager, file_id, bytes);
+    return extract_file(snapshot);
+}
+
+func build_project(config model.ManifestConfig, out_dir string,
+                   json_mode bool) DocSummary throws os.Error {
+    let files = vec.empty[SourceFile]();
+    collect_sources(config.root, "", files);
+    sort.sort_by(files, func(left SourceFile, right SourceFile) bool {
+        if left.dir != right.dir { return left.dir < right.dir; }
+        return left.path < right.path;
+    });
+    var manager = source.manager();
+    var modules = vec.empty[ModuleDoc]();
+    var index usize = 0;
+    for index < vec.len(files) {
+        let relative = files[index].dir;
+        var module = ModuleDoc(
+            name: module_name(config.package_name, relative),
+            package_name: "", doc: "",
+            files: vec.empty[FileDoc](), items: vec.empty[DocItem]());
+        for index < vec.len(files) && files[index].dir == relative {
+            let file_doc = read_file_doc(files[index].path, inout manager);
+            if module.package_name == "" && file_doc.package_name != "" {
+                module.package_name = file_doc.package_name;
+            }
+            if module.doc == "" && file_doc.package_doc != "" {
+                module.doc = file_doc.package_doc;
+            }
+            for item in file_doc.items { vec.push(module.items, item); }
+            vec.push(module.files, file_doc);
+            index += 1;
+        }
+        vec.push(modules, module);
+    }
+    var project = ProjectDoc(package_name: config.package_name, modules: modules,
+        module_count: vec.len(modules), item_count: 0);
+    project.item_count = project_item_count(project);
+    var summary = DocSummary(ok: true, error: "",
+        module_count: project.module_count, item_count: project.item_count,
+        written_files: vec.empty[string]());
+    // Writing failures keep the extracted counts and the files already
+    // published, so the caller can report exactly how far it got.
+    if json_mode {
+        try {
+            fs.create_dir_all(out_dir, 0o777);
+            let target = join_path(out_dir, "api.json");
+            fs.write_text(target, render_json(project), 0o644);
+            vec.push(summary.written_files, target);
+        } catch problem os.Error {
+            summary.ok = false;
+            summary.error = os_text(problem);
+        }
+        return summary;
+    }
+    // Plan every Markdown target before writing anything. The mapping must be
+    // collision-free and every segment must stay inside out_dir, otherwise a
+    // module doc would silently overwrite another one and INDEX.md would link
+    // both modules to the same file.
+    let targets = vec.empty[string]();
+    for module in project.modules {
+        switch module_markdown_path(module.name) {
+            case option.Option.Some(relative): {
+                if relative == "INDEX.md" {
+                    summary.ok = false;
+                    summary.error =
+                        "conflicting documentation target: INDEX.md vs " + relative;
+                    return summary;
+                }
+                switch find_path_conflict(targets, relative) {
+                    case option.Option.Some(existing): {
+                        summary.ok = false;
+                        summary.error =
+                            "conflicting documentation target: " + existing +
+                            " vs " + relative;
+                        return summary;
+                    }
+                    case option.Option.None: {}
+                }
+                vec.push(targets, relative);
+            }
+            case option.Option.None: {
+                summary.ok = false;
+                summary.error = "unsafe module path: " + module.name;
+                return summary;
+            }
+        }
+    }
+    try {
+        fs.create_dir_all(out_dir, 0o777);
+        var target_index usize = 0;
+        for target_index < vec.len(project.modules) {
+            let relative = targets[target_index];
+            let parent = relative_parent(relative);
+            if parent != "" {
+                fs.create_dir_all(join_path(out_dir, parent), 0o777);
+            }
+            let target = join_path(out_dir, relative);
+            fs.write_text(target,
+                render_markdown(project.modules[target_index]), 0o644);
+            vec.push(summary.written_files, target);
+            target_index += 1;
+        }
+        let index_path = join_path(out_dir, "INDEX.md");
+        fs.write_text(index_path, render_index(project), 0o644);
+        vec.push(summary.written_files, index_path);
+    } catch problem os.Error {
+        summary.ok = false;
+        summary.error = os_text(problem);
+    }
+    return summary;
+}
+
+func render_index(project ProjectDoc) string {
+    var out = "# " + project.package_name + " API\n\n";
+    out += "Generated by Woozy docgen: " +
+        format_usize(vec.len(project.modules)) + " modules, " +
+        format_usize(project_item_count(project)) + " public items.\n\n";
+    out += "## Modules\n\n";
+    if vec.len(project.modules) == 0 { out += "_No modules found._\n"; }
+    for module in project.modules {
+        out += "- [" + module.name + "](" + index_link(module.name) + ")";
+        let summary = first_line(module.doc);
+        if summary != "" { out += " - " + summary; }
+        out += "\n";
+    }
+    return ensure_trailing_newline(out);
+}
+
+// Parse a manifest, walk its package and write Markdown (one file per module
+// plus INDEX.md) or a single api.json catalog. Failures are reported in the
+// summary instead of propagating an error out of the entry point.
+pub func generate_project(manifest_path string, out_dir string,
+                          json_mode bool) DocSummary {
+    var manager = source.manager();
+    let loaded = manifest.load(manifest_path, true, inout manager);
+    if !loaded.has_value {
+        var message = "invalid project manifest";
+        if vec.len(loaded.diagnostics) != 0 {
+            message = loaded.diagnostics[0].message;
+        }
+        return DocSummary(ok: false, error: message, module_count: 0,
+            item_count: 0, written_files: vec.empty[string]());
+    }
+    try { return build_project(loaded.value, out_dir, json_mode); }
+    catch problem os.Error {
+        return DocSummary(ok: false, error: os_text(problem), module_count: 0,
+            item_count: 0, written_files: vec.empty[string]());
+    }
+}

@@ -1,0 +1,978 @@
+// Standalone acceptance tests for app/wzcc/docgen.
+//
+// Every case builds real `model.Source` snapshots through the shared front end
+// (docgen calls the real lexer/parser) or writes a real temporary project under
+// /tmp, so the tests exercise the published entry points instead of mocks.
+// The only dependencies are the lightweight docgen package, the shared source
+// module and std/*; sema, HIR, the native backend and the CLI are not imported.
+package app;
+
+import "compiler/wzcc/docgen" as docgen;
+import "compiler/wzcc/source" as source;
+import "std/fs" as fs;
+import "std/io" as io;
+import "std/json" as json;
+import "std/option" as option;
+import "std/os" as os;
+import "std/text" as text;
+import "std/vec" as vec;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func file_doc(id u64, path string, contents string) docgen.FileDoc {
+    let snapshot = source.snapshot(id, id, id, path, text.bytes(contents));
+    return docgen.extract_file(snapshot);
+}
+
+func empty_item() docgen.DocItem {
+    return docgen.DocItem(kind: "", name: "", signature: "", doc: "",
+        is_async: false, line: 0, fields: vec.empty[docgen.DocField](),
+        variants: vec.empty[docgen.DocVariant](),
+        methods: vec.empty[docgen.DocMethod]());
+}
+
+func find_item(file docgen.FileDoc, kind string, name string)
+    option.Option[docgen.DocItem] {
+    for item in file.items {
+        if item.kind == kind && item.name == name {
+            return option.Option[docgen.DocItem].Some(item);
+        }
+    }
+    return option.Option[docgen.DocItem].None;
+}
+
+func has_item(file docgen.FileDoc, kind string, name string) bool {
+    return option.is_some(find_item(file, kind, name));
+}
+
+func item_named(file docgen.FileDoc, kind string, name string)
+    docgen.DocItem {
+    switch find_item(file, kind, name) {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return empty_item();
+    }
+}
+
+func count_kind(file docgen.FileDoc, kind string) usize {
+    var total usize = 0;
+    for item in file.items {
+        if item.kind == kind { total += 1; }
+    }
+    return total;
+}
+
+func has_field(item docgen.DocItem, name string) bool {
+    for field in item.fields {
+        if field.name == name { return true; }
+    }
+    return false;
+}
+
+func field_named(item docgen.DocItem, name string) docgen.DocField {
+    for field in item.fields {
+        if field.name == name { return field; }
+    }
+    return docgen.DocField(name: "", signature: "", doc: "", is_public: false,
+        line: 0);
+}
+
+func has_variant(item docgen.DocItem, name string) bool {
+    for variant in item.variants {
+        if variant.name == name { return true; }
+    }
+    return false;
+}
+
+func variant_named(item docgen.DocItem, name string) docgen.DocVariant {
+    for variant in item.variants {
+        if variant.name == name { return variant; }
+    }
+    return docgen.DocVariant(name: "", signature: "", doc: "", line: 0);
+}
+
+func has_method(item docgen.DocItem, name string) bool {
+    for method in item.methods {
+        if method.name == name { return true; }
+    }
+    return false;
+}
+
+func method_named(item docgen.DocItem, name string) docgen.DocMethod {
+    for method in item.methods {
+        if method.name == name { return method; }
+    }
+    return docgen.DocMethod(name: "", signature: "", doc: "",
+        is_async: false, is_public: false, line: 0);
+}
+
+func no_control_bytes(value string) bool {
+    for byte in text.bytes(value) {
+        if byte < 32 { return false; }
+    }
+    return true;
+}
+
+func remove_tree(name string) {
+    try {
+        let info = os.lstat(name);
+        if fs.is_dir(info) {
+            for entry in fs.read_dir(name) {
+                remove_tree(name + "/" + fs.name_text(entry));
+            }
+            os.rmdir(name);
+        } else {
+            os.unlink(name);
+        }
+    } catch problem os.Error {}
+}
+
+// --- doc comment attachment ----------------------------------------------
+
+func doc_comment_source() string {
+    return "//! Package level docs.\n" +
+        "//! Second line.\n" +
+        "package sample;\n" +
+        "\n" +
+        "/// Adds numbers.\n" +
+        "/// ```wz\n" +
+        "///     let x = 1;\n" +
+        "/// ```\n" +
+        "pub func add(a i32, b i32) i32 {\n" +
+        "    return a + b;\n" +
+        "}\n" +
+        "\n" +
+        "// Plain comment docs.\n" +
+        "pub func plain() {}\n" +
+        "\n" +
+        "// Detached comment.\n" +
+        "\n" +
+        "pub func detached() {}\n" +
+        "\n" +
+        "/// Base value.\n" +
+        "pub const BASE i32 = 1; // trailing note, not a doc\n" +
+        "pub const SECOND i32 = 2;\n" +
+        "\n" +
+        "func private_func() {}\n";
+}
+
+func test_doc_comments(t inout Test) {
+    let file = file_doc(1, "sample.wz", doc_comment_source());
+    check(inout t, file.valid, "doc: sample parses");
+    check(inout t, file.package_name == "sample", "doc: package name");
+    check(inout t,
+        file.package_doc == "Package level docs.\nSecond line.",
+        "doc: //! package block");
+    check(inout t, count_kind(file, "func") == 3, "doc: three public funcs");
+    check(inout t, count_kind(file, "const") == 2, "doc: two public consts");
+    check(inout t, vec.len(file.items) == 5, "doc: private top-level excluded");
+
+    let add = item_named(file, "func", "add");
+    check(inout t, add.signature == "pub func add(a i32, b i32) i32",
+        "doc: func signature");
+    check(inout t,
+        add.doc == "Adds numbers.\n```wz\n    let x = 1;\n```",
+        "doc: /// block keeps fenced indentation");
+    check(inout t, add.line == 9, "doc: func line");
+    check(inout t, !add.is_async, "doc: func not async");
+
+    check(inout t, item_named(file, "func", "plain").doc == "Plain comment docs.",
+        "doc: // comment block attaches");
+    check(inout t, item_named(file, "func", "detached").doc == "",
+        "doc: blank line detaches");
+    check(inout t, item_named(file, "const", "BASE").doc == "Base value.",
+        "doc: const doc attaches");
+    check(inout t, item_named(file, "const", "SECOND").doc == "",
+        "doc: same-line trailing comment does not attach");
+    check(inout t, item_named(file, "const", "SECOND").signature ==
+        "pub const SECOND i32", "doc: const signature stops at =");
+    check(inout t, !has_item(file, "func", "private_func"),
+        "doc: private func excluded");
+}
+
+func test_package_docs(t inout Test) {
+    let spaced = file_doc(2, "spaced.wz",
+        "//! Inner docs.\n\npackage spaced;\npub func a() {}\n");
+    check(inout t, spaced.package_name == "spaced", "package: spaced name");
+    check(inout t, spaced.package_doc == "Inner docs.",
+        "package: //! survives a blank line before package");
+
+    let fallback = file_doc(3, "fallback.wz",
+        "// Fallback docs.\npackage fallback;\npub func a() {}\n");
+    check(inout t, fallback.package_doc == "Fallback docs.",
+        "package: plain comment fallback above package");
+
+    let slash = file_doc(4, "slash.wz",
+        "/// Slash docs.\npackage slash;\npub func a() {}\n");
+    check(inout t, slash.package_doc == "Slash docs.",
+        "package: /// fallback above package");
+
+    let plain = file_doc(5, "plainpkg.wz", "package plainpkg;\npub func a() {}\n");
+    check(inout t, plain.package_doc == "", "package: none stays empty");
+
+    let multi = file_doc(6, "multi.wz",
+        "//! one\n//! two\npackage multi;\n");
+    check(inout t, multi.package_doc == "one\ntwo",
+        "package: //! lines keep order");
+}
+
+// --- public item extraction ----------------------------------------------
+
+func item_source() string {
+    return "package items;\n" +
+        "\n" +
+        "/// Point docs.\n" +
+        "pub struct Point[T] {\n" +
+        "    /// X coordinate.\n" +
+        "    pub x T;\n" +
+        "    hidden T;\n" +
+        "    /// Label text.\n" +
+        "    pub label string;\n" +
+        "}\n" +
+        "\n" +
+        "/// Color docs.\n" +
+        "pub enum Color {\n" +
+        "    /// Red variant.\n" +
+        "    Red;\n" +
+        "    /// Blue variant.\n" +
+        "    Blue(red u8, green u8);\n" +
+        "    Green;\n" +
+        "}\n" +
+        "\n" +
+        "/// Render docs.\n" +
+        "pub trait Render {\n" +
+        "    /// Render it.\n" +
+        "    func render(value Self) string;\n" +
+        "    func size(value Self) usize;\n" +
+        "}\n" +
+        "\n" +
+        "impl Render for Point[i32] {\n" +
+        "    /// Private helper.\n" +
+        "    func helper(value Self) {}\n" +
+        "    /// Render point.\n" +
+        "    pub func render(value Self) string { return \"p\"; }\n" +
+        "}\n" +
+        "\n" +
+        "impl Point[i32] {\n" +
+        "    pub func origin() Point[i32] { return Point[i32](x: 0, hidden: 0, label: \"\"); }\n" +
+        "    func secret() i32 { return 1; }\n" +
+        "}\n" +
+        "\n" +
+        "/// Answer docs.\n" +
+        "pub const ANSWER i32 = 42;\n" +
+        "\n" +
+        "/// Counter docs.\n" +
+        "pub var counter i32 = 0;\n" +
+        "\n" +
+        "/// Async docs.\n" +
+        "pub async func load() i32 { return 1; }\n" +
+        "\n" +
+        "func private_top() {}\n" +
+        "\n" +
+        "pub struct Hidden {\n" +
+        "    secret i32;\n" +
+        "}\n";
+}
+
+func test_item_kinds(t inout Test) {
+    let file = file_doc(7, "items.wz", item_source());
+    check(inout t, file.valid, "items: parses");
+    check(inout t, vec.len(file.diagnostics) == 0,
+        "items: source has no parse diagnostics");
+
+    let point = item_named(file, "struct", "Point");
+    check(inout t, point.signature == "pub struct Point[T]",
+        "items: struct signature with generics");
+    check(inout t, point.doc == "Point docs.", "items: struct doc");
+    check(inout t, vec.len(point.fields) == 2,
+        "items: only pub fields are documented");
+    check(inout t, has_field(point, "x"), "items: pub field x included");
+    check(inout t, has_field(point, "label"), "items: pub field label included");
+    check(inout t, !has_field(point, "hidden"), "items: private field excluded");
+    check(inout t, field_named(point, "x").doc == "X coordinate.",
+        "items: field doc");
+    check(inout t, field_named(point, "x").signature == "x T",
+        "items: field signature without pub");
+    check(inout t, field_named(point, "x").is_public,
+        "items: pub field marked public");
+    check(inout t, field_named(point, "x").line == 6, "items: field line");
+
+    let hidden = item_named(file, "struct", "Hidden");
+    check(inout t, vec.len(hidden.fields) == 0,
+        "items: struct with only private fields has no documented fields");
+
+    let color = item_named(file, "enum", "Color");
+    check(inout t, color.signature == "pub enum Color", "items: enum signature");
+    check(inout t, color.doc == "Color docs.", "items: enum doc");
+    check(inout t, vec.len(color.variants) == 3, "items: every variant included");
+    check(inout t, has_variant(color, "Red"), "items: unit variant");
+    check(inout t, variant_named(color, "Red").doc == "Red variant.",
+        "items: variant doc");
+    check(inout t, variant_named(color, "Blue").signature ==
+        "Blue(red u8, green u8)",
+        "items: payload variant signature");
+    check(inout t, variant_named(color, "Blue").doc == "Blue variant.",
+        "items: payload variant doc");
+
+    let render = item_named(file, "trait", "Render");
+    check(inout t, render.signature == "pub trait Render",
+        "items: trait signature");
+    check(inout t, render.doc == "Render docs.", "items: trait doc");
+    check(inout t, vec.len(render.methods) == 2, "items: trait methods included");
+    check(inout t, method_named(render, "render").signature ==
+        "func render(value Self) string", "items: trait method signature");
+    check(inout t, method_named(render, "render").doc == "Render it.",
+        "items: trait method doc");
+    check(inout t, has_method(render, "size"), "items: second trait method");
+
+    check(inout t, count_kind(file, "impl") == 2, "items: impl blocks kept");
+    let trait_impl = item_named(file, "impl", "impl Render for Point[i32]");
+    check(inout t, trait_impl.signature == "impl Render for Point[i32]",
+        "items: impl trait header");
+    check(inout t, vec.len(trait_impl.methods) == 1,
+        "items: private impl method excluded");
+    check(inout t, has_method(trait_impl, "render"), "items: pub impl method kept");
+    check(inout t, method_named(trait_impl, "render").signature ==
+        "pub func render(value Self) string", "items: impl method signature");
+    check(inout t, method_named(trait_impl, "render").doc == "Render point.",
+        "items: impl method doc");
+    check(inout t, !has_method(trait_impl, "helper"),
+        "items: impl helper not documented");
+
+    let type_impl = item_named(file, "impl", "impl Point[i32]");
+    check(inout t, type_impl.signature == "impl Point[i32]",
+        "items: inherent impl header");
+    check(inout t, vec.len(type_impl.methods) == 1,
+        "items: inherent impl private method excluded");
+    check(inout t, method_named(type_impl, "origin").signature ==
+        "pub func origin() Point[i32]", "items: inherent impl method signature");
+
+    let answer = item_named(file, "const", "ANSWER");
+    check(inout t, answer.signature == "pub const ANSWER i32",
+        "items: const signature");
+    check(inout t, answer.doc == "Answer docs.", "items: const doc");
+    check(inout t, answer.line == 41, "items: const line");
+
+    let counter = item_named(file, "var", "counter");
+    check(inout t, counter.signature == "pub var counter i32",
+        "items: var signature");
+    check(inout t, counter.doc == "Counter docs.", "items: var doc");
+
+    let load = item_named(file, "func", "load");
+    check(inout t, load.is_async, "items: async flag");
+    check(inout t, load.signature == "pub async func load() i32",
+        "items: async func signature");
+    check(inout t, load.doc == "Async docs.", "items: async func doc");
+
+    check(inout t, !has_item(file, "func", "private_top"),
+        "items: private top-level func excluded");
+}
+
+// --- Markdown rendering ---------------------------------------------------
+
+func test_markdown(t inout Test) {
+    let file = file_doc(8, "items.wz", item_source());
+    let module = docgen.ModuleDoc(name: "demo/items",
+        package_name: "items", doc: "Module summary prose.",
+        files: [file], items: file.items);
+    let markdown = docgen.render_markdown(module);
+    check(inout t, text.starts_with(markdown, "# Module `demo/items`\n"),
+        "markdown: module heading");
+    check(inout t, text.contains(markdown, "_Package `items`_"),
+        "markdown: package line");
+    check(inout t, text.contains(markdown, "Module summary prose."),
+        "markdown: module summary");
+    check(inout t, text.contains(markdown, "## Contents"),
+        "markdown: contents section");
+    check(inout t, text.contains(markdown, "- [Structs](#structs)"),
+        "markdown: contents entry");
+    check(inout t, text.contains(markdown, "## Structs"),
+        "markdown: structs section");
+    check(inout t, text.contains(markdown, "### `Point`"),
+        "markdown: struct heading");
+    check(inout t, text.contains(markdown,
+        "```wz\npub struct Point[T]\n```"),
+        "markdown: fenced struct signature");
+    check(inout t, text.contains(markdown, "**Fields**"),
+        "markdown: fields label");
+    check(inout t, text.contains(markdown, "#### `x`"),
+        "markdown: field heading");
+    check(inout t, text.contains(markdown, "X coordinate."),
+        "markdown: field doc prose");
+    check(inout t, !text.contains(markdown, "hidden"),
+        "markdown: private field hidden");
+    check(inout t, text.contains(markdown, "## Enums"),
+        "markdown: enums section");
+    check(inout t, text.contains(markdown, "**Variants**"),
+        "markdown: variants label");
+    check(inout t, text.contains(markdown, "#### `Blue`"),
+        "markdown: variant heading");
+    check(inout t, text.contains(markdown, "Blue variant."),
+        "markdown: variant doc");
+    check(inout t, text.contains(markdown, "## Traits"),
+        "markdown: traits section");
+    check(inout t, text.contains(markdown, "**Methods**"),
+        "markdown: methods label");
+    check(inout t, text.contains(markdown, "#### `render`"),
+        "markdown: method heading");
+    check(inout t, text.contains(markdown, "## Implementations"),
+        "markdown: implementations section");
+    check(inout t, text.contains(markdown, "### `impl Render for Point[i32]`"),
+        "markdown: impl heading");
+    check(inout t, text.contains(markdown, "## Functions"),
+        "markdown: functions section");
+    check(inout t, text.contains(markdown, "```wz\npub async func load() i32\n```"),
+        "markdown: async function signature");
+    check(inout t, text.contains(markdown, "## Constants & Variables"),
+        "markdown: constants section");
+    check(inout t, text.contains(markdown,
+        "- [Constants & Variables](#constants--variables)"),
+        "markdown: constants contents anchor");
+    check(inout t, text.ends_with(markdown, "\n"),
+        "markdown: document ends with newline");
+}
+
+// --- JSON rendering -------------------------------------------------------
+
+func json_field_value(value json.Value, name string) json.Value {
+    switch json.field(value, name) {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return json.Value.Null;
+    }
+}
+
+func json_at(value json.Value, position usize) json.Value {
+    switch json.index(value, position) {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return json.Value.Null;
+    }
+}
+
+func json_text_field(value json.Value, name string) string {
+    switch json_field_value(value, name) {
+        case json.Value.String(item): return item;
+        default: return "";
+    }
+}
+
+func json_number_field(value json.Value, name string) string {
+    switch json_field_value(value, name) {
+        case json.Value.Number(item): return item;
+        default: return "";
+    }
+}
+
+func json_bool_field(value json.Value, name string) bool {
+    switch json_field_value(value, name) {
+        case json.Value.Bool(item): return item;
+        default: return false;
+    }
+}
+
+func json_array_len(value json.Value) usize {
+    switch value {
+        case json.Value.Array(items): return vec.len(items);
+        default: return 0;
+    }
+}
+
+func test_json(t inout Test) {
+    let special = "quote\" back\\slash\ttab\nline\rreturn\u{8}bs\u{c}ff" +
+        "\u{1}one\u{1f}unit";
+    let field = docgen.DocField(name: "x", signature: "x i32",
+        doc: "field\tdoc", is_public: true, line: 4);
+    let variant = docgen.DocVariant(name: "Blue", signature: "Blue(red u8, green u8)",
+        doc: "variant\u{c}doc", line: 5);
+    let method = docgen.DocMethod(name: "run", signature: "pub func run() i32",
+        doc: "method\u{1}doc", is_async: true, is_public: true, line: 6);
+    let item = docgen.DocItem(kind: "struct", name: "Thing",
+        signature: "pub struct Thing", doc: special, is_async: false,
+        line: 3, fields: [field], variants: [variant], methods: [method]);
+    let file = docgen.FileDoc(path: "src/app/main.wz", package_name: "app",
+        package_doc: "file\u{8}doc", items: [item], diagnostics: [],
+        valid: true);
+    let module = docgen.ModuleDoc(name: "pkg/app", package_name: "app",
+        doc: "module\u{c}doc", files: [file], items: [item]);
+    let project = docgen.ProjectDoc(package_name: "pkg", modules: [module],
+        module_count: 1, item_count: 1);
+    let rendered = docgen.render_json(project);
+
+    check(inout t, no_control_bytes(rendered),
+        "json: no raw control bytes");
+    check(inout t, text.contains(rendered, "\\u0001"),
+        "json: escapes U+0001");
+    check(inout t, text.contains(rendered, "\\u001f"),
+        "json: escapes U+001F");
+    check(inout t, text.contains(rendered, "\\b"),
+        "json: escapes backspace as \\b");
+    check(inout t, text.contains(rendered, "\\f"),
+        "json: escapes form feed as \\f");
+    check(inout t, text.contains(rendered, "\\t"),
+        "json: escapes tab as \\t");
+    check(inout t, text.contains(rendered, "\\n"),
+        "json: escapes newline as \\n");
+    check(inout t, text.contains(rendered, "\\r"),
+        "json: escapes carriage return as \\r");
+    check(inout t, text.contains(rendered, "quote\\\""),
+        "json: escapes quote");
+    check(inout t, text.contains(rendered, "back\\\\slash"),
+        "json: escapes backslash");
+
+    var document = json.Value.Null;
+    var parsed_ok = false;
+    try {
+        document = json.parse(rendered);
+        parsed_ok = true;
+    } catch problem json.Error {}
+    check(inout t, parsed_ok, "json: output parses as RFC 8259");
+    if !parsed_ok { return; }
+
+    check(inout t, json_text_field(document, "package") == "pkg",
+        "json: package name");
+    check(inout t, json_number_field(document, "module_count") == "1",
+        "json: module count");
+    check(inout t, json_number_field(document, "item_count") == "1",
+        "json: item count");
+    let modules = json_field_value(document, "modules");
+    check(inout t, json_array_len(modules) == 1, "json: modules array");
+    let module_value = json_at(modules, 0);
+    check(inout t, json_text_field(module_value, "name") == "pkg/app",
+        "json: module name");
+    check(inout t, json_text_field(module_value, "doc") == "module\u{c}doc",
+        "json: module doc round trip");
+    let files = json_field_value(module_value, "files");
+    check(inout t, json_array_len(files) == 1, "json: files array");
+    let file_value = json_at(files, 0);
+    check(inout t, json_text_field(file_value, "path") == "src/app/main.wz",
+        "json: file path metadata");
+    check(inout t, json_text_field(file_value, "doc") == "file\u{8}doc",
+        "json: file doc round trip");
+    check(inout t, json_bool_field(file_value, "valid"), "json: file valid flag");
+    let items = json_field_value(file_value, "items");
+    check(inout t, json_array_len(items) == 1, "json: items array");
+    let item_value = json_at(items, 0);
+    check(inout t, json_text_field(item_value, "kind") == "struct",
+        "json: item kind");
+    check(inout t, json_text_field(item_value, "name") == "Thing",
+        "json: item name");
+    check(inout t, json_text_field(item_value, "signature") ==
+        "pub struct Thing", "json: item signature");
+    check(inout t, json_text_field(item_value, "doc") == special,
+        "json: item doc round trip");
+    check(inout t, json_number_field(item_value, "line") == "3",
+        "json: item line metadata");
+    check(inout t, !json_bool_field(item_value, "is_async"),
+        "json: item async flag");
+
+    let fields = json_field_value(item_value, "fields");
+    check(inout t, json_array_len(fields) == 1, "json: fields array");
+    let field_value = json_at(fields, 0);
+    check(inout t, json_text_field(field_value, "name") == "x",
+        "json: field name");
+    check(inout t, json_text_field(field_value, "signature") == "x i32",
+        "json: field signature");
+    check(inout t, json_text_field(field_value, "doc") == "field\tdoc",
+        "json: field doc round trip");
+    check(inout t, json_bool_field(field_value, "is_public"),
+        "json: field public flag");
+
+    let variants = json_field_value(item_value, "variants");
+    check(inout t, json_array_len(variants) == 1, "json: variants array");
+    check(inout t, json_text_field(json_at(variants, 0), "signature") ==
+        "Blue(red u8, green u8)", "json: variant signature");
+    check(inout t, json_text_field(json_at(variants, 0), "doc") ==
+        "variant\u{c}doc", "json: variant doc round trip");
+
+    let methods = json_field_value(item_value, "methods");
+    check(inout t, json_array_len(methods) == 1, "json: methods array");
+    check(inout t, json_bool_field(json_at(methods, 0), "is_async"),
+        "json: method async flag");
+    check(inout t, json_text_field(json_at(methods, 0), "doc") ==
+        "method\u{1}doc", "json: method doc round trip");
+}
+
+// --- project generation ---------------------------------------------------
+
+func manifest_text(name string) string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"" + name + "\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n";
+}
+
+func app_module_source() string {
+    return "//! App module docs.\n" +
+        "package app;\n" +
+        "\n" +
+        "/// Greets the world.\n" +
+        "pub func hello() i32 { return 1; }\n" +
+        "\n" +
+        "struct PrivateThing {\n" +
+        "    value i32;\n" +
+        "}\n" +
+        "\n" +
+        "pub struct PublicThing {\n" +
+        "    /// Visible field.\n" +
+        "    pub name string;\n" +
+        "    secret i32;\n" +
+        "}\n";
+}
+
+func util_module_source() string {
+    return "//! Util module docs.\n" +
+        "package util;\n" +
+        "\n" +
+        "/// Adds one.\n" +
+        "pub func add_one(value i32) i32 { return value + 1; }\n" +
+        "\n" +
+        "pub const LIMIT usize = 10;\n";
+}
+
+func broken_module_source() string {
+    return "package app;\n\npub func broken( {\n";
+}
+
+func make_project(root string) throws os.Error {
+    fs.create_dir_all(root + "/src/app/util", 0o777);
+    fs.write_text(root + "/lang.toml", manifest_text("doctest"), 0o644);
+    fs.write_text(root + "/src/app/main.wz", app_module_source(), 0o644);
+    fs.write_text(root + "/src/app/broken.wz", broken_module_source(), 0o644);
+    fs.write_text(root + "/src/app/util/helpers.wz", util_module_source(), 0o644);
+}
+
+func test_project_generation(t inout Test) throws os.Error {
+    let root = fs.create_temp_dir("/tmp", "wzdocgen");
+    defer { remove_tree(root); }
+    make_project(root);
+    let manifest = root + "/lang.toml";
+
+    let markdown = docgen.generate_project(manifest, root + "/out_md", false);
+    check(inout t, markdown.ok, "project: markdown ok");
+    check(inout t, markdown.error == "", "project: markdown no error");
+    check(inout t, markdown.module_count == 2, "project: markdown module count");
+    check(inout t, markdown.item_count == 4, "project: markdown item count");
+    check(inout t, vec.len(markdown.written_files) == 3,
+        "project: markdown written files");
+    check(inout t, fs.exists(root + "/out_md/INDEX.md"),
+        "project: INDEX.md exists");
+    check(inout t, fs.exists(root + "/out_md/modules/doctest/app.md"),
+        "project: app module file exists");
+    check(inout t, fs.exists(root + "/out_md/modules/doctest/app/util.md"),
+        "project: util module file exists");
+
+    let index_text = fs.read_text(root + "/out_md/INDEX.md");
+    check(inout t, text.contains(index_text, "Generated by Woozy docgen"),
+        "project: index summary");
+    check(inout t,
+        text.contains(index_text, "[doctest/app](modules/doctest/app.md)"),
+        "project: index links app module");
+    check(inout t,
+        text.contains(index_text,
+            "[doctest/app/util](modules/doctest/app/util.md)"),
+        "project: index links util module");
+    check(inout t, text.contains(index_text, "App module docs."),
+        "project: index module summary");
+
+    let app_markdown = fs.read_text(root + "/out_md/modules/doctest/app.md");
+    check(inout t, text.contains(app_markdown, "# Module `doctest/app`"),
+        "project: app heading");
+    check(inout t, text.contains(app_markdown, "App module docs."),
+        "project: app module docs");
+    check(inout t, text.contains(app_markdown, "pub func hello() i32"),
+        "project: app function");
+    check(inout t, text.contains(app_markdown, "**Fields**"),
+        "project: app struct fields");
+    check(inout t, text.contains(app_markdown, "#### `name`"),
+        "project: app public field");
+    check(inout t, !text.contains(app_markdown, "secret"),
+        "project: app private field hidden");
+    check(inout t, !text.contains(app_markdown, "PrivateThing"),
+        "project: app private struct hidden");
+
+    let util_markdown =
+        fs.read_text(root + "/out_md/modules/doctest/app/util.md");
+    check(inout t,
+        text.contains(util_markdown, "# Module `doctest/app/util`"),
+        "project: util heading");
+    check(inout t, text.contains(util_markdown, "Util module docs."),
+        "project: util module docs");
+    check(inout t, text.contains(util_markdown,
+        "pub func add_one(value i32) i32"), "project: util function");
+    check(inout t, text.contains(util_markdown, "pub const LIMIT usize"),
+        "project: util constant");
+
+    let json_summary = docgen.generate_project(manifest, root + "/out_json", true);
+    check(inout t, json_summary.ok, "project: json ok");
+    check(inout t, json_summary.error == "", "project: json no error");
+    check(inout t, json_summary.module_count == 2, "project: json module count");
+    check(inout t, json_summary.item_count == 4, "project: json item count");
+    check(inout t, vec.len(json_summary.written_files) == 1,
+        "project: json writes one file");
+    check(inout t, fs.exists(root + "/out_json/api.json"),
+        "project: api.json exists");
+
+    let catalog = fs.read_text(root + "/out_json/api.json");
+    check(inout t, no_control_bytes(catalog),
+        "project: api.json has no raw control bytes");
+    var document = json.Value.Null;
+    var parsed_ok = false;
+    try {
+        document = json.parse(catalog);
+        parsed_ok = true;
+    } catch problem json.Error {}
+    check(inout t, parsed_ok, "project: api.json parses");
+    if !parsed_ok { return; }
+    check(inout t, json_text_field(document, "package") == "doctest",
+        "project: json package");
+    check(inout t, json_number_field(document, "module_count") == "2",
+        "project: json module_count");
+    check(inout t, json_number_field(document, "item_count") == "4",
+        "project: json item_count");
+    let modules = json_field_value(document, "modules");
+    check(inout t, json_array_len(modules) == 2, "project: json modules");
+    let app_module = json_at(modules, 0);
+    check(inout t, json_text_field(app_module, "name") == "doctest/app",
+        "project: json app module");
+    check(inout t, json_text_field(app_module, "doc") == "App module docs.",
+        "project: json app module doc");
+    let app_files = json_field_value(app_module, "files");
+    check(inout t, json_array_len(app_files) == 2,
+        "project: json app files incl broken");
+    let broken_file = json_at(app_files, 0);
+    check(inout t, text.ends_with(json_text_field(broken_file, "path"),
+        "broken.wz"), "project: json sorted file order");
+    check(inout t,
+        json_array_len(json_field_value(broken_file, "diagnostics")) != 0,
+        "project: parsed diagnostics kept in api.json");
+    let main_file = json_at(app_files, 1);
+    let app_items = json_field_value(main_file, "items");
+    check(inout t, json_array_len(app_items) == 2,
+        "project: json app item count");
+    check(inout t, json_text_field(json_at(app_items, 0), "name") == "hello",
+        "project: json function name");
+    check(inout t, json_text_field(json_at(app_items, 1), "name") ==
+        "PublicThing", "project: json struct name");
+    let fields = json_field_value(json_at(app_items, 1), "fields");
+    check(inout t, json_array_len(fields) == 1,
+        "project: json public fields");
+    check(inout t, json_text_field(json_at(fields, 0), "name") == "name",
+        "project: json field name");
+    let util_module = json_at(modules, 1);
+    check(inout t, json_text_field(util_module, "name") ==
+        "doctest/app/util", "project: json util module");
+    let util_items = json_field_value(json_at(json_field_value(util_module,
+        "files"), 0), "items");
+    check(inout t, json_array_len(util_items) == 2,
+        "project: json util item count");
+    check(inout t, json_text_field(json_at(util_items, 1), "kind") == "const",
+        "project: json const kind");
+
+    let missing = docgen.generate_project(root + "/missing/lang.toml",
+        root + "/out_missing", false);
+    check(inout t, !missing.ok, "project: missing manifest fails");
+    check(inout t, missing.error != "", "project: missing manifest error text");
+    check(inout t, vec.len(missing.written_files) == 0,
+        "project: missing manifest writes nothing");
+
+    fs.write_text(root + "/blocked", "not a directory", 0o644);
+    let blocked = docgen.generate_project(manifest, root + "/blocked", false);
+    check(inout t, !blocked.ok, "project: write failure reported");
+    check(inout t, blocked.error != "", "project: write failure error text");
+    check(inout t, blocked.module_count == 2,
+        "project: write failure keeps module count");
+    check(inout t, blocked.item_count == 4,
+        "project: write failure keeps item count");
+    check(inout t, vec.len(blocked.written_files) == 0,
+        "project: write failure publishes nothing");
+}
+
+// --- nestable Markdown paths ---------------------------------------------
+
+func collision_a_source() string {
+    return "//! Module A docs.\n" +
+        "package a;\n" +
+        "\n" +
+        "/// In A.\n" +
+        "pub func in_a() {}\n";
+}
+
+func collision_ab_source() string {
+    return "//! Module AB docs.\n" +
+        "package b;\n" +
+        "\n" +
+        "/// In A slash B.\n" +
+        "pub func in_ab() {}\n";
+}
+
+func collision_a__b_source() string {
+    return "//! Module A__B docs.\n" +
+        "package a__b;\n" +
+        "\n" +
+        "/// In A double underscore B.\n" +
+        "pub func in_a__b() {}\n";
+}
+
+func collision_app_source() string {
+    return "//! Module APP docs.\n" +
+        "package app;\n" +
+        "\n" +
+        "/// In app.\n" +
+        "pub func in_app() {}\n";
+}
+
+// Module names `collide/a/b` and `collide/a__b` used to map to the same flat
+// `collide__a__b.md`. The injective modules/<path>.md layout must keep both
+// files distinct, with INDEX.md pointing at the right one.
+func test_markdown_path_collision(t inout Test) throws os.Error {
+    let root = fs.create_temp_dir("/tmp", "wzdocgen-nest");
+    defer { remove_tree(root); }
+    fs.create_dir_all(root + "/src/a/b", 0o777);
+    fs.create_dir_all(root + "/src/a__b", 0o777);
+    fs.create_dir_all(root + "/src/app", 0o777);
+    fs.write_text(root + "/lang.toml", manifest_text("collide"), 0o644);
+    fs.write_text(root + "/src/a/a.wz", collision_a_source(), 0o644);
+    fs.write_text(root + "/src/a/b/b.wz", collision_ab_source(), 0o644);
+    fs.write_text(root + "/src/a__b/a__b.wz", collision_a__b_source(), 0o644);
+    fs.write_text(root + "/src/app/app.wz", collision_app_source(), 0o644);
+
+    let summary = docgen.generate_project(root + "/lang.toml",
+        root + "/out", false);
+    check(inout t, summary.ok, "nested: markdown generation ok");
+    check(inout t, summary.error == "", "nested: no error");
+    check(inout t, summary.module_count == 4, "nested: four modules");
+    check(inout t, summary.item_count == 4, "nested: four items");
+    check(inout t, vec.len(summary.written_files) == 5,
+        "nested: four module files plus index");
+
+    let a_path = root + "/out/modules/collide/a.md";
+    let ab_path = root + "/out/modules/collide/a/b.md";
+    let a__b_path = root + "/out/modules/collide/a__b.md";
+    let app_path = root + "/out/modules/collide/app.md";
+    check(inout t, fs.exists(a_path), "nested: a module file");
+    check(inout t, fs.exists(ab_path), "nested: a/b module file");
+    check(inout t, fs.exists(a__b_path), "nested: a__b module file");
+    check(inout t, fs.exists(app_path), "nested: app module file");
+    check(inout t, !fs.exists(root + "/out/collide__a__b.md"),
+        "nested: no flat colliding name");
+
+    let ab_markdown = fs.read_text(ab_path);
+    let a__b_markdown = fs.read_text(a__b_path);
+    check(inout t, text.contains(ab_markdown, "# Module `collide/a/b`"),
+        "nested: a/b heading intact");
+    check(inout t, text.contains(ab_markdown, "Module AB docs."),
+        "nested: a/b docs intact");
+    check(inout t, text.contains(ab_markdown, "pub func in_ab()"),
+        "nested: a/b item intact");
+    check(inout t, text.contains(a__b_markdown, "# Module `collide/a__b`"),
+        "nested: a__b heading intact");
+    check(inout t, text.contains(a__b_markdown, "Module A__B docs."),
+        "nested: a__b docs intact");
+    check(inout t, text.contains(a__b_markdown, "pub func in_a__b()"),
+        "nested: a__b item intact");
+    check(inout t, !text.contains(ab_markdown, "in_a__b"),
+        "nested: a/b file not overwritten by a__b");
+    check(inout t, !text.contains(a__b_markdown, "in_ab"),
+        "nested: a__b file not overwritten by a/b");
+
+    let index_text = fs.read_text(root + "/out/INDEX.md");
+    check(inout t, text.contains(index_text,
+        "[collide/a/b](modules/collide/a/b.md)"),
+        "nested: index links a/b target");
+    check(inout t, text.contains(index_text,
+        "[collide/a__b](modules/collide/a__b.md)"),
+        "nested: index links a__b target");
+}
+
+// File-vs-directory prefix conflict (`modules/prefix/a.md` vs
+// `modules/prefix/a.md/b.md`) must be rejected BEFORE any file is written.
+func test_markdown_prefix_conflict(t inout Test) throws os.Error {
+    let root = fs.create_temp_dir("/tmp", "wzdocgen-prefix");
+    defer { remove_tree(root); }
+    fs.create_dir_all(root + "/src/a", 0o777);
+    fs.create_dir_all(root + "/src/a.md/b", 0o777);
+    fs.write_text(root + "/lang.toml", manifest_text("prefix"), 0o644);
+    fs.write_text(root + "/src/a/a.wz", collision_a_source(), 0o644);
+    fs.write_text(root + "/src/a.md/b/b.wz", collision_ab_source(), 0o644);
+
+    let summary = docgen.generate_project(root + "/lang.toml",
+        root + "/out", false);
+    check(inout t, !summary.ok, "prefix conflict: generation fails");
+    check(inout t, text.contains(summary.error, "modules/prefix/a.md"),
+        "prefix conflict: error names file target");
+    check(inout t, text.contains(summary.error, "modules/prefix/a.md/b.md"),
+        "prefix conflict: error names nested target");
+    check(inout t, vec.len(summary.written_files) == 0,
+        "prefix conflict: writes nothing before failing");
+    check(inout t, !fs.exists(root + "/out/INDEX.md"),
+        "prefix conflict: no partial INDEX.md created");
+}
+
+// --- invalid and recovered inputs ----------------------------------------
+
+func test_invalid_inputs(t inout Test) {
+    let empty = file_doc(21, "empty.wz", "");
+    check(inout t, vec.len(empty.items) == 0, "invalid: empty file no items");
+    check(inout t, vec.len(empty.diagnostics) != 0,
+        "invalid: empty file diagnostics");
+
+    let broken = file_doc(22, "broken.wz",
+        "package broken;\n\npub func oops( {\n");
+    check(inout t, vec.len(broken.items) == 0,
+        "invalid: syntax error no items");
+    check(inout t, vec.len(broken.diagnostics) != 0,
+        "invalid: syntax error diagnostics");
+
+    let mixed = file_doc(23, "mixed.wz",
+        "package mix;\n\n/// Good docs.\npub func good() {}\n\npub func bad( {\n");
+    check(inout t, has_item(mixed, "func", "good"),
+        "invalid: declarations before the error stay");
+    check(inout t, !has_item(mixed, "func", "bad"),
+        "invalid: broken declaration is skipped");
+    check(inout t, vec.len(mixed.diagnostics) != 0,
+        "invalid: recovered file reports diagnostics");
+
+    let invalid = docgen.extract_file(source.snapshot(24, 24, 24, "bad.wz",
+        [112, 97, 99, 107, 97, 103, 101, 32, 255]));
+    check(inout t, !invalid.valid, "invalid: rejected source is not valid");
+    check(inout t, vec.len(invalid.items) == 0,
+        "invalid: rejected source no items");
+    check(inout t, vec.len(invalid.diagnostics) != 0,
+        "invalid: rejected source diagnostics");
+}
+
+func main() i32 throws os.Error {
+    var test = Test(checks: 0, failures: 0, failed: vec.empty[string]());
+    test_doc_comments(inout test);
+    test_package_docs(inout test);
+    test_item_kinds(inout test);
+    test_markdown(inout test);
+    test_json(inout test);
+    test_project_generation(inout test);
+    test_markdown_path_collision(inout test);
+    test_markdown_prefix_conflict(inout test);
+    test_invalid_inputs(inout test);
+    for label in test.failed {
+        io.eprintln("docgen-test FAIL: " + label);
+    }
+    io.println("docgen-test checks");
+    io.println(test.checks);
+    io.println("docgen-test failures");
+    io.println(test.failures);
+    if test.failures != 0 { return 1; }
+    return 0;
+}

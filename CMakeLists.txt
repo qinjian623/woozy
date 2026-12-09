@@ -199,6 +199,8 @@ if(BUILD_TESTING)
   lang_add_stdlib_fixture(sync_ext stdlib_sync_ext)
   lang_add_stdlib_fixture(url_cli stdlib_url_cli)
   lang_add_stdlib_fixture(log_compress stdlib_log_compress)
+  lang_add_stdlib_fixture(toml stdlib_toml)
+  lang_add_stdlib_fixture(crypto_uuid_semver stdlib_crypto_uuid_semver)
   if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
     foreach(mode IN ITEMS native-o0 native-o2)
       add_test(NAME selfhost.render_human.${mode} COMMAND "${LANG_TEST_PYTHON}" -B
@@ -219,6 +221,18 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_test_runner/run.py"
       --woozyc "${LANG_TEST_COMPILER}")
     set_tests_properties(selfhost.project_test_runner.native PROPERTIES TIMEOUT 600)
+    foreach(opt IN ITEMS 0 2)
+      add_test(NAME selfhost.docgen.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/docgen/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.docgen.native-o${opt} PROPERTIES TIMEOUT 480)
+      add_test(NAME selfhost.project_fmt.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_fmt/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.project_fmt.native-o${opt} PROPERTIES TIMEOUT 480)
+    endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
       add_test(NAME native.panic_backtrace COMMAND "${LANG_TEST_PYTHON}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_panic_backtrace/run.py"

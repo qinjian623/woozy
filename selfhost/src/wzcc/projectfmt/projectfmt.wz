@@ -1,0 +1,692 @@
+// Lightweight formatting, scaffolding and capability reporting.
+//
+// This module is the reusable half of three CLI commands:
+//
+//   woozyc fmt  [--check|--write] [--project MANIFEST | PATH...]
+//   woozyc init [DIR] [--name NAME] [--lib]
+//   woozyc capabilities [--format json]
+//
+// It imports only the lightweight front end (source/input/editorformat/
+// manifest) plus std/*, so the standalone test project builds quickly. sema,
+// hir, nativeemit and the CLI package stay out of the dependency graph.
+//
+// Formatting modes:
+// * default (one FILE or "-") prints the formatted text to stdout, exactly like
+//   the original `woozyc fmt [--check] FILE|-` command;
+// * --check reports every file whose bytes would change and never writes;
+// * --write rewrites changed files atomically and leaves identical files
+//   untouched (their mtime is preserved).
+//
+// A file that fails to lex/parse reports its diagnostic and is never
+// overwritten, so a syntax error can never corrupt a working source tree.
+package projectfmt;
+
+import "app/wzcc/editorformat" as editorformat;
+import "app/wzcc/input" as input;
+import "app/wzcc/manifest" as manifest;
+import "app/wzcc/render" as render;
+import "app/wzcc/source" as source;
+import "std/fs" as fs;
+import "std/io" as io;
+import "std/os" as os;
+import "std/option" as option;
+import "std/path" as path;
+import "std/sort" as sort;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Generated projects ignore exactly the outputs the toolchain may create.
+const GITIGNORE_TEXT string = "build/\nout/\n.woozy-cache/\n";
+
+// Directories that never contain hand-written sources.
+func skipped_directory(name string) bool {
+    if text.len(name) > 0 && name[0] == 46 { return true; }
+    return name == "build" || name == "target";
+}
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func os_text(problem os.Error) string {
+    switch problem {
+        case os.Error.Interrupted(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.WouldBlock(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.System(code, completed):
+            return "os error " + strconv.format_i64(i64(code));
+        case os.Error.NoProgress(completed):
+            return "no progress";
+    }
+}
+
+// ---- formatting ------------------------------------------------------------
+
+pub struct FormatOptions {
+    // Positional FILE/DIR targets, or "-" for stdin.
+    pub paths Vec[string];
+    // --project MANIFEST: format every source file of a project.
+    pub project string;
+    pub check bool;
+    pub write bool;
+}
+
+pub struct FormatSummary {
+    pub exit_code i32;
+    // Number of files that formatted cleanly (checked or written).
+    pub files usize;
+    // Number of files whose formatted bytes differ from the original.
+    pub changed usize;
+    // Number of files actually rewritten (--write only).
+    pub written usize;
+    // When set the driver prints `text` to stdout verbatim.
+    pub emit bool;
+    pub text string;
+    // Informational lines for stdout.
+    pub notices Vec[string];
+    // Diagnostics and diff lines for stderr.
+    pub errors Vec[string];
+}
+
+func empty_summary() FormatSummary {
+    return FormatSummary(exit_code: 0, files: 0, changed: 0, written: 0,
+        emit: false, text: "", notices: vec.empty[string](),
+        errors: vec.empty[string]());
+}
+
+func rejected_summary(message string) FormatSummary {
+    return FormatSummary(exit_code: 2, files: 0, changed: 0, written: 0,
+        emit: false, text: "", notices: vec.empty[string](),
+        errors: [message]);
+}
+
+func note_failure(summary inout FormatSummary, text_value string) {
+    vec.push(summary.errors, text_value);
+    summary.exit_code = 2;
+}
+
+// 0 = directory, 1 = anything else, 2 = stat failed.
+func target_kind(target string) u8 {
+    try {
+        let info = os.stat(target);
+        if fs.is_dir(info) { return 0; }
+        return 1;
+    } catch problem os.Error { return 2; }
+}
+
+// Collect every .wz file below one directory in sorted, deterministic order.
+// Hidden directories (.git, ...), build/ and target/ are skipped; symlinks are
+// not followed, so a link cycle cannot make discovery non-terminating.
+// An unreadable directory or an entry that cannot be stat-ed is an I/O error:
+// it is reported and forces exit code 2, so a permission problem can never look
+// like an empty source tree.
+func collect_files(directory string, files Vec[string],
+                   summary inout FormatSummary) {
+    let names = vec.empty[string]();
+    try {
+        for entry in fs.read_dir(directory) {
+            vec.push(names, fs.name_text(entry));
+        }
+    } catch problem os.Error {
+        note_failure(inout summary,
+            "E_INPUT_IO: " + directory + ": cannot read directory (" +
+            os_text(problem) + ")");
+        return;
+    }
+    sort.sort_by(names, func(left string, right string) bool {
+        return left < right;
+    });
+    for name in names {
+        let candidate = directory + "/" + name;
+        try {
+            let info = os.lstat(candidate);
+            if fs.is_dir(info) {
+                if !skipped_directory(name) {
+                    collect_files(candidate, files, inout summary);
+                }
+            } else if fs.is_file(info) && text.ends_with(name, ".wz") {
+                vec.push(files, candidate);
+            }
+        } catch problem os.Error {
+            note_failure(inout summary,
+                "E_INPUT_IO: " + candidate + ": cannot inspect entry (" +
+                os_text(problem) + ")");
+        }
+    }
+}
+
+func unique_paths(files Vec[string]) Vec[string] {
+    let unique = vec.empty[string]();
+    for file in files {
+        var seen = false;
+        for existing in unique {
+            if existing == file { seen = true; }
+        }
+        if !seen { vec.push(unique, file); }
+    }
+    return unique;
+}
+
+// Format one file. A rejected file reports its diagnostic and is skipped, so
+// --write never publishes partial output for a file that does not parse.
+func process_file(file string, options FormatOptions, summary inout FormatSummary,
+                  manager inout source.Manager) {
+    let loaded = input.read(file, inout manager);
+    if !loaded.has_value {
+        note_failure(inout summary,
+            render.format_diagnostics(manager.snapshots, loaded.diagnostics));
+        return;
+    }
+    let formatted = editorformat.format(loaded.value);
+    if !render.succeeded(formatted.state, formatted.has_value,
+                         formatted.diagnostics) {
+        note_failure(inout summary,
+            render.format_diagnostics(manager.snapshots, formatted.diagnostics));
+        return;
+    }
+    summary.files += 1;
+    if same_bytes(loaded.value.original, text.bytes(formatted.text)) { return; }
+    summary.changed += 1;
+    if options.check {
+        vec.push(summary.errors, file + ": formatting differs");
+        if summary.exit_code == 0 { summary.exit_code = 1; }
+        return;
+    }
+    let mode = stat_mode(file, inout summary);
+    if mode < 0 { return; }
+    try {
+        fs.write_text_atomic(file, formatted.text, u32(mode));
+        summary.written += 1;
+    } catch problem os.Error {
+        note_failure(inout summary,
+            "E_INPUT_IO: " + file + ": cannot write formatted source (" +
+            os_text(problem) + ")");
+    }
+}
+
+// The existing permission bits, returned verbatim: 0o777 drops the file-type
+// and setuid/sticky bits that open(2) must not receive from a stat() result.
+// A 0o000 file stays 0o000. A stat failure returns -1 and records the I/O
+// error, so --write fails closed instead of guessing a mode.
+func stat_mode(file string, summary inout FormatSummary) i32 {
+    try { return i32(os.stat(file).mode & 0o777); }
+    catch problem os.Error {
+        note_failure(inout summary,
+            "E_INPUT_IO: " + file + ": cannot read file mode (" +
+            os_text(problem) + ")");
+        return -1;
+    }
+}
+
+// Format raw bytes from standard input. Preserves the original `woozyc fmt -`
+// exit codes: 0 when clean/formatted, 1 for formatting diff (--check) or source
+// syntax errors (via render.exit_code), and 2 for I/O errors.
+pub func format_stdin_bytes(bytes Vec[u8], check bool) FormatSummary {
+    var summary = empty_summary();
+    var manager = source.manager();
+    let file_id = source.add_file(inout manager, "<stdin>");
+    let value = source.update(inout manager, file_id, bytes);
+    let formatted = editorformat.format(value);
+    if !render.succeeded(formatted.state, formatted.has_value,
+                         formatted.diagnostics) {
+        vec.push(summary.errors,
+            render.format_diagnostics(manager.snapshots, formatted.diagnostics));
+        summary.exit_code = render.exit_code(formatted.state, formatted.failure,
+            formatted.has_value, formatted.diagnostics);
+        return summary;
+    }
+    summary.files += 1;
+    if !check {
+        summary.emit = true;
+        summary.text = formatted.text;
+        return summary;
+    }
+    if same_bytes(value.original, text.bytes(formatted.text)) { return summary; }
+    summary.changed += 1;
+    vec.push(summary.errors, "<stdin>: formatting differs");
+    summary.exit_code = 1;
+    return summary;
+}
+
+// Format standard input. The default mode prints the result; --check compares
+// it without writing anything. --write rejects stdin before reaching here.
+func process_stdin(options FormatOptions, summary inout FormatSummary,
+                   manager inout source.Manager) {
+    var bytes = vec.empty[u8]();
+    try { bytes = io.read_all(os.stdin()); }
+    catch problem os.Error {
+        note_failure(inout summary, "E_INPUT_IO: cannot read stdin");
+        return;
+    }
+    summary = format_stdin_bytes(bytes, options.check);
+}
+
+// Default mode: one FILE or "-" prints the formatted text to stdout. It is the
+// original `woozyc fmt FILE|-` behaviour, including its exit codes (1 for a
+// source error, 2 for an I/O error).
+func run_default(options FormatOptions, manager inout source.Manager) FormatSummary {
+    var summary = empty_summary();
+    if vec.len(options.paths) != 1 {
+        return rejected_summary(
+            "E_DRIVER_ARGUMENT: fmt with multiple targets requires --check or --write");
+    }
+    let target = options.paths[0];
+    if target == "" {
+        return rejected_summary(
+            "E_DRIVER_ARGUMENT: fmt requires a non-empty FILE|DIR|- target");
+    }
+    if target == "-" {
+        process_stdin(options, inout summary, inout manager);
+        return summary;
+    }
+    if target_kind(target) == 0 {
+        return rejected_summary(
+            "E_DRIVER_ARGUMENT: fmt DIR requires --check or --write");
+    }
+    let loaded = input.read(target, inout manager);
+    if !loaded.has_value {
+        vec.push(summary.errors,
+            render.format_diagnostics(manager.snapshots, loaded.diagnostics));
+        summary.exit_code = render.exit_code(loaded.state, loaded.failure,
+            loaded.has_value, loaded.diagnostics);
+        return summary;
+    }
+    let formatted = editorformat.format(loaded.value);
+    if !render.succeeded(formatted.state, formatted.has_value,
+                         formatted.diagnostics) {
+        vec.push(summary.errors,
+            render.format_diagnostics(manager.snapshots, formatted.diagnostics));
+        summary.exit_code = render.exit_code(formatted.state, formatted.failure,
+            formatted.has_value, formatted.diagnostics);
+        return summary;
+    }
+    summary.files = 1;
+    summary.emit = true;
+    summary.text = formatted.text;
+    return summary;
+}
+
+// Directories of a --project run: the manifest's source_root plus the optional
+// tests/ tree next to the manifest.
+func project_files(manifest_path string, manager inout source.Manager,
+                   summary inout FormatSummary, files Vec[string]) {
+    let loaded = manifest.load(manifest_path, false, inout manager);
+    if !loaded.has_value {
+        note_failure(inout summary,
+            render.format_diagnostics(manager.snapshots, loaded.diagnostics));
+        return;
+    }
+    collect_files(loaded.value.root, files, inout summary);
+    let tests_directory = path.dir(loaded.value.manifest) + "/tests";
+    var is_directory = false;
+    try { is_directory = fs.is_dir(os.stat(tests_directory)); }
+    catch problem os.Error {}
+    if is_directory { collect_files(tests_directory, files, inout summary); }
+}
+
+func run_targets(options FormatOptions, manager inout source.Manager) FormatSummary {
+    var summary = empty_summary();
+    let files = vec.empty[string]();
+    if options.project != "" {
+        project_files(options.project, inout manager, inout summary, files);
+        if summary.exit_code != 0 { return summary; }
+    } else {
+        for target in options.paths {
+            if target == "-" {
+                process_stdin(options, inout summary, inout manager);
+                continue;
+            }
+            if target_kind(target) == 0 {
+                collect_files(target, files, inout summary);
+            } else {
+                // Regular files, and unreadable targets: input.read reports the
+                // E_INPUT_IO diagnostic for the latter.
+                vec.push(files, target);
+            }
+        }
+    }
+    for file in unique_paths(files) {
+        process_file(file, options, inout summary, inout manager);
+    }
+    if options.write {
+        var unchanged = summary.files;
+        if summary.changed <= summary.files { unchanged = summary.files - summary.changed; }
+        vec.push(summary.notices, "fmt write: " +
+            strconv.format_u64(u64(summary.files)) + " file(s) checked, " +
+            strconv.format_u64(u64(summary.changed)) + " changed, " +
+            strconv.format_u64(u64(summary.written)) + " rewritten, " +
+            strconv.format_u64(u64(unchanged)) + " unchanged");
+    }
+    return summary;
+}
+
+// Public entry point: a caller without its own SourceManager gets a fresh one.
+// The CLI and the standalone tests both use this signature.
+pub func run_format(options FormatOptions) FormatSummary {
+    var manager = source.manager();
+    return run_format_with(options, inout manager);
+}
+
+func run_format_with(options FormatOptions,
+                     manager inout source.Manager) FormatSummary {
+    if options.check && options.write {
+        return rejected_summary(
+            "E_DRIVER_ARGUMENT: fmt --check cannot be combined with --write");
+    }
+    if options.project != "" && vec.len(options.paths) != 0 {
+        return rejected_summary(
+            "E_DRIVER_ARGUMENT: fmt --project cannot be combined with positional paths");
+    }
+    var stdin_target = false;
+    for target in options.paths {
+        if target == "-" { stdin_target = true; }
+    }
+    if options.write && stdin_target {
+        return rejected_summary(
+            "E_DRIVER_ARGUMENT: fmt --write cannot format standard input");
+    }
+    if !options.check && !options.write {
+        if options.project != "" {
+            return rejected_summary(
+                "E_DRIVER_ARGUMENT: fmt --project requires --check or --write");
+        }
+        return run_default(options, inout manager);
+    }
+    if options.project == "" && vec.len(options.paths) == 0 {
+        return rejected_summary(
+            "E_DRIVER_ARGUMENT: fmt requires --project MANIFEST or at least one PATH");
+    }
+    return run_targets(options, inout manager);
+}
+
+// ---- project scaffolding ---------------------------------------------------
+
+pub struct InitOptions {
+    // Target directory; empty means ".".
+    pub directory string;
+    // Package name; empty derives one from the directory basename.
+    pub name string;
+    pub library bool;
+}
+
+pub struct InitResult {
+    pub exit_code i32;
+    pub message string;
+    // Files created by this run, in creation order.
+    pub files Vec[string];
+}
+
+func ascii_letter(value u8) bool {
+    return (value >= 65 && value <= 90) || (value >= 97 && value <= 122);
+}
+
+func ascii_digit(value u8) bool { return value >= 48 && value <= 57; }
+
+func identifier_byte(value u8) bool {
+    return ascii_letter(value) || ascii_digit(value) || value == 95;
+}
+
+func valid_identifier(value string) bool {
+    if value == "" { return false; }
+    let length = text.byte_len(value);
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if index == 0 && !(ascii_letter(byte) || byte == 95) { return false; }
+        if !identifier_byte(byte) { return false; }
+    }
+    return true;
+}
+
+// Keep a usable identifier from an arbitrary directory name: unsupported bytes
+// become '_' and a leading digit gains an '_' prefix.
+func sanitized_identifier(value string) string {
+    var out = vec.empty[u8]();
+    for byte in text.bytes(value) {
+        if identifier_byte(byte) {
+            vec.push(out, byte);
+        } else {
+            vec.push(out, 95);
+        }
+    }
+    if vec.len(out) == 0 { return "app"; }
+    let first = out[0];
+    if !(ascii_letter(first) || first == 95) {
+        let prefixed = vec.empty[u8]();
+        vec.push(prefixed, 95);
+        for byte in out { vec.push(prefixed, byte); }
+        out = prefixed;
+    }
+    var result = "";
+    try { result = text.from_bytes(out); }
+    catch error text.Error { return "app"; }
+    return result;
+}
+
+func directory_basename(directory string) string {
+    var value = directory;
+    for text.len(value) > 1 && value[text.len(value) - 1] == 47 {
+        value = value[:text.len(value) - 1];
+    }
+    if value == "" || value == "." || value == ".." || value == "/" {
+        return "app";
+    }
+    switch text.find_last(value, "/") {
+        case option.Option.Some(index): return value[index + 1:];
+        case option.Option.None: return value;
+    }
+}
+
+func manifest_template(name string) string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"" + name + "\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n";
+}
+
+// The generated executable is already canonical formatter output and carries
+// one function test so `woozyc test --project lang.toml` has something to run.
+func executable_template(name string) string {
+    let greeting = "Hello from " + name + "!";
+    return "// " + name + " is a native Woozy executable.\n" +
+        "package app;\n" +
+        "\n" +
+        "import \"std/io\" as io;\n" +
+        "import \"std/os\" as os;\n" +
+        "\n" +
+        "func greeting() string {\n" +
+        "    return \"" + greeting + "\";\n" +
+        "}\n" +
+        "\n" +
+        "func main() i32 {\n" +
+        "    try {\n" +
+        "        io.println(greeting());\n" +
+        "    }\n" +
+        "    catch error os.Error {\n" +
+        "        return 1;\n" +
+        "    }\n" +
+        "    return 0;\n" +
+        "}\n" +
+        "\n" +
+        "// woozyc test --project lang.toml discovers every top-level pub func test_*().\n" +
+        "pub func test_smoke() {\n" +
+        "    if greeting() != \"" + greeting + "\" {\n" +
+        "        let values Vec[i32] = [];\n" +
+        "        let first = values[0];\n" +
+        "        if first == 0 {\n" +
+        "            return;\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n";
+}
+
+func library_template(name string) string {
+    return "// " + name + " is a reusable Woozy library.\n" +
+        "package " + name + ";\n" +
+        "\n" +
+        "pub func greet(name string) string {\n" +
+        "    return \"Hello, \" + name + \"!\";\n" +
+        "}\n" +
+        "\n" +
+        "// woozyc test --project lang.toml discovers every top-level pub func test_*().\n" +
+        "pub func test_greet() {\n" +
+        "    if greet(\"Woozy\") != \"Hello, Woozy!\" {\n" +
+        "        let values Vec[i32] = [];\n" +
+        "        let first = values[0];\n" +
+        "        if first == 0 {\n" +
+        "            return;\n" +
+        "        }\n" +
+        "    }\n" +
+        "}\n";
+}
+
+// Create a new project without ever touching an existing manifest: the check
+// runs before any directory or file is created.
+pub func init_project(options InitOptions) InitResult {
+    var directory = options.directory;
+    if directory == "" { directory = "."; }
+    var name = options.name;
+    if name == "" { name = sanitized_identifier(directory_basename(directory)); }
+    if !valid_identifier(name) {
+        return InitResult(exit_code: 2,
+            message: "E_DRIVER_ARGUMENT: invalid package name: " + name,
+            files: vec.empty[string]());
+    }
+    let manifest_path = path.join(directory, "lang.toml");
+    var exists = false;
+    try { exists = fs.exists(manifest_path); }
+    catch problem os.Error {
+        return InitResult(exit_code: 2,
+            message: "E_INPUT_IO: cannot inspect " + manifest_path,
+            files: vec.empty[string]());
+    }
+    if exists {
+        return InitResult(exit_code: 2,
+            message: "E_DRIVER_ARGUMENT: " + manifest_path +
+                " already exists; refusing to overwrite",
+            files: vec.empty[string]());
+    }
+    let created = vec.empty[string]();
+    let source_directory = path.join(directory, "src");
+    var kind = "executable";
+    if options.library { kind = "library"; }
+    try {
+        fs.create_dir_all(source_directory, 0o777);
+        fs.write_text(manifest_path, manifest_template(name), 0o644);
+        vec.push(created, manifest_path);
+        if options.library {
+            let library_path = path.join(source_directory, "lib.wz");
+            fs.write_text(library_path, library_template(name), 0o644);
+            vec.push(created, library_path);
+        } else {
+            let main_path = path.join(source_directory, "main.wz");
+            fs.write_text(main_path, executable_template(name), 0o644);
+            vec.push(created, main_path);
+        }
+        let ignore_path = path.join(directory, ".gitignore");
+        var has_ignore = false;
+        try { has_ignore = fs.exists(ignore_path); }
+        catch problem os.Error {}
+        if !has_ignore {
+            fs.write_text(ignore_path, GITIGNORE_TEXT, 0o644);
+            vec.push(created, ignore_path);
+        }
+    } catch problem os.Error {
+        return InitResult(exit_code: 2,
+            message: "E_INPUT_IO: cannot create " + kind + " project in " + directory,
+            files: created);
+    }
+    return InitResult(exit_code: 0,
+        message: "init ok: " + name + " (" + kind + ") in " + directory,
+        files: created);
+}
+
+// ---- capability reporting --------------------------------------------------
+
+func push_hex_digit(out Vec[u8], value u8) {
+    vec.push(out, text.byte_at("0123456789abcdef", usize(value)));
+}
+
+func push_hex_byte(out Vec[u8], value u8) {
+    push_hex_digit(out, u8((value >> 4) & 15));
+    push_hex_digit(out, u8(value & 15));
+}
+
+func push_escape(out Vec[u8], byte u8) {
+    vec.push(out, 92);
+    vec.push(out, byte);
+}
+
+// RFC 8259 JSON string: quote, reverse solidus and every byte below 0x20 are
+// escaped; DEL and UTF-8 continuation bytes may appear verbatim.
+func json_string(value string) string {
+    let out = vec.empty[u8]();
+    vec.push(out, 34);
+    for byte in text.bytes(value) {
+        if byte == 34 { push_escape(out, 34); }
+        else if byte == 92 { push_escape(out, 92); }
+        else if byte == 8 { push_escape(out, 98); }
+        else if byte == 12 { push_escape(out, 102); }
+        else if byte == 10 { push_escape(out, 110); }
+        else if byte == 13 { push_escape(out, 114); }
+        else if byte == 9 { push_escape(out, 116); }
+        else if byte < 32 {
+            vec.push(out, 92); vec.push(out, 117);
+            vec.push(out, 48); vec.push(out, 48);
+            push_hex_byte(out, byte);
+        } else {
+            vec.push(out, byte);
+        }
+    }
+    vec.push(out, 34);
+    try { return text.from_bytes(out); }
+    catch error text.Error { return "\"\""; }
+}
+
+func json_array(values Vec[string]) string {
+    var out = "[";
+    for var index usize = 0; index < vec.len(values); index += 1 {
+        if index != 0 { out += ","; }
+        out += json_string(values[index]);
+    }
+    return out + "]";
+}
+
+// Machine-readable description of the implemented compiler surface. The flag
+// lists mirror what cli/args.wz accepts today, so an editor or build script can
+// decide what to invoke without reading the sources.
+pub func capabilities_json(compiler_version string) string {
+    let commands = ["check", "build", "test", "lock", "fmt", "init", "lsp",
+        "capabilities"];
+    let build_flags = ["--opt", "-g", "--target", "--package-objects",
+        "--source-make", "--jobs", "--cache-dir", "--objects-only", "--format"];
+    let test_flags = ["--project", "--filter", "--list", "--opt", "--format"];
+    let fmt_flags = ["--check", "--write", "-w", "--project"];
+    return "{" +
+        "\"schema_version\":1," +
+        "\"compiler_version\":" + json_string(compiler_version) + "," +
+        "\"backends\":[\"native\"]," +
+        "\"commands\":" + json_array(commands) + "," +
+        "\"build_flags\":" + json_array(build_flags) + "," +
+        "\"test_flags\":" + json_array(test_flags) + "," +
+        "\"fmt_flags\":" + json_array(fmt_flags) + "," +
+        "\"lsp\":{" +
+        "\"incremental_sync\":true," +
+        "\"document_symbol\":true," +
+        "\"references\":true," +
+        "\"hover\":true," +
+        "\"definition\":true," +
+        "\"completion\":true," +
+        "\"formatting\":true" +
+        "}" +
+        "}";
+}

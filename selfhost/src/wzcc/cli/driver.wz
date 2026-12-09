@@ -4,10 +4,11 @@ import "app/wzcc/nativeemit" as nativeemit;
 import "app/wzcc/render" as render;
 import "app/wzcc/source" as source;
 import "app/wzcc/input" as input;
-import "app/wzcc/editorformat" as editorformat;
 import "app/wzcc/editorlsp" as editorlsp;
 import "app/wzcc/lexer" as lexer;
 import "app/wzcc/parser" as parser;
+import "app/wzcc/docgen" as docgen;
+import "app/wzcc/projectfmt" as projectfmt;
 import "std/io" as io;
 import "std/os" as os;
 import "std/strconv" as strconv;
@@ -56,9 +57,12 @@ func os_text(problem os.Error) string {
 func help_text() string {
     return "Usage: woozyc --help | --version\n" +
         "       woozyc check --syntax-only [--format json] FILE\n" +
-        "       woozyc fmt [--check] FILE|-\n" +
+        "       woozyc fmt [--check|--write] [--project MANIFEST | FILE|DIR|- ...]\n" +
+        "       woozyc doc --project MANIFEST --out-dir DIR [--format markdown|json]\n" +
+        "       woozyc init [DIR] [--name NAME] [--lib]\n" +
+        "       woozyc capabilities [--format json]\n" +
         "       woozyc lsp [--stdio]\n" +
-        "       woozyc test --project MANIFEST [--format json]\n" +
+        "       woozyc test --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--format json]\n" +
         "       woozyc lock --project MANIFEST [--check] [--format json]\n" +
         "       woozyc check --project MANIFEST [--backend native] [--format json]\n" +
         "       woozyc build --project MANIFEST --out-dir DIR [--backend native] [--format json]\n" +
@@ -78,51 +82,52 @@ func syntax_command(options Options, manager inout source.Manager) i32 throws os
     let parsed = parser.parse(lexed);
     return finish(options, manager.snapshots, parsed.state, parsed.failure, parsed.has_value, parsed.diagnostics);
 }
-func same_bytes(left Vec[u8], right Vec[u8]) bool {
-    if vec.len(left) != vec.len(right) { return false; }
-    var index usize = 0;
-    for index < vec.len(left) {
-        if left[index] != right[index] { return false; }
-        index += 1;
+// Formatting, multi-file checking and in-place rewriting live in the
+// lightweight projectfmt module; the driver only forwards the parsed options
+// and prints the rendered result so `fmt FILE|-` keeps its exact output.
+func format_command(options Options) i32 throws os.Error {
+    var paths = options.paths;
+    if vec.len(paths) == 0 && options.path != "" {
+        let single = vec.empty[string]();
+        vec.push(single, options.path);
+        paths = single;
     }
-    return true;
-}
-// Format one accepted snapshot. The formatter owns the output text; formatting
-// failures print their diagnostics and keep the source untouched.
-func format_snapshot(options Options, value model.Source, sources Vec[model.Source]) i32 throws os.Error {
-    let formatted = editorformat.format(value);
-    if !render.succeeded(formatted.state, formatted.has_value, formatted.diagnostics) {
-        return finish(options, sources, formatted.state, formatted.failure, formatted.has_value, formatted.diagnostics);
-    }
-    if options.format_check {
-        if same_bytes(value.original, text.bytes(formatted.text)) { return 0; }
-        io.eprintln(value.path + ": formatting differs");
-        return 1;
-    }
-    try { io.print(formatted.text); }
-    catch error os.Error {
-        io.eprintln("E_INPUT_IO: cannot write stdout");
-        return 2;
-    }
-    return 0;
-}
-func format_command(options Options, manager inout source.Manager) i32 throws os.Error {
-    if options.path == "-" {
-        var bytes = vec.empty[u8]();
-        try { bytes = io.read_all(os.stdin()); }
+    let summary = projectfmt.run_format(projectfmt.FormatOptions(
+        paths: paths, project: options.project, check: options.format_check,
+        write: options.format_write));
+    if summary.emit {
+        try { io.print(summary.text); }
         catch error os.Error {
-            io.eprintln("E_INPUT_IO: cannot read stdin");
+            io.eprintln("E_INPUT_IO: cannot write stdout");
             return 2;
         }
-        let file_id = source.add_file(inout manager, "<stdin>");
-        let value = source.update(inout manager, file_id, bytes);
-        return format_snapshot(options, value, manager.snapshots);
     }
-    let loaded = input.read(options.path, inout manager);
-    if !render.succeeded(loaded.state, loaded.has_value, loaded.diagnostics) {
-        return finish(options, manager.snapshots, loaded.state, loaded.failure, loaded.has_value, loaded.diagnostics);
+    for notice in summary.notices { io.println(notice); }
+    for line in summary.errors { io.eprintln(line); }
+    return summary.exit_code;
+}
+func doc_command(options Options) i32 throws os.Error {
+    let summary = docgen.generate_project(options.project, options.output, options.json);
+    if summary.ok {
+        io.println("doc ok: " + options.output + " (" +
+            strconv.format_u64(u64(summary.module_count)) + " modules, " +
+            strconv.format_u64(u64(summary.item_count)) + " items)");
+        return 0;
     }
-    return format_snapshot(options, loaded.value, manager.snapshots);
+    io.eprintln("doc error: " + summary.error);
+    return 2;
+}
+func init_command(options Options) i32 throws os.Error {
+    let result = projectfmt.init_project(projectfmt.InitOptions(
+        directory: options.path, name: options.init_name,
+        library: options.init_lib));
+    if result.exit_code == 0 {
+        io.println(result.message);
+        for file in result.files { io.println("  created " + file); }
+    } else {
+        io.eprintln(result.message);
+    }
+    return result.exit_code;
 }
 pub func run(args Vec[string]) i32 throws os.Error {
     let options = arguments(args);
@@ -132,10 +137,12 @@ pub func run(args Vec[string]) i32 throws os.Error {
     var manager = source.manager();
     if options.command == "lsp" { return editorlsp.run(); }
     if options.command == "capabilities" {
-        io.eprintln("E_CAPABILITY_UNAVAILABLE: " + options.command + " is not implemented");
-        return 1;
+        io.println(projectfmt.capabilities_json(version_text()));
+        return 0;
     }
-    if options.command == "fmt" { return format_command(options, inout manager); }
+    if options.command == "doc" { return doc_command(options); }
+    if options.command == "init" { return init_command(options); }
+    if options.command == "fmt" { return format_command(options); }
     if options.command == "test" { return project_test_command(options, inout manager); }
     if options.syntax { return syntax_command(options, inout manager); }
     return project_command(options, inout manager);

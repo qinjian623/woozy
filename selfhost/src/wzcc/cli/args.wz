@@ -9,6 +9,7 @@ pub struct Options {
     pub command string;
     pub syntax bool;
     pub format_check bool;
+    pub format_write bool;
     pub lock_check bool;
     pub package_objects bool;
     pub source_make bool;
@@ -17,6 +18,7 @@ pub struct Options {
     pub cache_directory string;
     pub json bool;
     pub path string;
+    pub paths Vec[string];
     pub project string;
     pub output string;
     pub opt string;
@@ -25,6 +27,8 @@ pub struct Options {
     pub backend string;
     pub filter string;
     pub list_only bool;
+    pub init_name string;
+    pub init_lib bool;
 }
 
 func not_flag(value string) bool { return text.len(value) > 0 && value[0] != 45; }
@@ -41,11 +45,11 @@ func positive_decimal(value string) bool {
 
 pub func arguments(args Vec[string]) Options {
     var options = Options(valid: false,
-        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, lock, fmt, lsp or capabilities",
-        command: "", syntax: false, format_check: false, lock_check: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
+        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, lock, fmt, doc, init, lsp or capabilities",
+        command: "", syntax: false, format_check: false, format_write: false, lock_check: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
         cache_directory: "", json: false,
-        path: "", project: "", output: "", opt: "", debug_info: false, target: "", backend: "",
-        filter: "", list_only: false);
+        path: "", paths: vec.empty[string](), project: "", output: "", opt: "", debug_info: false, target: "", backend: "",
+        filter: "", list_only: false, init_name: "", init_lib: false);
     if vec.len(args) < 2 { return options; }
     options.command = args[1];
     if options.command == "--help" || options.command == "--version" {
@@ -59,26 +63,116 @@ pub func arguments(args Vec[string]) Options {
         return options;
     }
     if options.command == "capabilities" {
-        options.valid = true;
+        options.error = "E_DRIVER_ARGUMENT: use capabilities [--format json]";
+        if vec.len(args) == 2 {
+            options.valid = true;
+            return options;
+        }
+        if vec.len(args) == 4 && args[2] == "--format" && args[3] == "json" {
+            options.json = true;
+            options.valid = true;
+        }
         return options;
     }
     if options.command == "fmt" {
-        options.error = "E_DRIVER_ARGUMENT: use fmt [--check] FILE|-";
+        options.error = "E_DRIVER_ARGUMENT: use fmt [--check|--write] [--project MANIFEST | [--] PATH...]";
         var check = false;
-        var index usize = 2;
-        if index < vec.len(args) && args[index] == "--check" {
-            check = true; index += 1;
-        }
+        var write = false;
+        var project = "";
         var literal = false;
-        if index < vec.len(args) && args[index] == "--" {
-            literal = true; index += 1;
+        let paths = vec.empty[string]();
+        var index usize = 2;
+        for index < vec.len(args) {
+            let argument = args[index];
+            var next = "";
+            if index + 1 < vec.len(args) { next = args[index + 1]; }
+            if literal {
+                if argument == "" { return options; }
+                vec.push(paths, argument);
+            } else if argument == "--" {
+                literal = true;
+            } else if argument == "--check" && !check {
+                check = true;
+            } else if (argument == "--write" || argument == "-w") && !write {
+                write = true;
+            } else if argument == "--project" && project == "" && not_flag(next) {
+                project = next; index += 1;
+            } else if argument == "-" {
+                vec.push(paths, argument);
+            } else if not_flag(argument) {
+                vec.push(paths, argument);
+            } else {
+                return options;
+            }
+            index += 1;
         }
-        if index + 1 != vec.len(args) { return options; }
-        let argument = args[index];
-        if argument == "" { return options; }
-        if !literal && argument != "-" && argument[0] == 45 { return options; }
-        options.path = argument;
+        if check && write {
+            options.error = "E_DRIVER_ARGUMENT: fmt --check cannot be combined with --write";
+            return options;
+        }
+        if project != "" && vec.len(paths) > 0 {
+            options.error = "E_DRIVER_ARGUMENT: fmt --project cannot be combined with positional paths";
+            return options;
+        }
+        if write {
+            for target in paths {
+                if target == "-" {
+                    options.error = "E_DRIVER_ARGUMENT: fmt --write cannot format standard input";
+                    return options;
+                }
+            }
+        }
+        if project == "" && vec.len(paths) == 0 { return options; }
         options.format_check = check;
+        options.format_write = write;
+        options.paths = paths;
+        options.project = project;
+        if vec.len(paths) == 1 { options.path = paths[0]; }
+        options.valid = true;
+        return options;
+    }
+    if options.command == "doc" {
+        options.error = "E_DRIVER_ARGUMENT: use doc --project MANIFEST --out-dir DIR [--format markdown|json]";
+        var format_seen = false;
+        var index usize = 2;
+        for index < vec.len(args) {
+            let argument = args[index];
+            var next = "";
+            if index + 1 < vec.len(args) { next = args[index + 1]; }
+            if argument == "--project" && options.project == "" && not_flag(next) {
+                options.project = next; index += 1;
+            } else if argument == "--out-dir" && options.output == "" && not_flag(next) {
+                options.output = next; index += 1;
+            } else if argument == "--format" && !format_seen &&
+                      (next == "json" || next == "markdown") {
+                options.json = next == "json";
+                format_seen = true;
+                index += 1;
+            } else { return options; }
+            index += 1;
+        }
+        options.valid = options.project != "" && options.output != "";
+        return options;
+    }
+    if options.command == "init" {
+        options.error = "E_DRIVER_ARGUMENT: use init [DIR] [--name NAME] [--lib]";
+        var directory = ".";
+        var has_directory = false;
+        var index usize = 2;
+        for index < vec.len(args) {
+            let argument = args[index];
+            var next = "";
+            if index + 1 < vec.len(args) { next = args[index + 1]; }
+            if argument == "--name" && options.init_name == "" && not_flag(next) {
+                options.init_name = next; index += 1;
+            } else if argument == "--lib" && !options.init_lib {
+                options.init_lib = true;
+            } else if not_flag(argument) && !has_directory {
+                directory = argument; has_directory = true;
+            } else { return options; }
+            index += 1;
+        }
+        options.path = directory;
         options.valid = true;
         return options;
     }

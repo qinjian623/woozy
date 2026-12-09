@@ -1,0 +1,759 @@
+// Fast standalone tests for app/wzcc/projectfmt.
+//
+// Every case works on real files in a temporary /tmp directory, so directory
+// discovery, --check, --write (atomic, idempotent, mtime-preserving), project
+// mode, scaffolding and capability reporting are all exercised end to end.
+// Only projectfmt and std/* are imported, so this project builds quickly.
+//
+// argv[1] is an optional woozyc compiler path. When it is present the generated
+// executable project is compiled for real with `woozyc build`.
+package app;
+
+import "compiler/wzcc/projectfmt" as projectfmt;
+import "std/fs" as fs;
+import "std/io" as io;
+import "std/json" as json;
+import "std/option" as option;
+import "std/os" as os;
+import "std/process" as process;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Canonical formatter output, verified against the real formatter.
+const FORMATTED string = "package app;\n\nfunc main() i32 {\n    return 0;\n}\n";
+const UNFORMATTED string = "package app;\n\nfunc   main() i32 {   return 0; }\n";
+const ALT_FORMATTED string = "package app;\n\nfunc helper() i32 {\n    return 1;\n}\n";
+const ALT_UNFORMATTED string = "package app;\n\nfunc  helper( ) i32 { return   1; }\n";
+const BROKEN string = "package app;\n\nfunc main( {\n";
+
+struct Checks {
+    pub passed usize;
+    pub failed usize;
+}
+
+func check(state inout Checks, name string, condition bool) throws os.Error {
+    if condition {
+        state.passed += 1;
+    } else {
+        state.failed += 1;
+        io.println("FAIL\t" + name);
+    }
+}
+
+func check_exit(state inout Checks, name string,
+                summary projectfmt.FormatSummary, expected i32) throws os.Error {
+    if summary.exit_code == expected {
+        state.passed += 1;
+    } else {
+        state.failed += 1;
+        var detail = "";
+        for line in summary.errors { detail += "\n  " + line; }
+        io.println("FAIL\t" + name + ": exit " +
+            strconv.format_i64(i64(summary.exit_code)) + " != " +
+            strconv.format_i64(i64(expected)) + detail);
+    }
+}
+
+func remove_tree(name string) {
+    try {
+        let info = os.lstat(name);
+        if fs.is_dir(info) {
+            for entry in fs.read_dir(name) {
+                remove_tree(name + "/" + fs.name_text(entry));
+            }
+            os.rmdir(name);
+        } else {
+            os.unlink(name);
+        }
+    } catch problem os.Error {}
+}
+
+func exists(name string) bool {
+    try { return fs.exists(name); }
+    catch problem os.Error { return false; }
+}
+
+func slurp(name string) string {
+    try { return fs.read_text(name); }
+    catch problem os.Error { return ""; }
+}
+
+func put(name string, value string) throws os.Error {
+    fs.write_text(name, value, 0o644);
+}
+
+func make_dirs(name string) throws os.Error { fs.create_dir_all(name, 0o777); }
+
+func format_options(paths Vec[string], project string, flag_check bool,
+                    flag_write bool) projectfmt.FormatOptions {
+    return projectfmt.FormatOptions(paths: paths, project: project,
+        check: flag_check, write: flag_write);
+}
+
+func one_path(value string) Vec[string] {
+    let paths = vec.empty[string]();
+    vec.push(paths, value);
+    return paths;
+}
+
+func manifest_text(name string) string {
+    return "schema_version = 1\n" +
+        "[package]\n" +
+        "name = \"" + name + "\"\n" +
+        "source_root = \"src\"\n" +
+        "entry = \"app\"\n" +
+        "[build]\n" +
+        "backend = \"native\"\n" +
+        "word_bits = 64\n";
+}
+
+// ---- JSON helpers ----------------------------------------------------------
+
+func json_field(value json.Value, name string) option.Option[json.Value] {
+    return json.field(value, name);
+}
+
+func field_number(value json.Value, name string) u64 {
+    switch json.field(value, name) {
+        case option.Option.Some(inner):
+            try { return json.as_u64(inner); }
+            catch error json.Error { return 0; }
+        case option.Option.None:
+            return 0;
+    }
+}
+
+func field_text(value json.Value, name string) string {
+    switch json.field(value, name) {
+        case option.Option.Some(inner):
+            switch inner {
+                case json.Value.String(spelling): return spelling;
+                default: return "";
+            }
+        case option.Option.None:
+            return "";
+    }
+}
+
+func array_length(value json.Value, name string) usize {
+    switch json.field(value, name) {
+        case option.Option.Some(inner):
+            switch inner {
+                case json.Value.Array(items): return vec.len(items);
+                default: return 0;
+            }
+        case option.Option.None:
+            return 0;
+    }
+}
+
+func array_has(value json.Value, name string, needle string) bool {
+    switch json.field(value, name) {
+        case option.Option.Some(inner):
+            switch inner {
+                case json.Value.Array(items):
+                    for item in items {
+                        switch item {
+                            case json.Value.String(spelling):
+                                if spelling == needle { return true; }
+                            default: {}
+                        }
+                    }
+                    return false;
+                default: return false;
+            }
+        case option.Option.None:
+            return false;
+    }
+}
+
+func lsp_flag(value json.Value, name string) bool {
+    switch json.field(value, "lsp") {
+        case option.Option.Some(lsp):
+            switch json.field(lsp, name) {
+                case option.Option.Some(inner):
+                    switch inner {
+                        case json.Value.Bool(flag): return flag;
+                        default: return false;
+                    }
+                case option.Option.None:
+                    return false;
+            }
+        case option.Option.None:
+            return false;
+    }
+}
+
+func decode_capabilities(text_value string) json.Value {
+    try { return json.parse(text_value); }
+    catch error json.Error { return json.Value.Null; }
+}
+
+func has_raw_control(text_value string) bool {
+    for byte in text.bytes(text_value) {
+        if byte < 32 { return true; }
+    }
+    return false;
+}
+
+// ---- formatting ------------------------------------------------------------
+
+func default_mode_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/default";
+    make_dirs(directory);
+    let file = directory + "/single.wz";
+    put(file, UNFORMATTED);
+    let summary = projectfmt.run_format(format_options(one_path(file), "", false,
+        false));
+    check_exit(inout state, "default single file exit", summary, 0);
+    check(inout state, "default single file emits", summary.emit);
+    check(inout state, "default single file text", summary.text == FORMATTED);
+    check(inout state, "default single file untouched", slurp(file) == UNFORMATTED);
+    check(inout state, "default single file no errors",
+        vec.len(summary.errors) == 0 && vec.len(summary.notices) == 0);
+    // A directory needs an explicit mode.
+    let rejected = projectfmt.run_format(format_options(one_path(directory), "",
+        false, false));
+    check_exit(inout state, "default directory rejected", rejected, 2);
+    check(inout state, "default directory no emit", !rejected.emit);
+    // Several targets need an explicit mode too.
+    let many = vec.empty[string]();
+    vec.push(many, file);
+    vec.push(many, file);
+    let rejected_many = projectfmt.run_format(format_options(many, "", false,
+        false));
+    check_exit(inout state, "default multi target rejected", rejected_many, 2);
+}
+
+func discovery_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/tree";
+    make_dirs(directory + "/nested");
+    make_dirs(directory + "/.git");
+    make_dirs(directory + "/build");
+    make_dirs(directory + "/target");
+    let main_file = directory + "/a.wz";
+    let clean_file = directory + "/b.wz";
+    let nested_file = directory + "/nested/c.wz";
+    let hidden_file = directory + "/.git/hidden.wz";
+    let build_file = directory + "/build/generated.wz";
+    let target_file = directory + "/target/generated.wz";
+    put(main_file, UNFORMATTED);
+    put(clean_file, FORMATTED);
+    put(nested_file, ALT_UNFORMATTED);
+    put(hidden_file, UNFORMATTED);
+    put(build_file, UNFORMATTED);
+    put(target_file, UNFORMATTED);
+    put(directory + "/notes.txt", "not woosy source\n");
+    let modified_before = os.stat(clean_file).modified;
+
+    // --check: three .wz targets in sorted order, nothing written.
+    let checked = projectfmt.run_format(format_options(one_path(directory), "",
+        true, false));
+    check_exit(inout state, "check exit", checked, 1);
+    check(inout state, "check files", checked.files == 3);
+    check(inout state, "check changed", checked.changed == 2);
+    check(inout state, "check written", checked.written == 0);
+    check(inout state, "check diff lines", vec.len(checked.errors) == 2);
+    check(inout state, "check sorted first",
+        vec.len(checked.errors) == 2 &&
+        checked.errors[0] == main_file + ": formatting differs");
+    check(inout state, "check sorted second",
+        vec.len(checked.errors) == 2 &&
+        checked.errors[1] == nested_file + ": formatting differs");
+    check(inout state, "check keeps files", slurp(main_file) == UNFORMATTED &&
+        slurp(nested_file) == ALT_UNFORMATTED);
+
+    // --write: only the two differing files are rewritten.
+    let written = projectfmt.run_format(format_options(one_path(directory), "",
+        false, true));
+    check_exit(inout state, "write exit", written, 0);
+    check(inout state, "write files", written.files == 3);
+    check(inout state, "write changed", written.changed == 2);
+    check(inout state, "write rewritten", written.written == 2);
+    check(inout state, "write notice", vec.len(written.notices) == 1);
+    check(inout state, "write formatted a", slurp(main_file) == FORMATTED);
+    check(inout state, "write formatted nested", slurp(nested_file) == ALT_FORMATTED);
+    check(inout state, "write kept clean", slurp(clean_file) == FORMATTED);
+    check(inout state, "write skipped hidden", slurp(hidden_file) == UNFORMATTED);
+    check(inout state, "write skipped build", slurp(build_file) == UNFORMATTED);
+    check(inout state, "write skipped target", slurp(target_file) == UNFORMATTED);
+    check(inout state, "write skipped txt",
+        slurp(directory + "/notes.txt") == "not woosy source\n");
+
+    // -w is the short spelling of --write, and a second run is a no-op.
+    let again = projectfmt.run_format(format_options(one_path(directory), "",
+        false, true));
+    check_exit(inout state, "write idempotent exit", again, 0);
+    check(inout state, "write idempotent files", again.files == 3);
+    check(inout state, "write idempotent changed", again.changed == 0);
+    check(inout state, "write idempotent untouched", again.written == 0);
+    let modified_after = os.stat(clean_file).modified;
+    check(inout state, "write idempotent mtime",
+        modified_before.seconds == modified_after.seconds &&
+        modified_before.nanoseconds == modified_after.nanoseconds);
+
+    // --check now passes on the whole tree.
+    let clean = projectfmt.run_format(format_options(one_path(directory), "",
+        true, false));
+    check_exit(inout state, "check clean exit", clean, 0);
+    check(inout state, "check clean changed", clean.changed == 0);
+    check(inout state, "check clean no diff lines", vec.len(clean.errors) == 0);
+
+    // Multiple FILE targets and duplicate targets.
+    let several = vec.empty[string]();
+    vec.push(several, main_file);
+    vec.push(several, clean_file);
+    vec.push(several, main_file);
+    let multi = projectfmt.run_format(format_options(several, "", true, false));
+    check_exit(inout state, "check multiple files exit", multi, 0);
+    check(inout state, "check multiple files deduplicated", multi.files == 2);
+}
+
+func has_error_mentioning(errors Vec[string], needle string) bool {
+    for line in errors {
+        if text.contains(line, needle) { return true; }
+    }
+    return false;
+}
+
+func permission_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/permissions";
+    make_dirs(directory);
+    // Every mode must survive --write verbatim: no widening, no 0 -> 0o644.
+    // chmod after creation, so the requested mode does not depend on the umask.
+    let modes Vec[u32] = [0o600, 0o755, 0o400, 0o640];
+    for mode in modes {
+        let file = directory + "/mode" + strconv.format_u64(u64(mode)) + ".wz";
+        fs.write_text(file, UNFORMATTED, 0o644);
+        os.chmod(file, mode);
+        let before = os.stat(file).mode & 0o777;
+        let written = projectfmt.run_format(format_options(one_path(file), "",
+            false, true));
+        check_exit(inout state,
+            "permission exit " + strconv.format_u64(u64(mode)), written, 0);
+        let after = os.stat(file).mode & 0o777;
+        check(inout state,
+            "permission preserved " + strconv.format_u64(u64(mode)),
+            before == mode && after == mode);
+        check(inout state,
+            "permission content " + strconv.format_u64(u64(mode)),
+            slurp(file) == FORMATTED);
+    }
+
+    // A file the process cannot read is an I/O error, never a silent skip or a
+    // rewrite, and its 0o000 mode must not be widened.
+    let unreadable = directory + "/locked.wz";
+    put(unreadable, UNFORMATTED);
+    os.chmod(unreadable, 0o000);
+    defer { try { os.chmod(unreadable, 0o644); } catch problem os.Error {} }
+    if slurp(unreadable) != "" {
+        io.println("SKIP\tlocked file checks (running with elevated permissions)");
+        return;
+    }
+    let refused = projectfmt.run_format(format_options(one_path(unreadable), "",
+        false, true));
+    check_exit(inout state, "locked file write exit 2", refused, 2);
+    check(inout state, "locked file reported",
+        has_error_mentioning(refused.errors, "locked.wz"));
+    check(inout state, "locked file not widened",
+        (os.stat(unreadable).mode & 0o777) == 0o000);
+    os.chmod(unreadable, 0o644);
+    check(inout state, "locked file not rewritten",
+        slurp(unreadable) == UNFORMATTED);
+}
+
+// An unreadable subdirectory must surface as an I/O error with exit code 2 for
+// both modes, instead of looking like an empty tree that formats cleanly.
+func unreadable_directory_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/unreadable";
+    let locked = directory + "/locked";
+    make_dirs(locked);
+    put(directory + "/ok.wz", UNFORMATTED);
+    put(locked + "/inner.wz", UNFORMATTED);
+    os.chmod(locked, 0o000);
+    defer { try { os.chmod(locked, 0o755); } catch problem os.Error {} }
+    var denied = false;
+    try {
+        let ignored = fs.read_dir(locked);
+        if vec.len(ignored) > 0 { denied = false; }
+    } catch problem os.Error { denied = true; }
+    if !denied {
+        io.println("SKIP\tunreadable directory checks (running with elevated permissions)");
+        return;
+    }
+
+    let checked = projectfmt.run_format(format_options(one_path(directory), "",
+        true, false));
+    // The readable sibling differs, so a lost error would show up as exit 1.
+    check_exit(inout state, "unreadable dir check exit 2", checked, 2);
+    check(inout state, "unreadable dir check reported",
+        has_error_mentioning(checked.errors, "locked"));
+    check(inout state, "unreadable dir check keeps sources",
+        slurp(directory + "/ok.wz") == UNFORMATTED);
+
+    let written = projectfmt.run_format(format_options(one_path(directory), "",
+        false, true));
+    check_exit(inout state, "unreadable dir write exit 2", written, 2);
+    check(inout state, "unreadable dir write reported",
+        has_error_mentioning(written.errors, "locked"));
+    check(inout state, "unreadable dir still formats readable target",
+        slurp(directory + "/ok.wz") == FORMATTED);
+
+    os.chmod(locked, 0o755);
+    check(inout state, "unreadable dir inner untouched",
+        slurp(locked + "/inner.wz") == UNFORMATTED);
+}
+
+func broken_file_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/broken";
+    make_dirs(directory);
+    let good_file = directory + "/good.wz";
+    let bad_file = directory + "/bad.wz";
+    put(good_file, UNFORMATTED);
+    put(bad_file, BROKEN);
+
+    let checked = projectfmt.run_format(format_options(one_path(directory), "",
+        true, false));
+    check_exit(inout state, "broken check exit 2", checked, 2);
+    check(inout state, "broken check keeps file", slurp(bad_file) == BROKEN);
+    check(inout state, "broken check reported", vec.len(checked.errors) == 2 &&
+        text.contains(checked.errors[0], "bad.wz"));
+
+    let written = projectfmt.run_format(format_options(one_path(directory), "",
+        false, true));
+    check_exit(inout state, "broken write exit 2", written, 2);
+    check(inout state, "broken write good file", slurp(good_file) == FORMATTED);
+    check(inout state, "broken write bad file untouched", slurp(bad_file) == BROKEN);
+    check(inout state, "broken write counts", written.files == 1 &&
+        written.written == 1);
+
+    // The single-file default mode keeps the historical exit code (1).
+    let single = projectfmt.run_format(format_options(one_path(bad_file), "",
+        false, false));
+    check_exit(inout state, "broken default exit 1", single, 1);
+    check(inout state, "broken default no emit", !single.emit);
+}
+
+func rejection_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/reject";
+    make_dirs(directory);
+    let file = directory + "/a.wz";
+    put(file, UNFORMATTED);
+
+    let both = projectfmt.run_format(format_options(one_path(file), "", true,
+        true));
+    check_exit(inout state, "check and write rejected", both, 2);
+    check(inout state, "check and write message",
+        vec.len(both.errors) == 1 &&
+        text.contains(both.errors[0], "cannot be combined"));
+    check(inout state, "check and write untouched", slurp(file) == UNFORMATTED);
+
+    let stdin_write = projectfmt.run_format(format_options(one_path("-"), "",
+        false, true));
+    check_exit(inout state, "write stdin rejected", stdin_write, 2);
+    check(inout state, "write stdin message",
+        vec.len(stdin_write.errors) == 1 &&
+        text.contains(stdin_write.errors[0], "standard input"));
+
+    let mixed = vec.empty[string]();
+    vec.push(mixed, file);
+    let project_paths = projectfmt.run_format(format_options(mixed,
+        directory + "/lang.toml", true, false));
+    check_exit(inout state, "project with paths rejected", project_paths, 2);
+    check(inout state, "project with paths message",
+        vec.len(project_paths.errors) == 1 &&
+        text.contains(project_paths.errors[0], "--project"));
+
+    let empty_paths = vec.empty[string]();
+    let nothing = projectfmt.run_format(format_options(empty_paths, "", true,
+        false));
+    check_exit(inout state, "no targets rejected", nothing, 2);
+
+    // A project needs an explicit mode as well.
+    let project_default = projectfmt.run_format(format_options(
+        vec.empty[string](), directory + "/lang.toml", false, false));
+    check_exit(inout state, "project default rejected", project_default, 2);
+    check(inout state, "project default message",
+        vec.len(project_default.errors) == 1 &&
+        text.contains(project_default.errors[0], "requires --check or --write"));
+}
+
+func project_mode_checks(state inout Checks, root string) throws os.Error {
+    let directory = root + "/project";
+    make_dirs(directory + "/src/mod");
+    make_dirs(directory + "/tests/suite/src");
+    put(directory + "/lang.toml", manifest_text("fmt_project_probe"));
+    put(directory + "/src/main.wz", UNFORMATTED);
+    put(directory + "/src/mod/more.wz", ALT_UNFORMATTED);
+    put(directory + "/tests/suite/lang.toml", manifest_text("fmt_suite_probe"));
+    put(directory + "/tests/suite/src/main.wz", UNFORMATTED);
+
+    let manifest_path = directory + "/lang.toml";
+    let checked = projectfmt.run_format(format_options(vec.empty[string](),
+        manifest_path, true, false));
+    check_exit(inout state, "project check exit", checked, 1);
+    check(inout state, "project check files", checked.files == 3);
+    check(inout state, "project check changed", checked.changed == 3);
+
+    let written = projectfmt.run_format(format_options(vec.empty[string](),
+        manifest_path, false, true));
+    check_exit(inout state, "project write exit", written, 0);
+    check(inout state, "project write written", written.written == 3);
+    check(inout state, "project write source", slurp(directory + "/src/main.wz") ==
+        FORMATTED);
+    check(inout state, "project write nested", slurp(directory + "/src/mod/more.wz") ==
+        ALT_FORMATTED);
+    check(inout state, "project write tests",
+        slurp(directory + "/tests/suite/src/main.wz") == FORMATTED);
+
+    let clean = projectfmt.run_format(format_options(vec.empty[string](),
+        manifest_path, true, false));
+    check_exit(inout state, "project check clean exit", clean, 0);
+    check(inout state, "project check clean changed", clean.changed == 0);
+
+    let broken_directory = root + "/project_bad_manifest";
+    make_dirs(broken_directory + "/src");
+    put(broken_directory + "/lang.toml", "schema_version = 2\n[package]\nname = \"x\"\nsource_root = \"src\"\n");
+    put(broken_directory + "/src/main.wz", FORMATTED);
+    let broken = projectfmt.run_format(format_options(vec.empty[string](),
+        broken_directory + "/lang.toml", true, false));
+    check_exit(inout state, "project invalid manifest exit", broken, 2);
+    check(inout state, "project invalid manifest reported",
+        vec.len(broken.errors) == 1);
+    let missing = projectfmt.run_format(format_options(vec.empty[string](),
+        broken_directory + "/missing.toml", true, false));
+    check_exit(inout state, "project missing manifest exit", missing, 2);
+}
+
+// The scaffolded project must be valid on three axes: the manifest loads, every
+// generated .wz file parses, and the generated text is already canonical
+// formatter output (so `fmt --check` reports zero differences).
+func scaffold_is_canonical(state inout Checks, name string,
+                           directory string) throws os.Error {
+    let scan = projectfmt.run_format(format_options(vec.empty[string](),
+        directory + "/lang.toml", true, false));
+    check_exit(inout state, name + " manifest and sources valid", scan, 0);
+    check(inout state, name + " generated source count", scan.files == 1);
+    check(inout state, name + " generated source canonical", scan.changed == 0);
+}
+
+func init_checks(state inout Checks, root string) throws os.Error {
+    let binary_directory = root + "/new_tool";
+    let binary = projectfmt.init_project(projectfmt.InitOptions(
+        directory: binary_directory, name: "", library: false));
+    check(inout state, "init executable exit", binary.exit_code == 0);
+    check(inout state, "init executable derived name",
+        text.contains(binary.message, "new_tool"));
+    check(inout state, "init executable files", vec.len(binary.files) == 3);
+    check(inout state, "init executable manifest",
+        text.contains(slurp(binary_directory + "/lang.toml"),
+            "name = \"new_tool\""));
+    check(inout state, "init executable manifest schema",
+        text.contains(slurp(binary_directory + "/lang.toml"), "schema_version = 1"));
+    let main_source = slurp(binary_directory + "/src/main.wz");
+    check(inout state, "init executable package",
+        text.starts_with(main_source, "// new_tool "));
+    check(inout state, "init executable entry", text.contains(main_source,
+        "func main() i32 {"));
+    check(inout state, "init executable test", text.contains(main_source,
+        "pub func test_smoke()"));
+    check(inout state, "init executable gitignore",
+        text.contains(slurp(binary_directory + "/.gitignore"), "build/") &&
+        text.contains(slurp(binary_directory + "/.gitignore"), ".woozy-cache/"));
+    scaffold_is_canonical(inout state, "init executable", binary_directory);
+
+    // A second init must not touch the existing project.
+    let manifest_before = slurp(binary_directory + "/lang.toml");
+    let again = projectfmt.init_project(projectfmt.InitOptions(
+        directory: binary_directory, name: "", library: false));
+    check(inout state, "init refuses existing", again.exit_code == 2);
+    check(inout state, "init refuse message",
+        text.contains(again.message, "already exists"));
+    check(inout state, "init refuse keeps manifest",
+        slurp(binary_directory + "/lang.toml") == manifest_before);
+
+    // Library scaffold.
+    let library_directory = root + "/new_lib";
+    let library = projectfmt.init_project(projectfmt.InitOptions(
+        directory: library_directory, name: "sample_lib", library: true));
+    check(inout state, "init library exit", library.exit_code == 0);
+    check(inout state, "init library message",
+        text.contains(library.message, "sample_lib") &&
+        text.contains(library.message, "library"));
+    check(inout state, "init library files", vec.len(library.files) == 3);
+    check(inout state, "init library source path",
+        exists(library_directory + "/src/lib.wz") &&
+        !exists(library_directory + "/src/main.wz"));
+    let library_source = slurp(library_directory + "/src/lib.wz");
+    check(inout state, "init library package",
+        text.contains(library_source, "package sample_lib;"));
+    check(inout state, "init library greet",
+        text.contains(library_source, "pub func greet(name string) string"));
+    check(inout state, "init library test",
+        text.contains(library_source, "pub func test_greet()"));
+    scaffold_is_canonical(inout state, "init library", library_directory);
+
+    // Invalid names are refused before anything is created.
+    let invalid = ["1bad", "bad-name", "bad name", "bad.name", "9", "naïve"];
+    for name in invalid {
+        let directory = root + "/invalid_name";
+        let result = projectfmt.init_project(projectfmt.InitOptions(
+            directory: directory, name: name, library: false));
+        check(inout state, "init invalid name " + name, result.exit_code == 2 &&
+            text.contains(result.message, "invalid package name"));
+        check(inout state, "init invalid name creates nothing " + name,
+            !exists(directory));
+    }
+
+    // A derived name is sanitized into an identifier.
+    let dashed_directory = root + "/dashed-name";
+    let dashed = projectfmt.init_project(projectfmt.InitOptions(
+        directory: dashed_directory, name: "", library: false));
+    check(inout state, "init sanitized exit", dashed.exit_code == 0);
+    check(inout state, "init sanitized manifest", text.contains(
+        slurp(dashed_directory + "/lang.toml"), "name = \"dashed_name\""));
+    scaffold_is_canonical(inout state, "init sanitized", dashed_directory);
+    return;
+}
+
+func capability_checks(state inout Checks) throws os.Error {
+    let text_value = projectfmt.capabilities_json("woozyc 0.1.0-test");
+    check(inout state, "capabilities no raw controls", !has_raw_control(text_value));
+    var parsed = json.Value.Null;
+    var parsed_ok = false;
+    try {
+        parsed = json.parse(text_value);
+        parsed_ok = true;
+    } catch error json.Error { parsed_ok = false; }
+    check(inout state, "capabilities parses", parsed_ok);
+    check(inout state, "capabilities schema version", field_number(parsed,
+        "schema_version") == 1);
+    check(inout state, "capabilities compiler version",
+        field_text(parsed, "compiler_version") == "woozyc 0.1.0-test");
+    check(inout state, "capabilities backends", array_length(parsed, "backends") == 1 &&
+        array_has(parsed, "backends", "native"));
+    check(inout state, "capabilities commands count",
+        array_length(parsed, "commands") == 8);
+    for command in ["check", "build", "test", "lock", "fmt", "init", "lsp",
+                    "capabilities"] {
+        check(inout state, "capabilities command " + command,
+            array_has(parsed, "commands", command));
+    }
+    check(inout state, "capabilities build flags",
+        array_length(parsed, "build_flags") == 9);
+    for flag in ["--opt", "-g", "--target", "--package-objects",
+                 "--source-make", "--jobs", "--cache-dir", "--objects-only",
+                 "--format"] {
+        check(inout state, "capabilities build flag " + flag,
+            array_has(parsed, "build_flags", flag));
+    }
+    check(inout state, "capabilities test flags",
+        array_length(parsed, "test_flags") == 5);
+    for flag in ["--project", "--filter", "--list", "--opt", "--format"] {
+        check(inout state, "capabilities test flag " + flag,
+            array_has(parsed, "test_flags", flag));
+    }
+    check(inout state, "capabilities fmt flags",
+        array_length(parsed, "fmt_flags") == 4);
+    for flag in ["--check", "--write", "-w", "--project"] {
+        check(inout state, "capabilities fmt flag " + flag,
+            array_has(parsed, "fmt_flags", flag));
+    }
+    for field in ["incremental_sync", "document_symbol", "references", "hover",
+                  "definition", "completion", "formatting"] {
+        check(inout state, "capabilities lsp " + field, lsp_flag(parsed, field));
+    }
+
+    // Full RFC 8259 escaping of quotes, backslashes and control bytes.
+    let awkward = "q\"\\\n\t\u{1b}\u{7}\u{8}\u{c}\0\u{1}\u{1f}\u{7f}end";
+    let escaped = projectfmt.capabilities_json(awkward);
+    let reparsed = decode_capabilities(escaped);
+    check(inout state, "capabilities escapes round trip",
+        field_text(reparsed, "compiler_version") == awkward);
+    check(inout state, "capabilities escapes no raw controls",
+        !has_raw_control(escaped));
+    check(inout state, "capabilities escapes keep del",
+        text.contains(escaped, "\u{7f}"));
+    check(inout state, "capabilities empty version",
+        field_text(decode_capabilities(projectfmt.capabilities_json("")),
+            "compiler_version") == "");
+}
+
+func stdin_checks(state inout Checks) throws os.Error {
+    let messy = "package app;func main() i32{return 0;}\n";
+    let default_run = projectfmt.format_stdin_bytes(text.bytes(messy), false);
+    check(inout state, "stdin default exit", default_run.exit_code == 0);
+    check(inout state, "stdin default emits", default_run.emit &&
+        text.contains(default_run.text, "package app;\n"));
+    let check_dirty = projectfmt.format_stdin_bytes(text.bytes(messy), true);
+    check(inout state, "stdin check dirty exit 1", check_dirty.exit_code == 1);
+    check(inout state, "stdin check dirty changed", check_dirty.changed == 1);
+    let check_clean = projectfmt.format_stdin_bytes(
+        text.bytes(default_run.text), true);
+    check(inout state, "stdin check clean exit 0", check_clean.exit_code == 0);
+    let syntax_err = projectfmt.format_stdin_bytes(
+        text.bytes("package app;\nfunc broken( {\n"), false);
+    check(inout state, "stdin syntax error exit 1", syntax_err.exit_code == 1);
+    check(inout state, "stdin syntax error files 0", syntax_err.files == 0);
+    check(inout state, "stdin syntax error diagnostic",
+        vec.len(syntax_err.errors) == 1 &&
+        text.contains(syntax_err.errors[0], "<stdin>"));
+    let check_syntax_err = projectfmt.format_stdin_bytes(
+        text.bytes("package app;\nfunc broken( {\n"), true);
+    check(inout state, "stdin check syntax error exit 1",
+        check_syntax_err.exit_code == 1);
+}
+
+func compile_checks(state inout Checks, root string, compiler string) throws os.Error {
+    if compiler == "" { return; }
+    let directory = root + "/new_tool";
+    let output = root + "/new_tool_build";
+    let arguments = vec.empty[string]();
+    vec.push(arguments, compiler);
+    vec.push(arguments, "build");
+    vec.push(arguments, "--project");
+    vec.push(arguments, directory + "/lang.toml");
+    vec.push(arguments, "--out-dir");
+    vec.push(arguments, output);
+    let pid = process.spawn(compiler, arguments);
+    let status = process.wait(pid);
+    check(inout state, "generated executable project builds",
+        process.exited(status) && process.exit_status(status) == 0);
+    if !(process.exited(status) && process.exit_status(status) == 0) { return; }
+    let run_arguments = one_path(output + "/program");
+    let run_pid = process.spawn(output + "/program", run_arguments);
+    let run_status = process.wait(run_pid);
+    check(inout state, "generated executable runs",
+        process.exited(run_status) && process.exit_status(run_status) == 0);
+}
+
+func main() i32 throws os.Error {
+    let arguments = process.args();
+    var compiler = "";
+    if vec.len(arguments) >= 2 { compiler = arguments[1]; }
+    let root = fs.create_temp_dir("/tmp", "wzpfmt");
+    defer { remove_tree(root); }
+    var state = Checks(passed: 0, failed: 0);
+    default_mode_checks(inout state, root);
+    stdin_checks(inout state);
+    discovery_checks(inout state, root);
+    permission_checks(inout state, root);
+    unreadable_directory_checks(inout state, root);
+    broken_file_checks(inout state, root);
+    rejection_checks(inout state, root);
+    project_mode_checks(inout state, root);
+    init_checks(inout state, root);
+    capability_checks(inout state);
+    if compiler == "" {
+        io.println("SKIP\tcompile checks (pass a woozyc path as argv[1])");
+    } else {
+        compile_checks(inout state, root, compiler);
+    }
+    io.println("CAPABILITIES\t" +
+        projectfmt.capabilities_json("woozyc 0.1.0-selfhost (compiler-dev/1)"));
+    io.println("PROJECT_FMT passed=" + strconv.format_u64(u64(state.passed)) +
+        " failed=" + strconv.format_u64(u64(state.failed)));
+    if state.failed != 0 { return 1; }
+    return 0;
+}
