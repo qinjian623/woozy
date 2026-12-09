@@ -1,0 +1,1983 @@
+// Strict TOML v1.0 reader and canonical writer.
+//
+// Data model
+// ----------
+// A document is a Value.Table. Every table keeps its entries in document
+// order, so a parsed document can be written back without losing the order
+// the author used. Value.Int holds the converted i64, Value.Float the
+// converted f64, and Value.DateTime keeps the exact date/time token from the
+// source (offset date-time, local date-time, local date or local time).
+// Because the four date/time kinds are distinguished by their token shape,
+// keeping the token preserves that distinction and lets format emit the
+// spelling the document used.
+//
+// Date/time validation follows TOML v1.0 (RFC 3339 profile):
+//   * full-date is exactly YYYY-MM-DD with a four digit year. The month is
+//     01..12 and the day is 01..(days in that month), using the proleptic
+//     Gregorian leap rule (divisible by 4, except centuries not divisible by
+//     400; year 0000 counts as a leap year).
+//   * full-time is HH:MM:SS with an optional "." followed by at least one
+//     digit. Hour is 00..23, minute 00..59 and second 00..59. Leap second 60
+//     is rejected, matching this project's other TOML reader.
+//   * A local date-time joins the two with "T", "t" or one space.
+//   * An offset date-time adds "Z", "z", or +HH:MM / -HH:MM. The offset hour
+//     is 00..23 and the offset minute 00..59; a missing colon is rejected.
+//   * A local time is full-time without a date.
+//   * Date and time digits must be ASCII; a shorter year/month/day field is
+//     a syntax error, while a shape-correct but impossible calendar value
+//     (month 13, 2023-02-29, hour 24, ...) is Error.InvalidDateTime.
+//
+// Errors
+// ------
+// Every Error variant carries a 1-based line and column into the original
+// input string plus a human readable message (Error.MaxDepth carries only the
+// position). Line breaks are LF and CRLF; a CRLF pair counts as one break,
+// and both are reported at the CR. Offsets are Unicode code point indices,
+// matching std/text.len and string indexing.
+//   Syntax            the document is not valid TOML structure
+//   DuplicateKey      duplicate key or table redefinition
+//   InvalidNumber     malformed or out-of-range integer/float token
+//   InvalidEscape     bad escape sequence or non-scalar \u/\U value
+//   InvalidDateTime   shape-correct but impossible calendar/time value
+//   InvalidUtf8       produced bytes were not valid UTF-8 (defensive)
+//   MaxDepth          more than MAX_DEPTH nested containers or key segments
+//
+// Structural rules for tables are the TOML v1.0 rules: keys are unique per
+// table, [a] cannot be declared twice, an implicit super-table created by
+// [a.b] may be defined later with [a], arrays of tables and static arrays
+// cannot be redefined as each other, and inline tables are closed and
+// immutable after "}" (no later dotted key or header may extend them).
+// Comments and single-line strings reject raw control characters other than
+// tab: U+0000..U+0008, U+000A..U+001F and U+007F. Multiline strings allow
+// LF in addition to tab.
+//
+// Writer
+// ------
+// format writes the entries of a table in two passes: scalar/array/inline
+// values first, then [table] and [[array of tables]] headers. Any array whose
+// elements are all tables is written as an array of tables; an empty array is
+// still an inline [] value. Keys are written bare when they match
+// [A-Za-z0-9_-]+, otherwise as a quoted basic key. Strings use the basic form
+// with \b \t \n \f \r \" \\ escapes and \u00XX for other control characters
+// including DEL. Floats always contain a decimal point or an exponent, and
+// inf/-inf/nan are spelled without a leading plus. format validates the tree
+// (including date/time tokens) and throws instead of emitting invalid TOML;
+// format_value is the non-throwing inline form and does not validate a
+// manually built date/time token. Both writers use the parser's depth rule:
+// only Array/Table containers consume one of the MAX_DEPTH levels, so a
+// scalar inside 128 nested containers is still written normally.
+package toml;
+
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Maximum number of nested value containers (arrays and inline tables) and
+// dotted key segments. Only containers consume a level; scalar leaves do not.
+const MAX_DEPTH usize = 128;
+
+const U64_MAX u64 = 18_446_744_073_709_551_615;
+const I64_MIN_MAGNITUDE u64 = 9_223_372_036_854_775_808;
+const I64_MAX_MAGNITUDE u64 = 9_223_372_036_854_775_807;
+
+const KIND_SCALAR u32 = 0;
+const KIND_IMPLICIT u32 = 1;
+const KIND_EXPLICIT u32 = 2;
+const KIND_DOTTED u32 = 3;
+const KIND_INLINE u32 = 4;
+const KIND_STATIC_ARRAY u32 = 5;
+const KIND_ARRAY_OF_TABLES u32 = 6;
+
+const RUNE_TAB u32 = 9;
+const RUNE_LF u32 = 10;
+const RUNE_CR u32 = 13;
+const RUNE_SPACE u32 = 32;
+const RUNE_QUOTE u32 = 34;
+const RUNE_HASH u32 = 35;
+const RUNE_APOSTROPHE u32 = 39;
+const RUNE_PLUS u32 = 43;
+const RUNE_COMMA u32 = 44;
+const RUNE_MINUS u32 = 45;
+const RUNE_DOT u32 = 46;
+const RUNE_COLON u32 = 58;
+const RUNE_EQUALS u32 = 61;
+const RUNE_OPEN_BRACKET u32 = 91;
+const RUNE_BACKSLASH u32 = 92;
+const RUNE_CLOSE_BRACKET u32 = 93;
+const RUNE_OPEN_BRACE u32 = 123;
+const RUNE_CLOSE_BRACE u32 = 125;
+const RUNE_DEL u32 = 127;
+
+pub enum Error {
+    Syntax(line usize, column usize, message string);
+    DuplicateKey(line usize, column usize, message string);
+    InvalidNumber(line usize, column usize, message string);
+    InvalidEscape(line usize, column usize, message string);
+    InvalidDateTime(line usize, column usize, message string);
+    InvalidUtf8(line usize, column usize, message string);
+    MaxDepth(line usize, column usize);
+}
+
+pub enum Value {
+    String(value string);
+    Int(value i64);
+    Float(value f64);
+    Bool(value bool);
+    DateTime(value string);
+    Array(value Vec[Value]);
+    Table(value Vec[Entry]);
+}
+
+pub struct Entry {
+    pub key string;
+    pub value Value;
+}
+
+// Internal failure. parse converts it into a public Error after mapping the
+// normalized code point offset back to the caller's input and computing the
+// 1-based line and column.
+enum Fault {
+    Syntax(offset usize, message string);
+    DuplicateKey(offset usize, message string);
+    InvalidNumber(offset usize, message string);
+    InvalidEscape(offset usize, message string);
+    InvalidDateTime(offset usize, message string);
+    InvalidUtf8(offset usize, message string);
+    MaxDepth(offset usize);
+}
+
+struct Position {
+    line usize;
+    column usize;
+}
+
+struct Normalized {
+    text string;
+    offsets Vec[usize];
+}
+
+// Internal parse tree. Unlike the public Value it records the TOML table kind
+// for every entry, which is what the duplicate/redefinition rules need.
+enum Node {
+    String(value string);
+    Int(value i64);
+    Float(value f64);
+    Bool(value bool);
+    DateTime(value string);
+    Array(items Vec[Node]);
+    Table(entries Vec[NodeEntry]);
+}
+
+struct NodeEntry {
+    key string;
+    value Node;
+    kind u32;
+}
+
+// ---------------------------------------------------------------------------
+// Public constructors
+// ---------------------------------------------------------------------------
+
+pub func string_value(value string) Value { return Value.String(value); }
+pub func int_value(value i64) Value { return Value.Int(value); }
+pub func float_value(value f64) Value { return Value.Float(value); }
+pub func bool_value(value bool) Value { return Value.Bool(value); }
+pub func datetime_value(value string) Value { return Value.DateTime(value); }
+pub func array_value(items Vec[Value]) Value { return Value.Array(items); }
+pub func table_value(entries Vec[Entry]) Value { return Value.Table(entries); }
+
+pub func empty_array() Value { return Value.Array(vec.empty[Value]()); }
+pub func empty_table() Value { return Value.Table(vec.empty[Entry]()); }
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+// get returns the first entry named key of a table, or None for a missing key
+// or a non-table value. Parsed tables never contain duplicate keys.
+pub func get(table Value, key string) option.Option[Value] {
+    switch table {
+        case Value.Table(entries): {
+            for var index usize = 0; index < vec.len(entries); index += 1 {
+                if entries[index].key == key {
+                    return option.Option[Value].Some(entries[index].value);
+                }
+            }
+            return option.Option[Value].None;
+        }
+        case _: return option.Option[Value].None;
+    }
+}
+
+// get_keys walks a chain of table keys. An empty chain returns root itself.
+pub func get_keys(root Value, keys Vec[string]) option.Option[Value] {
+    var current = root;
+    for var index usize = 0; index < vec.len(keys); index += 1 {
+        switch get(current, keys[index]) {
+            case option.Option.Some(next): current = next;
+            case option.Option.None: return option.Option[Value].None;
+        }
+    }
+    return option.Option[Value].Some(current);
+}
+
+// get_path walks a TOML dotted key path such as package.name or
+// a."b.c".d. Surrounding whitespace is allowed, bare and quoted segments are
+// accepted, and a malformed path yields None.
+pub func get_path(root Value, path string) option.Option[Value] {
+    switch scan_path(path) {
+        case option.Option.Some(keys): return get_keys(root, keys);
+        case option.Option.None: return option.Option[Value].None;
+    }
+}
+
+func scan_path(path string) option.Option[Vec[string]] {
+    var cursor usize = 0;
+    try {
+        skip_inline_ws(path, inout cursor);
+        let parts = scan_dotted_key(path, inout cursor);
+        skip_inline_ws(path, inout cursor);
+        if cursor != text.len(path) { return option.Option[Vec[string]].None; }
+        return option.Option[Vec[string]].Some(parts);
+    } catch error Fault {
+        return option.Option[Vec[string]].None;
+    }
+}
+
+pub func has(table Value, key string) bool {
+    switch get(table, key) {
+        case option.Option.Some(item): return true;
+        case option.Option.None: return false;
+    }
+}
+
+pub func as_string(value Value) option.Option[string] {
+    switch value {
+        case Value.String(item): return option.Option[string].Some(item);
+        case _: return option.Option[string].None;
+    }
+}
+
+pub func as_i64(value Value) option.Option[i64] {
+    switch value {
+        case Value.Int(item): return option.Option[i64].Some(item);
+        case _: return option.Option[i64].None;
+    }
+}
+
+pub func as_f64(value Value) option.Option[f64] {
+    switch value {
+        case Value.Float(item): return option.Option[f64].Some(item);
+        case _: return option.Option[f64].None;
+    }
+}
+
+pub func as_bool(value Value) option.Option[bool] {
+    switch value {
+        case Value.Bool(item): return option.Option[bool].Some(item);
+        case _: return option.Option[bool].None;
+    }
+}
+
+pub func as_datetime(value Value) option.Option[string] {
+    switch value {
+        case Value.DateTime(item): return option.Option[string].Some(item);
+        case _: return option.Option[string].None;
+    }
+}
+
+pub func as_array(value Value) option.Option[Vec[Value]] {
+    switch value {
+        case Value.Array(items): return option.Option[Vec[Value]].Some(items);
+        case _: return option.Option[Vec[Value]].None;
+    }
+}
+
+pub func as_table(value Value) option.Option[Vec[Entry]] {
+    switch value {
+        case Value.Table(entries): return option.Option[Vec[Entry]].Some(entries);
+        case _: return option.Option[Vec[Entry]].None;
+    }
+}
+
+pub func get_string(table Value, key string) option.Option[string] {
+    switch get(table, key) {
+        case option.Option.Some(item): return as_string(item);
+        case option.Option.None: return option.Option[string].None;
+    }
+}
+
+pub func get_i64(table Value, key string) option.Option[i64] {
+    switch get(table, key) {
+        case option.Option.Some(item): return as_i64(item);
+        case option.Option.None: return option.Option[i64].None;
+    }
+}
+
+pub func get_f64(table Value, key string) option.Option[f64] {
+    switch get(table, key) {
+        case option.Option.Some(item): return as_f64(item);
+        case option.Option.None: return option.Option[f64].None;
+    }
+}
+
+pub func get_bool(table Value, key string) option.Option[bool] {
+    switch get(table, key) {
+        case option.Option.Some(item): return as_bool(item);
+        case option.Option.None: return option.Option[bool].None;
+    }
+}
+
+pub func get_datetime(table Value, key string) option.Option[string] {
+    switch get(table, key) {
+        case option.Option.Some(item): return as_datetime(item);
+        case option.Option.None: return option.Option[string].None;
+    }
+}
+
+pub func get_array(table Value, key string) option.Option[Vec[Value]] {
+    switch get(table, key) {
+        case option.Option.Some(item): return as_array(item);
+        case option.Option.None: return option.Option[Vec[Value]].None;
+    }
+}
+
+pub func get_table(table Value, key string) option.Option[Vec[Entry]] {
+    switch get(table, key) {
+        case option.Option.Some(item): return as_table(item);
+        case option.Option.None: return option.Option[Vec[Entry]].None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error location mapping
+// ---------------------------------------------------------------------------
+
+func original_offset(offsets Vec[usize], offset usize, input string) usize {
+    if offset >= vec.len(offsets) { return text.len(input); }
+    return offsets[offset];
+}
+
+// line_column reports a 1-based line and column for a code point position.
+// CRLF is one line break; a lone CR is counted as an ordinary character.
+func line_column(input string, position usize) Position {
+    let length = text.len(input);
+    var target = position;
+    if target > length { target = length; }
+    var line usize = 1;
+    var column usize = 1;
+    var cursor usize = 0;
+    for cursor < target {
+        let rune = input[cursor];
+        if rune == RUNE_CR && cursor + 1 < length && input[cursor + 1] == RUNE_LF {
+            cursor += 1;
+            continue;
+        }
+        if rune == RUNE_LF {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+        cursor += 1;
+    }
+    return Position(line: line, column: column);
+}
+
+func to_public(fault Fault, input string, offsets Vec[usize]) Error {
+    switch fault {
+        case Fault.Syntax(offset, message): {
+            let at = line_column(input, original_offset(offsets, offset, input));
+            return Error.Syntax(at.line, at.column, message);
+        }
+        case Fault.DuplicateKey(offset, message): {
+            let at = line_column(input, original_offset(offsets, offset, input));
+            return Error.DuplicateKey(at.line, at.column, message);
+        }
+        case Fault.InvalidNumber(offset, message): {
+            let at = line_column(input, original_offset(offsets, offset, input));
+            return Error.InvalidNumber(at.line, at.column, message);
+        }
+        case Fault.InvalidEscape(offset, message): {
+            let at = line_column(input, original_offset(offsets, offset, input));
+            return Error.InvalidEscape(at.line, at.column, message);
+        }
+        case Fault.InvalidDateTime(offset, message): {
+            let at = line_column(input, original_offset(offsets, offset, input));
+            return Error.InvalidDateTime(at.line, at.column, message);
+        }
+        case Fault.InvalidUtf8(offset, message): {
+            let at = line_column(input, original_offset(offsets, offset, input));
+            return Error.InvalidUtf8(at.line, at.column, message);
+        }
+        case Fault.MaxDepth(offset): {
+            let at = line_column(input, original_offset(offsets, offset, input));
+            return Error.MaxDepth(at.line, at.column);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanning helpers
+// ---------------------------------------------------------------------------
+
+func error_at(offset usize, message string) Fault {
+    return Fault.Syntax(offset, message);
+}
+
+func is_digit(rune u32) bool { return rune >= 48 && rune <= 57; }
+
+func is_hex_digit(rune u32) bool {
+    return is_digit(rune) || (rune >= 65 && rune <= 70) || (rune >= 97 && rune <= 102);
+}
+
+func hex_value(rune u32) u32 {
+    if rune <= 57 { return rune - 48; }
+    if rune <= 70 { return rune - 55; }
+    return rune - 87;
+}
+
+func is_bare_key_char(rune u32) bool {
+    if is_digit(rune) { return true; }
+    if rune >= 65 && rune <= 90 { return true; }
+    if rune >= 97 && rune <= 122 { return true; }
+    return rune == RUNE_MINUS || rune == 95;
+}
+
+func is_key_initial(rune u32) bool {
+    return is_bare_key_char(rune) || rune == RUNE_QUOTE || rune == RUNE_APOSTROPHE;
+}
+
+func push_byte(out Vec[u8], value u32) {
+    vec.push(out, u8(value));
+}
+
+func push_rune(out Vec[u8], rune u32) {
+    if rune <= 0x7f {
+        push_byte(out, rune);
+    } else if rune <= 0x7ff {
+        push_byte(out, 0xc0 | (rune >> 6));
+        push_byte(out, 0x80 | (rune & 0x3f));
+    } else if rune <= 0xffff {
+        push_byte(out, 0xe0 | (rune >> 12));
+        push_byte(out, 0x80 | ((rune >> 6) & 0x3f));
+        push_byte(out, 0x80 | (rune & 0x3f));
+    } else {
+        push_byte(out, 0xf0 | (rune >> 18));
+        push_byte(out, 0x80 | ((rune >> 12) & 0x3f));
+        push_byte(out, 0x80 | ((rune >> 6) & 0x3f));
+        push_byte(out, 0x80 | (rune & 0x3f));
+    }
+}
+
+func bytes_to_string(out Vec[u8], offset usize) string throws Fault {
+    try {
+        return text.from_bytes(out);
+    } catch error text.Error {
+        throw Fault.InvalidUtf8(offset, "string is not valid UTF-8");
+    }
+}
+
+// normalize_newlines converts every CRLF pair to one LF and records the
+// original code point index of each normalized code point.
+func normalize_newlines(input string) Normalized throws Fault {
+    let out = vec.empty[u8]();
+    let offsets = vec.empty[usize]();
+    var cursor usize = 0;
+    let length = text.len(input);
+    for cursor < length {
+        let rune = input[cursor];
+        if rune == RUNE_CR && cursor + 1 < length && input[cursor + 1] == RUNE_LF {
+            push_byte(out, RUNE_LF);
+            vec.push(offsets, cursor);
+            cursor += 2;
+        } else {
+            push_rune(out, rune);
+            vec.push(offsets, cursor);
+            cursor += 1;
+        }
+    }
+    vec.push(offsets, length);
+    return Normalized(text: bytes_to_string(out, 0), offsets: offsets);
+}
+
+func skip_inline_ws(source string, cursor inout usize) {
+    for cursor < text.len(source) {
+        let rune = source[cursor];
+        if rune == RUNE_SPACE || rune == RUNE_TAB {
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+func scan_comment(source string, cursor inout usize) throws Fault {
+    cursor += 1;
+    for cursor < text.len(source) {
+        let rune = source[cursor];
+        if rune == RUNE_LF { return; }
+        if (rune < 0x20 && rune != RUNE_TAB) || rune == RUNE_DEL {
+            throw error_at(cursor, "control character in comment");
+        }
+        cursor += 1;
+    }
+}
+
+func skip_array_ws(source string, cursor inout usize) throws Fault {
+    for true {
+        let before = cursor;
+        skip_inline_ws(source, inout cursor);
+        if cursor < text.len(source) {
+            let rune = source[cursor];
+            if rune == RUNE_LF {
+                cursor += 1;
+                continue;
+            }
+            if rune == RUNE_HASH {
+                scan_comment(source, inout cursor);
+                continue;
+            }
+        }
+        if cursor == before { return; }
+    }
+}
+
+func scan_hex_char(source string, cursor inout usize, digits usize, start usize) u32 throws Fault {
+    var value u32 = 0;
+    for var index usize = 0; index < digits; index += 1 {
+        if cursor >= text.len(source) || !is_hex_digit(source[cursor]) {
+            throw Fault.InvalidEscape(start, "invalid Unicode escape");
+        }
+        value = value * 16 + hex_value(source[cursor]);
+        cursor += 1;
+    }
+    if value >= 0xd800 && value <= 0xdfff {
+        throw Fault.InvalidEscape(start, "escaped code point is not a Unicode scalar value");
+    }
+    if value > 0x10ffff {
+        throw Fault.InvalidEscape(start, "escaped code point is not a Unicode scalar value");
+    }
+    return value;
+}
+
+func scan_escape(source string, cursor inout usize, out Vec[u8], start usize) throws Fault {
+    if cursor >= text.len(source) {
+        throw Fault.InvalidEscape(start, "unterminated escape sequence");
+    }
+    let rune = source[cursor];
+    if rune == 98 {
+        push_byte(out, 8);
+        cursor += 1;
+        return;
+    }
+    if rune == 116 {
+        push_byte(out, 9);
+        cursor += 1;
+        return;
+    }
+    if rune == 110 {
+        push_byte(out, 10);
+        cursor += 1;
+        return;
+    }
+    if rune == 102 {
+        push_byte(out, 12);
+        cursor += 1;
+        return;
+    }
+    if rune == 114 {
+        push_byte(out, 13);
+        cursor += 1;
+        return;
+    }
+    if rune == RUNE_QUOTE {
+        push_byte(out, RUNE_QUOTE);
+        cursor += 1;
+        return;
+    }
+    if rune == RUNE_BACKSLASH {
+        push_byte(out, RUNE_BACKSLASH);
+        cursor += 1;
+        return;
+    }
+    if rune == 117 {
+        cursor += 1;
+        let value = scan_hex_char(source, inout cursor, 4, start);
+        push_rune(out, value);
+        return;
+    }
+    if rune == 85 {
+        cursor += 1;
+        let value = scan_hex_char(source, inout cursor, 8, start);
+        push_rune(out, value);
+        return;
+    }
+    throw Fault.InvalidEscape(start, "invalid escape sequence");
+}
+
+func scan_basic_string(source string, cursor inout usize) string throws Fault {
+    let start = cursor;
+    cursor += 1;
+    let out = vec.empty[u8]();
+    for true {
+        if cursor >= text.len(source) {
+            throw error_at(start, "unterminated string");
+        }
+        let rune = source[cursor];
+        if rune == RUNE_QUOTE {
+            cursor += 1;
+            return bytes_to_string(out, start);
+        }
+        if rune == RUNE_BACKSLASH {
+            cursor += 1;
+            scan_escape(source, inout cursor, out, start);
+            continue;
+        }
+        if (rune < 0x20 && rune != RUNE_TAB) || rune == RUNE_DEL {
+            throw error_at(cursor, "control character in string");
+        }
+        push_rune(out, rune);
+        cursor += 1;
+    }
+    throw error_at(start, "unterminated string");
+}
+
+func scan_literal_string(source string, cursor inout usize) string throws Fault {
+    let start = cursor;
+    cursor += 1;
+    let content_start = cursor;
+    for true {
+        if cursor >= text.len(source) {
+            throw error_at(start, "unterminated string");
+        }
+        let rune = source[cursor];
+        if rune == RUNE_APOSTROPHE {
+            let value = source[content_start:cursor];
+            cursor += 1;
+            return value;
+        }
+        if (rune < 0x20 && rune != RUNE_TAB) || rune == RUNE_DEL {
+            throw error_at(cursor, "control character in string");
+        }
+        cursor += 1;
+    }
+    throw error_at(start, "unterminated string");
+}
+
+func triple_at(source string, cursor usize, rune u32) bool {
+    if text.len(source) - cursor < 3 { return false; }
+    return source[cursor] == rune && source[cursor + 1] == rune && source[cursor + 2] == rune;
+}
+
+func scan_multiline_basic(source string, cursor inout usize) string throws Fault {
+    let start = cursor;
+    cursor += 3;
+    if cursor < text.len(source) && source[cursor] == RUNE_LF { cursor += 1; }
+    let out = vec.empty[u8]();
+    for true {
+        if cursor >= text.len(source) {
+            throw error_at(start, "unterminated multiline string");
+        }
+        let rune = source[cursor];
+        if rune == RUNE_QUOTE {
+            if triple_at(source, cursor, RUNE_QUOTE) {
+                cursor += 3;
+                if cursor < text.len(source) && source[cursor] == RUNE_QUOTE {
+                    push_byte(out, RUNE_QUOTE);
+                    cursor += 1;
+                    if cursor < text.len(source) && source[cursor] == RUNE_QUOTE {
+                        push_byte(out, RUNE_QUOTE);
+                        cursor += 1;
+                    }
+                }
+                return bytes_to_string(out, start);
+            }
+            push_byte(out, RUNE_QUOTE);
+            cursor += 1;
+            continue;
+        }
+        if rune == RUNE_BACKSLASH {
+            var probe = cursor + 1;
+            for probe < text.len(source) && (source[probe] == RUNE_SPACE || source[probe] == RUNE_TAB) {
+                probe += 1;
+            }
+            if probe < text.len(source) && source[probe] == RUNE_LF {
+                cursor = probe + 1;
+                for cursor < text.len(source) {
+                    let next = source[cursor];
+                    if next == RUNE_SPACE || next == RUNE_TAB || next == RUNE_LF {
+                        cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+            cursor += 1;
+            scan_escape(source, inout cursor, out, start);
+            continue;
+        }
+        if (rune < 0x20 && rune != RUNE_TAB && rune != RUNE_LF) || rune == RUNE_DEL {
+            throw error_at(cursor, "control character in string");
+        }
+        push_rune(out, rune);
+        cursor += 1;
+    }
+    throw error_at(start, "unterminated multiline string");
+}
+
+func scan_multiline_literal(source string, cursor inout usize) string throws Fault {
+    let start = cursor;
+    cursor += 3;
+    if cursor < text.len(source) && source[cursor] == RUNE_LF { cursor += 1; }
+    let content_start = cursor;
+    for true {
+        if cursor >= text.len(source) {
+            throw error_at(start, "unterminated multiline string");
+        }
+        let rune = source[cursor];
+        if rune == RUNE_APOSTROPHE && triple_at(source, cursor, RUNE_APOSTROPHE) {
+            let value = source[content_start:cursor];
+            cursor += 3;
+            var extra = "";
+            if cursor < text.len(source) && source[cursor] == RUNE_APOSTROPHE {
+                extra += "'";
+                cursor += 1;
+                if cursor < text.len(source) && source[cursor] == RUNE_APOSTROPHE {
+                    extra += "'";
+                    cursor += 1;
+                }
+            }
+            return value + extra;
+        }
+        if (rune < 0x20 && rune != RUNE_TAB && rune != RUNE_LF) || rune == RUNE_DEL {
+            throw error_at(cursor, "control character in string");
+        }
+        cursor += 1;
+    }
+    throw error_at(start, "unterminated multiline string");
+}
+
+func scan_bare_key(source string, cursor inout usize) string {
+    let start = cursor;
+    for cursor < text.len(source) && is_bare_key_char(source[cursor]) {
+        cursor += 1;
+    }
+    return source[start:cursor];
+}
+
+func scan_key_part(source string, cursor inout usize) string throws Fault {
+    if cursor >= text.len(source) {
+        throw error_at(cursor, "expected a key");
+    }
+    let rune = source[cursor];
+    if rune == RUNE_QUOTE { return scan_basic_string(source, inout cursor); }
+    if rune == RUNE_APOSTROPHE { return scan_literal_string(source, inout cursor); }
+    if is_bare_key_char(rune) { return scan_bare_key(source, inout cursor); }
+    throw error_at(cursor, "invalid key");
+}
+
+func scan_dotted_key(source string, cursor inout usize) Vec[string] throws Fault {
+    let parts = vec.empty[string]();
+    vec.push(parts, scan_key_part(source, inout cursor));
+    for true {
+        skip_inline_ws(source, inout cursor);
+        if cursor < text.len(source) && source[cursor] == RUNE_DOT {
+            cursor += 1;
+            skip_inline_ws(source, inout cursor);
+            vec.push(parts, scan_key_part(source, inout cursor));
+            if vec.len(parts) > MAX_DEPTH {
+                throw Fault.MaxDepth(cursor);
+            }
+            continue;
+        }
+        break;
+    }
+    return parts;
+}
+
+// ---------------------------------------------------------------------------
+// Date and time
+// ---------------------------------------------------------------------------
+
+func has_digit(source string, cursor usize, count usize) bool {
+    if text.len(source) - cursor < count { return false; }
+    for var index usize = 0; index < count; index += 1 {
+        if !is_digit(source[cursor + index]) { return false; }
+    }
+    return true;
+}
+
+func looks_like_date(source string, cursor usize) bool {
+    return text.len(source) - cursor >= 10 && has_digit(source, cursor, 4)
+        && source[cursor + 4] == RUNE_MINUS && has_digit(source, cursor + 5, 2)
+        && source[cursor + 7] == RUNE_MINUS && has_digit(source, cursor + 8, 2);
+}
+
+func looks_like_time(source string, cursor usize) bool {
+    return text.len(source) - cursor >= 8 && has_digit(source, cursor, 2)
+        && source[cursor + 2] == RUNE_COLON && has_digit(source, cursor + 3, 2)
+        && source[cursor + 5] == RUNE_COLON && has_digit(source, cursor + 6, 2);
+}
+
+func read_two_digits(source string, cursor usize) u32 {
+    let high = source[cursor] - 48;
+    let low = source[cursor + 1] - 48;
+    return high * 10 + low;
+}
+
+func days_in_month(year u32, month u32) u32 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        if leap { return 29; }
+        return 28;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30; }
+    return 31;
+}
+
+func scan_time_component(source string, cursor inout usize, value_offset usize) throws Fault {
+    let hour = read_two_digits(source, cursor);
+    let minute = read_two_digits(source, cursor + 3);
+    let second = read_two_digits(source, cursor + 6);
+    if hour > 23 || minute > 59 || second > 59 {
+        throw Fault.InvalidDateTime(value_offset, "invalid time");
+    }
+    cursor += 8;
+    if cursor < text.len(source) && source[cursor] == RUNE_DOT {
+        cursor += 1;
+        if cursor >= text.len(source) || !is_digit(source[cursor]) {
+            throw Fault.InvalidDateTime(value_offset, "fractional seconds need a digit");
+        }
+        for cursor < text.len(source) && is_digit(source[cursor]) {
+            cursor += 1;
+        }
+    }
+}
+
+func scan_date_value(source string, cursor inout usize) Node throws Fault {
+    let start = cursor;
+    let year = read_two_digits(source, cursor) * 100 + read_two_digits(source, cursor + 2);
+    let month = read_two_digits(source, cursor + 5);
+    let day = read_two_digits(source, cursor + 8);
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        throw Fault.InvalidDateTime(start, "invalid calendar date");
+    }
+    cursor += 10;
+    var separator u32 = 0;
+    if cursor < text.len(source) {
+        let rune = source[cursor];
+        if rune == 84 || rune == 116 {
+            separator = rune;
+        } else if rune == RUNE_SPACE && looks_like_time(source, cursor + 1) {
+            separator = RUNE_SPACE;
+        }
+    }
+    if separator == 0 {
+        return Node.DateTime(source[start:cursor]);
+    }
+    cursor += 1;
+    if !looks_like_time(source, cursor) {
+        throw Fault.InvalidDateTime(start, "invalid date-time");
+    }
+    scan_time_component(source, inout cursor, start);
+    if cursor < text.len(source) {
+        let rune = source[cursor];
+        if rune == 90 || rune == 122 {
+            cursor += 1;
+            return Node.DateTime(source[start:cursor]);
+        }
+        if rune == RUNE_PLUS || rune == RUNE_MINUS {
+            cursor += 1;
+            if !has_digit(source, cursor, 2) || cursor + 2 >= text.len(source)
+                || source[cursor + 2] != RUNE_COLON || !has_digit(source, cursor + 3, 2) {
+                throw Fault.InvalidDateTime(start, "invalid time offset");
+            }
+            let offset_hour = read_two_digits(source, cursor);
+            let offset_minute = read_two_digits(source, cursor + 3);
+            if offset_hour > 23 || offset_minute > 59 {
+                throw Fault.InvalidDateTime(start, "invalid time offset");
+            }
+            cursor += 5;
+            return Node.DateTime(source[start:cursor]);
+        }
+    }
+    return Node.DateTime(source[start:cursor]);
+}
+
+func scan_local_time(source string, cursor inout usize) Node throws Fault {
+    let start = cursor;
+    scan_time_component(source, inout cursor, start);
+    return Node.DateTime(source[start:cursor]);
+}
+
+// datetime_token_ok validates a standalone token, used by the writer.
+func datetime_token_ok(token string) bool {
+    var cursor usize = 0;
+    try {
+        if looks_like_date(token, 0) {
+            scan_date_value(token, inout cursor);
+        } else if looks_like_time(token, 0) {
+            scan_local_time(token, inout cursor);
+        } else {
+            return false;
+        }
+        return cursor == text.len(token);
+    } catch error Fault {
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numbers
+// ---------------------------------------------------------------------------
+
+func scan_digit_run(source string, cursor inout usize, radix u32) throws Fault {
+    let start = cursor;
+    for true {
+        if cursor >= text.len(source) { break; }
+        let rune = source[cursor];
+        var valid = is_digit(rune);
+        if radix == 16 {
+            valid = is_hex_digit(rune);
+        } else if radix == 8 {
+            valid = rune >= 48 && rune <= 55;
+        } else if radix == 2 {
+            valid = rune == 48 || rune == 49;
+        }
+        if valid {
+            cursor += 1;
+            if cursor < text.len(source) && source[cursor] == 95 {
+                if cursor + 1 >= text.len(source) {
+                    throw Fault.InvalidNumber(cursor, "underscore must be between digits");
+                }
+                let next = source[cursor + 1];
+                var next_valid = is_digit(next);
+                if radix == 16 {
+                    next_valid = is_hex_digit(next);
+                } else if radix == 8 {
+                    next_valid = next >= 48 && next <= 55;
+                } else if radix == 2 {
+                    next_valid = next == 48 || next == 49;
+                }
+                if !next_valid {
+                    throw Fault.InvalidNumber(cursor, "underscore must be between digits");
+                }
+                cursor += 1;
+            }
+            continue;
+        }
+        if rune == 95 {
+            throw Fault.InvalidNumber(cursor, "underscore must be between digits");
+        }
+        break;
+    }
+    if cursor == start {
+        throw Fault.InvalidNumber(start, "invalid number");
+    }
+}
+
+func digit_of(rune u32) u64 {
+    if rune <= 57 { return u64(rune - 48); }
+    if rune <= 70 { return u64(rune - 55); }
+    return u64(rune - 87);
+}
+
+func parse_integer_token(raw string, offset usize, negative bool, radix u32) i64 throws Fault {
+    var cursor usize = 0;
+    if raw[0] == RUNE_PLUS || raw[0] == RUNE_MINUS { cursor = 1; }
+    if radix != 10 { cursor += 2; }
+    let base u64 = u64(radix);
+    var magnitude u64 = 0;
+    var overflow = false;
+    for cursor < text.len(raw) {
+        let rune = raw[cursor];
+        if rune != 95 {
+            let digit = digit_of(rune);
+            if magnitude > (U64_MAX - digit) / base {
+                overflow = true;
+            } else if !overflow {
+                magnitude = magnitude * base + digit;
+            }
+        }
+        cursor += 1;
+    }
+    if overflow {
+        throw Fault.InvalidNumber(offset, "integer does not fit in i64");
+    }
+    if negative {
+        if magnitude > I64_MIN_MAGNITUDE {
+            throw Fault.InvalidNumber(offset, "integer does not fit in i64");
+        }
+        if magnitude == I64_MIN_MAGNITUDE {
+            return -9_223_372_036_854_775_808;
+        }
+        return -i64(magnitude);
+    }
+    if magnitude > I64_MAX_MAGNITUDE {
+        throw Fault.InvalidNumber(offset, "integer does not fit in i64");
+    }
+    return i64(magnitude);
+}
+
+func parse_float_token(raw string, offset usize) f64 throws Fault {
+    var cleaned = "";
+    for var index usize = 0; index < text.len(raw); index += 1 {
+        if raw[index] != 95 { cleaned += raw[index:index + 1]; }
+    }
+    try {
+        return strconv.parse_f64(cleaned);
+    } catch error strconv.Error {
+        throw Fault.InvalidNumber(offset, "floating value is out of range");
+    }
+}
+
+func scan_number(source string, cursor inout usize) Node throws Fault {
+    let start = cursor;
+    var negative = false;
+    var signed = false;
+    if source[cursor] == RUNE_PLUS || source[cursor] == RUNE_MINUS {
+        signed = true;
+        negative = source[cursor] == RUNE_MINUS;
+        cursor += 1;
+        if cursor >= text.len(source) {
+            throw Fault.InvalidNumber(start, "incomplete number");
+        }
+    }
+    if !signed && cursor + 1 < text.len(source) && source[cursor] == 48 {
+        let marker = source[cursor + 1];
+        if marker == 120 || marker == 111 || marker == 98 {
+            cursor += 2;
+            var radix u32 = 2;
+            if marker == 120 {
+                radix = 16;
+            } else if marker == 111 {
+                radix = 8;
+            }
+            scan_digit_run(source, inout cursor, radix);
+            let raw = source[start:cursor];
+            return Node.Int(parse_integer_token(raw, start, false, radix));
+        }
+    }
+    if source[cursor] == 48 {
+        cursor += 1;
+        if cursor < text.len(source) {
+            let next = source[cursor];
+            if is_digit(next) || next == 95 {
+                throw Fault.InvalidNumber(cursor, "leading zeros are not allowed");
+            }
+        }
+    } else if is_digit(source[cursor]) {
+        scan_digit_run(source, inout cursor, 10);
+    } else {
+        throw Fault.InvalidNumber(start, "invalid number");
+    }
+    var floating = false;
+    if cursor < text.len(source) && source[cursor] == RUNE_DOT {
+        floating = true;
+        cursor += 1;
+        if cursor >= text.len(source) || !is_digit(source[cursor]) {
+            throw Fault.InvalidNumber(start, "fractional part needs a digit");
+        }
+        scan_digit_run(source, inout cursor, 10);
+    }
+    if cursor < text.len(source) && (source[cursor] == 101 || source[cursor] == 69) {
+        floating = true;
+        cursor += 1;
+        if cursor < text.len(source) && (source[cursor] == RUNE_PLUS || source[cursor] == RUNE_MINUS) {
+            cursor += 1;
+        }
+        if cursor >= text.len(source) || !is_digit(source[cursor]) {
+            throw Fault.InvalidNumber(start, "float exponent needs a digit");
+        }
+        scan_digit_run(source, inout cursor, 10);
+    }
+    let raw = source[start:cursor];
+    if floating {
+        return Node.Float(parse_float_token(raw, start));
+    }
+    return Node.Int(parse_integer_token(raw, start, negative, 10));
+}
+
+func matches_at(source string, cursor usize, word string) bool {
+    let length = text.len(word);
+    if text.len(source) - cursor < length { return false; }
+    return source[cursor:cursor + length] == word;
+}
+
+func scan_special_float(source string, cursor inout usize) Node throws Fault {
+    let start = cursor;
+    var probe = cursor;
+    if probe < text.len(source) && (source[probe] == RUNE_PLUS || source[probe] == RUNE_MINUS) {
+        probe += 1;
+    }
+    if matches_at(source, probe, "inf") {
+        cursor = probe + 3;
+        return Node.Float(parse_float_token(source[start:cursor], start));
+    }
+    if matches_at(source, probe, "nan") {
+        cursor = probe + 3;
+        return Node.Float(parse_float_token(source[start:cursor], start));
+    }
+    throw error_at(start, "invalid value");
+}
+
+func scan_atom(source string, cursor inout usize) Node throws Fault {
+    let start = cursor;
+    if looks_like_date(source, cursor) {
+        return scan_date_value(source, inout cursor);
+    }
+    if looks_like_time(source, cursor) {
+        return scan_local_time(source, inout cursor);
+    }
+    let rune = source[cursor];
+    if rune == RUNE_PLUS || rune == RUNE_MINUS {
+        var probe = cursor + 1;
+        if matches_at(source, probe, "inf") || matches_at(source, probe, "nan") {
+            return scan_special_float(source, inout cursor);
+        }
+    } else if matches_at(source, cursor, "inf") || matches_at(source, cursor, "nan") {
+        return scan_special_float(source, inout cursor);
+    }
+    if is_digit(rune) || rune == RUNE_PLUS || rune == RUNE_MINUS {
+        return scan_number(source, inout cursor);
+    }
+    if rune == RUNE_DOT {
+        throw Fault.InvalidNumber(start, "a float needs a digit before the decimal point");
+    }
+    if rune == 95 {
+        throw Fault.InvalidNumber(start, "a number cannot start with an underscore");
+    }
+    throw error_at(start, "invalid value");
+}
+
+// ---------------------------------------------------------------------------
+// Values and structure
+// ---------------------------------------------------------------------------
+
+func scan_value(source string, cursor inout usize, depth usize) Node throws Fault {
+    if cursor >= text.len(source) {
+        throw error_at(cursor, "invalid value");
+    }
+    let rune = source[cursor];
+    if rune == RUNE_QUOTE {
+        if triple_at(source, cursor, RUNE_QUOTE) {
+            return Node.String(scan_multiline_basic(source, inout cursor));
+        }
+        return Node.String(scan_basic_string(source, inout cursor));
+    }
+    if rune == RUNE_APOSTROPHE {
+        if triple_at(source, cursor, RUNE_APOSTROPHE) {
+            return Node.String(scan_multiline_literal(source, inout cursor));
+        }
+        return Node.String(scan_literal_string(source, inout cursor));
+    }
+    if rune == 116 && matches_at(source, cursor, "true") {
+        cursor += 4;
+        return Node.Bool(true);
+    }
+    if rune == 102 && matches_at(source, cursor, "false") {
+        cursor += 5;
+        return Node.Bool(false);
+    }
+    if rune == RUNE_OPEN_BRACKET {
+        return parse_array(source, inout cursor, depth + 1);
+    }
+    if rune == RUNE_OPEN_BRACE {
+        return parse_inline_table(source, inout cursor, depth + 1);
+    }
+    return scan_atom(source, inout cursor);
+}
+
+func find_entry(entries Vec[NodeEntry], key string) i64 {
+    for var index usize = 0; index < vec.len(entries); index += 1 {
+        if entries[index].key == key { return i64(index); }
+    }
+    return -1;
+}
+
+func push_table(entries Vec[NodeEntry], key string, kind u32) Vec[NodeEntry] {
+    let created = vec.empty[NodeEntry]();
+    vec.push(entries, NodeEntry(key: key, value: Node.Table(created), kind: kind));
+    return created;
+}
+
+func table_of(node Node) Vec[NodeEntry] throws Fault {
+    switch node {
+        case Node.Table(entries): return entries;
+        case _: throw error_at(0, "internal table lookup failed");
+    }
+}
+
+func array_of(node Node) Vec[Node] throws Fault {
+    switch node {
+        case Node.Array(items): return items;
+        case _: throw error_at(0, "internal array lookup failed");
+    }
+}
+
+func last_table_of(items Vec[Node], offset usize) Vec[NodeEntry] throws Fault {
+    if vec.len(items) == 0 {
+        throw error_at(offset, "array of tables has no element");
+    }
+    return table_of(items[vec.len(items) - 1]);
+}
+
+func is_table_kind(kind u32) bool {
+    return kind >= KIND_IMPLICIT && kind <= KIND_INLINE;
+}
+
+func header_descend(entries Vec[NodeEntry], key string, offset usize) Vec[NodeEntry] throws Fault {
+    let found = find_entry(entries, key);
+    if found < 0 {
+        return push_table(entries, key, KIND_IMPLICIT);
+    }
+    let position = usize(found);
+    let kind = entries[position].kind;
+    if kind == KIND_INLINE {
+        throw Fault.DuplicateKey(offset, "cannot extend an inline table");
+    }
+    if is_table_kind(kind) {
+        return table_of(entries[position].value);
+    }
+    if kind == KIND_ARRAY_OF_TABLES {
+        let items = array_of(entries[position].value);
+        return last_table_of(items, offset);
+    }
+    if kind == KIND_STATIC_ARRAY {
+        throw Fault.DuplicateKey(offset, "cannot extend an inline array");
+    }
+    throw Fault.DuplicateKey(offset, "cannot overwrite a value with a table");
+}
+
+func header_final(entries Vec[NodeEntry], key string, offset usize) Vec[NodeEntry] throws Fault {
+    let found = find_entry(entries, key);
+    if found < 0 {
+        return push_table(entries, key, KIND_EXPLICIT);
+    }
+    let position = usize(found);
+    if entries[position].kind == KIND_IMPLICIT {
+        let inner = table_of(entries[position].value);
+        entries[position].kind = KIND_EXPLICIT;
+        return inner;
+    }
+    throw Fault.DuplicateKey(offset, "cannot declare a table twice");
+}
+
+func aot_final(entries Vec[NodeEntry], key string, offset usize) Vec[NodeEntry] throws Fault {
+    let found = find_entry(entries, key);
+    if found < 0 {
+        let items = vec.empty[Node]();
+        let created = vec.empty[NodeEntry]();
+        vec.push(items, Node.Table(created));
+        vec.push(entries, NodeEntry(key: key, value: Node.Array(items),
+            kind: KIND_ARRAY_OF_TABLES));
+        return created;
+    }
+    let position = usize(found);
+    let kind = entries[position].kind;
+    if kind == KIND_ARRAY_OF_TABLES {
+        let items = array_of(entries[position].value);
+        let created = vec.empty[NodeEntry]();
+        vec.push(items, Node.Table(created));
+        return created;
+    }
+    if kind == KIND_STATIC_ARRAY {
+        throw Fault.DuplicateKey(offset, "cannot extend an inline array");
+    }
+    throw Fault.DuplicateKey(offset, "cannot redefine a table as an array of tables");
+}
+
+func dotted_descend(entries Vec[NodeEntry], key string, offset usize) Vec[NodeEntry] throws Fault {
+    let found = find_entry(entries, key);
+    if found < 0 {
+        return push_table(entries, key, KIND_DOTTED);
+    }
+    let position = usize(found);
+    let kind = entries[position].kind;
+    if kind == KIND_INLINE || kind == KIND_STATIC_ARRAY {
+        throw Fault.DuplicateKey(offset, "cannot extend an inline table or array");
+    }
+    if kind == KIND_EXPLICIT || kind == KIND_ARRAY_OF_TABLES {
+        throw Fault.DuplicateKey(offset, "a dotted key cannot redefine a header namespace");
+    }
+    if is_table_kind(kind) {
+        let inner = table_of(entries[position].value);
+        entries[position].kind = KIND_DOTTED;
+        return inner;
+    }
+    throw Fault.DuplicateKey(offset, "cannot overwrite a value with a table");
+}
+
+func finalize_dotted(entries Vec[NodeEntry]) {
+    for var index usize = 0; index < vec.len(entries); index += 1 {
+        if entries[index].kind == KIND_DOTTED {
+            entries[index].kind = KIND_EXPLICIT;
+        }
+        switch entries[index].value {
+            case Node.Table(inner): finalize_dotted(inner);
+            case Node.Array(items): {
+                for var item usize = 0; item < vec.len(items); item += 1 {
+                    switch items[item] {
+                        case Node.Table(inner): finalize_dotted(inner);
+                        case _: { }
+                    }
+                }
+            }
+            case _: { }
+        }
+    }
+}
+
+func value_kind(value Node) u32 {
+    switch value {
+        case Node.Table(entries): return KIND_INLINE;
+        case Node.Array(items): return KIND_STATIC_ARRAY;
+        case _: return KIND_SCALAR;
+    }
+}
+
+func node_is_table_array(items Vec[Node]) bool {
+    if vec.len(items) == 0 { return false; }
+    for var index usize = 0; index < vec.len(items); index += 1 {
+        switch items[index] {
+            case Node.Table(_): { }
+            case _: return false;
+        }
+    }
+    return true;
+}
+
+// Mirrors validate_document's header-path depth rule so every table or
+// array-of-tables accepted by parse() is guaranteed to fit within MAX_DEPTH
+// when format() writes it back as [header] / [[header]] sections.
+func check_header_table_depth(node Node, path_depth usize, offset usize) throws Fault {
+    switch node {
+        case Node.Table(entries): {
+            if path_depth + 1 > MAX_DEPTH {
+                throw Fault.MaxDepth(offset);
+            }
+            for var index usize = 0; index < vec.len(entries); index += 1 {
+                check_header_table_depth(entries[index].value, path_depth + 1, offset);
+            }
+        }
+        case Node.Array(items): {
+            if node_is_table_array(items) {
+                for var index usize = 0; index < vec.len(items); index += 1 {
+                    check_header_table_depth(items[index], path_depth, offset);
+                }
+            }
+        }
+        default: { }
+    }
+}
+
+func parse_assignment(source string, cursor inout usize, current Vec[NodeEntry],
+                      current_depth usize) throws Fault {
+    let key_offset = cursor;
+    let parts = scan_dotted_key(source, inout cursor);
+    let dotted_levels = vec.len(parts) - 1;
+    if current_depth + dotted_levels > MAX_DEPTH {
+        throw Fault.MaxDepth(key_offset);
+    }
+    skip_inline_ws(source, inout cursor);
+    if cursor >= text.len(source) || source[cursor] != RUNE_EQUALS {
+        throw error_at(cursor, "expected '=' after a key");
+    }
+    cursor += 1;
+    skip_inline_ws(source, inout cursor);
+    let value = scan_value(source, inout cursor, 0);
+    check_header_table_depth(value, current_depth + dotted_levels, key_offset);
+    var container = current;
+    for var index usize = 0; index + 1 < vec.len(parts); index += 1 {
+        container = dotted_descend(container, parts[index], key_offset);
+    }
+    let last = parts[vec.len(parts) - 1];
+    if find_entry(container, last) >= 0 {
+        throw Fault.DuplicateKey(key_offset, "duplicate key");
+    }
+    vec.push(container, NodeEntry(key: last, value: value, kind: value_kind(value)));
+}
+
+func parse_table_header(source string, cursor inout usize, root Vec[NodeEntry],
+                        current_depth inout usize) Vec[NodeEntry] throws Fault {
+    cursor += 1;
+    skip_inline_ws(source, inout cursor);
+    let parts = scan_dotted_key(source, inout cursor);
+    skip_inline_ws(source, inout cursor);
+    if cursor >= text.len(source) || source[cursor] != RUNE_CLOSE_BRACKET {
+        throw error_at(cursor, "expected ']' after a table header");
+    }
+    cursor += 1;
+    current_depth = vec.len(parts);
+    var container = root;
+    for var index usize = 0; index + 1 < vec.len(parts); index += 1 {
+        container = header_descend(container, parts[index], cursor);
+    }
+    return header_final(container, parts[vec.len(parts) - 1], cursor);
+}
+
+func parse_aot_header(source string, cursor inout usize, root Vec[NodeEntry],
+                      current_depth inout usize) Vec[NodeEntry] throws Fault {
+    cursor += 2;
+    skip_inline_ws(source, inout cursor);
+    let parts = scan_dotted_key(source, inout cursor);
+    skip_inline_ws(source, inout cursor);
+    if cursor + 1 >= text.len(source) || source[cursor] != RUNE_CLOSE_BRACKET
+        || source[cursor + 1] != RUNE_CLOSE_BRACKET {
+        throw error_at(cursor, "expected ']]' after an array of tables header");
+    }
+    cursor += 2;
+    current_depth = vec.len(parts);
+    var container = root;
+    for var index usize = 0; index + 1 < vec.len(parts); index += 1 {
+        container = header_descend(container, parts[index], cursor);
+    }
+    return aot_final(container, parts[vec.len(parts) - 1], cursor);
+}
+
+func parse_array(source string, cursor inout usize, depth usize) Node throws Fault {
+    let start = cursor;
+    if depth > MAX_DEPTH {
+        throw Fault.MaxDepth(start);
+    }
+    cursor += 1;
+    let items = vec.empty[Node]();
+    skip_array_ws(source, inout cursor);
+    if cursor >= text.len(source) {
+        throw error_at(start, "unterminated array");
+    }
+    if source[cursor] == RUNE_CLOSE_BRACKET {
+        cursor += 1;
+        return Node.Array(items);
+    }
+    for true {
+        let item = scan_value(source, inout cursor, depth);
+        vec.push(items, item);
+        skip_array_ws(source, inout cursor);
+        if cursor >= text.len(source) {
+            throw error_at(start, "unterminated array");
+        }
+        if source[cursor] == RUNE_COMMA {
+            cursor += 1;
+            skip_array_ws(source, inout cursor);
+            if cursor >= text.len(source) {
+                throw error_at(start, "unterminated array");
+            }
+            if source[cursor] == RUNE_CLOSE_BRACKET {
+                cursor += 1;
+                return Node.Array(items);
+            }
+            continue;
+        }
+        if source[cursor] == RUNE_CLOSE_BRACKET {
+            cursor += 1;
+            return Node.Array(items);
+        }
+        throw error_at(cursor, "expected ',' or ']' in an array");
+    }
+    throw error_at(start, "unterminated array");
+}
+
+func parse_inline_table(source string, cursor inout usize, depth usize) Node throws Fault {
+    let start = cursor;
+    if depth > MAX_DEPTH {
+        throw Fault.MaxDepth(start);
+    }
+    cursor += 1;
+    let entries = vec.empty[NodeEntry]();
+    skip_inline_ws(source, inout cursor);
+    if cursor < text.len(source) && source[cursor] == RUNE_CLOSE_BRACE {
+        cursor += 1;
+        return Node.Table(entries);
+    }
+    for true {
+        let key_offset = cursor;
+        let parts = scan_dotted_key(source, inout cursor);
+        let dotted_levels = vec.len(parts) - 1;
+        if depth + dotted_levels > MAX_DEPTH {
+            throw Fault.MaxDepth(key_offset);
+        }
+        skip_inline_ws(source, inout cursor);
+        if cursor >= text.len(source) || source[cursor] != RUNE_EQUALS {
+            throw error_at(cursor, "expected '=' in an inline table");
+        }
+        cursor += 1;
+        skip_inline_ws(source, inout cursor);
+        let value = scan_value(source, inout cursor, depth + dotted_levels);
+        var container = entries;
+        for var index usize = 0; index + 1 < vec.len(parts); index += 1 {
+            container = dotted_descend(container, parts[index], key_offset);
+        }
+        let last = parts[vec.len(parts) - 1];
+        if find_entry(container, last) >= 0 {
+            throw Fault.DuplicateKey(key_offset, "duplicate key in an inline table");
+        }
+        vec.push(container, NodeEntry(key: last, value: value, kind: value_kind(value)));
+        skip_inline_ws(source, inout cursor);
+        if cursor >= text.len(source) {
+            throw error_at(start, "unterminated inline table");
+        }
+        if source[cursor] == RUNE_COMMA {
+            cursor += 1;
+            skip_inline_ws(source, inout cursor);
+            if cursor < text.len(source) && source[cursor] == RUNE_CLOSE_BRACE {
+                throw error_at(cursor, "trailing comma in an inline table");
+            }
+            continue;
+        }
+        if source[cursor] == RUNE_CLOSE_BRACE {
+            cursor += 1;
+            return Node.Table(entries);
+        }
+        throw error_at(cursor, "expected ',' or '}' in an inline table");
+    }
+    throw error_at(start, "unterminated inline table");
+}
+
+func parse_document(source string, cursor inout usize) Vec[NodeEntry] throws Fault {
+    let root = vec.empty[NodeEntry]();
+    var current = root;
+    var current_depth usize = 0;
+    for true {
+        skip_inline_ws(source, inout cursor);
+        if cursor >= text.len(source) { return root; }
+        let rune = source[cursor];
+        if rune == RUNE_LF {
+            cursor += 1;
+            continue;
+        }
+        if rune == RUNE_HASH {
+            scan_comment(source, inout cursor);
+            continue;
+        }
+        if rune == RUNE_OPEN_BRACKET {
+            finalize_dotted(root);
+            if cursor + 1 < text.len(source) && source[cursor + 1] == RUNE_OPEN_BRACKET {
+                current = parse_aot_header(source, inout cursor, root, inout current_depth);
+            } else {
+                current = parse_table_header(source, inout cursor, root, inout current_depth);
+            }
+        } else {
+            if !is_key_initial(rune) {
+                throw error_at(cursor, "invalid statement");
+            }
+            parse_assignment(source, inout cursor, current, current_depth);
+        }
+        skip_inline_ws(source, inout cursor);
+        if cursor < text.len(source) && source[cursor] == RUNE_HASH {
+            scan_comment(source, inout cursor);
+        }
+        if cursor >= text.len(source) { return root; }
+        if source[cursor] != RUNE_LF {
+            throw error_at(cursor, "expected a newline or end of document");
+        }
+        cursor += 1;
+    }
+    return root;
+}
+
+func node_to_value(node Node) Value {
+    switch node {
+        case Node.String(value): return Value.String(value);
+        case Node.Int(value): return Value.Int(value);
+        case Node.Float(value): return Value.Float(value);
+        case Node.Bool(value): return Value.Bool(value);
+        case Node.DateTime(value): return Value.DateTime(value);
+        case Node.Array(items): {
+            let converted = vec.empty[Value]();
+            for var index usize = 0; index < vec.len(items); index += 1 {
+                vec.push(converted, node_to_value(items[index]));
+            }
+            return Value.Array(converted);
+        }
+        case Node.Table(entries): {
+            let converted = vec.empty[Entry]();
+            for var index usize = 0; index < vec.len(entries); index += 1 {
+                vec.push(converted, Entry(key: entries[index].key,
+                    value: node_to_value(entries[index].value)));
+            }
+            return Value.Table(converted);
+        }
+    }
+    return Value.Table(vec.empty[Entry]());
+}
+
+// parse reads one TOML v1.0 document and returns its root table.
+pub func parse(input string) Value throws Error {
+    var source = input;
+    var offsets = vec.empty[usize]();
+    try {
+        let normalized = normalize_newlines(input);
+        source = normalized.text;
+        offsets = normalized.offsets;
+    } catch error Fault {
+        throw Error.InvalidUtf8(1, 1, "input is not valid UTF-8");
+    }
+    var root = vec.empty[NodeEntry]();
+    try {
+        var cursor usize = 0;
+        root = parse_document(source, inout cursor);
+    } catch error Fault {
+        throw to_public(error, input, offsets);
+    }
+    return node_to_value(Node.Table(root));
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+func is_bare_key(key string) bool {
+    if text.len(key) == 0 { return false; }
+    for var index usize = 0; index < text.len(key); index += 1 {
+        if !is_bare_key_char(key[index]) { return false; }
+    }
+    return true;
+}
+
+func write_hex4(out Vec[u8], value u32) {
+    let digits string = "0123456789ABCDEF";
+    vec.push(out, u8(digits[(value >> 12) & 15]));
+    vec.push(out, u8(digits[(value >> 8) & 15]));
+    vec.push(out, u8(digits[(value >> 4) & 15]));
+    vec.push(out, u8(digits[value & 15]));
+}
+
+// write_basic_string escapes exactly the characters TOML requires to be
+// escaped in a single-line basic string and leaves every other scalar as-is.
+func write_basic_string(out Vec[u8], value string) {
+    push_byte(out, RUNE_QUOTE);
+    let runes = text.runes(value);
+    for var index usize = 0; index < vec.len(runes); index += 1 {
+        let rune = runes[index];
+        if rune == RUNE_QUOTE {
+            push_byte(out, RUNE_BACKSLASH);
+            push_byte(out, RUNE_QUOTE);
+        } else if rune == RUNE_BACKSLASH {
+            push_byte(out, RUNE_BACKSLASH);
+            push_byte(out, RUNE_BACKSLASH);
+        } else if rune == 8 {
+            push_byte(out, RUNE_BACKSLASH);
+            vec.push(out, 98);
+        } else if rune == 9 {
+            push_byte(out, RUNE_BACKSLASH);
+            vec.push(out, 116);
+        } else if rune == 10 {
+            push_byte(out, RUNE_BACKSLASH);
+            vec.push(out, 110);
+        } else if rune == 12 {
+            push_byte(out, RUNE_BACKSLASH);
+            vec.push(out, 102);
+        } else if rune == 13 {
+            push_byte(out, RUNE_BACKSLASH);
+            vec.push(out, 114);
+        } else if rune < 0x20 || rune == RUNE_DEL {
+            push_byte(out, RUNE_BACKSLASH);
+            vec.push(out, 117);
+            write_hex4(out, rune);
+        } else {
+            push_rune(out, rune);
+        }
+    }
+    push_byte(out, RUNE_QUOTE);
+}
+
+func write_key(out Vec[u8], key string) {
+    if is_bare_key(key) {
+        for var index usize = 0; index < text.len(key); index += 1 {
+            push_byte(out, key[index]);
+        }
+    } else {
+        write_basic_string(out, key);
+    }
+}
+
+func write_float(out Vec[u8], value f64) {
+    let rendered = strconv.format_f64(value);
+    for var index usize = 0; index < text.len(rendered); index += 1 {
+        push_byte(out, rendered[index]);
+    }
+    if text.contains(rendered, ".") || text.contains(rendered, "e") || text.contains(rendered, "E") {
+        return;
+    }
+    if rendered == "inf" || rendered == "-inf" || rendered == "nan" {
+        return;
+    }
+    push_byte(out, RUNE_DOT);
+    push_byte(out, 48);
+}
+
+// format_inline_value writes a value expression. depth is the number of
+// enclosing containers already entered: only Array and Table values consume
+// a level, so a scalar inside MAX_DEPTH containers is still written normally.
+// This is the same container-depth convention as parse, validate_value and
+// write_table. The function cannot throw, so a container beyond the limit is
+// replaced by an empty [] or {} placeholder; format validates first and never
+// reaches that placeholder for an in-limit tree.
+func format_inline_value(out Vec[u8], value Value, depth usize) {
+    switch value {
+        case Value.String(item): write_basic_string(out, item);
+        case Value.Int(item): {
+            let rendered = strconv.format_i64(item);
+            for var index usize = 0; index < text.len(rendered); index += 1 {
+                push_byte(out, rendered[index]);
+            }
+        }
+        case Value.Float(item): write_float(out, item);
+        case Value.Bool(item): {
+            if item {
+                push_byte(out, 116);
+                push_byte(out, 114);
+                push_byte(out, 117);
+                push_byte(out, 101);
+            } else {
+                push_byte(out, 102);
+                push_byte(out, 97);
+                push_byte(out, 108);
+                push_byte(out, 115);
+                push_byte(out, 101);
+            }
+        }
+        case Value.DateTime(item): {
+            for var index usize = 0; index < text.len(item); index += 1 {
+                push_byte(out, item[index]);
+            }
+        }
+        case Value.Array(items): {
+            push_byte(out, RUNE_OPEN_BRACKET);
+            if depth < MAX_DEPTH {
+                for var index usize = 0; index < vec.len(items); index += 1 {
+                    if index != 0 {
+                        push_byte(out, RUNE_COMMA);
+                        push_byte(out, RUNE_SPACE);
+                    }
+                    format_inline_value(out, items[index], depth + 1);
+                }
+            }
+            push_byte(out, RUNE_CLOSE_BRACKET);
+        }
+        case Value.Table(entries): {
+            push_byte(out, RUNE_OPEN_BRACE);
+            let printable = depth < MAX_DEPTH;
+            if printable {
+                for var index usize = 0; index < vec.len(entries); index += 1 {
+                    if index != 0 {
+                        push_byte(out, RUNE_COMMA);
+                        push_byte(out, RUNE_SPACE);
+                    } else {
+                        push_byte(out, RUNE_SPACE);
+                    }
+                    write_key(out, entries[index].key);
+                    push_byte(out, RUNE_SPACE);
+                    push_byte(out, RUNE_EQUALS);
+                    push_byte(out, RUNE_SPACE);
+                    format_inline_value(out, entries[index].value, depth + 1);
+                }
+                if vec.len(entries) != 0 {
+                    push_byte(out, RUNE_SPACE);
+                }
+            }
+            push_byte(out, RUNE_CLOSE_BRACE);
+        }
+    }
+}
+
+func is_table_array(items Vec[Value]) bool {
+    if vec.len(items) == 0 { return false; }
+    for var index usize = 0; index < vec.len(items); index += 1 {
+        switch items[index] {
+            case Value.Table(inner): { }
+            case _: return false;
+        }
+    }
+    return true;
+}
+
+func is_header_value(value Value) bool {
+    switch value {
+        case Value.Table(inner): return true;
+        case Value.Array(items): return is_table_array(items);
+        case _: return false;
+    }
+}
+
+func write_path(out Vec[u8], path Vec[string]) {
+    for var index usize = 0; index < vec.len(path); index += 1 {
+        if index != 0 { push_byte(out, RUNE_DOT); }
+        write_key(out, path[index]);
+    }
+}
+
+func write_header(out Vec[u8], path Vec[string], array_of_tables bool) {
+    if vec.len(out) != 0 { push_byte(out, RUNE_LF); }
+    push_byte(out, RUNE_OPEN_BRACKET);
+    if array_of_tables { push_byte(out, RUNE_OPEN_BRACKET); }
+    write_path(out, path);
+    push_byte(out, RUNE_CLOSE_BRACKET);
+    if array_of_tables { push_byte(out, RUNE_CLOSE_BRACKET); }
+    push_byte(out, RUNE_LF);
+}
+
+func write_inline_entry(out Vec[u8], entry Entry) {
+    write_key(out, entry.key);
+    push_byte(out, RUNE_SPACE);
+    push_byte(out, RUNE_EQUALS);
+    push_byte(out, RUNE_SPACE);
+    format_inline_value(out, entry.value, 0);
+    push_byte(out, RUNE_LF);
+}
+
+func write_table(out Vec[u8], entries Vec[Entry], path Vec[string], depth usize) throws Error {
+    if depth > MAX_DEPTH {
+        throw Error.MaxDepth(1, 1);
+    }
+    for var index usize = 0; index < vec.len(entries); index += 1 {
+        if !is_header_value(entries[index].value) {
+            write_inline_entry(out, entries[index]);
+        }
+    }
+    for var index usize = 0; index < vec.len(entries); index += 1 {
+        switch entries[index].value {
+            case Value.Table(inner): {
+                vec.push(path, entries[index].key);
+                write_header(out, path, false);
+                write_table(out, inner, path, depth + 1);
+                vec.pop(path);
+            }
+            case Value.Array(items): {
+                if is_table_array(items) {
+                    vec.push(path, entries[index].key);
+                    for var item usize = 0; item < vec.len(items); item += 1 {
+                        switch items[item] {
+                            case Value.Table(element): {
+                                write_header(out, path, true);
+                                write_table(out, element, path, depth + 1);
+                            }
+                            case _: { }
+                        }
+                    }
+                    vec.pop(path);
+                }
+            }
+            default: { }
+        }
+    }
+}
+
+// validate_inline_value checks one inline value expression. Only Array and
+// Table containers consume a depth level and are limited to MAX_DEPTH (128)
+// nested containers; scalar leaves never consume a level. The counter starts
+// at 0 for every value expression, exactly like parse and format_inline_value.
+func validate_inline_value(value Value, depth usize) throws Error {
+    switch value {
+        case Value.DateTime(token): {
+            if !datetime_token_ok(token) {
+                throw Error.InvalidDateTime(1, 1, "invalid date/time token: " + token);
+            }
+        }
+        case Value.Array(items): {
+            if depth >= MAX_DEPTH {
+                throw Error.MaxDepth(1, 1);
+            }
+            for var index usize = 0; index < vec.len(items); index += 1 {
+                validate_inline_value(items[index], depth + 1);
+            }
+        }
+        case Value.Table(entries): {
+            if depth >= MAX_DEPTH {
+                throw Error.MaxDepth(1, 1);
+            }
+            for var index usize = 0; index < vec.len(entries); index += 1 {
+                for var earlier usize = 0; earlier < index; earlier += 1 {
+                    if entries[index].key == entries[earlier].key {
+                        throw Error.DuplicateKey(1, 1,
+                            "duplicate key in a formatted table: " + entries[index].key);
+                    }
+                }
+                validate_inline_value(entries[index].value, depth + 1);
+            }
+        }
+        default: { }
+    }
+}
+
+// validate_document checks a table level as format writes it: Table values and
+// arrays of tables become [header] / [[header]] sections, so path_depth counts
+// header segments (the root table is 0, matching write_table and the parser's
+// MAX_KEY_PARTS rule). Every other value is an inline expression validated from
+// container depth 0, matching format_inline_value and the parser's array /
+// inline-table depth rule. This split is what makes every parsed document
+// format successfully and every formatted document parse back.
+func validate_document(entries Vec[Entry], path_depth usize) throws Error {
+    if path_depth > MAX_DEPTH {
+        throw Error.MaxDepth(1, 1);
+    }
+    for var index usize = 0; index < vec.len(entries); index += 1 {
+        for var earlier usize = 0; earlier < index; earlier += 1 {
+            if entries[index].key == entries[earlier].key {
+                throw Error.DuplicateKey(1, 1,
+                    "duplicate key in a formatted table: " + entries[index].key);
+            }
+        }
+        switch entries[index].value {
+            case Value.Table(inner): validate_document(inner, path_depth + 1);
+            case Value.Array(items): {
+                if is_table_array(items) {
+                    for var item usize = 0; item < vec.len(items); item += 1 {
+                        switch items[item] {
+                            case Value.Table(element): {
+                                validate_document(element, path_depth + 1);
+                            }
+                            case _: { }
+                        }
+                    }
+                } else {
+                    validate_inline_value(entries[index].value, 0);
+                }
+            }
+            default: validate_inline_value(entries[index].value, 0);
+        }
+    }
+}
+
+// format writes a root table as canonical TOML v1.0. It validates duplicate
+// keys, every date/time token, and container nesting depth first; errors use
+// line 1, column 1 because a value tree has no source position. Depth counts
+// only Array/Table containers (the document root table is not a level), which
+// is the same convention as parse, so every parsed document round-trips. The
+// result ends with a newline when the document has at least one entry and
+// parses back to an equivalent tree.
+pub func format(root Value) string throws Error {
+    switch root {
+        case Value.Table(entries): {
+            validate_document(entries, 0);
+            let out = vec.empty[u8]();
+            write_table(out, entries, vec.empty[string](), 0);
+            try {
+                return text.from_bytes(out);
+            } catch error text.Error {
+                throw Error.InvalidUtf8(1, 1, "formatted bytes are not valid UTF-8");
+            }
+        }
+        case _: throw Error.Syntax(1, 1, "the document root must be a table");
+    }
+}
+
+// format_value writes one value in inline form (arrays and { ... } tables).
+// It is intended for values already accepted by format/parse; it does not
+// validate a manually built date/time token and is depth-limited instead of
+// throwing. Only Array/Table containers count against MAX_DEPTH, so a scalar
+// inside 128 nested containers is still written; a container beyond that
+// limit becomes an empty [] or {} placeholder.
+pub func format_value(value Value) string {
+    let out = vec.empty[u8]();
+    format_inline_value(out, value, 0);
+    try {
+        return text.from_bytes(out);
+    } catch error text.Error {
+        return "";
+    }
+}

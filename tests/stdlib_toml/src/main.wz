@@ -1,0 +1,1119 @@
+// Behaviour checks for std/toml. main returns 0 on success and a non-zero
+// code identifying the first failing section/check.
+package app;
+
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+import "std/toml" as toml;
+
+// Error kind codes returned by kind().
+const OK i32 = 0;
+const SYNTAX i32 = 1;
+const DUPLICATE i32 = 2;
+const NUMBER i32 = 3;
+const ESCAPE i32 = 4;
+const DATETIME i32 = 5;
+const UTF8 i32 = 6;
+const DEPTH i32 = 7;
+
+func kind(source string) i32 {
+    try {
+        let value = toml.parse(source);
+        return 0;
+    } catch error toml.Error {
+        switch error {
+            case toml.Error.Syntax(_, _, _): return 1;
+            case toml.Error.DuplicateKey(_, _, _): return 2;
+            case toml.Error.InvalidNumber(_, _, _): return 3;
+            case toml.Error.InvalidEscape(_, _, _): return 4;
+            case toml.Error.InvalidDateTime(_, _, _): return 5;
+            case toml.Error.InvalidUtf8(_, _, _): return 6;
+            case toml.Error.MaxDepth(_, _): return 7;
+        }
+    }
+}
+
+func has_string(source string, key string, expected string) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_string(root, key) {
+            case option.Option.Some(actual): return actual == expected;
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func has_i64(source string, key string, expected i64) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_i64(root, key) {
+            case option.Option.Some(actual): return actual == expected;
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func has_f64(source string, key string, expected f64) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_f64(root, key) {
+            case option.Option.Some(actual): return actual == expected;
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func has_bool(source string, key string, expected bool) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_bool(root, key) {
+            case option.Option.Some(actual): return actual == expected;
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func has_datetime(source string, key string, expected string) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_datetime(root, key) {
+            case option.Option.Some(actual): return actual == expected;
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func array_len(source string, key string, expected usize) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_array(root, key) {
+            case option.Option.Some(items): return vec.len(items) == expected;
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func table_path(source string, path string) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_path(root, path) {
+            case option.Option.Some(value): return true;
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func path_i64(source string, path string, expected i64) bool {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_path(root, path) {
+            case option.Option.Some(value): {
+                switch toml.as_i64(value) {
+                    case option.Option.Some(actual): return actual == expected;
+                    case option.Option.None: return false;
+                }
+            }
+            case option.Option.None: return false;
+        }
+    } catch error toml.Error { return false; }
+}
+
+func formatted_value(source string, key string) string {
+    try {
+        let root = toml.parse(source);
+        switch toml.get(root, key) {
+            case option.Option.Some(value): return toml.format_value(value);
+            case option.Option.None: return "<none>";
+        }
+    } catch error toml.Error { return "<error>"; }
+}
+
+func format_of(source string) string {
+    try {
+        return toml.format(toml.parse(source));
+    } catch error toml.Error { return "<error>"; }
+}
+
+func reformats(source string) bool {
+    let once = format_of(source);
+    if once == "<error>" { return false; }
+    if format_of(once) != once { return false; }
+    // Idempotent text is not enough: the reparsed tree must be semantically
+    // equal to the first parse, including nested values.
+    try {
+        let before = toml.parse(source);
+        let after = toml.parse(once);
+        return values_equal(before, after);
+    } catch error toml.Error { return false; }
+}
+
+// Values are compared structurally. NaN equals NaN, and numeric equality is
+// used for floats, so -0.0 and +0.0 compare equal (the writer still keeps the
+// sign). Table order is not significant: format may move scalar entries ahead
+// of section headers, so entries are matched by key.
+func float_values_equal(left f64, right f64) bool {
+    let left_nan = left != left;
+    let right_nan = right != right;
+    if left_nan || right_nan { return left_nan && right_nan; }
+    return left == right;
+}
+
+func entries_equal(left Vec[toml.Entry], right Vec[toml.Entry]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        var found = false;
+        for var other usize = 0; other < vec.len(right); other += 1 {
+            if left[index].key == right[other].key {
+                if !values_equal(left[index].value, right[other].value) { return false; }
+                found = true;
+                break;
+            }
+        }
+        if !found { return false; }
+    }
+    return true;
+}
+
+func values_equal(left toml.Value, right toml.Value) bool {
+    switch left {
+        case toml.Value.String(item): {
+            switch right {
+                case toml.Value.String(other): return item == other;
+                case _: return false;
+            }
+        }
+        case toml.Value.Int(item): {
+            switch right {
+                case toml.Value.Int(other): return item == other;
+                case _: return false;
+            }
+        }
+        case toml.Value.Float(item): {
+            switch right {
+                case toml.Value.Float(other): return float_values_equal(item, other);
+                case _: return false;
+            }
+        }
+        case toml.Value.Bool(item): {
+            switch right {
+                case toml.Value.Bool(other): return item == other;
+                case _: return false;
+            }
+        }
+        case toml.Value.DateTime(item): {
+            switch right {
+                case toml.Value.DateTime(other): return item == other;
+                case _: return false;
+            }
+        }
+        case toml.Value.Array(items): {
+            switch right {
+                case toml.Value.Array(other): {
+                    if vec.len(items) != vec.len(other) { return false; }
+                    for var index usize = 0; index < vec.len(items); index += 1 {
+                        if !values_equal(items[index], other[index]) { return false; }
+                    }
+                    return true;
+                }
+                case _: return false;
+            }
+        }
+        case toml.Value.Table(entries): {
+            switch right {
+                case toml.Value.Table(other): return entries_equal(entries, other);
+                case _: return false;
+            }
+        }
+    }
+}
+
+// nested_array_value builds levels nested one-element arrays around a scalar.
+func nested_array_value(levels usize, leaf i64) toml.Value {
+    var value = toml.int_value(leaf);
+    for var index usize = 0; index < levels; index += 1 {
+        let items = vec.empty[toml.Value]();
+        vec.push(items, value);
+        value = toml.array_value(items);
+    }
+    return value;
+}
+
+func array_item(source string, key string, position usize) option.Option[toml.Value] {
+    try {
+        let root = toml.parse(source);
+        switch toml.get_array(root, key) {
+            case option.Option.Some(items): {
+                if position < vec.len(items) {
+                    return option.Option[toml.Value].Some(items[position]);
+                }
+                return option.Option[toml.Value].None;
+            }
+            case option.Option.None: return option.Option[toml.Value].None;
+        }
+    } catch error toml.Error { return option.Option[toml.Value].None; }
+}
+
+// ---------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------
+
+func check_strings() i32 {
+    if !has_string("s = \"hello\"\n", "s", "hello") { return 1; }
+    if !has_string("s = \"\"\n", "s", "") { return 2; }
+    if !has_string("s = " + `"a\tb"` + "\n", "s", "a\tb") { return 3; }
+    if !has_string("s = " + `"a\nb"` + "\n", "s", "a\nb") { return 4; }
+    if !has_string("s = " + `"a\\b"` + "\n", "s", "a\\b") { return 5; }
+    if !has_string("s = " + `"a\"b"` + "\n", "s", "a\"b") { return 6; }
+    if !has_string("s = " + `"a\bb\fc\rd"` + "\n", "s", "a\u{8}b\u{c}c\rd") { return 7; }
+    if !has_string("s = " + `"\u00e9"` + "\n", "s", "é") { return 8; }
+    if !has_string("s = " + `"\u4E2D"` + "\n", "s", "中") { return 9; }
+    if !has_string("s = " + `"\U0001F600"` + "\n", "s", "😀") { return 10; }
+    if !has_string("s = " + `"\u0000"` + "\n", "s", "\u{0}") { return 11; }
+    if !has_string("s = \"a\tb\"\n", "s", "a\tb") { return 12; }
+    if !has_string("s = 'C:\\Users\\nodejs'\n", "s", "C:\\Users\\nodejs") { return 13; }
+    if !has_string("s = 'tom \"jerry\"'\n", "s", "tom \"jerry\"") { return 14; }
+    if !has_string("s = 'a\tb'\n", "s", "a\tb") { return 15; }
+    if kind("s = " + `"\q"` + "\n") != ESCAPE { return 16; }
+    if kind("s = " + `"\x41"` + "\n") != ESCAPE { return 17; }
+    if kind("s = " + `"\uD800"` + "\n") != ESCAPE { return 18; }
+    if kind("s = " + `"\uDFFF"` + "\n") != ESCAPE { return 19; }
+    if kind("s = " + `"\U00110000"` + "\n") != ESCAPE { return 20; }
+    if kind("s = " + `"\uZZZZ"` + "\n") != ESCAPE { return 21; }
+    if kind("s = \"a" + "\u{1}" + "b\"\n") != SYNTAX { return 22; }
+    if kind("s = \"a" + "\u{7f}" + "b\"\n") != SYNTAX { return 23; }
+    if kind("s = 'a" + "\u{2}" + "b'\n") != SYNTAX { return 24; }
+    if kind("s = \"unterminated\n") != SYNTAX { return 25; }
+    if kind("s = 'unterminated\n") != SYNTAX { return 26; }
+    if kind("s = " + `"\U0000D800"` + "\n") != ESCAPE { return 27; }
+    if !has_string("s = " + `"a\u007Fb"` + "\n", "s", "a" + "\u{7f}" + "b") { return 28; }
+    return 0;
+}
+
+func check_multiline_strings() i32 {
+    if !has_string("s = \"\"\"\nhello\nworld\"\"\"\n", "s", "hello\nworld") { return 1; }
+    if !has_string("s = \"\"\"\r\nhello\r\n\"\"\"\n", "s", "hello\n") { return 2; }
+    if !has_string("s = \"\"\"a \\" + "\n   b\"\"\"\n", "s", "a b") { return 3; }
+    if !has_string("s = \"\"\"a\n\\\n\n  b\"\"\"\n", "s", "a\nb") { return 4; }
+    if !has_string("s = \"\"\"He said \"hi\".\"\"\"\n", "s", "He said \"hi\".") { return 5; }
+    if !has_string("s = \"\"\"\"\"\"\n", "s", "") { return 6; }
+    if !has_string("s = \"\"\"a\"\"\"\"\n", "s", "a\"") { return 7; }
+    if !has_string("s = \"\"\"\"a\"\"\"\"\n", "s", "\"a\"") { return 23; }
+    if !has_string("s = \"\"\"a\"\"\"\"\"\n", "s", "a\"\"") { return 8; }
+    if !has_string("s = " + `"""a\tb"""` + "\n", "s", "a\tb") { return 9; }
+    if !has_string("s = " + `"""a\u00e9"""` + "\n", "s", "aé") { return 10; }
+    if !has_string("s = '''a\nb'''\n", "s", "a\nb") { return 11; }
+    if !has_string("s = '''\nline'''\n", "s", "line") { return 12; }
+    if !has_string("s = ''''''\n", "s", "") { return 13; }
+    if !has_string("s = '''a''''\n", "s", "a'") { return 14; }
+    if !has_string("s = '''a'''''\n", "s", "a''") { return 15; }
+    if !has_string("s = '''a'b''c'''\n", "s", "a'b''c") { return 16; }
+    if !has_string("s = '''a\\tb'''\n", "s", "a\\tb") { return 17; }
+    if !has_string("s = \"\"\"a\r\nb\"\"\"\n", "s", "a\nb") { return 18; }
+    if kind("s = \"\"\"a" + "\u{1}" + "b\"\"\"\n") != SYNTAX { return 19; }
+    if kind("s = '''a" + "\u{7f}" + "b'''\n") != SYNTAX { return 20; }
+    if kind("s = \"\"\"unterminated\n") != SYNTAX { return 21; }
+    if kind("s = '''unterminated\n") != SYNTAX { return 22; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Keys and paths
+// ---------------------------------------------------------------------------
+
+func check_keys_and_paths() i32 {
+    if !has_i64("key-1_2 = 7\n", "key-1_2", 7) { return 1; }
+    if !has_i64("1234 = 8\n", "1234", 8) { return 2; }
+    if !has_i64("\"a.b\" = 9\n", "a.b", 9) { return 3; }
+    if !has_i64("'a.b' = 10\n", "a.b", 10) { return 4; }
+    if !has_i64("\"a\\tb\" = 11\n", "a\tb", 11) { return 5; }
+    if !path_i64("a.b.\"c.d\" = 12\n", "a.b.\"c.d\"", 12) { return 6; }
+    if !path_i64("a . b = 13\n", "a.b", 13) { return 7; }
+    if !path_i64("a.b.c = 14\n", " a . b . c ", 14) { return 8; }
+    if !path_i64("a=1\nb=2\n", "a", 1) { return 9; }
+    if !path_i64("a.b = 1\na.c = 2\n", "a.c", 2) { return 10; }
+    if kind("a = 1\na = 2\n") != DUPLICATE { return 11; }
+    if kind("\"a\" = 1\na = 2\n") != DUPLICATE { return 12; }
+    if kind("'a' = 1\n\"a\" = 2\n") != DUPLICATE { return 13; }
+    if kind("a.b = 1\na.b = 2\n") != DUPLICATE { return 14; }
+    if kind("a.b = 1\na = 2\n") != DUPLICATE { return 15; }
+    if kind("a = 1\na.b = 2\n") != DUPLICATE { return 16; }
+    if kind("a b = 1\n") != SYNTAX { return 17; }
+    if kind("= 1\n") != SYNTAX { return 18; }
+    if kind("a = \n") != SYNTAX { return 19; }
+    if kind("a = 1 b = 2\n") != SYNTAX { return 20; }
+    if kind("\"a\nb\" = 1\n") != SYNTAX { return 21; }
+    if kind("a. = 1\n") != SYNTAX { return 22; }
+    if kind(".a = 1\n") != SYNTAX { return 23; }
+    // get_path on malformed paths yields None instead of throwing.
+    try {
+        let root = toml.parse("a.b = 1\n");
+        if !option.is_none(toml.get_path(root, "a..b")) { return 24; }
+        if !option.is_none(toml.get_path(root, "a.")) { return 25; }
+        if !option.is_none(toml.get_path(root, "")) { return 26; }
+        if !option.is_none(toml.get_path(root, "a.b.c")) { return 27; }
+    } catch error toml.Error { return 28; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Integers and floats
+// ---------------------------------------------------------------------------
+
+func check_integers() i32 {
+    if !has_i64("a = 0\n", "a", 0) { return 1; }
+    if !has_i64("a = +99\n", "a", 99) { return 2; }
+    if !has_i64("a = -17\n", "a", -17) { return 3; }
+    if !has_i64("a = -0\n", "a", 0) { return 4; }
+    if !has_i64("a = +0\n", "a", 0) { return 5; }
+    if !has_i64("a = 1_000\n", "a", 1000) { return 6; }
+    if !has_i64("a = 53_284\n", "a", 53284) { return 7; }
+    if !has_i64("a = 0xDEADBEEF\n", "a", 3735928559) { return 8; }
+    if !has_i64("a = 0xdead_beef\n", "a", 3735928559) { return 9; }
+    if !has_i64("a = 0o755\n", "a", 493) { return 10; }
+    if !has_i64("a = 0b1101\n", "a", 13) { return 11; }
+    if !has_i64("a = 0b1_0_1\n", "a", 5) { return 12; }
+    if !has_i64("a = 9223372036854775807\n", "a", 9223372036854775807) { return 13; }
+    if !has_i64("a = -9223372036854775808\n", "a", -9223372036854775808) { return 14; }
+    if !has_i64("a = 9_223_372_036_854_775_807\n", "a", 9223372036854775807) { return 15; }
+    if !has_i64("a = 0x7fffffffffffffff\n", "a", 9223372036854775807) { return 16; }
+    if kind("a = 01\n") != NUMBER { return 17; }
+    if kind("a = 00\n") != NUMBER { return 18; }
+    if kind("a = -01\n") != NUMBER { return 19; }
+    if kind("a = +01\n") != NUMBER { return 20; }
+    if kind("a = 0_1\n") != NUMBER { return 21; }
+    if kind("a = 1__0\n") != NUMBER { return 22; }
+    if kind("a = 1_\n") != NUMBER { return 23; }
+    if kind("a = _1\n") != NUMBER { return 24; }
+    if kind("a = 0x\n") != NUMBER { return 25; }
+    if kind("a = 0o\n") != NUMBER { return 26; }
+    if kind("a = 0b\n") != NUMBER { return 27; }
+    if kind("a = 0o8\n") != NUMBER { return 28; }
+    if kind("a = 0b2\n") != NUMBER { return 29; }
+    if kind("a = 0x_1\n") != NUMBER { return 30; }
+    if kind("a = 0x1_\n") != NUMBER { return 31; }
+    if kind("a = 9223372036854775808\n") != NUMBER { return 32; }
+    if kind("a = -9223372036854775809\n") != NUMBER { return 33; }
+    if kind("a = 0x8000000000000000\n") != NUMBER { return 34; }
+    if kind("a = 0xFFFFFFFFFFFFFFFF\n") != NUMBER { return 35; }
+    if kind("a = 18446744073709551616\n") != NUMBER { return 36; }
+    if kind("a = +0x1\n") == OK { return 37; }
+    if kind("a = -0o7\n") == OK { return 38; }
+    if kind("a = 0x1.0\n") == OK { return 39; }
+    if kind("a = 1-2\n") == OK { return 40; }
+    if kind("a = 1 2\n") == OK { return 41; }
+    return 0;
+}
+
+func check_floats() i32 {
+    if !has_f64("a = 1.0\n", "a", 1.0) { return 1; }
+    if !has_f64("a = +1.0\n", "a", 1.0) { return 2; }
+    if !has_f64("a = -0.0\n", "a", 0.0) { return 3; }
+    if !has_f64("a = 3.1415\n", "a", 3.1415) { return 4; }
+    if !has_f64("a = 5e+22\n", "a", 5e22) { return 5; }
+    if !has_f64("a = 1e06\n", "a", 1e6) { return 6; }
+    if !has_f64("a = -2E-2\n", "a", -0.02) { return 7; }
+    if !has_f64("a = 6.626e-34\n", "a", 6.626e-34) { return 8; }
+    if !has_f64("a = 224_617.445_991_228\n", "a", 224617.445991228) { return 9; }
+    if !has_f64("a = 0.0\n", "a", 0.0) { return 10; }
+    if formatted_value("a = inf\n", "a") != "inf" { return 11; }
+    if formatted_value("a = +inf\n", "a") != "inf" { return 12; }
+    if formatted_value("a = -inf\n", "a") != "-inf" { return 13; }
+    if formatted_value("a = nan\n", "a") != "nan" { return 14; }
+    if formatted_value("a = -nan\n", "a") != "nan" { return 15; }
+    if toml.format_value(toml.float_value(-0.0)) != "-0.0" { return 16; }
+    if toml.format_value(toml.float_value(1.0)) != "1.0" { return 17; }
+    if toml.format_value(toml.float_value(1.5)) != "1.5" { return 18; }
+    if kind("a = 1.\n") != NUMBER { return 19; }
+    if kind("a = .5\n") != NUMBER { return 20; }
+    if kind("a = 01.0\n") != NUMBER { return 21; }
+    if kind("a = 1._0\n") != NUMBER { return 22; }
+    if kind("a = 1_.0\n") != NUMBER { return 23; }
+    if kind("a = 1e\n") != NUMBER { return 24; }
+    if kind("a = 1e+\n") != NUMBER { return 25; }
+    if kind("a = 1e_3\n") != NUMBER { return 26; }
+    if kind("a = 1..0\n") != NUMBER { return 27; }
+    if kind("a = 1.0.0\n") == OK { return 28; }
+    if kind("a = infinity\n") == OK { return 29; }
+    if kind("a = nanx\n") == OK { return 30; }
+    if kind("a = NaN\n") == OK { return 31; }
+    if kind("a = 1_000.0\n") != OK { return 32; }
+    if !has_f64("a = 1_000.0\n", "a", 1000.0) { return 33; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Date and time
+// ---------------------------------------------------------------------------
+
+func check_datetime() i32 {
+    if !has_datetime("d = 1979-05-27T07:32:00Z\n", "d", "1979-05-27T07:32:00Z") { return 1; }
+    if !has_datetime("d = 1979-05-27t07:32:00z\n", "d", "1979-05-27t07:32:00z") { return 2; }
+    if !has_datetime("d = 1979-05-27 07:32:00Z\n", "d", "1979-05-27 07:32:00Z") { return 3; }
+    if !has_datetime("d = 1979-05-27T07:32:00.999999Z\n", "d", "1979-05-27T07:32:00.999999Z") { return 4; }
+    if !has_datetime("d = 1979-05-27T07:32:00-07:00\n", "d", "1979-05-27T07:32:00-07:00") { return 5; }
+    if !has_datetime("d = 1979-05-27T07:32:00+05:30\n", "d", "1979-05-27T07:32:00+05:30") { return 6; }
+    if !has_datetime("d = 1979-05-27T07:32:00\n", "d", "1979-05-27T07:32:00") { return 7; }
+    if !has_datetime("d = 1979-05-27\n", "d", "1979-05-27") { return 8; }
+    if !has_datetime("d = 07:32:00.999999\n", "d", "07:32:00.999999") { return 9; }
+    if !has_datetime("d = 0000-02-29\n", "d", "0000-02-29") { return 10; }
+    if !has_datetime("d = 2000-02-29\n", "d", "2000-02-29") { return 11; }
+    if !has_datetime("d = 2024-02-29\n", "d", "2024-02-29") { return 12; }
+    if !has_datetime("d = 2400-02-29\n", "d", "2400-02-29") { return 13; }
+    if kind("d = 1900-02-29\n") != DATETIME { return 14; }
+    if kind("d = 2100-02-29\n") != DATETIME { return 15; }
+    if kind("d = 2023-02-29\n") != DATETIME { return 16; }
+    if kind("d = 2024-13-01\n") != DATETIME { return 17; }
+    if kind("d = 2024-00-01\n") != DATETIME { return 18; }
+    if kind("d = 2024-01-00\n") != DATETIME { return 19; }
+    if kind("d = 2024-04-31\n") != DATETIME { return 20; }
+    if kind("d = 2024-01-32\n") != DATETIME { return 21; }
+    if kind("d = 24:00:00\n") != DATETIME { return 22; }
+    if kind("d = 23:60:00\n") != DATETIME { return 23; }
+    if kind("d = 23:59:60\n") != DATETIME { return 24; }
+    if kind("d = 07:32:00.\n") != DATETIME { return 25; }
+    if kind("d = 1979-05-27T07:32:00+24:00\n") != DATETIME { return 26; }
+    if kind("d = 1979-05-27T07:32:00+07:60\n") != DATETIME { return 27; }
+    if kind("d = 1979-05-27T07:32:00+0700\n") != DATETIME { return 28; }
+    if kind("d = 1979-05-27T07:32:00+07\n") != DATETIME { return 29; }
+    if kind("d = 1979-05-27T07:32\n") != DATETIME { return 30; }
+    if kind("d = 1979-5-27\n") == OK { return 31; }
+    if kind("d = 07:32\n") == OK { return 32; }
+    if kind("d = 1979-05-27T07:32:00Z07:00\n") == OK { return 33; }
+    if kind("d = 1979-05-27T07:32:00.5.5\n") == OK { return 34; }
+    if format_of("d = 1979-05-27T07:32:00.5Z\n") != "d = 1979-05-27T07:32:00.5Z\n" { return 35; }
+    if format_of("d = 1979-05-27 07:32:00\n") != "d = 1979-05-27 07:32:00\n" { return 36; }
+    if !reformats("d = 07:32:00\n") { return 37; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Arrays
+// ---------------------------------------------------------------------------
+
+func check_arrays() i32 {
+    if !array_len("a = []\n", "a", 0) { return 1; }
+    if !array_len("a = [1, 2, 3]\n", "a", 3) { return 2; }
+    if !array_len("a = [1, 2, 3,]\n", "a", 3) { return 3; }
+    if !array_len("a = [\n 1, # one\n 2,\n # two\n 3,\n]\n", "a", 3) { return 4; }
+    if !array_len("a = [1,\n2]\n", "a", 2) { return 5; }
+    if !array_len("a = [1, \"two\", 3.5, true, 1979-05-27]\n", "a", 5) { return 6; }
+    if !array_len("a = [[1, 2], [3], []]\n", "a", 3) { return 7; }
+    if !array_len("a = [{x = 1}, {x = 2}]\n", "a", 2) { return 8; }
+    if !array_len("a = [{}]\n", "a", 1) { return 9; }
+    switch array_item("a = [1, \"two\", 3.5, true, 1979-05-27]\n", "a", 0) {
+        case option.Option.Some(value): {
+            switch toml.as_i64(value) {
+                case option.Option.Some(actual): if actual != 1 { return 10; }
+                case option.Option.None: return 11;
+            }
+        }
+        case option.Option.None: return 12;
+    }
+    switch array_item("a = [1, \"two\", 3.5, true, 1979-05-27]\n", "a", 1) {
+        case option.Option.Some(value): {
+            switch toml.as_string(value) {
+                case option.Option.Some(actual): if actual != "two" { return 13; }
+                case option.Option.None: return 14;
+            }
+        }
+        case option.Option.None: return 15;
+    }
+    switch array_item("a = [1, \"two\", 3.5, true, 1979-05-27]\n", "a", 2) {
+        case option.Option.Some(value): {
+            switch toml.as_f64(value) {
+                case option.Option.Some(actual): if actual != 3.5 { return 16; }
+                case option.Option.None: return 17;
+            }
+        }
+        case option.Option.None: return 18;
+    }
+    switch array_item("a = [1, \"two\", 3.5, true, 1979-05-27]\n", "a", 3) {
+        case option.Option.Some(value): {
+            switch toml.as_bool(value) {
+                case option.Option.Some(actual): if actual == false { return 19; }
+                case option.Option.None: return 20;
+            }
+        }
+        case option.Option.None: return 21;
+    }
+    switch array_item("a = [1, \"two\", 3.5, true, 1979-05-27]\n", "a", 4) {
+        case option.Option.Some(value): {
+            switch toml.as_datetime(value) {
+                case option.Option.Some(actual): if actual != "1979-05-27" { return 22; }
+                case option.Option.None: return 23;
+            }
+        }
+        case option.Option.None: return 24;
+    }
+    if kind("a = [1 2]\n") != SYNTAX { return 25; }
+    if kind("a = [1, 2\n") != SYNTAX { return 26; }
+    if kind("a = [1,,2]\n") != SYNTAX { return 27; }
+    if kind("a = [1, 2\nb = 3\n") != SYNTAX { return 28; }
+    if kind("a = [1, # bad" + "\u{1}" + "\n]\n") != SYNTAX { return 29; }
+    if !reformats("a = [1, \"two\", [3.5], {k = true}]\n") { return 30; }
+    if format_of("a = []\n") != "a = []\n" { return 31; }
+    if format_of("a = [1, 2,]\n") != "a = [1, 2]\n" { return 32; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Inline tables
+// ---------------------------------------------------------------------------
+
+func check_inline_tables() i32 {
+    if !path_i64("p = {x = 1, y = 2}\n", "p.y", 2) { return 1; }
+    if !path_i64("p = {a = {b = 2}}\n", "p.a.b", 2) { return 2; }
+    if !path_i64("p = {a.b = 1, a.c = 2}\n", "p.a.c", 2) { return 3; }
+    if !table_path("p = {}\n", "p") { return 4; }
+    if kind("p = {a = 1, a = 2}\n") != DUPLICATE { return 5; }
+    if kind("p = {a.b = 1, a.b = 2}\n") != DUPLICATE { return 6; }
+    if kind("p = {a = 1,\n b = 2}\n") != SYNTAX { return 7; }
+    if kind("p = {a = 1, }\n") != SYNTAX { return 8; }
+    if kind("p = {a = 1\n") != SYNTAX { return 9; }
+    if kind("p = {a = 1 # comment\n}\n") != SYNTAX { return 10; }
+    if kind("p = {b = 1}\np.c = 2\n") != DUPLICATE { return 11; }
+    if kind("p = {b = 1}\n[p]\n") != DUPLICATE { return 12; }
+    if kind("p = {b = 1}\n[p.b]\n") != DUPLICATE { return 13; }
+    if kind("p = {b = {c = 1}}\np.b.d = 2\n") != DUPLICATE { return 14; }
+    if kind("p = [1]\np.c = 2\n") != DUPLICATE { return 15; }
+    if kind("p = [1]\n[[p]]\n") != DUPLICATE { return 16; }
+    if !reformats("p = {x = 1, y = {z = [2, 3]}}\n") { return 17; }
+    if format_of("p = {x = 1}\n") != "[p]\nx = 1\n" { return 18; }
+    if format_of("p = {}\n") != "[p]\n" { return 19; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Tables, super-tables and arrays of tables
+// ---------------------------------------------------------------------------
+
+func check_tables() i32 {
+    if !path_i64("[a]\nx = 1\n", "a.x", 1) { return 1; }
+    if !path_i64("[a.b]\nx = 1\n", "a.b.x", 1) { return 2; }
+    if !path_i64("[a.b]\nx = 1\n[a]\ny = 2\n", "a.y", 2) { return 3; }
+    if !path_i64("[a.b]\nx = 1\n[a]\ny = 2\n", "a.b.x", 1) { return 4; }
+    if !path_i64("[a]\n[a.b]\nx = 1\n", "a.b.x", 1) { return 5; }
+    if !path_i64("[a.b.c]\nx = 1\n[a]\ny = 2\n[a.b]\nz = 3\n", "a.b.z", 3) { return 6; }
+    if !path_i64("[a]\nb.c = 1\nb.d = 2\n", "a.b.d", 2) { return 7; }
+    if kind("[a]\n[a]\n") != DUPLICATE { return 8; }
+    if kind("[a.b]\n[a.b]\n") != DUPLICATE { return 9; }
+    if kind("[a]\n[a.b]\n[a]\n") != DUPLICATE { return 10; }
+    if kind("[a]\nb = 1\n[a.b]\n") != DUPLICATE { return 11; }
+    if kind("a.b = 1\n[a]\n") != DUPLICATE { return 12; }
+    if kind("[a]\nb.c = 1\n[a.b]\n") != DUPLICATE { return 13; }
+    if kind("a = 1\n[a]\n") != DUPLICATE { return 14; }
+    if kind("[a]\nb = 1\n[a.b]\n") != DUPLICATE { return 15; }
+    if kind("a = [1]\n[[a]]\n") != DUPLICATE { return 16; }
+    if kind("a = []\n[a]\n") != DUPLICATE { return 17; }
+    if kind("[a]\n[[a]]\n") != DUPLICATE { return 18; }
+    if kind("[[a]]\n[a]\n") != DUPLICATE { return 19; }
+    if kind("[[a]]\n[[a]]\n[a.b]\n") != OK { return 20; }
+    if !array_len("[[a]]\nx = 1\n[[a]]\nx = 2\n", "a", 2) { return 21; }
+    if !table_path("[[a]]\nx = 1\n[[a]]\nx = 2\n", "a") { return 23; }
+    let fruits = `[[fruit]]` + "\n" + `name = "apple"` + "\n"
+        + `[[fruit.varieties]]` + "\n" + `name = "red"` + "\n"
+        + `[[fruit.varieties]]` + "\n" + `name = "green"` + "\n"
+        + `[[fruit]]` + "\n" + `name = "banana"` + "\n"
+        + `[[fruit.varieties]]` + "\n" + `name = "plantain"` + "\n";
+    if !array_len(fruits, "fruit", 2) { return 24; }
+    if !table_path(fruits, "fruit") { return 25; }
+    try {
+        let root = toml.parse(fruits);
+        switch toml.get_array(root, "fruit") {
+            case option.Option.Some(items): {
+                if vec.len(items) != 2 { return 26; }
+                switch toml.as_table(items[0]) {
+                    case option.Option.Some(first): {
+                        switch toml.get(toml.table_value(first), "name") {
+                            case option.Option.Some(name): {
+                                switch toml.as_string(name) {
+                                    case option.Option.Some(actual): if actual != "apple" { return 27; }
+                                    case option.Option.None: return 28;
+                                }
+                            }
+                            case option.Option.None: return 29;
+                        }
+                        switch toml.get(toml.table_value(first), "varieties") {
+                            case option.Option.Some(varieties): {
+                                switch toml.as_array(varieties) {
+                                    case option.Option.Some(inner): if vec.len(inner) != 2 { return 30; }
+                                    case option.Option.None: return 31;
+                                }
+                            }
+                            case option.Option.None: return 32;
+                        }
+                    }
+                    case option.Option.None: return 33;
+                }
+                switch toml.as_table(items[1]) {
+                    case option.Option.Some(second): {
+                        switch toml.get(toml.table_value(second), "varieties") {
+                            case option.Option.Some(varieties): {
+                                switch toml.as_array(varieties) {
+                                    case option.Option.Some(inner): if vec.len(inner) != 1 { return 34; }
+                                    case option.Option.None: return 35;
+                                }
+                            }
+                            case option.Option.None: return 36;
+                        }
+                    }
+                    case option.Option.None: return 37;
+                }
+            }
+            case option.Option.None: return 38;
+        }
+    } catch error toml.Error { return 39; }
+    if kind("[[a]]\nx = 1\n[a.b]\n") != OK { return 40; }
+    if kind("[a]\n[[a.b]]\nx = 1\n") != OK { return 41; }
+    if kind("[[a]]\n[a.b]\nx = 1\n") != OK { return 42; }
+    if kind("[a.b]\n[[a]]\n") != DUPLICATE { return 43; }
+    if kind("[a]\n[[a.b]]\n[a.b]\n") != DUPLICATE { return 44; }
+    if kind("[[a.b]]\n[a.b]\n") != DUPLICATE { return 45; }
+    if kind("[[a]]\n[a.b]\n[[a.b]]\n") != DUPLICATE { return 46; }
+    if kind("[a]\nb = 1\n[[a]]\n") != DUPLICATE { return 47; }
+    if kind("a.b = 1\n[a.b.c]\n") == OK { return 48; }
+    if !reformats("[a]\nx = 1\n[a.b]\ny = 2\n[a.c]\nz = 3\n") { return 49; }
+    if format_of("[a]\n") != "[a]\n" { return 50; }
+    if format_of("[a.b]\nx = 1\n") != "[a]\n\n[a.b]\nx = 1\n" { return 51; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Comments, whitespace, CRLF
+// ---------------------------------------------------------------------------
+
+func check_comments_and_whitespace() i32 {
+    if !path_i64("a = 1 # trailing\tcomment\n", "a", 1) { return 1; }
+    if !path_i64("[a] # header comment\nb = 2\n", "a.b", 2) { return 2; }
+    if !path_i64("# leading\na = 1\n", "a", 1) { return 3; }
+    {
+        // The document must parse; the missing key is checked separately.
+        try {
+            let root = toml.parse("# only a comment without newline");
+            switch toml.as_table(root) {
+                case option.Option.Some(entries): if vec.len(entries) != 0 { return 4; }
+                case option.Option.None: return 5;
+            }
+        } catch error toml.Error { return 6; }
+    }
+    if !has_string("a = \"#not a comment\" # real\n", "a", "#not a comment") { return 7; }
+    if kind("# bad" + "\u{1}" + "\n") != SYNTAX { return 8; }
+    if kind("# bad" + "\u{7f}" + "\n") != SYNTAX { return 9; }
+    if !path_i64("a = 1\r\n[b]\r\nc = 2\r\n", "b.c", 2) { return 10; }
+    if !has_string("a = \"x\"\r\n", "a", "x") { return 11; }
+    if kind("# lone\rcarriage\n") != SYNTAX { return 12; }
+    if !path_i64("\t a \t = \t 1 \t\n", "a", 1) { return 13; }
+    if kind("\n\n\n") != OK { return 14; }
+    try {
+        let root = toml.parse("");
+        switch toml.as_table(root) {
+            case option.Option.Some(entries): if vec.len(entries) != 0 { return 15; }
+            case option.Option.None: return 16;
+        }
+    } catch error toml.Error { return 17; }
+    if !reformats("# comment\nb = 2 # two\na = 1\n") { return 18; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Query helpers and constructors
+// ---------------------------------------------------------------------------
+
+func check_queries() i32 {
+    try {
+        let root = toml.parse("s = \"x\"\ni = 3\nf = 2.5\nb = true\nd = 1979-05-27\narr = [1]\nt = {k = 4}\n");
+        if !option.is_none(toml.get(root, "missing")) { return 1; }
+        if option.is_none(toml.get(root, "s")) { return 2; }
+        if !option.is_none(toml.get(toml.int_value(1), "s")) { return 3; }
+        switch toml.get_string(root, "s") {
+            case option.Option.Some(value): if value != "x" { return 4; }
+            case option.Option.None: return 5;
+        }
+        switch toml.get_i64(root, "i") {
+            case option.Option.Some(value): if value != 3 { return 6; }
+            case option.Option.None: return 7;
+        }
+        switch toml.get_f64(root, "f") {
+            case option.Option.Some(value): if value != 2.5 { return 8; }
+            case option.Option.None: return 9;
+        }
+        switch toml.get_bool(root, "b") {
+            case option.Option.Some(value): if value == false { return 10; }
+            case option.Option.None: return 11;
+        }
+        switch toml.get_datetime(root, "d") {
+            case option.Option.Some(value): if value != "1979-05-27" { return 12; }
+            case option.Option.None: return 13;
+        }
+        switch toml.get_array(root, "arr") {
+            case option.Option.Some(items): if vec.len(items) != 1 { return 14; }
+            case option.Option.None: return 15;
+        }
+        switch toml.get_table(root, "t") {
+            case option.Option.Some(entries): if vec.len(entries) != 1 { return 16; }
+            case option.Option.None: return 17;
+        }
+        // Wrong type yields None from both get_* and as_*.
+        if !option.is_none(toml.get_i64(root, "s")) { return 18; }
+        if !option.is_none(toml.get_array(root, "s")) { return 19; }
+        switch toml.get(root, "s") {
+            case option.Option.Some(value): {
+                if !option.is_none(toml.as_i64(value)) { return 20; }
+                if !option.is_none(toml.as_f64(value)) { return 21; }
+                if !option.is_none(toml.as_bool(value)) { return 22; }
+                if !option.is_none(toml.as_datetime(value)) { return 23; }
+                if !option.is_none(toml.as_array(value)) { return 24; }
+                if !option.is_none(toml.as_table(value)) { return 25; }
+                if option.is_none(toml.as_string(value)) { return 26; }
+            }
+            case option.Option.None: return 27;
+        }
+        if !toml.has(root, "i") { return 28; }
+        if toml.has(root, "missing") { return 29; }
+        // get_keys and get_path both walk dotted namespaces.
+        let keys = vec.empty[string]();
+        vec.push(keys, "t");
+        vec.push(keys, "k");
+        switch toml.get_keys(root, keys) {
+            case option.Option.Some(value): {
+                switch toml.as_i64(value) {
+                    case option.Option.Some(actual): if actual != 4 { return 30; }
+                    case option.Option.None: return 31;
+                }
+            }
+            case option.Option.None: return 32;
+        }
+        switch toml.get_path(root, "t.k") {
+            case option.Option.Some(value): {
+                switch toml.as_i64(value) {
+                    case option.Option.Some(actual): if actual != 4 { return 33; }
+                    case option.Option.None: return 34;
+                }
+            }
+            case option.Option.None: return 35;
+        }
+        switch toml.get_path(root, "\"t\".\"k\"") {
+            case option.Option.Some(value): { }
+            case option.Option.None: return 36;
+        }
+        // Empty key chain returns the root table itself.
+        switch toml.get_keys(root, vec.empty[string]()) {
+            case option.Option.Some(value): {
+                switch toml.as_table(value) {
+                    case option.Option.Some(entries): if vec.len(entries) != 7 { return 37; }
+                    case option.Option.None: return 38;
+                }
+            }
+            case option.Option.None: return 39;
+        }
+    } catch error toml.Error { return 40; }
+    // Constructors round-trip through the inline writer.
+    let entries = vec.empty[toml.Entry]();
+    vec.push(entries, toml.Entry(key: "s", value: toml.string_value("v")));
+    vec.push(entries, toml.Entry(key: "i", value: toml.int_value(-2)));
+    vec.push(entries, toml.Entry(key: "f", value: toml.float_value(0.5)));
+    vec.push(entries, toml.Entry(key: "b", value: toml.bool_value(false)));
+    vec.push(entries, toml.Entry(key: "d", value: toml.datetime_value("2024-02-29")));
+    vec.push(entries, toml.Entry(key: "a", value: toml.array_value(vec.empty[toml.Value]())));
+    vec.push(entries, toml.Entry(key: "t", value: toml.table_value(vec.empty[toml.Entry]())));
+    let built = toml.table_value(entries);
+    if toml.format_value(built) != `{ s = "v", i = -2, f = 0.5, b = false, d = 2024-02-29, a = [], t = {} }` { return 41; }
+    if toml.format_value(toml.int_value(9223372036854775807)) != "9223372036854775807" { return 42; }
+    if toml.format_value(toml.int_value(-9223372036854775808)) != "-9223372036854775808" { return 43; }
+    if toml.format_value(toml.bool_value(true)) != "true" { return 44; }
+    if toml.format_value(toml.string_value("x")) != "\"x\"" { return 45; }
+    if toml.format_value(toml.datetime_value("07:32:00")) != "07:32:00" { return 46; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------
+
+func check_writer() i32 {
+    if format_of("b = 2\na = 1\n") != "b = 2\na = 1\n" { return 1; }
+    if format_of("a = 1\nb = 2\n") != "a = 1\nb = 2\n" { return 2; }
+    if format_of("z = 1\n[a]\nx = 1\n") != "z = 1\n\n[a]\nx = 1\n" { return 3; }
+    if format_of("[a]\nx = 1\n[a.b]\ny = 2\n") != "[a]\nx = 1\n\n[a.b]\ny = 2\n" { return 4; }
+    if format_of("[[p]]\nname = \"Hammer\"\n[[p]]\nname = \"Nail\"\n") !=
+        "[[p]]\nname = \"Hammer\"\n\n[[p]]\nname = \"Nail\"\n" { return 5; }
+    if format_of("\"a.b\" = 1\n\"sp ace\" = 2\n\"\" = 3\n") !=
+        "\"a.b\" = 1\n\"sp ace\" = 2\n\"\" = 3\n" { return 6; }
+    if format_of("[a.\"b.c\"]\nx = 1\n") != "[a]\n\n[a.\"b.c\"]\nx = 1\n" { return 7; }
+    if format_of("a = [{x = 1}, {x = 2}]\n") != "[[a]]\nx = 1\n\n[[a]]\nx = 2\n" { return 8; }
+    if format_of("a = []\n") != "a = []\n" { return 9; }
+    if toml.format_value(toml.string_value("a\u{0}b\u{1f}c\u{7f}d")) !=
+        "\"a\\u0000b\\u001Fc\\u007Fd\"" { return 10; }
+    if toml.format_value(toml.string_value("a\tb\nc\rd\"e\\f\u{8}g\u{c}h")) !=
+        "\"a\\tb\\nc\\rd\\\"e\\\\f\\bg\\fh\"" { return 11; }
+    if toml.format_value(toml.string_value("é中😀")) != "\"é中😀\"" { return 12; }
+    if toml.format_value(toml.string_value("")) != "\"\"" { return 13; }
+    if toml.format_value(toml.float_value(1.5)) != "1.5" { return 14; }
+    if format_of("s = " + `"a\u0000b"` + "\n") != "s = \"a\\u0000b\"\n" { return 15; }
+    if format_of("s = \"\"\"\nline1\nline2\"\"\"\n") != "s = \"line1\\nline2\"\n" { return 16; }
+    let keys = vec.empty[toml.Entry]();
+    vec.push(keys, toml.Entry(key: "a.b", value: toml.int_value(1)));
+    vec.push(keys, toml.Entry(key: "x\ty", value: toml.int_value(2)));
+    vec.push(keys, toml.Entry(key: "", value: toml.int_value(3)));
+    let key_root = toml.table_value(keys);
+    if toml.format_value(key_root) != `{ "a.b" = 1, "x\ty" = 2, "" = 3 }` { return 17; }
+    if toml.format_value(toml.table_value(vec.empty[toml.Entry]())) != "{}" { return 18; }
+    if toml.format_value(toml.array_value(vec.empty[toml.Value]())) != "[]" { return 19; }
+    let nested = vec.empty[toml.Value]();
+    vec.push(nested, toml.int_value(1));
+    let inner = vec.empty[toml.Value]();
+    vec.push(inner, toml.string_value("x"));
+    vec.push(nested, toml.array_value(inner));
+    vec.push(nested, toml.table_value(vec.empty[toml.Entry]()));
+    if toml.format_value(toml.array_value(nested)) != `[1, ["x"], {}]` { return 20; }
+    // A value tree is not a document.
+    try {
+        toml.format(toml.int_value(1));
+        return 21;
+    } catch error toml.Error {
+        switch error {
+            case toml.Error.Syntax(_, _, _): { }
+            case _: return 22;
+        }
+    }
+    // Manually built date/time tokens are validated by format.
+    let bad = vec.empty[toml.Entry]();
+    vec.push(bad, toml.Entry(key: "d", value: toml.datetime_value("2023-02-29")));
+    try {
+        toml.format(toml.table_value(bad));
+        return 23;
+    } catch error toml.Error {
+        switch error {
+            case toml.Error.InvalidDateTime(_, _, _): { }
+            case _: return 24;
+        }
+    }
+    // Duplicate keys in a manually built table cannot produce valid TOML.
+    let duplicates = vec.empty[toml.Entry]();
+    vec.push(duplicates, toml.Entry(key: "k", value: toml.int_value(1)));
+    vec.push(duplicates, toml.Entry(key: "k", value: toml.int_value(2)));
+    try {
+        toml.format(toml.table_value(duplicates));
+        return 41;
+    } catch error toml.Error {
+        switch error {
+            case toml.Error.DuplicateKey(_, _, _): { }
+            case _: return 42;
+        }
+    }
+    let manifest = `schema_version = 1` + "\n\n"
+        + `[package]` + "\n"
+        + `name = "stdlib_toml_test"` + "\n"
+        + `source_root = "src"` + "\n\n"
+        + `[build]` + "\n"
+        + `backend = "native"` + "\n"
+        + `word_bits = 64` + "\n";
+    let expected = "schema_version = 1\n\n[package]\nname = \"stdlib_toml_test\"\nsource_root = \"src\"\n\n[build]\nbackend = \"native\"\nword_bits = 64\n";
+    if format_of(manifest) != expected { return 25; }
+    if !reformats(manifest) { return 26; }
+    if !path_i64(manifest, "build.word_bits", 64) { return 27; }
+    let dotted = `a.b.c = 1` + "\n" + `a.b.d = 2` + "\n";
+    if format_of(dotted) != "[a]\n\n[a.b]\nc = 1\nd = 2\n" { return 28; }
+    if !reformats(dotted) { return 29; }
+    let mixed = `title = "x"` + "\n\n" + `[owner]` + "\n" + `name = "n"` + "\n\n"
+        + `[[products]]` + "\n" + `name = "Hammer"` + "\n"
+        + `[[products]]` + "\n" + `name = "Nail"` + "\n";
+    if !reformats(mixed) { return 30; }
+    if format_of(mixed) != "title = \"x\"\n\n[owner]\nname = \"n\"\n\n[[products]]\nname = \"Hammer\"\n\n[[products]]\nname = \"Nail\"\n" { return 31; }
+    if !reformats("[a]\narr = [1, 2, 3]\n") { return 32; }
+    if !reformats("[a.b]\n[a.c]\n[a.d.e]\n") { return 33; }
+    if !reformats("k = 1\n[t]\narr = [\n {x=1},\n {y=[2]},\n]\n") { return 34; }
+    if format_of("a = inf\n") != "a = inf\n" { return 35; }
+    if format_of("a = -inf\n") != "a = -inf\n" { return 36; }
+    if format_of("a = nan\n") != "a = nan\n" { return 37; }
+    if format_of("a = 1.0\n") != "a = 1.0\n" { return 38; }
+    if !reformats("a = 1e6\n") { return 39; }
+    if format_of("[a]\n[a.b]\n[a.c]\n") != "[a]\n\n[a.b]\n\n[a.c]\n" { return 40; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Depth limits
+// ---------------------------------------------------------------------------
+
+func check_depth() i32 {
+    let allowed = "a = " + text.repeat("[", 128) + text.repeat("]", 128) + "\n";
+    if kind(allowed) != OK { return 1; }
+    let allowed_scalar = "a = " + text.repeat("[", 128) + "7" + text.repeat("]", 128) + "\n";
+    if kind(allowed_scalar) != OK { return 2; }
+    let rejected = "a = " + text.repeat("[", 200) + text.repeat("]", 200) + "\n";
+    if kind(rejected) != DEPTH { return 3; }
+    let rejected_scalar = "a = " + text.repeat("[", 129) + "7" + text.repeat("]", 129) + "\n";
+    if kind(rejected_scalar) != DEPTH { return 4; }
+    let long_key = text.repeat("a.", 129) + "a = 1\n";
+    if kind(long_key) != DEPTH { return 5; }
+    let inline_deep = "a = " + text.repeat("{b = ", 200) + "0" + text.repeat("}", 200) + "\n";
+    if kind(inline_deep) != DEPTH { return 6; }
+    // parse -> format -> parse must preserve a scalar inside 128 containers.
+    try {
+        let before = toml.parse(allowed_scalar);
+        let rendered = toml.format(before);
+        let after = toml.parse(rendered);
+        if !values_equal(before, after) { return 7; }
+        if !text.contains(rendered, "7") { return 8; }
+    } catch error toml.Error { return 9; }
+    // The same tree built programmatically formats and reparses unchanged.
+    let at_limit_entries = vec.empty[toml.Entry]();
+    vec.push(at_limit_entries, toml.Entry(key: "a", value: nested_array_value(128, 7)));
+    try {
+        let rendered = toml.format(toml.table_value(at_limit_entries));
+        let before = toml.parse(rendered);
+        if !values_equal(before, toml.parse(allowed_scalar)) { return 10; }
+    } catch error toml.Error { return 11; }
+    // format_value keeps the same container-only depth convention.
+    let inline_at_limit = toml.format_value(nested_array_value(128, 7));
+    if !text.contains(inline_at_limit, "7") { return 12; }
+    if text.len(inline_at_limit) != 257 { return 13; }
+    // The writer applies the same limit to a programmatically built tree.
+    let over_entries = vec.empty[toml.Entry]();
+    vec.push(over_entries, toml.Entry(key: "a", value: nested_array_value(129, 7)));
+    try {
+        toml.format(toml.table_value(over_entries));
+        return 14;
+    } catch error toml.Error {
+        switch error {
+            case toml.Error.MaxDepth(_, _): { }
+            case _: return 15;
+        }
+    }
+    // A deep inline expression under a header restarts its container depth at
+    // 0, exactly like the writer and parser do.
+    let deep_in_table = "[t]\na = " + text.repeat("[", 128) + "7" + text.repeat("]", 128) + "\n";
+    if !reformats(deep_in_table) { return 18; }
+    // Arrays of tables are header paths, so 100 and 128 nested [[a.a...]] levels fit.
+    let aot_path = text.repeat("a.", 99) + "a";
+    let aot_source = "[[" + aot_path + "]]\nx = 1\n";
+    if !reformats(aot_source) { return 19; }
+    let aot_128 = "[[" + text.repeat("a.", 127) + "a]]\nx = 1\n";
+    if !reformats(aot_128) { return 29; }
+    let aot_over = "[[" + text.repeat("a.", 128) + "a]]\nx = 1\n";
+    if kind(aot_over) != DEPTH { return 20; }
+    // Inline tables become table headers when formatted; 128 levels fit both
+    // the parser's inline-table depth and the writer's header-path depth.
+    let inline_allowed = "a = " + text.repeat("{b = ", 128) + "7" + text.repeat("}", 128) + "\n";
+    if !reformats(inline_allowed) { return 21; }
+    let inline_over = "a = " + text.repeat("{b = ", 129) + "7" + text.repeat("}", 129) + "\n";
+    if kind(inline_over) != DEPTH { return 22; }
+    // Dotted keys inside inline tables also create intermediate Table nodes
+    // that count toward MAX_DEPTH (128 allowed, 129 rejected).
+    let inline_dotted_ok = "a = " + text.repeat("{b = ", 126) + "{c.d = 0}"
+        + text.repeat("}", 126) + "\n";
+    if !reformats(inline_dotted_ok) { return 23; }
+    let inline_dotted_over = "a = " + text.repeat("{b = ", 127) + "{c.d = 0}"
+        + text.repeat("}", 127) + "\n";
+    if kind(inline_dotted_over) != DEPTH { return 24; }
+    // Mixed array + inline table + dotted key nesting (61 + 66 + 1 = 128 ok;
+    // 61 + 67 + 1 = 129 rejected).
+    let mixed_ok = "a = " + text.repeat("[", 61) + text.repeat("{b = ", 65)
+        + "{c.d = 0}" + text.repeat("}", 65) + text.repeat("]", 61) + "\n";
+    if !reformats(mixed_ok) { return 25; }
+    let mixed_over = "a = " + text.repeat("[", 61) + text.repeat("{b = ", 66)
+        + "{c.d = 0}" + text.repeat("}", 66) + text.repeat("]", 61) + "\n";
+    if kind(mixed_over) != DEPTH { return 26; }
+    // Header / [[aot]] path depth + assignment dotted key + inline table or
+    // table-array values all match validate_document's 128-level limit.
+    let header_126 = "[" + text.repeat("h.", 125) + "h]\n";
+    if !reformats(header_126 + "k1.k2 = { leaf = 1 }\n") { return 27; }
+    if kind(header_126 + "k1.k2.k3 = { leaf = 1 }\n") != DEPTH { return 28; }
+    if !reformats(header_126 + "k1.k2 = [{ leaf = 1 }]\n") { return 30; }
+    if kind(header_126 + "k1.k2.k3 = [{ leaf = 1 }]\n") != DEPTH { return 31; }
+    let aot_126 = "[[" + text.repeat("h.", 125) + "h]]\n";
+    if !reformats(aot_126 + "k1.k2 = { leaf = 1 }\n") { return 32; }
+    if kind(aot_126 + "k1.k2.k3 = { leaf = 1 }\n") != DEPTH { return 33; }
+    if !reformats(aot_126 + "k1.k2 = [{ leaf = 1 }]\n") { return 34; }
+    if kind(aot_126 + "k1.k2.k3 = [{ leaf = 1 }]\n") != DEPTH { return 35; }
+    var value = toml.int_value(0);
+    for var index usize = 0; index < 200; index += 1 {
+        let items = vec.empty[toml.Value]();
+        vec.push(items, value);
+        value = toml.array_value(items);
+    }
+    let entries = vec.empty[toml.Entry]();
+    vec.push(entries, toml.Entry(key: "a", value: value));
+    try {
+        toml.format(toml.table_value(entries));
+        return 16;
+    } catch error toml.Error {
+        switch error {
+            case toml.Error.MaxDepth(_, _): { }
+            case _: return 17;
+        }
+    }
+    return 0;
+}
+
+func position_of(source string) string {
+    try {
+        let value = toml.parse(source);
+        return "ok";
+    } catch error toml.Error {
+        switch error {
+            case toml.Error.Syntax(line, column, message):
+                return strconv.format_i64(i64(line)) + ":" + strconv.format_i64(i64(column));
+            case toml.Error.DuplicateKey(line, column, message):
+                return strconv.format_i64(i64(line)) + ":" + strconv.format_i64(i64(column));
+            case toml.Error.InvalidNumber(line, column, message):
+                return strconv.format_i64(i64(line)) + ":" + strconv.format_i64(i64(column));
+            case toml.Error.InvalidEscape(line, column, message):
+                return strconv.format_i64(i64(line)) + ":" + strconv.format_i64(i64(column));
+            case toml.Error.InvalidDateTime(line, column, message):
+                return strconv.format_i64(i64(line)) + ":" + strconv.format_i64(i64(column));
+            case toml.Error.InvalidUtf8(line, column, message):
+                return strconv.format_i64(i64(line)) + ":" + strconv.format_i64(i64(column));
+            case toml.Error.MaxDepth(line, column):
+                return strconv.format_i64(i64(line)) + ":" + strconv.format_i64(i64(column));
+        }
+    }
+}
+
+func check_error_positions() i32 {
+    if position_of("a = 1\nb = @\n") != "2:5" { return 1; }
+    if position_of("a = 1\r\nb = @\r\n") != "2:5" { return 2; }
+    if position_of("a = 1\nb = 2\nb = 3\n") != "3:1" { return 3; }
+    if position_of("a = 01\n") != "1:6" { return 4; }
+    if position_of("a = 1\nb = " + `"\q"` + "\n") != "2:5" { return 5; }
+    if position_of("a = 1\nd = 2023-02-29\n") != "2:5" { return 6; }
+    if position_of("a = 1\nb = 9223372036854775808\n") != "2:5" { return 7; }
+    if position_of("a = 1\nb = [1, 2\n") != "2:5" { return 8; }
+    if position_of("a = 1\nb = 1\nb = 2\n") != "3:1" { return 9; }
+    return 0;
+}
+
+func main() i32 {
+    let strings = check_strings();
+    if strings != 0 { return 1000 + strings; }
+    let multiline = check_multiline_strings();
+    if multiline != 0 { return 2000 + multiline; }
+    let keys = check_keys_and_paths();
+    if keys != 0 { return 3000 + keys; }
+    let integers = check_integers();
+    if integers != 0 { return 4000 + integers; }
+    let floats = check_floats();
+    if floats != 0 { return 5000 + floats; }
+    let dates = check_datetime();
+    if dates != 0 { return 6000 + dates; }
+    let arrays = check_arrays();
+    if arrays != 0 { return 7000 + arrays; }
+    let inline = check_inline_tables();
+    if inline != 0 { return 8000 + inline; }
+    let tables = check_tables();
+    if tables != 0 { return 9000 + tables; }
+    let comments = check_comments_and_whitespace();
+    if comments != 0 { return 10000 + comments; }
+    let queries = check_queries();
+    if queries != 0 { return 11000 + queries; }
+    let writer = check_writer();
+    if writer != 0 { return 12000 + writer; }
+    let depth = check_depth();
+    if depth != 0 { return 13000 + depth; }
+    let positions = check_error_positions();
+    if positions != 0 { return 14000 + positions; }
+    return 0;
+}

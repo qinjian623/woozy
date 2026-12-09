@@ -1,0 +1,804 @@
+// Behaviour checks for std/crypto ext (SHA-512, HMAC-SHA512, HKDF-SHA256,
+// PBKDF2-HMAC-SHA256), std/uuid (RFC 9562 v4/v7) and std/semver (SemVer 2.0.0
+// parsing, precedence and requirements).
+//
+// main returns 0 when every check passes. Non-zero results identify the first
+// failing group. Vectors come from FIPS 180-4, RFC 4231, RFC 5869, RFC 7914 /
+// the PBKDF2-HMAC-SHA256 reference vectors, RFC 9562 Appendix A.6 and
+// semver.org section 11.
+package app;
+
+import "std/crypto" as crypto;
+import "std/hex" as hex;
+import "std/os" as os;
+import "std/semver" as semver;
+import "std/text" as text;
+import "std/time" as time;
+import "std/uuid" as uuid;
+import "std/vec" as vec;
+
+func must_hex(value string) Vec[u8] {
+    try { return hex.decode(value); }
+    catch error hex.Error { return vec.make[u8](0,0); }
+}
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func hex_is(value Vec[u8], expected string) bool {
+    return hex.encode(value) == expected;
+}
+
+func repeated(value u8, count usize) Vec[u8] {
+    return vec.make[u8](count,value);
+}
+
+func sequence(count usize) Vec[u8] {
+    let out = vec.make[u8](count,0);
+    for var index usize = 0; index < count; index += 1 {
+        out[index] = u8(index & 0xff);
+    }
+    return out;
+}
+
+func kdf_status(length usize, prk_len usize) i32 {
+    let prk = repeated(0x2a,prk_len);
+    try {
+        let out = crypto.hkdf_expand_sha256(prk,vec.empty[u8](),length);
+        if vec.len(out) != length { return 90; }
+        return 0;
+    } catch error crypto.KdfError {
+        switch error {
+            case crypto.KdfError.InvalidLength: return 1;
+            case crypto.KdfError.InvalidIterations: return 2;
+        }
+    }
+}
+
+func pbkdf2_rejected(password Vec[u8], salt Vec[u8], iterations u32, dk_len usize) i32 {
+    try {
+        let out = crypto.pbkdf2_hmac_sha256(password,salt,iterations,dk_len);
+        if vec.len(out) == 0 { return 90; }
+        return 91;
+    } catch error crypto.KdfError {
+        switch error {
+            case crypto.KdfError.InvalidLength: return 1;
+            case crypto.KdfError.InvalidIterations: return 2;
+        }
+    }
+}
+
+func check_sha512() i32 {
+    // FIPS 180-4 sample vectors.
+    if !hex_is(crypto.sha512(vec.empty[u8]()),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e") {
+        return 1;
+    }
+    if !hex_is(crypto.sha512(text.bytes("abc")),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f") {
+        return 2;
+    }
+    let two_block = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    if !hex_is(crypto.sha512(text.bytes(two_block)),
+        "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909") {
+        return 3;
+    }
+    // Padding boundaries.
+    if !hex_is(crypto.sha512(sequence(111)),
+        "a1a111449b198d9b1f538bad7f3fc1022b3a5b1a5e90a0bc860de8512746cbc31599e6c834de3a3235327af0b51ff57bf7acf1974a73014d9c3953812edc7c8d") {
+        return 4;
+    }
+    if !hex_is(crypto.sha512(sequence(112)),
+        "c5fbd731d19d2ae1180f001be72c2c1aaba1d7b094b3748880e24593b8e117a750e11c1bd867cc2f96dace8c8b74abd2d5c4f236be444e77d30d1916174070b9") {
+        return 5;
+    }
+    if !hex_is(crypto.sha512(sequence(113)),
+        "61b2e77db697dfe5571fff3ed06bd60c41e1e7b7c08a80de01cb16526d9a9a52d690dfbe792278a60f6e2b4c57a97c729773f26e258d2393890c985d645f6715") {
+        return 6;
+    }
+    if !hex_is(crypto.sha512(sequence(127)),
+        "eab89674feaa34e27aebeeff3c0a4d70070bb872d5e9f186cf1dbbdee517b6e35724d629ff025a5b07185e911ada7e3c8acf830aa0e4f71777bd2d44f504f7f0") {
+        return 7;
+    }
+    if !hex_is(crypto.sha512(sequence(128)),
+        "1dffd5e3adb71d45d2245939665521ae001a317a03720a45732ba1900ca3b8351fc5c9b4ca513eba6f80bc7b1d1fdad4abd13491cb824d61b08d8c0e1561b3f7") {
+        return 8;
+    }
+    if !hex_is(crypto.sha512(sequence(129)),
+        "1d9da57fbbdab09afb3506ab2d223d06109d65c1c8ad197f50138f714bc4c3f2fe5787922639c680acad1c651f955990425954ce2cba0c5cc83f2667d878eb0f") {
+        return 9;
+    }
+    if !hex_is(crypto.sha512(sequence(256)),
+        "1e7b80bc8edc552c8feeb2780e111477e5bc70465fac1a77b29b35980c3f0ce4a036a6c9462036824bd56801e62af7e9feba5c22ed8a5af877bf7de117dcac6d") {
+        return 10;
+    }
+
+    // Streaming with uneven chunks must equal one-shot, including after a
+    // finalize that must not change the caller's state.
+    let input = sequence(1000);
+    var state = crypto.sha512_new();
+    var offset usize = 0;
+    let chunks Vec[usize] = [1,2,3,5,8,13,21,34,55,89,144,233,377,15];
+    for chunk in chunks {
+        var take = chunk;
+        if offset + take > vec.len(input) { take = vec.len(input) - offset; }
+        let piece = vec.make[u8](take,0);
+        for var index usize = 0; index < take; index += 1 {
+            piece[index] = input[offset + index];
+        }
+        crypto.sha512_update(inout state,piece);
+        offset += take;
+        if offset >= vec.len(input) { break; }
+    }
+    if offset < vec.len(input) {
+        let rest = vec.make[u8](vec.len(input) - offset,0);
+        for var index usize = offset; index < vec.len(input); index += 1 {
+            rest[index - offset] = input[index];
+        }
+        crypto.sha512_update(inout state,rest);
+    }
+    if !same_bytes(crypto.sha512_finalize(state),crypto.sha512(input)) { return 11; }
+    if !same_bytes(crypto.sha512_finalize(state),crypto.sha512_finalize(state)) { return 12; }
+
+    var prefix = crypto.sha512_new();
+    crypto.sha512_update(inout prefix,text.bytes("abc"));
+    if !hex_is(crypto.sha512_finalize(prefix),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f") {
+        return 13;
+    }
+    crypto.sha512_update(inout prefix,text.bytes("def"));
+    if !hex_is(crypto.sha512_finalize(prefix),hex.encode(crypto.sha512(text.bytes("abcdef")))) {
+        return 14;
+    }
+    if text.byte_len(crypto.sha512_hex(vec.empty[u8]())) != 128 { return 15; }
+    return 0;
+}
+
+func check_hmac_sha512() i32 {
+    // RFC 4231 test cases 1, 2, 3, 4, 6 and 7.
+    if !hex_is(crypto.hmac_sha512(repeated(0x0b,20),text.bytes("Hi There")),
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854") {
+        return 1;
+    }
+    if !hex_is(crypto.hmac_sha512(text.bytes("Jefe"),text.bytes("what do ya want for nothing?")),
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737") {
+        return 2;
+    }
+    if !hex_is(crypto.hmac_sha512(repeated(0xaa,20),repeated(0xdd,50)),
+        "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb") {
+        return 3;
+    }
+    let key4 = must_hex("0102030405060708090a0b0c0d0e0f10111213141516171819");
+    if !hex_is(crypto.hmac_sha512(key4,repeated(0xcd,50)),
+        "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd") {
+        return 4;
+    }
+    let long_key = repeated(0xaa,131);
+    if !hex_is(crypto.hmac_sha512(long_key,text.bytes("Test Using Larger Than Block-Size Key - Hash Key First")),
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598") {
+        return 5;
+    }
+    let long_message = "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
+    if !hex_is(crypto.hmac_sha512(long_key,text.bytes(long_message)),
+        "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58") {
+        return 6;
+    }
+    // Empty key/message and exact 128/129-byte block keys.
+    if !hex_is(crypto.hmac_sha512(vec.empty[u8](),vec.empty[u8]()),
+        "b936cee86c9f87aa5d3c6f2e84cb5a4239a5fe50480a6ec66b70ab5b1f4ac6730c6c515421b327ec1d69402e53dfb49ad7381eb067b338fd7b0cb22247225d47") {
+        return 7;
+    }
+    if !hex_is(crypto.hmac_sha512(repeated(0,128),text.bytes("block128")),
+        "b174aaa40a51390f5b806cab3a3689ab1568a5bc9173e122a4b654ef57cd899cb21c4db7673bffba472ef264e4573a65dd19aa123b3cfc0385806e7361423710") {
+        return 8;
+    }
+    if !hex_is(crypto.hmac_sha512(repeated(0,129),text.bytes("block129")),
+        "840dc9aeb88afb9992e98cce61aa3ef3f4abbaf0914585f0cca840db328eec89be26815f94d19cf0041797b7d2dee4bbbd184799c2d9255f1c197ccd381a557c") {
+        return 9;
+    }
+    if vec.len(crypto.hmac_sha512(must_hex("0b0b"),text.bytes("msg"))) != 64 { return 10; }
+    if text.byte_len(crypto.hmac_sha512_hex(must_hex("0b0b"),text.bytes("msg"))) != 128 { return 11; }
+    return 0;
+}
+
+func check_hkdf() i32 {
+    // RFC 5869 test case 1.
+    let ikm1 = repeated(0x0b,22);
+    let salt1 = must_hex("000102030405060708090a0b0c");
+    let info1 = must_hex("f0f1f2f3f4f5f6f7f8f9");
+    let prk1 = crypto.hkdf_extract_sha256(salt1,ikm1);
+    if !hex_is(prk1,"077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5") { return 1; }
+    try {
+        if !hex_is(crypto.hkdf_expand_sha256(prk1,info1,42),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865") {
+            return 2;
+        }
+        if !hex_is(crypto.hkdf_sha256(salt1,ikm1,info1,42),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865") {
+            return 3;
+        }
+    } catch error crypto.KdfError { return 4; }
+
+    // RFC 5869 test case 2: long salt, IKM, info and 82-byte output.
+    let ikm2 = must_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f");
+    let salt2 = must_hex("606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf");
+    let info2 = must_hex("b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+    let prk2 = crypto.hkdf_extract_sha256(salt2,ikm2);
+    if !hex_is(prk2,"06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244") { return 5; }
+    try {
+        if !hex_is(crypto.hkdf_expand_sha256(prk2,info2,82),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87") {
+            return 6;
+        }
+    } catch error crypto.KdfError { return 7; }
+
+    // RFC 5869 test case 3: empty salt and empty info.
+    let empty = vec.empty[u8]();
+    let prk3 = crypto.hkdf_extract_sha256(empty,ikm1);
+    if !hex_is(prk3,"19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04") { return 8; }
+    try {
+        if !hex_is(crypto.hkdf_expand_sha256(prk3,empty,42),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8") {
+            return 9;
+        }
+    } catch error crypto.KdfError { return 10; }
+
+    // Empty salt means 32 zero bytes, not an empty HMAC key.
+    if !same_bytes(crypto.hkdf_extract_sha256(empty,ikm1),
+        crypto.hkdf_extract_sha256(repeated(0,32),ikm1)) {
+        return 11;
+    }
+
+    // Zero length succeeds, the documented limits are enforced.
+    if kdf_status(0,32) != 0 { return 12; }
+    try {
+        let zero = crypto.hkdf_expand_sha256(prk1,info1,0);
+        if vec.len(zero) != 0 { return 13; }
+    } catch error crypto.KdfError { return 14; }
+    if kdf_status(8160,32) != 0 { return 15; }
+    if kdf_status(8161,32) != 1 { return 16; }
+    if kdf_status(1,31) != 1 { return 17; }
+    if kdf_status(1,0) != 1 { return 18; }
+    return 0;
+}
+
+func check_pbkdf2() i32 {
+    try {
+        if !hex_is(crypto.pbkdf2_hmac_sha256(text.bytes("password"),text.bytes("salt"),1,32),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b") {
+            return 1;
+        }
+        if !hex_is(crypto.pbkdf2_hmac_sha256(text.bytes("password"),text.bytes("salt"),2,32),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43") {
+            return 2;
+        }
+        if !hex_is(crypto.pbkdf2_hmac_sha256(text.bytes("password"),text.bytes("salt"),4096,32),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a") {
+            return 3;
+        }
+        if !hex_is(crypto.pbkdf2_hmac_sha256(text.bytes("passwordPASSWORDpassword"),
+            text.bytes("saltSALTsaltSALTsaltSALTsaltSALTsalt"),4096,40),
+            "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9") {
+            return 4;
+        }
+        if !hex_is(crypto.pbkdf2_hmac_sha256(text.bytes("password"),text.bytes("salt"),1,64),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b4dbf3a2f3dad3377264bb7b8e8330d4efc7451418617dabef683735361cdc18c") {
+            return 5;
+        }
+        if !hex_is(crypto.pbkdf2_hmac_sha256(text.bytes("password"),text.bytes("salt"),4096,64),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134af7ad98c1b458ce3fd74ca35beba3cda7b8d1038d6a87071b918f837405f3fe77") {
+            return 6;
+        }
+        let raw = crypto.pbkdf2_hmac_sha256(text.bytes("password"),text.bytes("salt"),1,40);
+        if vec.len(raw) != 40 { return 7; }
+        let first_block = vec.make[u8](32,0);
+        for var index usize = 0; index < 32; index += 1 { first_block[index] = raw[index]; }
+        if !hex_is(first_block,"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b") { return 8; }
+    } catch error crypto.KdfError { return 9; }
+
+    if pbkdf2_rejected(text.bytes("p"),text.bytes("s"),0,16) != 2 { return 10; }
+    if pbkdf2_rejected(text.bytes("p"),text.bytes("s"),1,0) != 1 { return 11; }
+    // RFC 8018 limit: at most (2^32 - 1) * 32 bytes, and no usize wrap.
+    if pbkdf2_rejected(text.bytes("p"),text.bytes("s"),1,137438953441) != 1 { return 12; }
+    if pbkdf2_rejected(text.bytes("p"),text.bytes("s"),1,~usize(0)) != 1 { return 13; }
+    return 0;
+}
+
+func uuid_status(value string) i32 {
+    try {
+        let id = uuid.parse(value);
+        if uuid.version(id) == 255 { return 90; }
+        return 0;
+    } catch error uuid.Error {
+        switch error {
+            case uuid.Error.InvalidLength: return 1;
+            case uuid.Error.InvalidSyntax(offset): return 2;
+            case uuid.Error.InvalidCharacter(offset): return 3;
+            case uuid.Error.InvalidTimestamp: return 4;
+        }
+    }
+}
+
+func uuid_v7_status(unix_ms u64, rand_len usize) i32 {
+    let randomness = repeated(0x11,rand_len);
+    try {
+        let id = uuid.v7_from_parts(unix_ms,randomness);
+        if uuid.version(id) != 7 { return 90; }
+        return 0;
+    } catch error uuid.Error {
+        switch error {
+            case uuid.Error.InvalidLength: return 1;
+            case uuid.Error.InvalidSyntax(offset): return 2;
+            case uuid.Error.InvalidCharacter(offset): return 3;
+            case uuid.Error.InvalidTimestamp: return 4;
+        }
+    }
+}
+
+func timespec_status(seconds i64, nanoseconds i64) i32 {
+    try {
+        let milliseconds = uuid.timespec_to_unix_ms(
+            os.Timespec(seconds:seconds,nanoseconds:nanoseconds));
+        if milliseconds > 0xFFFFFFFFFFFF { return 90; }
+        return 0;
+    } catch error uuid.Error {
+        switch error {
+            case uuid.Error.InvalidLength: return 1;
+            case uuid.Error.InvalidSyntax(offset): return 2;
+            case uuid.Error.InvalidCharacter(offset): return 3;
+            case uuid.Error.InvalidTimestamp: return 4;
+        }
+    }
+}
+
+func v7_timespec_status(seconds i64, nanoseconds i64, rand_len usize) i32 {
+    let randomness = repeated(0x22,rand_len);
+    try {
+        let id = uuid.v7_from_timespec(
+            os.Timespec(seconds:seconds,nanoseconds:nanoseconds),randomness);
+        if uuid.version(id) != 7 || uuid.variant(id) != 2 { return 90; }
+        return 0;
+    } catch error uuid.Error {
+        switch error {
+            case uuid.Error.InvalidLength: return 1;
+            case uuid.Error.InvalidSyntax(offset): return 2;
+            case uuid.Error.InvalidCharacter(offset): return 3;
+            case uuid.Error.InvalidTimestamp: return 4;
+        }
+    }
+}
+
+func check_uuid_static() i32 {
+    // RFC 9562 Appendix A.6 v7 vector.
+    let randomness = vec.make[u8](10,0);
+    randomness[0] = 0x0c;
+    randomness[1] = 0xc3;
+    randomness[2] = 0x18;
+    randomness[3] = 0xc4;
+    randomness[4] = 0xdc;
+    randomness[5] = 0x0c;
+    randomness[6] = 0x0c;
+    randomness[7] = 0x07;
+    randomness[8] = 0x39;
+    randomness[9] = 0x8f;
+    try {
+        let rfc = uuid.v7_from_parts(0x017F22E279B0,randomness);
+        if uuid.format(rfc) != "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" { return 1; }
+        if uuid.version(rfc) != 7 { return 2; }
+        if uuid.variant(rfc) != 2 { return 3; }
+        if uuid.timestamp_ms(rfc) != 0x017F22E279B0 { return 4; }
+        if uuid.format_simple(rfc) != "017f22e279b07cc398c4dc0c0c07398f" { return 5; }
+        if uuid.format_urn(rfc) != "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" { return 6; }
+        let zero_ts = uuid.v7_from_parts(0,repeated(0,10));
+        if uuid.timestamp_ms(zero_ts) != 0 { return 7; }
+    } catch error uuid.Error { return 7; }
+
+    // Deterministic v4 bits.
+    let zero = repeated(0,16);
+    try {
+        let zero_v4 = uuid.v4_from_bytes(zero);
+        let max_v4 = uuid.v4_from_bytes(repeated(0xff,16));
+        if uuid.format(zero_v4) != "00000000-0000-4000-8000-000000000000" { return 8; }
+        if uuid.format(max_v4) != "ffffffff-ffff-4fff-bfff-ffffffffffff" { return 9; }
+        if uuid.variant(zero_v4) != 2 { return 10; }
+        if uuid.version(zero_v4) != 4 { return 11; }
+    } catch error uuid.Error { return 55; }
+
+    // Byte ownership and length checks.
+    var source = must_hex("00112233445566778899aabbccddeeff");
+    let expected = "00112233-4455-6677-8899-aabbccddeeff";
+    try {
+        let id = uuid.from_bytes(source);
+        if uuid.format(id) != expected { return 12; }
+        source[0] = 0xff;
+        if uuid.format(id) != expected { return 13; }
+        var copy = uuid.to_bytes(id);
+        copy[0] = 0xff;
+        if uuid.format(id) != expected { return 14; }
+    } catch error uuid.Error { return 56; }
+    if vec.len(uuid.to_bytes(uuid.nil())) != 16 { return 15; }
+
+    // parse accepts all four text forms and both hex cases.
+    let canonical = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
+    if uuid_status(canonical) != 0 { return 16; }
+    if uuid_status("017F22E2-79B0-7CC3-98C4-DC0C0C07398F") != 0 { return 17; }
+    if uuid_status("{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}") != 0 { return 18; }
+    if uuid_status("{017F22E2-79B0-7CC3-98C4-DC0C0C07398F}") != 0 { return 19; }
+    if uuid_status("urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f") != 0 { return 20; }
+    if uuid_status("URN:UUID:017F22E2-79B0-7CC3-98C4-DC0C0C07398F") != 0 { return 21; }
+    if uuid_status("017f22e279b07cc398c4dc0c0c07398f") != 0 { return 22; }
+    if uuid_status("017F22E279B07CC398C4DC0C0C07398F") != 0 { return 23; }
+    try {
+        if !uuid.equals(uuid.parse(canonical),uuid.parse("URN:UUID:017f22e2-79b0-7cc3-98c4-dc0c0c07398f")) {
+            return 24;
+        }
+    } catch error uuid.Error { return 25; }
+
+    // Invalid forms.
+    if uuid_status("") != 1 { return 26; }
+    if uuid_status("017f22e2-79b0-7cc3-98c4-dc0c0c07398") != 1 { return 27; }
+    if uuid_status("017f22e2x79b0-7cc3-98c4-dc0c0c07398f") != 2 { return 28; }
+    if uuid_status("017f22e2-79b0-7cc3-98c4-dc0c0c07398g") != 3 { return 29; }
+    if uuid_status("{017f22e2-79b0-7cc3-98c4-dc0c0c07398f") != 1 { return 30; }
+    if uuid_status("{017f22e2-79b0-7cc3-98c4-dc0c0c07398fX") != 2 { return 31; }
+    if uuid_status("urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398") != 1 { return 32; }
+    if uuid_status("{017f22e2-79b0-7cc3-98c4-dc0c0c07398g}") != 3 { return 33; }
+    if uuid_status("017f22e2-79b0-7cc3-98c4-dc0c0c07398ff") != 1 { return 34; }
+
+    // v7 parameter validation and ordering.
+    if uuid_v7_status(0x1000000000000,10) != 4 { return 35; }
+    if uuid_v7_status(0,9) != 1 { return 36; }
+    if uuid_v7_status(0,10) != 0 { return 37; }
+    if uuid_v7_status(0xFFFFFFFFFFFF,11) != 0 { return 38; }
+    try {
+        let low = uuid.v7_from_parts(1000,repeated(0,10));
+        let high = uuid.v7_from_parts(1001,repeated(0,10));
+        let same_low = uuid.v7_from_parts(1000,repeated(0,10));
+        var bigger_rand = repeated(0,10);
+        bigger_rand[1] = 1;
+        let same_time_bigger = uuid.v7_from_parts(1000,bigger_rand);
+        if uuid.compare(low,high) != -1 { return 39; }
+        if uuid.compare(high,low) != 1 { return 40; }
+        if uuid.compare(low,same_low) != 0 { return 41; }
+        if uuid.compare(low,same_time_bigger) != -1 { return 42; }
+        if uuid.timestamp_ms(low) != 1000 { return 43; }
+    } catch error uuid.Error { return 44; }
+
+    // nil/max and unsigned lexicographical comparison.
+    let nil = uuid.nil();
+    let maximum = uuid.max();
+    if uuid.format(nil) != "00000000-0000-0000-0000-000000000000" { return 45; }
+    if uuid.format(maximum) != "ffffffff-ffff-ffff-ffff-ffffffffffff" { return 46; }
+    if uuid.compare(nil,maximum) != -1 { return 47; }
+    if uuid.compare(maximum,nil) != 1 { return 48; }
+    if uuid.compare(nil,uuid.nil()) != 0 { return 49; }
+    try {
+        if !uuid.equals(nil,uuid.parse("00000000000000000000000000000000")) { return 50; }
+    } catch error uuid.Error { return 51; }
+    if uuid.variant(maximum) != 7 { return 52; }
+    if uuid_status("00112233-4455-6677-8899-aabbccddee") != 1 { return 54; }
+
+    // Timespec conversion rejects invalid fields and values outside the
+    // 48-bit millisecond domain instead of truncating.
+    if timespec_status(-1,0) != 4 { return 57; }
+    if timespec_status(0,-1) != 4 { return 58; }
+    if timespec_status(0,1000000000) != 4 { return 59; }
+    if timespec_status(0,999999999) != 0 { return 60; }
+    if timespec_status(281474976710,655999999) != 0 { return 61; }
+    if timespec_status(281474976710,656000000) != 4 { return 62; }
+    if timespec_status(281474976711,0) != 4 { return 63; }
+    if timespec_status(9223372036854775807,0) != 4 { return 64; }
+    if v7_timespec_status(-1,0,10) != 4 { return 65; }
+    if v7_timespec_status(0,0,9) != 1 { return 66; }
+    if v7_timespec_status(0,0,10) != 0 { return 67; }
+    try {
+        let max_ms = uuid.timespec_to_unix_ms(
+            os.Timespec(seconds:281474976710,nanoseconds:655999999));
+        if max_ms != 0xFFFFFFFFFFFF { return 68; }
+        let stamped = uuid.v7_from_timespec(
+            os.Timespec(seconds:281474976710,nanoseconds:655999999),repeated(0,10));
+        if uuid.timestamp_ms(stamped) != max_ms { return 69; }
+    } catch error uuid.Error { return 70; }
+    return 0;
+}
+
+func check_uuid_live() i32 {
+    try {
+        let first = uuid.v7();
+        time.sleep_ms(2);
+        let second = uuid.v7();
+        if uuid.version(first) != 7 || uuid.variant(first) != 2 { return 1; }
+        if uuid.version(second) != 7 || uuid.variant(second) != 2 { return 2; }
+        if uuid.timestamp_ms(second) < uuid.timestamp_ms(first) { return 3; }
+        if uuid.timestamp_ms(second) > uuid.timestamp_ms(first) &&
+           uuid.compare(second,first) <= 0 {
+            return 4;
+        }
+        let now = time.now();
+        let now_ms = u64(now.seconds) * 1000 + u64(now.nanoseconds) / 1000000;
+        let timestamp = uuid.timestamp_ms(second);
+        if timestamp + 5000 < now_ms || timestamp > now_ms + 5000 { return 5; }
+        if text.byte_len(uuid.format(second)) != 36 { return 6; }
+
+        let fourth = uuid.v4();
+        if uuid.version(fourth) != 4 || uuid.variant(fourth) != 2 { return 7; }
+        if vec.len(uuid.to_bytes(fourth)) != 16 { return 8; }
+        if text.byte_len(uuid.format(fourth)) != 36 { return 9; }
+        return 0;
+    } catch error os.Error { return 90; }
+}
+
+func semver_status(value string) i32 {
+    try {
+        let parsed = semver.parse(value);
+        if semver.compare(parsed,parsed) != 0 { return 90; }
+        return 0;
+    } catch error semver.Error {
+        switch error {
+            case semver.Error.Empty: return 1;
+            case semver.Error.InvalidVersion(value): return 2;
+            case semver.Error.InvalidPrerelease(value): return 3;
+            case semver.Error.InvalidBuild(value): return 4;
+            case semver.Error.InvalidRequirement(value): return 5;
+        }
+    }
+}
+
+func semver_order(left string, right string) i32 {
+    try {
+        return semver.compare(semver.parse(left),semver.parse(right));
+    } catch error semver.Error { return 99; }
+}
+
+func semver_exact(left string, right string) i32 {
+    try {
+        if semver.equals_exact(semver.parse(left),semver.parse(right)) { return 1; }
+        return 0;
+    } catch error semver.Error { return 99; }
+}
+
+func requirement_result(pattern string, version string) i32 {
+    try {
+        let requirement = semver.parse_req(pattern);
+        let parsed = semver.parse(version);
+        if semver.matches(requirement,parsed) { return 1; }
+        return 0;
+    } catch error semver.Error { return -1; }
+}
+
+func requirement_rejected(pattern string) bool {
+    return requirement_result(pattern,"1.0.0") == -1;
+}
+
+func version_matches(pattern string, version string) bool {
+    return requirement_result(pattern,version) == 1;
+}
+
+func version_misses(pattern string, version string) bool {
+    return requirement_result(pattern,version) == 0;
+}
+
+func check_semver_parse() i32 {
+    // Valid values and round trips.
+    if semver_status("1.2.3") != 0 { return 1; }
+    if semver_status("0.0.0") != 0 { return 2; }
+    if semver_status("1.0.0-0") != 0 { return 3; }
+    if semver_status("1.0.0-01a") != 0 { return 4; }
+    if semver_status("1.0.0-alpha-1") != 0 { return 5; }
+    if semver_status("1.0.0+001") != 0 { return 6; }
+    if semver_status("1.0.0-beta+exp.sha.5114f85") != 0 { return 7; }
+    if semver_status("18446744073709551615.0.0") != 0 { return 8; }
+    try {
+        let values Vec[string] = ["0.1.0","1.2.3-alpha.1","1.0.0+20130313144700","1.0.0-beta+exp.sha.5114f85","1.0.0-alpha-1.01a"];
+        for value in values {
+            if semver.format(semver.parse(value)) != value { return 9; }
+        }
+    } catch error semver.Error { return 10; }
+
+    // Rejected syntax and leading zeroes.
+    if semver_status("") != 1 { return 11; }
+    if semver_status("1") != 2 { return 12; }
+    if semver_status("1.2") != 2 { return 13; }
+    if semver_status("1.2.3.4") != 2 { return 14; }
+    if semver_status("1..3") != 2 { return 15; }
+    if semver_status("01.0.0") != 2 { return 16; }
+    if semver_status("1.00.0") != 2 { return 17; }
+    if semver_status("1.0.00") != 2 { return 18; }
+    if semver_status("1.2.x") != 2 { return 19; }
+    if semver_status(" 1.2.3") != 2 { return 20; }
+    if semver_status("1.2.3 ") != 2 { return 21; }
+    if semver_status("1.2.3-01") != 3 { return 22; }
+    if semver_status("1.2.3-00") != 3 { return 23; }
+    if semver_status("1.2.3-1.01") != 3 { return 24; }
+    if semver_status("1.2.3-") != 3 { return 25; }
+    if semver_status("1.2.3-alpha..1") != 3 { return 26; }
+    if semver_status("1.2.3-alpha_beta") != 3 { return 27; }
+    if semver_status("1.2.3+") != 4 { return 28; }
+    if semver_status("1.2.3+build_meta") != 4 { return 29; }
+    if semver_status("1.2.3+build..1") != 4 { return 30; }
+    if semver_status("18446744073709551616.0.0") != 2 { return 31; }
+    return 0;
+}
+
+func check_semver_compare() i32 {
+    // semver.org section 11 precedence chain.
+    let chain Vec[string] = [
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta",
+        "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+        "1.0.0-rc.1", "1.0.0",
+    ];
+    for var index usize = 0; index + 1 < vec.len(chain); index += 1 {
+        if semver_order(chain[index],chain[index+1]) != -1 { return 1 + i32(index); }
+        if semver_order(chain[index+1],chain[index]) != 1 { return 20 + i32(index); }
+    }
+    if semver_order("1.0.0-alpha","1.0.0-alpha") != 0 { return 40; }
+    if semver_order("1.0.0-alpha","1.0.0-alpha.0") != -1 { return 41; }
+    if semver_order("1.0.0-alpha.0","1.0.0-alpha") != 1 { return 42; }
+    if semver_order("1.0.0-1","1.0.0-2") != -1 { return 43; }
+    if semver_order("1.0.0-2","1.0.0-10") != -1 { return 44; }
+    if semver_order("1.0.0-10","1.0.0-2") != 1 { return 45; }
+    if semver_order("1.0.0-1","1.0.0-alpha") != -1 { return 46; }
+    if semver_order("1.0.0-alpha","1.0.0-1") != 1 { return 47; }
+    if semver_order("1.0.0-alpha","1.0.0-beta") != -1 { return 48; }
+    if semver_order("1.0.0-beta","1.0.0-alpha") != 1 { return 49; }
+    if semver_order("2.0.0","1.99.99") != 1 { return 50; }
+    if semver_order("1.2.0","1.1.99") != 1 { return 51; }
+    if semver_order("1.2.3","1.2.2") != 1 { return 52; }
+
+    // Build metadata is ignored by compare/equals, compared by equals_exact.
+    if semver_order("1.0.0+build.1","1.0.0+build.2") != 0 { return 53; }
+    if semver_order("1.0.0","1.0.0+build") != 0 { return 54; }
+    if semver_order("1.0.0-alpha+1","1.0.0-alpha+2") != 0 { return 55; }
+    if semver_exact("1.0.0+build.1","1.0.0+build.1") != 1 { return 56; }
+    if semver_exact("1.0.0+build.1","1.0.0+build.2") != 0 { return 57; }
+    if semver_exact("1.0.0","1.0.0+build") != 0 { return 58; }
+    if semver_exact("1.0.0+a.b","1.0.0+a.b") != 1 { return 59; }
+    if semver_exact("1.0.0+a.b","1.0.0+b.a") != 0 { return 60; }
+    // Numeric prerelease identifiers are arbitrary-length unsigned integers.
+    if semver_order("1.0.0-18446744073709551616","1.0.0-18446744073709551617") != -1 { return 61; }
+    if semver_order("1.0.0-99999999999999999999","1.0.0-18446744073709551615") != 1 { return 62; }
+    return 0;
+}
+
+func check_semver_requirements() i32 {
+    // Exact and relational comparators.
+    if !version_matches("1.2.3","1.2.3") { return 1; }
+    if !version_matches("=1.2.3","1.2.3") { return 2; }
+    if !version_matches("1.2.3","1.2.3+build.9") { return 3; }
+    if !version_misses("1.2.3","1.2.4") { return 4; }
+    if !version_misses("=1.2.3","1.2.3-alpha") { return 5; }
+    if !version_matches(">1.2.3","1.2.4") { return 6; }
+    if !version_misses(">1.2.3","1.2.3") { return 7; }
+    if !version_matches(">=1.2.3","1.2.3") { return 8; }
+    if !version_misses(">=1.2.3","1.2.2") { return 9; }
+    if !version_matches("<2.0.0","1.9.9") { return 10; }
+    if !version_misses("<2.0.0","2.0.0") { return 11; }
+    if !version_matches("<=2.0.0","2.0.0") { return 12; }
+    if !version_misses("<=2.0.0","2.0.1") { return 13; }
+
+    // Partial exact versions behave like npm wildcard ranges.
+    if !version_matches("1.2","1.2.9") { return 14; }
+    if !version_misses("1.2","1.3.0") { return 15; }
+    if !version_matches("1","1.9.9") { return 16; }
+    if !version_misses("1","2.0.0") { return 17; }
+    if !version_matches(">1.2","1.3.0") { return 18; }
+    if !version_misses(">1.2","1.2.9") { return 19; }
+    if !version_matches("<=1.2","1.2.9") { return 20; }
+    if !version_misses("<=1.2","1.3.0") { return 21; }
+
+    // Caret.
+    if !version_matches("^1.2.3","1.2.3") { return 22; }
+    if !version_matches("^1.2.3","1.9.9") { return 23; }
+    if !version_misses("^1.2.3","2.0.0") { return 24; }
+    if !version_misses("^1.2.3","1.2.2") { return 25; }
+    if !version_matches("^0.2.3","0.2.9") { return 26; }
+    if !version_misses("^0.2.3","0.3.0") { return 27; }
+    if !version_matches("^0.0.3","0.0.3") { return 28; }
+    if !version_misses("^0.0.3","0.0.4") { return 29; }
+    if !version_matches("^0.0.0","0.0.0") { return 30; }
+    if !version_misses("^0.0.0","0.0.1") { return 31; }
+    if !version_matches("^1.2","1.2.0") { return 32; }
+    if !version_misses("^1.2","2.0.0") { return 33; }
+    if !version_matches("^0.2","0.2.1") { return 34; }
+    if !version_misses("^0.2","0.3.0") { return 35; }
+    if !version_matches("^0","0.9.9") { return 36; }
+    if !version_misses("^0","1.0.0") { return 37; }
+    if !version_matches("^1","1.9.9") { return 38; }
+    if !version_misses("^1","2.0.0") { return 39; }
+
+    // Tilde.
+    if !version_matches("~1.2.3","1.2.9") { return 40; }
+    if !version_misses("~1.2.3","1.3.0") { return 41; }
+    if !version_matches("~1.2","1.2.0") { return 42; }
+    if !version_misses("~1.2","1.3.0") { return 43; }
+    if !version_matches("~1","1.9.9") { return 44; }
+    if !version_misses("~1","2.0.0") { return 45; }
+    if !version_matches("~0","0.9.9") { return 46; }
+    if !version_misses("~0","1.0.0") { return 47; }
+
+    // Wildcards.
+    if !version_matches("*","0.0.1") { return 48; }
+    if !version_matches("*","9.9.9") { return 49; }
+    if !version_misses("*","1.0.0-alpha") { return 50; }
+    if !version_matches("1.*","1.9.9") { return 51; }
+    if !version_misses("1.*","2.0.0") { return 52; }
+    if !version_matches("1.x","1.0.0") { return 53; }
+    if !version_matches("1.2.*","1.2.9") { return 54; }
+    if !version_misses("1.2.*","1.3.0") { return 55; }
+    if !version_matches("1.2.x","1.2.0") { return 56; }
+
+    // AND clauses with commas or whitespace, OR clauses, mixed.
+    if !version_matches(">=1.0.0, <2.0.0","1.5.0") { return 57; }
+    if !version_misses(">=1.0.0, <2.0.0","2.0.0") { return 58; }
+    if !version_matches(">=1.0.0 <2.0.0","1.0.0") { return 59; }
+    if !version_misses(">=1.0.0 <2.0.0","0.9.9") { return 60; }
+    if !version_matches(">= 1.0.0","1.0.0") { return 61; }
+    if !version_matches("^1.2 || ^2.0","2.9.9") { return 62; }
+    if !version_matches("^1.2 || ^2.0","1.9.9") { return 63; }
+    if !version_misses("^1.2 || ^2.0","3.0.0") { return 64; }
+    if !version_matches("^1.2.3 || >=3.0.0, <4.0.0","3.5.0") { return 65; }
+    if !version_misses("^1.2.3 || >=3.0.0, <4.0.0","4.0.0") { return 66; }
+
+    // Prerelease gating: an anchor on the same (major, minor, patch) tuple.
+    if !version_matches(">=1.2.3-alpha","1.2.3-beta") { return 67; }
+    if !version_matches(">=1.2.3-alpha","1.2.3") { return 68; }
+    if !version_matches(">=1.2.3-alpha","1.2.4") { return 69; }
+    if !version_misses(">=1.2.3-alpha","1.2.4-beta") { return 70; }
+    if !version_matches("^1.2.3-alpha","1.2.3-beta") { return 71; }
+    if !version_misses("^1.2.3-alpha","1.2.4-beta") { return 72; }
+    if !version_matches("^1.2.3-alpha","1.2.4") { return 73; }
+    if !version_misses(">=1.0.0","1.5.0-alpha") { return 74; }
+    if !version_misses(">=1.0.0-alpha","1.5.0-alpha") { return 75; }
+    if !version_matches("^1.2.3-alpha || ^2.0.0","1.2.3-beta") { return 76; }
+    if !version_misses("^1.2.3-alpha || ^2.0.0","1.2.4-beta") { return 77; }
+    if !version_misses("<2.0.0","2.0.0-alpha") { return 78; }
+    if !version_matches("<2.0.0-beta","2.0.0-alpha") { return 79; }
+
+    // Invalid requirements.
+    if !requirement_rejected("") { return 80; }
+    if !requirement_rejected("   ") { return 81; }
+    if !requirement_rejected("nonsense") { return 82; }
+    if !requirement_rejected("^") { return 83; }
+    if !requirement_rejected("~") { return 84; }
+    if !requirement_rejected(">=") { return 85; }
+    if !requirement_rejected("^1.2.3 ||") { return 86; }
+    if !requirement_rejected("1.2.3 - 2.0.0") { return 87; }
+    if !requirement_rejected("1.*.3") { return 88; }
+    if !requirement_rejected(">=1.0.0+build") { return 89; }
+    if !requirement_rejected("01.2.3") { return 90; }
+    if !requirement_rejected("^1.2.3_alpha") { return 91; }
+    if !requirement_rejected("1.2.3-01") { return 92; }
+    if !requirement_rejected("x.1") { return 93; }
+    if !requirement_rejected(",1.2.3") { return 94; }
+    if !requirement_rejected("1.2.3,") { return 95; }
+    if !requirement_rejected("1.2.3,,2.0.0") { return 96; }
+    if !requirement_rejected("1.2.3, ,2.0.0") { return 97; }
+    return 0;
+}
+
+func main() i32 {
+    let sha = check_sha512();
+    if sha != 0 { return 1000 + sha; }
+    let hmac = check_hmac_sha512();
+    if hmac != 0 { return 2000 + hmac; }
+    let hkdf = check_hkdf();
+    if hkdf != 0 { return 3000 + hkdf; }
+    let pbkdf2 = check_pbkdf2();
+    if pbkdf2 != 0 { return 4000 + pbkdf2; }
+    let uuid_static = check_uuid_static();
+    if uuid_static != 0 { return 5000 + uuid_static; }
+    let uuid_live = check_uuid_live();
+    if uuid_live != 0 { return 6000 + uuid_live; }
+    let semver_parse = check_semver_parse();
+    if semver_parse != 0 { return 7000 + semver_parse; }
+    let semver_compare = check_semver_compare();
+    if semver_compare != 0 { return 8000 + semver_compare; }
+    let semver_requirements = check_semver_requirements();
+    if semver_requirements != 0 { return 9000 + semver_requirements; }
+    return 0;
+}

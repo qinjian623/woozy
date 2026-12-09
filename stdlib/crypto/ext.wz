@@ -1,0 +1,358 @@
+// SHA-512, HMAC-SHA512, HKDF-SHA256 and PBKDF2-HMAC-SHA256.
+//
+// SHA-512 follows FIPS 180-4 with the 128-byte block size and the 128-bit
+// message length split into (len_hi, len_lo). sha512_update streams input into
+// the state, and sha512_finalize leaves the caller's state untouched: the
+// padding is applied to a private copy of the buffer and chaining values.
+// HMAC-SHA512 follows RFC 2104 / RFC 4231 and hashes keys longer than the
+// 128-byte block first; keys shorter than, equal to and longer than the block
+// size are all supported.
+//
+// HKDF-SHA256 follows RFC 5869 and PBKDF2-HMAC-SHA256 follows RFC 2898 /
+// RFC 8018. Both return raw bytes and reject invalid parameters with
+// KdfError. The module is pure Woozy and reuses sha256/hmac_sha256 from the
+// sibling crypto.wz file in this package.
+package crypto;
+
+import "std/hex" as hex;
+import "std/vec" as vec;
+
+pub enum KdfError {
+    // InvalidLength also covers an expand request above 255 hash blocks and a
+    // PRK shorter than one SHA-256 output (32 bytes).
+    InvalidLength;
+    InvalidIterations;
+}
+
+const SHA512_BLOCK_SIZE usize = 128;
+const SHA512_OUTPUT_SIZE usize = 64;
+const SHA256_OUTPUT_SIZE usize = 32;
+const HKDF_MAX_BLOCKS usize = 255;
+const HKDF_MAX_LENGTH usize = HKDF_MAX_BLOCKS * SHA256_OUTPUT_SIZE;
+const SHA512_LENGTH_OFFSET usize = SHA512_BLOCK_SIZE - 16;
+const PBKDF2_SHA256_MAX_DK_LEN u64 = 4294967295 * 32;
+
+pub struct Sha512 {
+    pub h Vec[u64];
+    pub buffer Vec[u8];
+    pub buffer_len usize;
+    pub len_hi u64;
+    pub len_lo u64;
+}
+
+func sha512_state() Sha512 {
+    return Sha512(
+        h: [
+            0x6a09e667f3bcc908, 0xbb67ae8584caa73b,
+            0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+            0x510e527fade682d1, 0x9b05688c2b3e6c1f,
+            0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+        ],
+        buffer: vec.make[u8](SHA512_BLOCK_SIZE,0),
+        buffer_len: 0,
+        len_hi: 0,
+        len_lo: 0);
+}
+
+pub func sha512_new() Sha512 {
+    return sha512_state();
+}
+
+func rotr64(value u64, count u64) u64 {
+    return (value >> count) | (value << (64 - count));
+}
+
+// sha512_compress processes the 128-byte block already stored in state.buffer.
+func sha512_compress(state inout Sha512, offset usize) {
+    let constants Vec[u64] = [
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    ];
+    var schedule = vec.make[u64](80,0);
+    for var index usize = 0; index < 16; index += 1 {
+        let base = offset + index * 8;
+        schedule[index] = (u64(state.buffer[base]) << 56) |
+                          (u64(state.buffer[base + 1]) << 48) |
+                          (u64(state.buffer[base + 2]) << 40) |
+                          (u64(state.buffer[base + 3]) << 32) |
+                          (u64(state.buffer[base + 4]) << 24) |
+                          (u64(state.buffer[base + 5]) << 16) |
+                          (u64(state.buffer[base + 6]) << 8) |
+                          u64(state.buffer[base + 7]);
+    }
+    for var index usize = 16; index < 80; index += 1 {
+        let x = schedule[index - 15];
+        let y = schedule[index - 2];
+        let s0 = rotr64(x,1) ^ rotr64(x,8) ^ (x >> 7);
+        let s1 = rotr64(y,19) ^ rotr64(y,61) ^ (y >> 6);
+        schedule[index] = schedule[index - 16] + s0 + schedule[index - 7] + s1;
+    }
+
+    var a = state.h[0];
+    var b = state.h[1];
+    var c = state.h[2];
+    var d = state.h[3];
+    var e = state.h[4];
+    var f = state.h[5];
+    var g = state.h[6];
+    var t = state.h[7];
+    for var index usize = 0; index < 80; index += 1 {
+        let s1 = rotr64(e,14) ^ rotr64(e,18) ^ rotr64(e,41);
+        let choose = (e & f) ^ ((~e) & g);
+        let temp1 = t + s1 + choose + constants[index] + schedule[index];
+        let s0 = rotr64(a,28) ^ rotr64(a,34) ^ rotr64(a,39);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0 + majority;
+        t = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+    state.h[0] += a;
+    state.h[1] += b;
+    state.h[2] += c;
+    state.h[3] += d;
+    state.h[4] += e;
+    state.h[5] += f;
+    state.h[6] += g;
+    state.h[7] += t;
+}
+
+pub func sha512_update(state inout Sha512, data Vec[u8]) {
+    let length = vec.len(data);
+    // The 128-bit bit count is (len_hi, len_lo). length >> 61 supplies the
+    // high bits that a 64-bit multiply by 8 would otherwise discard.
+    let bits = u64(length) * 8;
+    let high_bits = u64(length) >> 61;
+    let previous = state.len_lo;
+    state.len_lo += bits;
+    var carry u64 = 0;
+    if state.len_lo < previous { carry = 1; }
+    state.len_hi += high_bits + carry;
+
+    var index usize = 0;
+    for index < length {
+        var take = length - index;
+        let space = SHA512_BLOCK_SIZE - state.buffer_len;
+        if take > space { take = space; }
+        for var offset usize = 0; offset < take; offset += 1 {
+            state.buffer[state.buffer_len + offset] = data[index + offset];
+        }
+        state.buffer_len += take;
+        index += take;
+        if state.buffer_len == SHA512_BLOCK_SIZE {
+            sha512_compress(inout state,0);
+            state.buffer_len = 0;
+        }
+    }
+}
+
+// sha512_finalize returns the 64-byte digest. The input state is not changed:
+// the final block is padded in a fresh copy of buffer and h.
+pub func sha512_finalize(state Sha512) Vec[u8] {
+    var copy = Sha512(
+        h: vec.make[u64](8,0),
+        buffer: vec.make[u8](SHA512_BLOCK_SIZE,0),
+        buffer_len: state.buffer_len,
+        len_hi: state.len_hi,
+        len_lo: state.len_lo);
+    for var index usize = 0; index < 8; index += 1 {
+        copy.h[index] = state.h[index];
+    }
+    for var index usize = 0; index < SHA512_BLOCK_SIZE; index += 1 {
+        copy.buffer[index] = state.buffer[index];
+    }
+
+    let used = copy.buffer_len;
+    copy.buffer[used] = 0x80;
+    var index = used + 1;
+    if index > SHA512_LENGTH_OFFSET {
+        for var offset usize = index; offset < SHA512_BLOCK_SIZE; offset += 1 {
+            copy.buffer[offset] = 0;
+        }
+        sha512_compress(inout copy,0);
+        for var offset usize = 0; offset < SHA512_BLOCK_SIZE; offset += 1 {
+            copy.buffer[offset] = 0;
+        }
+    } else {
+        for var offset usize = index; offset < SHA512_LENGTH_OFFSET; offset += 1 {
+            copy.buffer[offset] = 0;
+        }
+    }
+    for var byte_index usize = 0; byte_index < 8; byte_index += 1 {
+        let shift = u64(7 - byte_index) * 8;
+        copy.buffer[SHA512_LENGTH_OFFSET + byte_index] = u8((copy.len_hi >> shift) & 0xff);
+        copy.buffer[SHA512_LENGTH_OFFSET + 8 + byte_index] = u8((copy.len_lo >> shift) & 0xff);
+    }
+    sha512_compress(inout copy,0);
+
+    var output = vec.make[u8](SHA512_OUTPUT_SIZE,0);
+    for var word usize = 0; word < 8; word += 1 {
+        let value = copy.h[word];
+        for var byte_index usize = 0; byte_index < 8; byte_index += 1 {
+            let shift = u64(7 - byte_index) * 8;
+            output[word * 8 + byte_index] = u8((value >> shift) & 0xff);
+        }
+    }
+    return output;
+}
+
+pub func sha512(data Vec[u8]) Vec[u8] {
+    var state = sha512_new();
+    sha512_update(inout state,data);
+    return sha512_finalize(state);
+}
+
+pub func sha512_hex(data Vec[u8]) string {
+    return hex.encode(sha512(data));
+}
+
+pub func hmac_sha512(key Vec[u8], message Vec[u8]) Vec[u8] {
+    var block = vec.make[u8](SHA512_BLOCK_SIZE,0);
+    if vec.len(key) > SHA512_BLOCK_SIZE {
+        let hashed_key = sha512(key);
+        for var index usize = 0; index < SHA512_OUTPUT_SIZE; index += 1 {
+            block[index] = hashed_key[index];
+        }
+    } else {
+        for var index usize = 0; index < vec.len(key); index += 1 {
+            block[index] = key[index];
+        }
+    }
+
+    var inner = vec.make[u8](SHA512_BLOCK_SIZE + vec.len(message),0);
+    for var index usize = 0; index < SHA512_BLOCK_SIZE; index += 1 {
+        inner[index] = block[index] ^ 0x36;
+    }
+    for var index usize = 0; index < vec.len(message); index += 1 {
+        inner[SHA512_BLOCK_SIZE + index] = message[index];
+    }
+    let inner_hash = sha512(inner);
+
+    var outer = vec.make[u8](SHA512_BLOCK_SIZE + SHA512_OUTPUT_SIZE,0);
+    for var index usize = 0; index < SHA512_BLOCK_SIZE; index += 1 {
+        outer[index] = block[index] ^ 0x5c;
+    }
+    for var index usize = 0; index < SHA512_OUTPUT_SIZE; index += 1 {
+        outer[SHA512_BLOCK_SIZE + index] = inner_hash[index];
+    }
+    return sha512(outer);
+}
+
+pub func hmac_sha512_hex(key Vec[u8], message Vec[u8]) string {
+    return hex.encode(hmac_sha512(key,message));
+}
+
+// hkdf_extract_sha256 implements RFC 5869 section 2.2. An empty salt is
+// replaced by HashLen (32) zero bytes before calling HMAC-SHA256.
+pub func hkdf_extract_sha256(salt Vec[u8], ikm Vec[u8]) Vec[u8] {
+    var actual_salt = salt;
+    if vec.len(actual_salt) == 0 {
+        actual_salt = vec.make[u8](SHA256_OUTPUT_SIZE,0);
+    }
+    return hmac_sha256(actual_salt,ikm);
+}
+
+// hkdf_expand_sha256 implements RFC 5869 section 2.3. length may be zero, but
+// it must not exceed 255 * 32 = 8160 bytes, and prk must be at least one
+// SHA-256 output (32 bytes).
+pub func hkdf_expand_sha256(prk Vec[u8], info Vec[u8], length usize) Vec[u8] throws KdfError {
+    if length > HKDF_MAX_LENGTH { throw KdfError.InvalidLength; }
+    if vec.len(prk) < SHA256_OUTPUT_SIZE { throw KdfError.InvalidLength; }
+    var output = vec.empty[u8]();
+    if length == 0 { return output; }
+
+    var previous = vec.empty[u8]();
+    let blocks = (length + SHA256_OUTPUT_SIZE - 1) / SHA256_OUTPUT_SIZE;
+    for var block_index usize = 0; block_index < blocks; block_index += 1 {
+        var input = vec.make[u8](vec.len(previous) + vec.len(info) + 1,0);
+        for var index usize = 0; index < vec.len(previous); index += 1 {
+            input[index] = previous[index];
+        }
+        for var index usize = 0; index < vec.len(info); index += 1 {
+            input[vec.len(previous) + index] = info[index];
+        }
+        input[vec.len(input) - 1] = u8(block_index + 1);
+        previous = hmac_sha256(prk,input);
+        var take = vec.len(previous);
+        if vec.len(output) + take > length { take = length - vec.len(output); }
+        for var index usize = 0; index < take; index += 1 {
+            vec.push(output,previous[index]);
+        }
+    }
+    return output;
+}
+
+pub func hkdf_sha256(salt Vec[u8], ikm Vec[u8], info Vec[u8], length usize) Vec[u8] throws KdfError {
+    let prk = hkdf_extract_sha256(salt,ikm);
+    return hkdf_expand_sha256(prk,info,length);
+}
+
+// pbkdf2_hmac_sha256 implements RFC 2898 / RFC 8018 with HMAC-SHA256. The
+// iteration count and output length must be positive. Output blocks use the
+// big-endian 32-bit block index required by PBKDF2.
+pub func pbkdf2_hmac_sha256(password Vec[u8], salt Vec[u8], iterations u32, dk_len usize) Vec[u8] throws KdfError {
+    if iterations == 0 { throw KdfError.InvalidIterations; }
+    if dk_len == 0 || u64(dk_len) > PBKDF2_SHA256_MAX_DK_LEN {
+        throw KdfError.InvalidLength;
+    }
+
+    // dk_len is now in [1, (2^32 - 1) * 32], so this block count is at most
+    // 2^32 - 1 and the subtraction cannot underflow or wrap.
+    let blocks = ((dk_len - 1) / SHA256_OUTPUT_SIZE) + 1;
+    var output = vec.empty[u8]();
+    for var block usize = 0; block < blocks; block += 1 {
+        let index = block + 1;
+        var seed = vec.make[u8](vec.len(salt) + 4,0);
+        for var offset usize = 0; offset < vec.len(salt); offset += 1 {
+            seed[offset] = salt[offset];
+        }
+        seed[vec.len(salt)] = u8((index >> 24) & 0xff);
+        seed[vec.len(salt) + 1] = u8((index >> 16) & 0xff);
+        seed[vec.len(salt) + 2] = u8((index >> 8) & 0xff);
+        seed[vec.len(salt) + 3] = u8(index & 0xff);
+
+        var current = hmac_sha256(password,seed);
+        var accumulated = vec.make[u8](SHA256_OUTPUT_SIZE,0);
+        for var offset usize = 0; offset < SHA256_OUTPUT_SIZE; offset += 1 {
+            accumulated[offset] = current[offset];
+        }
+        var round u32 = 1;
+        for round < iterations {
+            current = hmac_sha256(password,current);
+            for var offset usize = 0; offset < SHA256_OUTPUT_SIZE; offset += 1 {
+                accumulated[offset] ^= current[offset];
+            }
+            round += 1;
+        }
+
+        var take = SHA256_OUTPUT_SIZE;
+        if vec.len(output) + take > dk_len { take = dk_len - vec.len(output); }
+        for var offset usize = 0; offset < take; offset += 1 {
+            vec.push(output,accumulated[offset]);
+        }
+    }
+    return output;
+}

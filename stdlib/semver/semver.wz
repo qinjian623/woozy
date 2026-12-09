@@ -1,0 +1,607 @@
+// Semantic Versioning 2.0.0 parsing, precedence and version requirements.
+//
+// parse accepts the strict grammar MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD].
+// Numeric components and numeric prerelease identifiers must not have leading
+// zeroes ("0" is allowed); build identifiers may have them. Identifiers are
+// ASCII [0-9A-Za-z-] and must not be empty. compare implements the precedence
+// rules of semver.org section 11 and ignores build metadata; equals_exact also
+// compares build metadata.
+//
+// parse_req supports exact comparators, >, >=, <, <=, caret (^), tilde (~),
+// wildcards (*, x, X), comma or whitespace separated AND clauses and "||" OR
+// clauses. Caret and tilde accept partial versions. A version with a
+// prerelease tag only matches an AND clause when at least one comparator in
+// that clause carries a prerelease tag on the same (major, minor, patch)
+// tuple; this is the Cargo/npm prerelease gate. Build metadata in a
+// requirement is rejected because it has no effect on matching.
+package semver;
+
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const MISSING usize = ~usize(0);
+const MAX_U64 u64 = 0xFFFFFFFFFFFFFFFF;
+
+pub enum Error {
+    Empty;
+    InvalidVersion(value string);
+    InvalidPrerelease(value string);
+    InvalidBuild(value string);
+    InvalidRequirement(value string);
+}
+
+pub struct Version {
+    pub major u64;
+    pub minor u64;
+    pub patch u64;
+    pub prerelease Vec[string];
+    pub build Vec[string];
+}
+
+enum Operator { Equal; Greater; GreaterEqual; Less; LessEqual; }
+
+struct Comparator {
+    op Operator;
+    version Version;
+}
+
+struct Clause {
+    comparators Vec[Comparator];
+    anchors Vec[Version];
+}
+
+pub struct Requirement {
+    clauses Vec[Clause];
+}
+
+struct Partial {
+    major u64;
+    minor u64;
+    patch u64;
+    has_major bool;
+    has_minor bool;
+    has_patch bool;
+    prerelease Vec[string];
+}
+
+func find_byte(value string, target u8, start usize) usize {
+    let length = text.byte_len(value);
+    for var index usize = start; index < length; index += 1 {
+        if text.byte_at(value,index) == target { return index; }
+    }
+    return MISSING;
+}
+
+func find_byte_between(value string, target u8, start usize, end usize) usize {
+    for var index usize = start; index < end; index += 1 {
+        if text.byte_at(value,index) == target { return index; }
+    }
+    return MISSING;
+}
+
+func slice_text(value string, first usize, end usize) string {
+    if first >= end { return ""; }
+    return text.compact_byte_slice(value, first, end);
+}
+
+func all_digits(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(value,index);
+        if byte < 48 || byte > 57 { return false; }
+    }
+    return true;
+}
+
+func identifier_byte(byte u8) bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) || byte == 45;
+}
+
+func numeric_identifier(value string) bool {
+    return all_digits(value);
+}
+
+func compare_text(left string, right string) i32 {
+    let left_length = text.byte_len(left);
+    let right_length = text.byte_len(right);
+    var limit = left_length;
+    if right_length < limit { limit = right_length; }
+    for var index usize = 0; index < limit; index += 1 {
+        let a = text.byte_at(left,index);
+        let b = text.byte_at(right,index);
+        if a < b { return -1; }
+        if a > b { return 1; }
+    }
+    if left_length < right_length { return -1; }
+    if left_length > right_length { return 1; }
+    return 0;
+}
+
+func compare_numeric_identifier(left string, right string) i32 {
+    let left_length = text.byte_len(left);
+    let right_length = text.byte_len(right);
+    if left_length < right_length { return -1; }
+    if left_length > right_length { return 1; }
+    return compare_text(left,right);
+}
+
+func parse_u64_component(value string, whole string) u64 throws Error {
+    var result u64 = 0;
+    let length = text.byte_len(value);
+    for var index usize = 0; index < length; index += 1 {
+        let digit = u64(text.byte_at(value,index) - 48);
+        if result > (MAX_U64 - digit) / 10 { throw Error.InvalidVersion(whole); }
+        result = result * 10 + digit;
+    }
+    return result;
+}
+
+func parse_identifiers(value string, build bool, whole string) Vec[string] throws Error {
+    let parts = text.split(value, ".");
+    var result = vec.empty[string]();
+    for part in parts {
+        let length = text.byte_len(part);
+        if length == 0 {
+            if build { throw Error.InvalidBuild(whole); }
+            throw Error.InvalidPrerelease(whole);
+        }
+        for var index usize = 0; index < length; index += 1 {
+            let byte = text.byte_at(part,index);
+            if !identifier_byte(byte) {
+                if build { throw Error.InvalidBuild(whole); }
+                throw Error.InvalidPrerelease(whole);
+            }
+        }
+        if !build && numeric_identifier(part) && length > 1 &&
+           text.byte_at(part,0) == 48 {
+            throw Error.InvalidPrerelease(whole);
+        }
+        vec.push(result,part);
+    }
+    return result;
+}
+
+pub func parse(input string) Version throws Error {
+    let length = text.byte_len(input);
+    if length == 0 { throw Error.Empty; }
+
+    var core_end = length;
+    var build = vec.empty[string]();
+    let plus = find_byte(input,43,0);
+    if plus != MISSING {
+        core_end = plus;
+        let build_text = slice_text(input,plus + 1,length);
+        if text.byte_len(build_text) == 0 { throw Error.InvalidBuild(input); }
+        build = parse_identifiers(build_text,true,input);
+    }
+
+    var version_end = core_end;
+    var prerelease = vec.empty[string]();
+    let dash = find_byte_between(input,45,0,core_end);
+    if dash != MISSING {
+        version_end = dash;
+        let prerelease_text = slice_text(input,dash + 1,core_end);
+        if text.byte_len(prerelease_text) == 0 { throw Error.InvalidPrerelease(input); }
+        prerelease = parse_identifiers(prerelease_text,false,input);
+    }
+
+    let core = slice_text(input,0,version_end);
+    let parts = text.split(core, ".");
+    if vec.len(parts) != 3 { throw Error.InvalidVersion(input); }
+    var numbers Vec[u64] = vec.make[u64](3,0);
+    for var index usize = 0; index < 3; index += 1 {
+        let part = parts[index];
+        if !all_digits(part) { throw Error.InvalidVersion(input); }
+        if text.byte_len(part) > 1 && text.byte_at(part,0) == 48 {
+            throw Error.InvalidVersion(input);
+        }
+        numbers[index] = parse_u64_component(part,input);
+    }
+    return Version(
+        major: numbers[0], minor: numbers[1], patch: numbers[2],
+        prerelease: prerelease, build: build);
+}
+
+pub func format(version Version) string {
+    var out = strconv.format_u64(version.major) + "." +
+        strconv.format_u64(version.minor) + "." +
+        strconv.format_u64(version.patch);
+    if vec.len(version.prerelease) > 0 {
+        out += "-" + text.join(version.prerelease,".");
+    }
+    if vec.len(version.build) > 0 {
+        out += "+" + text.join(version.build,".");
+    }
+    return out;
+}
+
+func compare_prerelease(left Vec[string], right Vec[string]) i32 {
+    let left_length = vec.len(left);
+    let right_length = vec.len(right);
+    if left_length == 0 && right_length == 0 { return 0; }
+    if left_length == 0 { return 1; }
+    if right_length == 0 { return -1; }
+
+    var limit = left_length;
+    if right_length < limit { limit = right_length; }
+    for var index usize = 0; index < limit; index += 1 {
+        let a = left[index];
+        let b = right[index];
+        let a_numeric = numeric_identifier(a);
+        let b_numeric = numeric_identifier(b);
+        if a_numeric && b_numeric {
+            let order = compare_numeric_identifier(a,b);
+            if order != 0 { return order; }
+        } else if a_numeric {
+            return -1;
+        } else if b_numeric {
+            return 1;
+        } else {
+            let order = compare_text(a,b);
+            if order != 0 { return order; }
+        }
+    }
+    if left_length < right_length { return -1; }
+    if left_length > right_length { return 1; }
+    return 0;
+}
+
+pub func compare(left Version, right Version) i32 {
+    if left.major < right.major { return -1; }
+    if left.major > right.major { return 1; }
+    if left.minor < right.minor { return -1; }
+    if left.minor > right.minor { return 1; }
+    if left.patch < right.patch { return -1; }
+    if left.patch > right.patch { return 1; }
+    return compare_prerelease(left.prerelease,right.prerelease);
+}
+
+pub func equals(left Version, right Version) bool {
+    return compare(left,right) == 0;
+}
+
+func same_identifiers(left Vec[string], right Vec[string]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+pub func equals_exact(left Version, right Version) bool {
+    if !equals(left,right) { return false; }
+    return same_identifiers(left.build,right.build);
+}
+
+func empty_version() Version {
+    return Version(major: 0, minor: 0, patch: 0,
+        prerelease: vec.empty[string](), build: vec.empty[string]());
+}
+
+func bound_version(major u64, minor u64, patch u64, prerelease Vec[string]) Version {
+    return Version(major: major, minor: minor, patch: patch,
+        prerelease: prerelease, build: vec.empty[string]());
+}
+
+func is_wildcard(value string) bool {
+    return value == "*" || value == "x" || value == "X";
+}
+
+func is_bare_operator(value string) bool {
+    return value == ">" || value == ">=" || value == "<" ||
+        value == "<=" || value == "=" || value == "^" || value == "~";
+}
+
+// parse_partial parses a version or a partial version inside a requirement.
+// Missing components are allowed, and the wildcard spelling marks a component
+// and every later component as absent.
+func parse_partial(value string, whole string) Partial throws Error {
+    if text.byte_len(value) == 0 { throw Error.InvalidRequirement(whole); }
+    if find_byte(value,43,0) != MISSING { throw Error.InvalidRequirement(whole); }
+
+    var core_end = text.byte_len(value);
+    var prerelease = vec.empty[string]();
+    let dash = find_byte(value,45,0);
+    if dash != MISSING {
+        core_end = dash;
+        let prerelease_text = slice_text(value,dash + 1,text.byte_len(value));
+        if text.byte_len(prerelease_text) == 0 {
+            throw Error.InvalidRequirement(whole);
+        }
+        prerelease = parse_identifiers(prerelease_text,false,whole);
+    }
+
+    let core = slice_text(value,0,core_end);
+    let parts = text.split(core, ".");
+    let count = vec.len(parts);
+    if count == 0 || count > 3 { throw Error.InvalidRequirement(whole); }
+
+    var result = Partial(major: 0, minor: 0, patch: 0,
+        has_major: false, has_minor: false, has_patch: false,
+        prerelease: prerelease);
+    var wildcard_seen = false;
+    for var index usize = 0; index < count; index += 1 {
+        let part = parts[index];
+        if is_wildcard(part) {
+            wildcard_seen = true;
+            continue;
+        }
+        if wildcard_seen || !all_digits(part) {
+            throw Error.InvalidRequirement(whole);
+        }
+        if text.byte_len(part) > 1 && text.byte_at(part,0) == 48 {
+            throw Error.InvalidRequirement(whole);
+        }
+        let number = parse_u64_component(part,whole);
+        if index == 0 {
+            result.major = number;
+            result.has_major = true;
+        } else if index == 1 {
+            result.minor = number;
+            result.has_minor = true;
+        } else {
+            result.patch = number;
+            result.has_patch = true;
+        }
+    }
+    if !result.has_major { throw Error.InvalidRequirement(whole); }
+    return result;
+}
+
+func partial_version(part Partial) Version {
+    var minor u64 = 0;
+    if part.has_minor { minor = part.minor; }
+    var patch u64 = 0;
+    if part.has_patch { patch = part.patch; }
+    return bound_version(part.major,minor,patch,part.prerelease);
+}
+
+func increment(value u64, whole string) u64 throws Error {
+    if value == MAX_U64 { throw Error.InvalidRequirement(whole); }
+    return value + 1;
+}
+
+func add_bound(comparators Vec[Comparator], anchors Vec[Version],
+               op Operator, version Version) {
+    vec.push(comparators, Comparator(op: op, version: version));
+    if vec.len(version.prerelease) > 0 { vec.push(anchors,version); }
+}
+
+func add_range(comparators Vec[Comparator], anchors Vec[Version],
+               lower Version, upper Version) {
+    add_bound(comparators,anchors,Operator.GreaterEqual,lower);
+    add_bound(comparators,anchors,Operator.Less,upper);
+}
+
+func add_exact(part Partial, comparators Vec[Comparator], anchors Vec[Version],
+               whole string) throws Error {
+    let lower = partial_version(part);
+    if part.has_patch {
+        add_bound(comparators,anchors,Operator.Equal,lower);
+        return;
+    }
+    var upper = empty_version();
+    if part.has_minor {
+        upper = bound_version(part.major,increment(part.minor,whole),0,vec.empty[string]());
+    } else {
+        upper = bound_version(increment(part.major,whole),0,0,vec.empty[string]());
+    }
+    add_range(comparators,anchors,lower,upper);
+}
+
+func add_caret(part Partial, comparators Vec[Comparator], anchors Vec[Version],
+               whole string) throws Error {
+    let lower = partial_version(part);
+    var upper = empty_version();
+    if !part.has_minor {
+        upper = bound_version(increment(part.major,whole),0,0,vec.empty[string]());
+    } else if part.major > 0 {
+        upper = bound_version(increment(part.major,whole),0,0,vec.empty[string]());
+    } else if part.minor > 0 {
+        upper = bound_version(0,increment(part.minor,whole),0,vec.empty[string]());
+    } else if part.has_patch {
+        if part.patch > 0 {
+            upper = bound_version(0,0,increment(part.patch,whole),vec.empty[string]());
+        } else {
+            upper = bound_version(0,0,1,vec.empty[string]());
+        }
+    } else {
+        upper = bound_version(0,1,0,vec.empty[string]());
+    }
+    add_range(comparators,anchors,lower,upper);
+}
+
+func add_tilde(part Partial, comparators Vec[Comparator], anchors Vec[Version],
+               whole string) throws Error {
+    let lower = partial_version(part);
+    var upper = empty_version();
+    if part.has_minor {
+        upper = bound_version(part.major,increment(part.minor,whole),0,vec.empty[string]());
+    } else {
+        upper = bound_version(increment(part.major,whole),0,0,vec.empty[string]());
+    }
+    add_range(comparators,anchors,lower,upper);
+}
+
+func add_comparator(part Partial, op Operator,
+                    comparators Vec[Comparator], anchors Vec[Version],
+                    whole string) throws Error {
+    let lower = partial_version(part);
+    switch op {
+        case Operator.Equal: {
+            add_exact(part,comparators,anchors,whole);
+        }
+        case Operator.GreaterEqual: {
+            add_bound(comparators,anchors,Operator.GreaterEqual,lower);
+        }
+        case Operator.Greater: {
+            if part.has_patch {
+                add_bound(comparators,anchors,Operator.Greater,lower);
+            } else if part.has_minor {
+                add_bound(comparators,anchors,Operator.GreaterEqual,
+                    bound_version(part.major,increment(part.minor,whole),0,vec.empty[string]()));
+            } else {
+                add_bound(comparators,anchors,Operator.GreaterEqual,
+                    bound_version(increment(part.major,whole),0,0,vec.empty[string]()));
+            }
+        }
+        case Operator.Less: {
+            add_bound(comparators,anchors,Operator.Less,lower);
+        }
+        case Operator.LessEqual: {
+            if part.has_patch {
+                add_bound(comparators,anchors,Operator.LessEqual,lower);
+            } else if part.has_minor {
+                add_bound(comparators,anchors,Operator.Less,
+                    bound_version(part.major,increment(part.minor,whole),0,vec.empty[string]()));
+            } else {
+                add_bound(comparators,anchors,Operator.Less,
+                    bound_version(increment(part.major,whole),0,0,vec.empty[string]()));
+            }
+        }
+    }
+}
+
+func add_token(token string, comparators Vec[Comparator], anchors Vec[Version],
+               whole string) throws Error {
+    if is_wildcard(token) { return; }
+    let length = text.byte_len(token);
+    if length == 0 { throw Error.InvalidRequirement(whole); }
+    let first = text.byte_at(token,0);
+
+    if first == 94 {
+        let rest = slice_text(token,1,length);
+        let part = parse_partial(rest,whole);
+        add_caret(part,comparators,anchors,whole);
+        return;
+    }
+    if first == 126 {
+        let rest = slice_text(token,1,length);
+        let part = parse_partial(rest,whole);
+        add_tilde(part,comparators,anchors,whole);
+        return;
+    }
+    if first == 62 {
+        if length > 1 && text.byte_at(token,1) == 61 {
+            let part = parse_partial(slice_text(token,2,length),whole);
+            add_comparator(part,Operator.GreaterEqual,comparators,anchors,whole);
+        } else {
+            let part = parse_partial(slice_text(token,1,length),whole);
+            add_comparator(part,Operator.Greater,comparators,anchors,whole);
+        }
+        return;
+    }
+    if first == 60 {
+        if length > 1 && text.byte_at(token,1) == 61 {
+            let part = parse_partial(slice_text(token,2,length),whole);
+            add_comparator(part,Operator.LessEqual,comparators,anchors,whole);
+        } else {
+            let part = parse_partial(slice_text(token,1,length),whole);
+            add_comparator(part,Operator.Less,comparators,anchors,whole);
+        }
+        return;
+    }
+    if first == 61 {
+        let part = parse_partial(slice_text(token,1,length),whole);
+        add_comparator(part,Operator.Equal,comparators,anchors,whole);
+        return;
+    }
+    let part = parse_partial(token,whole);
+    add_comparator(part,Operator.Equal,comparators,anchors,whole);
+}
+
+func reject_empty_comma_fields(value string, whole string) throws Error {
+    if find_byte(value,44,0) == MISSING { return; }
+    let parts = text.split(value,",");
+    for part in parts {
+        if text.byte_len(text.trim(part)) == 0 {
+            throw Error.InvalidRequirement(whole);
+        }
+    }
+}
+
+func parse_clause(value string, whole string) Clause throws Error {
+    reject_empty_comma_fields(value,whole);
+    let spaced = text.replace(value,","," ");
+    let raw = text.split_whitespace(spaced);
+    var tokens = vec.empty[string]();
+    var index usize = 0;
+    for index < vec.len(raw) {
+        if is_bare_operator(raw[index]) {
+            if index + 1 >= vec.len(raw) { throw Error.InvalidRequirement(whole); }
+            vec.push(tokens, raw[index] + raw[index + 1]);
+            index += 2;
+        } else {
+            vec.push(tokens,raw[index]);
+            index += 1;
+        }
+    }
+    if vec.len(tokens) == 0 { throw Error.InvalidRequirement(whole); }
+
+    var comparators = vec.empty[Comparator]();
+    var anchors = vec.empty[Version]();
+    for token in tokens {
+        add_token(token,comparators,anchors,whole);
+    }
+    return Clause(comparators: comparators, anchors: anchors);
+}
+
+func parse_requirement_body(input string) Requirement throws Error {
+    let trimmed = text.trim(input);
+    if text.byte_len(trimmed) == 0 { throw Error.InvalidRequirement(input); }
+    let parts = text.split(trimmed,"||");
+    var clauses = vec.empty[Clause]();
+    for part in parts {
+        let clause_text = text.trim(part);
+        if text.byte_len(clause_text) == 0 { throw Error.InvalidRequirement(input); }
+        vec.push(clauses,parse_clause(clause_text,input));
+    }
+    return Requirement(clauses: clauses);
+}
+
+pub func parse_req(input string) Requirement throws Error {
+    try {
+        return parse_requirement_body(input);
+    } catch error Error {
+        throw Error.InvalidRequirement(input);
+    }
+}
+
+func comparator_matches(comparator Comparator, version Version) bool {
+    let order = compare(version,comparator.version);
+    switch comparator.op {
+        case Operator.Equal: return order == 0;
+        case Operator.Greater: return order > 0;
+        case Operator.GreaterEqual: return order >= 0;
+        case Operator.Less: return order < 0;
+        case Operator.LessEqual: return order <= 0;
+    }
+}
+
+func clause_matches(clause Clause, version Version) bool {
+    for comparator in clause.comparators {
+        if !comparator_matches(comparator,version) { return false; }
+    }
+    if vec.len(version.prerelease) > 0 {
+        var anchored = false;
+        for anchor in clause.anchors {
+            if anchor.major == version.major && anchor.minor == version.minor &&
+               anchor.patch == version.patch {
+                anchored = true;
+                break;
+            }
+        }
+        if !anchored { return false; }
+    }
+    return true;
+}
+
+pub func matches(requirement Requirement, version Version) bool {
+    for clause in requirement.clauses {
+        if clause_matches(clause,version) { return true; }
+    }
+    return false;
+}

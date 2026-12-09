@@ -1266,7 +1266,7 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 
 - `std/hex`：`encode(data Vec[u8]) string`、`encode_upper(data Vec[u8]) string`、`decode(input string) Vec[u8] throws Error`（`Error.OddLength`、`Error.InvalidCharacter(usize)`）。
 - `std/base64`：`encode`、`decode`、`encode_url`、`decode_url`、`encode_url_no_pad`、`decode_url_no_pad`（RFC 4648 严格校验填充与非规范尾位，`Error.InvalidLength`、`Error.InvalidCharacter(usize)`、`Error.InvalidPadding`）。
-- `std/crypto`：`sha256(data Vec[u8]) Vec[u8]`、`sha256_hex(data Vec[u8]) string`、`Sha256` 增量流式接口（`sha256_new`、`sha256_update`、`sha256_finalize`）、`hmac_sha256(key Vec[u8], data Vec[u8]) Vec[u8]`、`hmac_sha256_hex(key Vec[u8], data Vec[u8]) string`、`constant_time_equal(a Vec[u8], b Vec[u8]) bool`。
+- `std/crypto`：`sha256(data Vec[u8]) Vec[u8]`、`sha256_hex(data Vec[u8]) string`、`Sha256` 增量流式接口（`sha256_new`、`sha256_update`、`sha256_finalize`）、`hmac_sha256(key Vec[u8], data Vec[u8]) Vec[u8]`、`hmac_sha256_hex(key Vec[u8], data Vec[u8]) string`、`constant_time_equal(a Vec[u8], b Vec[u8]) bool`，以及扩展的 `sha512` / `sha512_hex` / `Sha512`（`sha512_new`、`sha512_update`、`sha512_finalize`）、`hmac_sha512` / `hmac_sha512_hex`、`hkdf_extract_sha256` / `hkdf_expand_sha256` / `hkdf_sha256`（RFC 5869）和 `pbkdf2_hmac_sha256`（RFC 8018）。
 
 ## std/url、std/cli、std/log 和 std/compress
 
@@ -1276,6 +1276,14 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 - `std/cli`：显式类型命令行参数、长短选项（含短布尔选项组合与 `--` 终止）、子命令分发与帮助渲染（`FlagSpec`、`CommandSpec`、`Parsed`、`bool_flag`、`value_flag`、`command`、`parse`、`has_flag`、`flag_value`、`flag_values`、`flag_i64`、`render_help`）。
 - `std/log`：分级结构化日志（`Level`、`Format.Text`/`Format.Json`、`Field`/`FieldValue`、`format_record`、`Logger`、`logger`、`stderr_logger`、`set_level`、`enabled`、`log`/`debug`/`info`/`warn`/`error`），支持键值转义与 `sync.Mutex` 线程安全写入。
 - `std/compress`：IEEE `crc32`、RFC 1950 `adler32`、RFC 1951 `deflate_compress`/`deflate_decompress`（支持 Stored/Fixed/Dynamic Huffman 及严格树校验）、RFC 1950 `zlib_*`、RFC 1952 `gzip_*`（支持 `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`），以及带最大输出上限的 `*_decompress_limited` 防解压炸弹接口。
+
+## std/toml、std/uuid 和 std/semver
+
+三者均为纯 Woozy 实现，零额外运行时依赖：
+
+- `std/toml`：TOML v1.0 严格解析与规范序列化（`parse`、`format`、`format_value`、`Entry`/`Value`/`Error`，支持多行/字面字符串、Unicode 转义与代理项拒绝、64 位整数与浮点、RFC 3339 日期时间、点分键、`[table]`/`[[array_of_tables]]`、不可变内联表、重复键与 128 层容器嵌套深度校验，以及 `get`/`get_path`/`as_*`/`get_*` 查询辅助函数）。
+- `std/uuid`：RFC 9562 UUID（`Uuid`、`v4`、`v4_from_bytes`、`v7`、`v7_from_parts`、`v7_from_timespec`、`parse`（支持连字符/花括号/`urn:uuid:`/紧凑 32 十六进制）、`format`、`format_simple`、`format_urn`、`nil`、`max`、`version`、`variant`、`timestamp_ms`、`equals`、`compare`；注意直接构造 `Uuid` 时需保证 `bytes` 长度为 16）。
+- `std/semver`：SemVer 2.0.0 版本解析、优先级比较与范围匹配（`Version`、`parse`、`format`、`compare`、`equals`、`equals_exact`、`Requirement`、`parse_req`、`matches`，支持 `=`/`>`/`>=`/`<`/`<=`、`^`/`~`、通配符 `*`/`x`、逗号与空格 AND、`||` OR 及预发布版本匹配规则）。
 
 ## 尚未提供
 

@@ -1,0 +1,297 @@
+// RFC 9562 UUID v4 and v7 support.
+//
+// A Uuid owns exactly 16 bytes. parse accepts the canonical hyphenated form,
+// the braced form, the urn:uuid: form (case-insensitive prefix) and the
+// compact 32-hex form in either case; format always emits lowercase canonical
+// text. compare uses unsigned lexicographical byte order, which is also the
+// order that keeps time-ordered v7 values sorted by their timestamp.
+//
+// v7 lays out the 48-bit Unix millisecond timestamp in bytes 0..6, the 4-bit
+// version in the high nibble of byte 6, 12 random bits as rand_a in bytes 6
+// and 7, the RFC 9562 variant 10xx in byte 8 and 62 random bits as rand_b in
+// bytes 8..16. v7_from_parts consumes 10 random bytes: the low nibble of the
+// first byte supplies the high nibble of rand_a, the second byte is the low
+// byte of rand_a, byte 2 supplies the six rand_b bits below the variant, and
+// bytes 3..10 supply the remaining 56 rand_b bits. Only 74 of the 80 supplied
+// random bits are used.
+package uuid;
+
+import "std/hex" as hex;
+import "std/os" as os;
+import "std/random" as random;
+import "std/text" as text;
+import "std/time" as time;
+import "std/vec" as vec;
+
+const BYTE_LENGTH usize = 16;
+const MAX_TIMESTAMP_MS u64 = 0xFFFFFFFFFFFF;
+const MAX_TIMESTAMP_SECONDS u64 = MAX_TIMESTAMP_MS / 1000;
+
+pub enum Error {
+    // InvalidLength reports a byte string or text form that is not 16 bytes,
+    // 32 hex digits, 36 canonical characters, 38 braced characters or 45
+    // characters including the urn:uuid: prefix.
+    InvalidLength;
+    // InvalidSyntax reports a misplaced hyphen, brace or prefix at the given
+    // byte offset of the parse input.
+    InvalidSyntax(offset usize);
+    // InvalidCharacter reports a byte that is not a hexadecimal digit at the
+    // given byte offset of the parse input.
+    InvalidCharacter(offset usize);
+    // InvalidTimestamp reports a Unix millisecond value wider than 48 bits.
+    InvalidTimestamp;
+}
+
+pub struct Uuid {
+    pub bytes Vec[u8];
+}
+
+func zero_bytes(count usize) Vec[u8] {
+    return vec.make[u8](count,0);
+}
+
+func hex_value(value u8) u8 {
+    if value >= 48 && value <= 57 { return value - 48; }
+    if value >= 65 && value <= 70 { return value - 55; }
+    if value >= 97 && value <= 102 { return value - 87; }
+    return 255;
+}
+
+func ascii_lower(value u8) u8 {
+    if value >= 65 && value <= 90 { return value + 32; }
+    return value;
+}
+
+func starts_with_urn(value string, length usize) bool {
+    if length < 9 { return false; }
+    let prefix = "urn:uuid:";
+    for var index usize = 0; index < 9; index += 1 {
+        if ascii_lower(text.byte_at(value,index)) != text.byte_at(prefix,index) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub func nil() Uuid {
+    return Uuid(bytes: zero_bytes(BYTE_LENGTH));
+}
+
+pub func max() Uuid {
+    return Uuid(bytes: vec.make[u8](BYTE_LENGTH,255));
+}
+
+pub func from_bytes(bytes Vec[u8]) Uuid throws Error {
+    if vec.len(bytes) != BYTE_LENGTH { throw Error.InvalidLength; }
+    var copy = zero_bytes(BYTE_LENGTH);
+    for var index usize = 0; index < BYTE_LENGTH; index += 1 {
+        copy[index] = bytes[index];
+    }
+    return Uuid(bytes: copy);
+}
+
+pub func to_bytes(id Uuid) Vec[u8] {
+    var copy = zero_bytes(BYTE_LENGTH);
+    for var index usize = 0; index < BYTE_LENGTH; index += 1 {
+        copy[index] = id.bytes[index];
+    }
+    return copy;
+}
+
+// parse_canonical reads 36 characters of 8-4-4-4-12 text. base is the byte
+// offset of value within the original parse input so errors stay absolute.
+func parse_canonical(value string, base usize) Uuid throws Error {
+    if text.byte_len(value) != 36 { throw Error.InvalidLength; }
+    for var index usize = 0; index < 36; index += 1 {
+        let byte = text.byte_at(value,index);
+        let hyphen = index == 8 || index == 13 || index == 18 || index == 23;
+        if hyphen {
+            if byte != 45 { throw Error.InvalidSyntax(base + index); }
+        } else if hex_value(byte) == 255 {
+            throw Error.InvalidCharacter(base + index);
+        }
+    }
+    var bytes = zero_bytes(BYTE_LENGTH);
+    var target usize = 0;
+    var high u8 = 0;
+    var have_high = false;
+    for var index usize = 0; index < 36; index += 1 {
+        let byte = text.byte_at(value,index);
+        if byte == 45 { continue; }
+        let digit = hex_value(byte);
+        if !have_high {
+            high = digit;
+            have_high = true;
+        } else {
+            bytes[target] = (high << 4) | digit;
+            target += 1;
+            have_high = false;
+        }
+    }
+    return Uuid(bytes: bytes);
+}
+
+func parse_compact(value string, base usize) Uuid throws Error {
+    if text.byte_len(value) != 32 { throw Error.InvalidLength; }
+    var bytes = zero_bytes(BYTE_LENGTH);
+    for var index usize = 0; index < 16; index += 1 {
+        let first = text.byte_at(value,index * 2);
+        let second = text.byte_at(value,index * 2 + 1);
+        if hex_value(first) == 255 { throw Error.InvalidCharacter(base + index * 2); }
+        if hex_value(second) == 255 { throw Error.InvalidCharacter(base + index * 2 + 1); }
+        bytes[index] = (hex_value(first) << 4) | hex_value(second);
+    }
+    return Uuid(bytes: bytes);
+}
+
+pub func parse(input string) Uuid throws Error {
+    let length = text.byte_len(input);
+    if length == 0 { throw Error.InvalidLength; }
+    if starts_with_urn(input,length) {
+        let rest = text.compact_byte_slice(input,9,length);
+        if text.byte_len(rest) != 36 { throw Error.InvalidLength; }
+        return parse_canonical(rest,9);
+    }
+    if text.byte_at(input,0) == 123 {
+        if length != 38 { throw Error.InvalidLength; }
+        if text.byte_at(input,37) != 125 { throw Error.InvalidSyntax(37); }
+        let rest = text.compact_byte_slice(input,1,37);
+        return parse_canonical(rest,1);
+    }
+    if text.byte_at(input,0) == 125 { throw Error.InvalidSyntax(0); }
+    if length == 36 { return parse_canonical(input,0); }
+    if length == 32 { return parse_compact(input,0); }
+    throw Error.InvalidLength;
+}
+
+pub func format(id Uuid) string {
+    let raw = hex.encode(id.bytes);
+    return text.compact_byte_slice(raw,0,8) + "-" +
+        text.compact_byte_slice(raw,8,12) + "-" +
+        text.compact_byte_slice(raw,12,16) + "-" +
+        text.compact_byte_slice(raw,16,20) + "-" +
+        text.compact_byte_slice(raw,20,32);
+}
+
+pub func format_simple(id Uuid) string {
+    return hex.encode(id.bytes);
+}
+
+pub func format_urn(id Uuid) string {
+    return "urn:uuid:" + format(id);
+}
+
+pub func version(id Uuid) u8 {
+    return (id.bytes[6] >> 4) & 0x0f;
+}
+
+// variant returns the RFC 9562 variant number: 0 for the NCS reserved range,
+// 2 for RFC 9562 (10xx), 6 for the Microsoft range and 7 for the future range.
+pub func variant(id Uuid) u8 {
+    let byte = id.bytes[8];
+    if (byte & 0x80) == 0 { return 0; }
+    if (byte & 0xc0) == 0x80 { return 2; }
+    if (byte & 0xe0) == 0xc0 { return 6; }
+    return 7;
+}
+
+// timestamp_ms returns the 48-bit Unix millisecond timestamp stored in bytes
+// 0..6. It does not reject non-v7 UUIDs; callers should check version first.
+pub func timestamp_ms(id Uuid) u64 {
+    var value u64 = 0;
+    for var index usize = 0; index < 6; index += 1 {
+        value = (value << 8) | u64(id.bytes[index]);
+    }
+    return value;
+}
+
+pub func equals(left Uuid, right Uuid) bool {
+    for var index usize = 0; index < BYTE_LENGTH; index += 1 {
+        if left.bytes[index] != right.bytes[index] { return false; }
+    }
+    return true;
+}
+
+pub func compare(left Uuid, right Uuid) i32 {
+    for var index usize = 0; index < BYTE_LENGTH; index += 1 {
+        let a = left.bytes[index];
+        let b = right.bytes[index];
+        if a < b { return -1; }
+        if a > b { return 1; }
+    }
+    return 0;
+}
+
+func v4_build(entropy Vec[u8]) Uuid {
+    var bytes = zero_bytes(BYTE_LENGTH);
+    for var index usize = 0; index < BYTE_LENGTH; index += 1 {
+        bytes[index] = entropy[index];
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return Uuid(bytes: bytes);
+}
+
+pub func v4_from_bytes(entropy Vec[u8]) Uuid throws Error {
+    if vec.len(entropy) != BYTE_LENGTH { throw Error.InvalidLength; }
+    return v4_build(entropy);
+}
+
+pub func v4() Uuid throws os.Error {
+    return v4_build(random.bytes(BYTE_LENGTH));
+}
+
+func v7_build(unix_ms u64, random_bytes Vec[u8]) Uuid {
+    var bytes = zero_bytes(BYTE_LENGTH);
+    for var index usize = 0; index < 6; index += 1 {
+        let shift = u64(5 - index) * 8;
+        bytes[index] = u8((unix_ms >> shift) & 0xff);
+    }
+    let rand_a = (u16(random_bytes[0] & 0x0f) << 8) | u16(random_bytes[1]);
+    bytes[6] = 0x70 | u8((rand_a >> 8) & 0x0f);
+    bytes[7] = u8(rand_a & 0xff);
+    bytes[8] = 0x80 | (random_bytes[2] & 0x3f);
+    for var index usize = 3; index < 10; index += 1 {
+        bytes[index + 6] = random_bytes[index];
+    }
+    return Uuid(bytes: bytes);
+}
+
+pub func v7_from_parts(unix_ms u64, rand_bytes Vec[u8]) Uuid throws Error {
+    if unix_ms > MAX_TIMESTAMP_MS { throw Error.InvalidTimestamp; }
+    if vec.len(rand_bytes) < 10 { throw Error.InvalidLength; }
+    return v7_build(unix_ms,rand_bytes);
+}
+
+// timespec_to_unix_ms converts a realtime Timespec to the 48-bit Unix
+// millisecond domain used by UUID v7. It validates the timespec fields and
+// checks the second range before multiplying, so neither the multiplication
+// nor the 48-bit field can overflow or truncate silently.
+pub func timespec_to_unix_ms(ts os.Timespec) u64 throws Error {
+    if ts.seconds < 0 { throw Error.InvalidTimestamp; }
+    if ts.nanoseconds < 0 || ts.nanoseconds >= 1000000000 {
+        throw Error.InvalidTimestamp;
+    }
+    let seconds = u64(ts.seconds);
+    if seconds > MAX_TIMESTAMP_SECONDS { throw Error.InvalidTimestamp; }
+    let milliseconds = seconds * 1000 + u64(ts.nanoseconds) / 1000000;
+    if milliseconds > MAX_TIMESTAMP_MS { throw Error.InvalidTimestamp; }
+    return milliseconds;
+}
+
+pub func v7_from_timespec(ts os.Timespec, rand_bytes Vec[u8]) Uuid throws Error {
+    let milliseconds = timespec_to_unix_ms(ts);
+    return v7_from_parts(milliseconds,rand_bytes);
+}
+
+pub func v7() Uuid throws os.Error {
+    let stamp = time.now();
+    var milliseconds u64 = 0;
+    try {
+        milliseconds = timespec_to_unix_ms(stamp);
+    } catch error Error {
+        // ERANGE: the system clock is outside the UUID v7 timestamp domain.
+        throw os.Error.System(34,0);
+    }
+    return v7_build(milliseconds,random.bytes(10));
+}
