@@ -1,0 +1,1018 @@
+// Thread-safe metrics primitives with a pure-Woozy Prometheus 0.0.4 text
+// exposition.
+//
+// A Registry is a copy-shared handle: copies of one Registry value refer to
+// the same sync.Mutex and the same Vec-backed metric storage, just like
+// std/log.Logger. Every public operation takes the registry mutex and releases
+// it with defer, including when a validation error is thrown, so an error can
+// never leave the registry locked.
+//
+// Metric and label names follow the Prometheus data model. Label names are
+// canonicalized (sorted) at registration, and observations match labels by
+// name, so callers may pass labels in any order. Duplicate label names are
+// rejected both at registration and at observation time. Histograms reserve
+// the user label name "le" and reject derived-name collisions such as a
+// histogram "foo" together with a counter "foo_bucket".
+//
+// Value policy: counters reject negative, NaN, and infinite deltas. Gauges
+// reject NaN but permit finite values and +/-Inf. Histograms reject NaN
+// observations (which would corrupt _sum and the bucket comparisons) but
+// permit finite values and +/-Inf. Exposition renders NaN, +Inf, and -Inf as
+// "NaN", "+Inf", and "-Inf", and normalizes negative zero to "0".
+//
+// render_prometheus emits # HELP and # TYPE for every registered family,
+// including families that have no series yet. It does not invent a zero-valued
+// series: only series created by an update (or, for histograms, by an
+// observation) are rendered. Families are sorted by metric name and series by
+// their canonical label-value tuple, making output deterministic.
+package metrics;
+
+import "std/math" as math;
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/sync" as sync;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub enum Error {
+    InvalidMetricName;
+    InvalidLabelName;
+    DuplicateLabelName;
+    ReservedLabelName;
+    InvalidBuckets;
+    MetricAlreadyExists;
+    MetricNotFound;
+    MetricKindMismatch;
+    LabelMismatch;
+    InvalidValue;
+}
+
+pub enum MetricKind {
+    Counter;
+    Gauge;
+    Histogram;
+}
+
+pub struct Label {
+    pub name string;
+    pub value string;
+}
+
+pub func label(name string, value string) Label {
+    return Label(name: name, value: value);
+}
+
+pub struct BucketCount {
+    pub upper_bound f64;
+    pub cumulative_count u64;
+}
+
+pub struct HistogramSnapshot {
+    pub buckets Vec[BucketCount];
+    pub count u64;
+    pub sum f64;
+}
+
+// Series stores all mutable state behind one-element Vec slots. Copies of a
+// Series (and copies read out of a MetricFamily's Vec) therefore keep sharing
+// the same counters, bucket counts, and sum.
+struct Series {
+    label_values Vec[string];
+    value Vec[f64];
+    bucket_counts Vec[u64];
+    count Vec[u64];
+    sum Vec[f64];
+}
+
+struct MetricFamily {
+    name string;
+    help string;
+    kind MetricKind;
+    label_names Vec[string];
+    bucket_bounds Vec[f64];
+    series Vec[Series];
+}
+
+pub struct Registry {
+    mu sync.Mutex;
+    families Vec[MetricFamily];
+}
+
+pub func new_registry() Registry {
+    return Registry(mu: sync.mutex(), families: vec.empty[MetricFamily]());
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+func append_bytes(out Vec[u8], value string) {
+    let count = text.byte_len(value);
+    if count != 0 {
+        text.append_byte_range(out, value, 0, count);
+    }
+}
+
+func append_byte(out Vec[u8], value u8) {
+    vec.push(out, value);
+}
+
+func compare_text(left string, right string) i32 {
+    let left_len = text.byte_len(left);
+    let right_len = text.byte_len(right);
+    var shared = left_len;
+    if right_len < shared {
+        shared = right_len;
+    }
+    for var index usize = 0; index < shared; index += 1 {
+        let left_byte = text.byte_at(left, index);
+        let right_byte = text.byte_at(right, index);
+        if left_byte < right_byte {
+            return -1;
+        }
+        if left_byte > right_byte {
+            return 1;
+        }
+    }
+    if left_len < right_len {
+        return -1;
+    }
+    if left_len > right_len {
+        return 1;
+    }
+    return 0;
+}
+
+func is_upper(byte u8) bool {
+    return byte >= 65 && byte <= 90;
+}
+
+func is_lower(byte u8) bool {
+    return byte >= 97 && byte <= 122;
+}
+
+func is_digit(byte u8) bool {
+    return byte >= 48 && byte <= 57;
+}
+
+func is_metric_start(byte u8) bool {
+    return is_upper(byte) || is_lower(byte) || byte == 95 || byte == 58;
+}
+
+func is_metric_char(byte u8) bool {
+    return is_metric_start(byte) || is_digit(byte);
+}
+
+func is_label_start(byte u8) bool {
+    return is_upper(byte) || is_lower(byte) || byte == 95;
+}
+
+func is_label_char(byte u8) bool {
+    return (is_upper(byte) || is_lower(byte) || is_digit(byte) || byte == 95);
+}
+
+func valid_metric_name(name string) bool {
+    let count = text.byte_len(name);
+    if count == 0 {
+        return false;
+    }
+    if !is_metric_start(text.byte_at(name, 0)) {
+        return false;
+    }
+    for var index usize = 1; index < count; index += 1 {
+        if !is_metric_char(text.byte_at(name, index)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func reserved_label_prefix(name string) bool {
+    if text.byte_len(name) < 2 {
+        return false;
+    }
+    return text.byte_at(name, 0) == 95 && text.byte_at(name, 1) == 95;
+}
+
+func valid_label_name(name string) bool {
+    let count = text.byte_len(name);
+    if count == 0 {
+        return false;
+    }
+    if !is_label_start(text.byte_at(name, 0)) {
+        return false;
+    }
+    for var index usize = 1; index < count; index += 1 {
+        if !is_label_char(text.byte_at(name, index)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func kind_number(kind MetricKind) i32 {
+    switch kind {
+        case MetricKind.Counter:
+            return 0;
+        case MetricKind.Gauge:
+            return 1;
+        case MetricKind.Histogram:
+            return 2;
+    }
+}
+
+func kind_is_histogram(kind MetricKind) bool {
+    switch kind {
+        case MetricKind.Counter:
+            return false;
+        case MetricKind.Gauge:
+            return false;
+        case MetricKind.Histogram:
+            return true;
+    }
+}
+
+func kind_equal(left MetricKind, right MetricKind) bool {
+    return kind_number(left) == kind_number(right);
+}
+
+func kind_name(kind MetricKind) string {
+    switch kind {
+        case MetricKind.Counter:
+            return "counter";
+        case MetricKind.Gauge:
+            return "gauge";
+        case MetricKind.Histogram:
+            return "histogram";
+    }
+}
+
+func sort_strings(values Vec[string]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let current = values[index];
+        var position = index;
+        for position > 0 && compare_text(values[position - 1], current) > 0 {
+            values[position] = values[position - 1];
+            position -= 1;
+        }
+        values[position] = current;
+    }
+}
+
+func same_strings(left Vec[string], right Vec[string]) bool {
+    if vec.len(left) != vec.len(right) {
+        return false;
+    }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Registration validation
+
+func canonical_label_names(names Vec[string], histogram bool) Vec[string] throws Error {
+    let copy = vec.empty[string]();
+    for name in names {
+        if !valid_label_name(name) {
+            throw Error.InvalidLabelName;
+        }
+        if reserved_label_prefix(name) {
+            throw Error.ReservedLabelName;
+        }
+        if histogram && name == "le" {
+            throw Error.ReservedLabelName;
+        }
+        vec.push(copy, name);
+    }
+    sort_strings(copy);
+    for var index usize = 1; index < vec.len(copy); index += 1 {
+        if copy[index - 1] == copy[index] {
+            throw Error.DuplicateLabelName;
+        }
+    }
+    return copy;
+}
+
+func copy_buckets(buckets Vec[f64]) Vec[f64] throws Error {
+    let copy = vec.empty[f64]();
+    for bound in buckets {
+        if !math.isfinite(bound) {
+            throw Error.InvalidBuckets;
+        }
+        if vec.len(copy) != 0 && bound <= copy[vec.len(copy) - 1] {
+            throw Error.InvalidBuckets;
+        }
+        vec.push(copy, bound);
+    }
+    return copy;
+}
+
+func family_by_name(families Vec[MetricFamily], name string) option.Option[usize] {
+    for var index usize = 0; index < vec.len(families); index += 1 {
+        if families[index].name == name {
+            return option.Option[usize].Some(index);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func derived_name_collides(families Vec[MetricFamily], base string) bool {
+    for family in families {
+        if family.name == base + "_bucket" ||
+        family.name == base + "_sum" ||
+        family.name == base + "_count" {
+            return true;
+        }
+    }
+    return false;
+}
+
+func is_derived_of_histogram(families Vec[MetricFamily], name string) bool {
+    for family in families {
+        if kind_is_histogram(family.kind) {
+            if name == family.name + "_bucket" ||
+            name == family.name + "_sum" ||
+            name == family.name + "_count" {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+func register_family(reg Registry, name string, help string, kind MetricKind,
+    label_names Vec[string], buckets Vec[f64]) throws Error {
+    if !valid_metric_name(name) {
+        throw Error.InvalidMetricName;
+    }
+    let histogram = kind_is_histogram(kind);
+    let canonical_names = canonical_label_names(label_names, histogram);
+    var canonical_buckets = vec.empty[f64]();
+    if histogram {
+        canonical_buckets = copy_buckets(buckets);
+    }
+
+    switch family_by_name(reg.families, name) {
+        case option.Option.Some(index):
+            throw Error.MetricAlreadyExists;
+        case option.Option.None:
+            {}
+    }
+    if is_derived_of_histogram(reg.families, name) {
+        throw Error.MetricAlreadyExists;
+    }
+    if histogram && derived_name_collides(reg.families, name) {
+        throw Error.MetricAlreadyExists;
+    }
+
+    vec.push(reg.families, MetricFamily(
+            name: name,
+            help: help,
+            kind: kind,
+            label_names: canonical_names,
+            bucket_bounds: canonical_buckets,
+            series: vec.empty[Series](),
+        ));
+}
+
+// ---------------------------------------------------------------------------
+// Lookup and label resolution
+
+func require_family(reg Registry, name string, kind MetricKind) usize throws Error {
+    switch family_by_name(reg.families, name) {
+        case option.Option.None:
+            throw Error.MetricNotFound;
+        case option.Option.Some(index):
+            {
+                if !kind_equal(reg.families[index].kind, kind) {
+                    throw Error.MetricKindMismatch;
+                }
+                return index;
+            }
+    }
+}
+
+func resolve_labels(labels Vec[Label], names Vec[string]) Vec[string] throws Error {
+    let label_count = vec.len(labels);
+    if label_count != vec.len(names) {
+        throw Error.LabelMismatch;
+    }
+
+    for var left usize = 0; left < label_count; left += 1 {
+        for var right usize = left + 1; right < label_count; right += 1 {
+            if labels[left].name == labels[right].name {
+                throw Error.DuplicateLabelName;
+            }
+        }
+    }
+
+    let values = vec.empty[string]();
+    for name in names {
+        var found = false;
+        for candidate in labels {
+            if candidate.name == name {
+                vec.push(values, candidate.value);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            throw Error.LabelMismatch;
+        }
+    }
+    return values;
+}
+
+func series_by_labels(family MetricFamily, values Vec[string]) option.Option[usize] {
+    for var index usize = 0; index < vec.len(family.series); index += 1 {
+        if same_strings(family.series[index].label_values, values) {
+            return option.Option[usize].Some(index);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func new_series(values Vec[string], bucket_count usize) Series {
+    return Series(
+        label_values: values,
+        value: vec.make[f64](1, 0.0),
+        bucket_counts: vec.make[u64](bucket_count, u64(0)),
+        count: vec.make[u64](1, u64(0)),
+        sum: vec.make[f64](1, 0.0),
+    );
+}
+
+func get_or_create_series(family MetricFamily, values Vec[string]) Series {
+    switch series_by_labels(family, values) {
+        case option.Option.Some(index):
+            return family.series[index];
+        case option.Option.None:
+            {
+                let created = new_series(values, vec.len(family.bucket_bounds));
+                vec.push(family.series, created);
+                return created;
+            }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registration API
+
+pub func register_counter(reg Registry, name string, help string,
+    label_names Vec[string]) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    register_family(reg, name, help, MetricKind.Counter, label_names,
+        vec.empty[f64]());
+}
+
+pub func register_gauge(reg Registry, name string, help string,
+    label_names Vec[string]) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    register_family(reg, name, help, MetricKind.Gauge, label_names,
+        vec.empty[f64]());
+}
+
+pub func register_histogram(reg Registry, name string, help string,
+    label_names Vec[string],
+    buckets Vec[f64]) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    register_family(reg, name, help, MetricKind.Histogram, label_names, buckets);
+}
+
+// default_buckets returns the conventional Prometheus latency bucket set.
+pub func default_buckets() Vec[f64] {
+    let buckets = vec.empty[f64]();
+    vec.push(buckets, 0.005);
+    vec.push(buckets, 0.01);
+    vec.push(buckets, 0.025);
+    vec.push(buckets, 0.05);
+    vec.push(buckets, 0.1);
+    vec.push(buckets, 0.25);
+    vec.push(buckets, 0.5);
+    vec.push(buckets, 1.0);
+    vec.push(buckets, 2.5);
+    vec.push(buckets, 5.0);
+    vec.push(buckets, 10.0);
+    return buckets;
+}
+
+// ---------------------------------------------------------------------------
+// Counter operations
+
+func check_counter_delta(delta f64) throws Error {
+    if math.isnan(delta) || math.isinf(delta) || delta < 0.0 {
+        throw Error.InvalidValue;
+    }
+}
+
+func counter_add_locked(reg Registry, name string, labels Vec[Label],
+    delta f64) throws Error {
+    let family_index = require_family(reg, name, MetricKind.Counter);
+    check_counter_delta(delta);
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    let series = get_or_create_series(family, values);
+    series.value[0] = series.value[0] + delta;
+}
+
+pub func counter_inc(reg Registry, name string, labels Vec[Label]) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    counter_add_locked(reg, name, labels, 1.0);
+}
+
+pub func counter_add(reg Registry, name string, labels Vec[Label],
+    delta f64) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    counter_add_locked(reg, name, labels, delta);
+}
+
+pub func counter_get(reg Registry, name string, labels Vec[Label]) f64 throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    let family_index = require_family(reg, name, MetricKind.Counter);
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    switch series_by_labels(family, values) {
+        case option.Option.Some(index):
+            return family.series[index].value[0];
+        case option.Option.None:
+            return 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gauge operations
+
+func check_gauge_value(value f64) throws Error {
+    if math.isnan(value) {
+        throw Error.InvalidValue;
+    }
+}
+
+func gauge_set_locked(reg Registry, name string, labels Vec[Label],
+    value f64) throws Error {
+    let family_index = require_family(reg, name, MetricKind.Gauge);
+    check_gauge_value(value);
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    let series = get_or_create_series(family, values);
+    series.value[0] = value;
+}
+
+func gauge_add_locked(reg Registry, name string, labels Vec[Label],
+    delta f64) throws Error {
+    let family_index = require_family(reg, name, MetricKind.Gauge);
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    var current = 0.0;
+    switch series_by_labels(family, values) {
+        case option.Option.Some(index):
+            current = family.series[index].value[0];
+        case option.Option.None:
+            {}
+    }
+    if math.isnan(delta) {
+        throw Error.InvalidValue;
+    }
+    let result = current + delta;
+    check_gauge_value(result);
+    let series = get_or_create_series(family, values);
+    series.value[0] = result;
+}
+
+func gauge_sub_locked(reg Registry, name string, labels Vec[Label],
+    delta f64) throws Error {
+    let family_index = require_family(reg, name, MetricKind.Gauge);
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    var current = 0.0;
+    switch series_by_labels(family, values) {
+        case option.Option.Some(index):
+            current = family.series[index].value[0];
+        case option.Option.None:
+            {}
+    }
+    if math.isnan(delta) {
+        throw Error.InvalidValue;
+    }
+    let result = current - delta;
+    check_gauge_value(result);
+    let series = get_or_create_series(family, values);
+    series.value[0] = result;
+}
+
+pub func gauge_set(reg Registry, name string, labels Vec[Label],
+    value f64) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    gauge_set_locked(reg, name, labels, value);
+}
+
+pub func gauge_inc(reg Registry, name string, labels Vec[Label]) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    gauge_add_locked(reg, name, labels, 1.0);
+}
+
+pub func gauge_dec(reg Registry, name string, labels Vec[Label]) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    gauge_sub_locked(reg, name, labels, 1.0);
+}
+
+pub func gauge_add(reg Registry, name string, labels Vec[Label],
+    delta f64) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    gauge_add_locked(reg, name, labels, delta);
+}
+
+pub func gauge_sub(reg Registry, name string, labels Vec[Label],
+    delta f64) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    gauge_sub_locked(reg, name, labels, delta);
+}
+
+pub func gauge_get(reg Registry, name string, labels Vec[Label]) f64 throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    let family_index = require_family(reg, name, MetricKind.Gauge);
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    switch series_by_labels(family, values) {
+        case option.Option.Some(index):
+            return family.series[index].value[0];
+        case option.Option.None:
+            return 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Histogram operations
+
+func histogram_observe_locked(reg Registry, name string, labels Vec[Label],
+    value f64) throws Error {
+    let family_index = require_family(reg, name, MetricKind.Histogram);
+    if math.isnan(value) {
+        throw Error.InvalidValue;
+    }
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    var current_sum = 0.0;
+    switch series_by_labels(family, values) {
+        case option.Option.Some(index):
+            current_sum = family.series[index].sum[0];
+        case option.Option.None:
+            {}
+    }
+    let next_sum = current_sum + value;
+    if math.isnan(next_sum) {
+        throw Error.InvalidValue;
+    }
+    let series = get_or_create_series(family, values);
+    for var index usize = 0; index < vec.len(family.bucket_bounds); index += 1 {
+        if value <= family.bucket_bounds[index] {
+            series.bucket_counts[index] = series.bucket_counts[index] + u64(1);
+        }
+    }
+    series.count[0] = series.count[0] + u64(1);
+    series.sum[0] = next_sum;
+}
+
+pub func histogram_observe(reg Registry, name string, labels Vec[Label],
+    value f64) throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    histogram_observe_locked(reg, name, labels, value);
+}
+
+pub func histogram_snapshot(reg Registry, name string,
+    labels Vec[Label]) HistogramSnapshot throws Error {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    let family_index = require_family(reg, name, MetricKind.Histogram);
+    let family = reg.families[family_index];
+    let values = resolve_labels(labels, family.label_names);
+    let buckets = vec.empty[BucketCount]();
+    switch series_by_labels(family, values) {
+        case option.Option.Some(index):
+            {
+                let series = family.series[index];
+                for var bucket usize = 0; bucket < vec.len(family.bucket_bounds); bucket += 1 {
+                    vec.push(buckets, BucketCount(
+                            upper_bound: family.bucket_bounds[bucket],
+                            cumulative_count: series.bucket_counts[bucket],
+                        ));
+                }
+                return HistogramSnapshot(
+                    buckets: buckets,
+                    count: series.count[0],
+                    sum: series.sum[0],
+                );
+            }
+        case option.Option.None:
+            {
+                for bound in family.bucket_bounds {
+                    vec.push(buckets, BucketCount(
+                            upper_bound: bound,
+                            cumulative_count: u64(0),
+                        ));
+                }
+                return HistogramSnapshot(buckets: buckets, count: u64(0), sum: 0.0);
+            }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Introspection and maintenance
+
+pub func metric_names(reg Registry) Vec[string] {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    let names = vec.empty[string]();
+    for family in reg.families {
+        vec.push(names, family.name);
+    }
+    sort_strings(names);
+    return names;
+}
+
+// reset clears every series while preserving all registered family
+// definitions, help text, label schemas, and histogram buckets.
+pub func reset(reg Registry) {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    for var index usize = 0; index < vec.len(reg.families); index += 1 {
+        vec.clear(reg.families[index].series);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus 0.0.4 text exposition
+
+func append_help_escaped(out Vec[u8], value string) {
+    let count = text.byte_len(value);
+    for var index usize = 0; index < count; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == 92 {
+            append_bytes(out, "\\\\");
+        } else if byte == 10 {
+            append_bytes(out, "\\n");
+        } else {
+            append_byte(out, byte);
+        }
+    }
+}
+
+func append_label_escaped(out Vec[u8], value string) {
+    let count = text.byte_len(value);
+    for var index usize = 0; index < count; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == 92 {
+            append_bytes(out, "\\\\");
+        } else if byte == 34 {
+            append_bytes(out, "\\\"");
+        } else if byte == 10 {
+            append_bytes(out, "\\n");
+        } else {
+            append_byte(out, byte);
+        }
+    }
+}
+
+func append_prom_f64(out Vec[u8], value f64) {
+    if math.isnan(value) {
+        append_bytes(out, "NaN");
+        return;
+    }
+    if math.isinf(value) {
+        if math.signbit(value) {
+            append_bytes(out, "-Inf");
+        } else {
+            append_bytes(out, "+Inf");
+        }
+        return;
+    }
+    if value == 0.0 {
+        append_byte(out, 48);
+        return;
+    }
+    append_bytes(out, strconv.format_f64(value));
+}
+
+func append_series_labels(out Vec[u8], names Vec[string], values Vec[string]) {
+    if vec.len(names) == 0 {
+        return;
+    }
+    append_byte(out, 123);
+    for var index usize = 0; index < vec.len(names); index += 1 {
+        if index != 0 {
+            append_byte(out, 44);
+        }
+        append_bytes(out, names[index]);
+        append_bytes(out, "=\"");
+        append_label_escaped(out, values[index]);
+        append_byte(out, 34);
+    }
+    append_byte(out, 125);
+}
+
+func append_bucket_labels(out Vec[u8], names Vec[string], values Vec[string],
+    bound string) {
+    append_byte(out, 123);
+    for var index usize = 0; index < vec.len(names); index += 1 {
+        append_bytes(out, names[index]);
+        append_bytes(out, "=\"");
+        append_label_escaped(out, values[index]);
+        append_bytes(out, "\",");
+    }
+    append_bytes(out, "le=\"");
+    append_bytes(out, bound);
+    append_bytes(out, "\"}");
+}
+
+func compare_label_values(left Vec[string], right Vec[string]) i32 {
+    var shared = vec.len(left);
+    if vec.len(right) < shared {
+        shared = vec.len(right);
+    }
+    for var index usize = 0; index < shared; index += 1 {
+        let order = compare_text(left[index], right[index]);
+        if order != 0 {
+            return order;
+        }
+    }
+    if vec.len(left) < vec.len(right) {
+        return -1;
+    }
+    if vec.len(left) > vec.len(right) {
+        return 1;
+    }
+    return 0;
+}
+
+func sort_family_order(order Vec[usize], families Vec[MetricFamily]) {
+    for var index usize = 1; index < vec.len(order); index += 1 {
+        let current = order[index];
+        var position = index;
+        for position > 0 &&
+        compare_text(families[order[position - 1]].name,
+            families[current].name) > 0 {
+            order[position] = order[position - 1];
+            position -= 1;
+        }
+        order[position] = current;
+    }
+}
+
+func sort_series_order(order Vec[usize], series Vec[Series]) {
+    for var index usize = 1; index < vec.len(order); index += 1 {
+        let current = order[index];
+        var position = index;
+        for position > 0 &&
+        compare_label_values(series[order[position - 1]].label_values,
+            series[current].label_values) > 0 {
+            order[position] = order[position - 1];
+            position -= 1;
+        }
+        order[position] = current;
+    }
+}
+
+func render_counter_or_gauge(out Vec[u8], family MetricFamily, series Series) {
+    append_bytes(out, family.name);
+    append_series_labels(out, family.label_names, series.label_values);
+    append_byte(out, 32);
+    append_prom_f64(out, series.value[0]);
+    append_byte(out, 10);
+}
+
+func render_histogram_series(out Vec[u8], family MetricFamily, series Series) {
+    for var index usize = 0; index < vec.len(family.bucket_bounds); index += 1 {
+        append_bytes(out, family.name);
+        append_bytes(out, "_bucket");
+        let bound = vec.empty[u8]();
+        append_prom_f64(bound, family.bucket_bounds[index]);
+        try {
+            append_bucket_labels(out, family.label_names, series.label_values,
+                text.from_bytes(bound));
+        } catch error text.Error {
+            // Finite bucket bounds are ASCII numbers, so this is unreachable.
+        }
+        append_byte(out, 32);
+        append_bytes(out, strconv.format_u64(series.bucket_counts[index]));
+        append_byte(out, 10);
+    }
+
+    append_bytes(out, family.name);
+    append_bytes(out, "_bucket");
+    append_bucket_labels(out, family.label_names, series.label_values, "+Inf");
+    append_byte(out, 32);
+    append_bytes(out, strconv.format_u64(series.count[0]));
+    append_byte(out, 10);
+
+    append_bytes(out, family.name);
+    append_bytes(out, "_sum");
+    append_series_labels(out, family.label_names, series.label_values);
+    append_byte(out, 32);
+    append_prom_f64(out, series.sum[0]);
+    append_byte(out, 10);
+
+    append_bytes(out, family.name);
+    append_bytes(out, "_count");
+    append_series_labels(out, family.label_names, series.label_values);
+    append_byte(out, 32);
+    append_bytes(out, strconv.format_u64(series.count[0]));
+    append_byte(out, 10);
+}
+
+func finish(out Vec[u8]) string {
+    try {
+        return text.from_bytes(out);
+    } catch error text.Error {
+        return "";
+    }
+}
+
+pub func render_prometheus(reg Registry) string {
+    sync.lock(reg.mu);
+    defer {
+        sync.unlock(reg.mu);
+    }
+    let out = vec.empty[u8]();
+    let family_order = vec.empty[usize]();
+    for var index usize = 0; index < vec.len(reg.families); index += 1 {
+        vec.push(family_order, index);
+    }
+    sort_family_order(family_order, reg.families);
+
+    for position in family_order {
+        let family = reg.families[position];
+        append_bytes(out, "# HELP ");
+        append_bytes(out, family.name);
+        append_byte(out, 32);
+        append_help_escaped(out, family.help);
+        append_byte(out, 10);
+        append_bytes(out, "# TYPE ");
+        append_bytes(out, family.name);
+        append_byte(out, 32);
+        append_bytes(out, kind_name(family.kind));
+        append_byte(out, 10);
+
+        let series_order = vec.empty[usize]();
+        for var index usize = 0; index < vec.len(family.series); index += 1 {
+            vec.push(series_order, index);
+        }
+        sort_series_order(series_order, family.series);
+        for series_position in series_order {
+            let series = family.series[series_position];
+            if kind_is_histogram(family.kind) {
+                render_histogram_series(out, family, series);
+            } else {
+                render_counter_or_gauge(out, family, series);
+            }
+        }
+    }
+    return finish(out);
+}

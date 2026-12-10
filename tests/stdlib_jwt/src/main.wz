@@ -1,0 +1,1795 @@
+// Behaviour and security checks for std/jwt.
+//
+// Covered here:
+//   * RFC 7515 Appendix A.1 HS256 vector, including the CRLF/space bytes of
+//     the protected header and payload, and its boundary at exp.
+//   * HS256 and HS512 sign/verify round trips with an independent HMAC
+//     recomputation from the compact segments.
+//   * RFC 8037 Appendix A.3/A.4 EdDSA vector: key derivation, signing-input
+//     signature verification, and the documented rejection of that JWS by
+//     this module because its payload is not a JSON object; plus EdDSA
+//     sign/verify over JSON claims and independent signature recomputation.
+//   * Algorithm pinning: HS256/HS512/EdDSA confusion, "none", unknown and
+//     missing alg, and a token that lies about its alg.
+//   * Tampered header, payload and signature, truncated and extended
+//     signatures.
+//   * Malformed compact form, base64url, UTF-8, JSON, non-object JSON,
+//     non-string typ/kid, and unconditional crit rejection.
+//   * aud string and array forms, non-string elements, expected audience.
+//   * Integer-only NumericDate claims and out-of-range rejection.
+//   * exp/nbf/iat exact boundaries, leeway, negative leeway and extreme i64
+//     values that would overflow a naive exp + leeway comparison.
+//   * Contradictory ValidationOptions: a missing clock with validate_time,
+//     time flags enabled on no_time_validation, and a supplied clock with
+//     validate_time false all fail closed with InvalidValidationOptions.
+//   * require_exp, require_nbf, expected iss/sub/aud and missing claims.
+//   * Custom header/claim round trips and duplicate/reserved-name smuggling
+//     rejection in sign.
+//   * decode_unverified on tampered, expired and malformed tokens.
+//   * Signing and verification key length validation.
+//
+// main returns 0 only when every check passes. Each section contributes a
+// distinct thousand range to the returned code on failure.
+package app;
+
+import "std/base64" as base64;
+import "std/crypto" as crypto;
+import "std/hex" as hex;
+import "std/io" as io;
+import "std/json" as json;
+import "std/jwt" as jwt;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Error codes mirror the declaration order of jwt.Error.
+const E_FORMAT i32 = 1;
+const E_ENCODING i32 = 2;
+const E_UTF8 i32 = 3;
+const E_JSON i32 = 4;
+const E_HEADER i32 = 5;
+const E_CLAIMS i32 = 6;
+const E_UNSUPPORTED i32 = 7;
+const E_ALG_MISMATCH i32 = 8;
+const E_KEY i32 = 9;
+const E_SIGNATURE i32 = 10;
+const E_EXPIRED i32 = 11;
+const E_NOT_YET i32 = 12;
+const E_IAT_FUTURE i32 = 13;
+const E_ISS i32 = 14;
+const E_SUB i32 = 15;
+const E_AUD i32 = 16;
+const E_MISSING i32 = 17;
+const E_OPTIONS i32 = 18;
+
+const TEST_I64_MAX i64 = 9223372036854775807;
+const TEST_I64_MIN i64 = -9223372036854775807 - 1;
+
+// RFC 7515 Appendix A.1. The protected header and payload contain the CRLF
+// and space bytes printed by the RFC, so the encoded segments below are the
+// exact ones from the example.
+const RFC7515_TOKEN string = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const RFC7515_KEY string = "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow";
+
+// RFC 8037 Appendix A.1 through A.4.
+const RFC8037_SEED string = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
+const RFC8037_PUBLIC string = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+const RFC8037_TOKEN string = "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg";
+const RFC8037_SIGNING_INPUT string = "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc";
+
+const HS256_HEADER string = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+func test_secret() Vec[u8] {
+    return text.bytes("unit-test-secret-0123456789abcdef-unit-test-secret-0123456789abc");
+}
+
+func other_secret() Vec[u8] {
+    return text.bytes("other-secret-0123456789abcdef-other-secret-0123456789abcdef-0123");
+}
+
+func b64(value Vec[u8]) string {
+    return base64.encode_raw_url(value);
+}
+
+func raw_url(input string) Vec[u8] {
+    try {
+        return base64.decode_raw_url(input);
+    } catch error base64.Error {
+        return vec.make[u8](0,0);
+    }
+}
+
+func hb(source string) Vec[u8] {
+    try {
+        return hex.decode(source);
+    } catch error hex.Error {
+        return vec.make[u8](0,0);
+    }
+}
+
+func segment_text(segment string) string {
+    let bytes = raw_url(segment);
+    try {
+        return text.from_bytes(bytes);
+    } catch error text.Error {
+        return "";
+    }
+}
+
+func flip_byte(values Vec[u8], index usize, bit u8) Vec[u8] {
+    let out = vec.make[u8](vec.len(values),0);
+    for var position usize = 0; position < vec.len(values); position += 1 {
+        out[position] = values[position];
+    }
+    out[index] = out[index] ^ (u8(1) << bit);
+    return out;
+}
+
+func verify_error(token string, key jwt.VerifyKey,
+                  options jwt.ValidationOptions) i32 {
+    try {
+        jwt.verify(token,key,options);
+        return 0;
+    } catch error jwt.Error {
+        switch error {
+            case jwt.Error.InvalidFormat: return E_FORMAT;
+            case jwt.Error.InvalidEncoding: return E_ENCODING;
+            case jwt.Error.InvalidUtf8: return E_UTF8;
+            case jwt.Error.InvalidJson: return E_JSON;
+            case jwt.Error.InvalidHeader: return E_HEADER;
+            case jwt.Error.InvalidClaims: return E_CLAIMS;
+            case jwt.Error.UnsupportedAlgorithm: return E_UNSUPPORTED;
+            case jwt.Error.AlgorithmMismatch: return E_ALG_MISMATCH;
+            case jwt.Error.InvalidKey: return E_KEY;
+            case jwt.Error.InvalidSignature: return E_SIGNATURE;
+            case jwt.Error.Expired: return E_EXPIRED;
+            case jwt.Error.NotYetValid: return E_NOT_YET;
+            case jwt.Error.IssuedInFuture: return E_IAT_FUTURE;
+            case jwt.Error.IssuerMismatch: return E_ISS;
+            case jwt.Error.SubjectMismatch: return E_SUB;
+            case jwt.Error.AudienceMismatch: return E_AUD;
+            case jwt.Error.MissingClaim: return E_MISSING;
+            case jwt.Error.InvalidValidationOptions: return E_OPTIONS;
+        }
+    }
+}
+
+func unverified_error(token string) i32 {
+    try {
+        jwt.decode_unverified(token);
+        return 0;
+    } catch error jwt.Error {
+        switch error {
+            case jwt.Error.InvalidFormat: return E_FORMAT;
+            case jwt.Error.InvalidEncoding: return E_ENCODING;
+            case jwt.Error.InvalidUtf8: return E_UTF8;
+            case jwt.Error.InvalidJson: return E_JSON;
+            case jwt.Error.InvalidHeader: return E_HEADER;
+            case jwt.Error.InvalidClaims: return E_CLAIMS;
+            case jwt.Error.UnsupportedAlgorithm: return E_UNSUPPORTED;
+            case jwt.Error.AlgorithmMismatch: return E_ALG_MISMATCH;
+            case jwt.Error.InvalidKey: return E_KEY;
+            case jwt.Error.InvalidSignature: return E_SIGNATURE;
+            case jwt.Error.Expired: return E_EXPIRED;
+            case jwt.Error.NotYetValid: return E_NOT_YET;
+            case jwt.Error.IssuedInFuture: return E_IAT_FUTURE;
+            case jwt.Error.IssuerMismatch: return E_ISS;
+            case jwt.Error.SubjectMismatch: return E_SUB;
+            case jwt.Error.AudienceMismatch: return E_AUD;
+            case jwt.Error.MissingClaim: return E_MISSING;
+            case jwt.Error.InvalidValidationOptions: return E_OPTIONS;
+        }
+    }
+}
+
+func sign_error(key jwt.SigningKey, header jwt.Header, claims jwt.Claims) i32 {
+    try {
+        jwt.sign(key,header,claims);
+        return 0;
+    } catch error jwt.Error {
+        switch error {
+            case jwt.Error.InvalidFormat: return E_FORMAT;
+            case jwt.Error.InvalidEncoding: return E_ENCODING;
+            case jwt.Error.InvalidUtf8: return E_UTF8;
+            case jwt.Error.InvalidJson: return E_JSON;
+            case jwt.Error.InvalidHeader: return E_HEADER;
+            case jwt.Error.InvalidClaims: return E_CLAIMS;
+            case jwt.Error.UnsupportedAlgorithm: return E_UNSUPPORTED;
+            case jwt.Error.AlgorithmMismatch: return E_ALG_MISMATCH;
+            case jwt.Error.InvalidKey: return E_KEY;
+            case jwt.Error.InvalidSignature: return E_SIGNATURE;
+            case jwt.Error.Expired: return E_EXPIRED;
+            case jwt.Error.NotYetValid: return E_NOT_YET;
+            case jwt.Error.IssuedInFuture: return E_IAT_FUTURE;
+            case jwt.Error.IssuerMismatch: return E_ISS;
+            case jwt.Error.SubjectMismatch: return E_SUB;
+            case jwt.Error.AudienceMismatch: return E_AUD;
+            case jwt.Error.MissingClaim: return E_MISSING;
+            case jwt.Error.InvalidValidationOptions: return E_OPTIONS;
+        }
+    }
+}
+
+func verify_ok(token string, key jwt.VerifyKey,
+               options jwt.ValidationOptions) bool {
+    return verify_error(token,key,options) == 0;
+}
+
+// hs256_token builds a token directly from JSON text so malformed and
+// boundary claims can be exercised without going through sign.
+func hs256_token(header_json string, payload_json string, key Vec[u8]) string {
+    let header_segment = b64(text.bytes(header_json));
+    let payload_segment = b64(text.bytes(payload_json));
+    let signing_input = header_segment + "." + payload_segment;
+    let mac = crypto.hmac_sha256(key,text.bytes(signing_input));
+    return signing_input + "." + b64(mac);
+}
+
+func hs512_token(header_json string, payload_json string, key Vec[u8]) string {
+    let header_segment = b64(text.bytes(header_json));
+    let payload_segment = b64(text.bytes(payload_json));
+    let signing_input = header_segment + "." + payload_segment;
+    let mac = crypto.hmac_sha512(key,text.bytes(signing_input));
+    return signing_input + "." + b64(mac);
+}
+
+func eddsa_token(header_json string, payload_json string,
+                  seed Vec[u8]) string {
+    let header_segment = b64(text.bytes(header_json));
+    let payload_segment = b64(text.bytes(payload_json));
+    let signing_input = header_segment + "." + payload_segment;
+    var signature = vec.make[u8](0,0);
+    try {
+        signature = crypto.ed25519_sign(seed,text.bytes(signing_input));
+    } catch error crypto.CurveError {
+        return "";
+    }
+    return signing_input + "." + b64(signature);
+}
+
+func token_for(payload_json string) string {
+    return hs256_token(HS256_HEADER,payload_json,test_secret());
+}
+
+func crafted(header_segment string, payload_segment string) string {
+    return header_segment + "." + payload_segment + "." + b64(vec.make[u8](32,0));
+}
+
+func signature_matches_hs256(token string, key Vec[u8]) bool {
+    let parts = text.split(token,".");
+    if vec.len(parts) != 3 { return false; }
+    let expected = b64(crypto.hmac_sha256(key,
+        text.bytes(parts[0] + "." + parts[1])));
+    return parts[2] == expected;
+}
+
+func signature_matches_hs512(token string, key Vec[u8]) bool {
+    let parts = text.split(token,".");
+    if vec.len(parts) != 3 { return false; }
+    let expected = b64(crypto.hmac_sha512(key,
+        text.bytes(parts[0] + "." + parts[1])));
+    return parts[2] == expected;
+}
+
+func signature_matches_eddsa(token string, seed Vec[u8]) bool {
+    let parts = text.split(token,".");
+    if vec.len(parts) != 3 { return false; }
+    var expected = vec.make[u8](0,0);
+    try {
+        expected = crypto.ed25519_sign(seed,text.bytes(parts[0] + "." + parts[1]));
+    } catch error crypto.CurveError {
+        return false;
+    }
+    return parts[2] == b64(expected);
+}
+
+func replace_segment(token string, position usize, replacement string) string {
+    let parts = text.split(token,".");
+    var output = "";
+    for var index usize = 0; index < vec.len(parts); index += 1 {
+        if index != 0 { output += "."; }
+        if index == position { output += replacement; }
+        else { output += parts[index]; }
+    }
+    return output;
+}
+
+func claim_string(claims jwt.Claims, name string, expected string) bool {
+    switch jwt.claim_get(claims,name) {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.String(actual): return actual == expected;
+                case _: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func claim_i64(claims jwt.Claims, name string, expected i64) bool {
+    switch jwt.claim_get(claims,name) {
+        case option.Option.Some(value): {
+            var actual i64 = 0;
+            var ok = true;
+            try {
+                actual = json.as_i64(value);
+            } catch error json.Error {
+                ok = false;
+            }
+            if !ok { return false; }
+            return actual == expected;
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func claim_bool(claims jwt.Claims, name string, expected bool) bool {
+    switch jwt.claim_get(claims,name) {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Bool(actual): return actual == expected;
+                case _: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func claim_absent(claims jwt.Claims, name string) bool {
+    return option.is_none(jwt.claim_get(claims,name));
+}
+
+// audience_len mirrors claim_get's RFC 7519 encoding: one value is a JSON
+// string, several are an array, and an absent audience has zero values.
+func audience_len(claims jwt.Claims, expected usize) bool {
+    switch jwt.claim_get(claims,"aud") {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.String(item): return expected == 1;
+                case json.Value.Array(items): return vec.len(items) == expected;
+                case _: return false;
+            }
+        }
+        case option.Option.None: return expected == 0;
+    }
+}
+
+func claim_array_len(claims jwt.Claims, name string, expected usize) bool {
+    switch jwt.claim_get(claims,name) {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Array(items): return vec.len(items) == expected;
+                case _: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func raw_field_string(value json.Value, name string, expected string) bool {
+    switch json.field(value,name) {
+        case option.Option.Some(actual): {
+            switch actual {
+                case json.Value.String(item): return item == expected;
+                case _: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func raw_field_bool(value json.Value, name string, expected bool) bool {
+    switch json.field(value,name) {
+        case option.Option.Some(actual): {
+            switch actual {
+                case json.Value.Bool(item): return item == expected;
+                case _: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func raw_field_absent(value json.Value, name string) bool {
+    return option.is_none(json.field(value,name));
+}
+
+func number_text(value i64) string {
+    return strconv.format_i64(value);
+}
+
+func exp_payload(value i64) string {
+    return "{\"exp\":" + number_text(value) + "}";
+}
+
+func nbf_payload(value i64) string {
+    return "{\"nbf\":" + number_text(value) + "}";
+}
+
+func iat_payload(value i64) string {
+    return "{\"iat\":" + number_text(value) + "}";
+}
+
+// time_code builds an HS256 token for payload and verifies it with the given
+// clock and leeway. 0 means accepted.
+func time_code(payload_json string, now i64, leeway i64) i32 {
+    var options = jwt.default_validation(now);
+    options.leeway_secs = leeway;
+    return verify_error(token_for(payload_json),
+        jwt.VerifyKey.Hs256(test_secret()),options);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7515 A.1
+
+func rfc7515_fields() i32 {
+    try {
+        let token = jwt.verify(RFC7515_TOKEN,
+            jwt.VerifyKey.Hs256(raw_url(RFC7515_KEY)),
+            jwt.no_time_validation());
+        if jwt.algorithm_name(token.header.alg) != "HS256" { return 1; }
+        switch token.header.typ {
+            case option.Option.Some(value): {
+                if value != "JWT" { return 2; }
+            }
+            case option.Option.None: return 3;
+        }
+        if option.is_some(token.header.kid) { return 4; }
+        if vec.len(token.header.extra) != 0 { return 5; }
+        if !claim_string(token.claims,"iss","joe") { return 6; }
+        if !claim_i64(token.claims,"exp",1300819380) { return 7; }
+        if vec.len(token.claims.aud) != 0 { return 8; }
+        if option.is_some(token.claims.sub) { return 9; }
+        if option.is_some(token.claims.nbf) { return 10; }
+        if option.is_some(token.claims.iat) { return 11; }
+        if option.is_some(token.claims.jti) { return 12; }
+        if !claim_bool(token.claims,"http://example.com/is_root",true) {
+            return 13;
+        }
+        if !raw_field_bool(token.raw_payload,"http://example.com/is_root",true) {
+            return 14;
+        }
+        if !raw_field_string(token.raw_header,"typ","JWT") { return 15; }
+        switch jwt.claim_get(token.claims,"http://example.com/is_root") {
+            case option.Option.Some(value): {
+                switch value {
+                    case json.Value.Bool(flag): {
+                        if !flag { return 16; }
+                    }
+                    case _: return 17;
+                }
+            }
+            case option.Option.None: return 18;
+        }
+        return 0;
+    } catch error jwt.Error {
+        return 30;
+    }
+}
+
+func check_rfc7515_hs256() i32 {
+    let key_bytes = raw_url(RFC7515_KEY);
+    if vec.len(key_bytes) != 64 { return 1; }
+    if unverified_error(RFC7515_TOKEN) != 0 { return 2; }
+    let verifier = jwt.VerifyKey.Hs256(key_bytes);
+    if !verify_ok(RFC7515_TOKEN,verifier,jwt.no_time_validation()) { return 3; }
+    if !verify_ok(RFC7515_TOKEN,verifier,jwt.default_validation(1300819379)) {
+        return 4;
+    }
+    if verify_error(RFC7515_TOKEN,verifier,jwt.default_validation(1300819380)) !=
+        E_EXPIRED { return 5; }
+    let fields = rfc7515_fields();
+    if fields != 0 { return 10 + fields; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// HS256 signing
+
+func check_hs256_sign() i32 {
+    var claims = jwt.empty_claims();
+    claims.iss = option.Option[string].Some("issuer");
+    claims.sub = option.Option[string].Some("subject");
+    claims.jti = option.Option[string].Some("id-1");
+    claims.exp = option.Option[i64].Some(2000);
+    claims.nbf = option.Option[i64].Some(1000);
+    claims.iat = option.Option[i64].Some(1500);
+    vec.push(claims.aud,"one");
+    vec.push(claims.aud,"two");
+    var header = jwt.default_header(jwt.Algorithm.Hs256);
+    header.kid = option.Option[string].Some("key-1");
+
+    var token = "";
+    try {
+        token = jwt.sign(jwt.SigningKey.Hs256(test_secret()),header,claims);
+    } catch error jwt.Error {
+        return 1;
+    }
+    let parts = text.split(token,".");
+    if vec.len(parts) != 3 { return 2; }
+    if !signature_matches_hs256(token,test_secret()) { return 3; }
+    if segment_text(parts[0]) !=
+        "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"key-1\"}" { return 4; }
+    if segment_text(parts[1]) !=
+        "{\"iss\":\"issuer\",\"sub\":\"subject\",\"aud\":[\"one\",\"two\"]," +
+        "\"exp\":2000,\"nbf\":1000,\"iat\":1500,\"jti\":\"id-1\"}" { return 5; }
+
+    try {
+        let parsed = jwt.verify(token,jwt.VerifyKey.Hs256(test_secret()),
+            jwt.default_validation(1500));
+        if jwt.algorithm_name(parsed.header.alg) != "HS256" { return 6; }
+        switch parsed.header.kid {
+            case option.Option.Some(value): {
+                if value != "key-1" { return 7; }
+            }
+            case option.Option.None: return 8;
+        }
+        if !claim_string(parsed.claims,"iss","issuer") { return 9; }
+        if !claim_string(parsed.claims,"sub","subject") { return 10; }
+        if !claim_string(parsed.claims,"jti","id-1") { return 11; }
+        if !claim_i64(parsed.claims,"exp",2000) { return 12; }
+        if !claim_i64(parsed.claims,"nbf",1000) { return 13; }
+        if !claim_i64(parsed.claims,"iat",1500) { return 14; }
+        if !audience_len(parsed.claims,2) { return 15; }
+        if !raw_field_string(parsed.raw_payload,"sub","subject") { return 16; }
+    } catch error jwt.Error {
+        return 20;
+    }
+
+    // A wrong secret is rejected with InvalidSignature (not InvalidKey).
+    if verify_error(token,jwt.VerifyKey.Hs256(other_secret()),
+        jwt.no_time_validation()) != E_SIGNATURE { return 21; }
+
+    // sign_claims uses the default header.
+    var basic = jwt.empty_claims();
+    basic.exp = option.Option[i64].Some(3000);
+    var default_token = "";
+    try {
+        default_token = jwt.sign_claims(jwt.SigningKey.Hs256(test_secret()),basic);
+    } catch error jwt.Error {
+        return 22;
+    }
+    let basic_parts = text.split(default_token,".");
+    if vec.len(basic_parts) != 3 { return 23; }
+    if segment_text(basic_parts[0]) != "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" {
+        return 24;
+    }
+    if segment_text(basic_parts[1]) != "{\"exp\":3000}" { return 25; }
+    if !signature_matches_hs256(default_token,test_secret()) { return 26; }
+    if !verify_ok(default_token,jwt.VerifyKey.Hs256(test_secret()),
+        jwt.default_validation(2999)) { return 27; }
+
+    // Empty claims serialize to an empty object and an empty payload audit.
+    var empty_token = "";
+    try {
+        empty_token = jwt.sign_claims(jwt.SigningKey.Hs256(test_secret()),
+            jwt.empty_claims());
+    } catch error jwt.Error {
+        return 28;
+    }
+    let empty_parts = text.split(empty_token,".");
+    if segment_text(empty_parts[1]) != "{}" { return 29; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// HS512
+
+func check_hs512() i32 {
+    var claims = jwt.empty_claims();
+    claims.sub = option.Option[string].Some("hs512-subject");
+    claims.exp = option.Option[i64].Some(5000);
+    var token = "";
+    try {
+        token = jwt.sign(jwt.SigningKey.Hs512(test_secret()),
+            jwt.default_header(jwt.Algorithm.Hs512),claims);
+    } catch error jwt.Error {
+        return 1;
+    }
+    let parts = text.split(token,".");
+    if vec.len(parts) != 3 { return 2; }
+    if segment_text(parts[0]) != "{\"alg\":\"HS512\",\"typ\":\"JWT\"}" {
+        return 3;
+    }
+    if vec.len(raw_url(parts[2])) != 64 { return 4; }
+    if !signature_matches_hs512(token,test_secret()) { return 5; }
+    if !verify_ok(token,jwt.VerifyKey.Hs512(test_secret()),
+        jwt.default_validation(4999)) { return 6; }
+    if verify_error(token,jwt.VerifyKey.Hs256(test_secret()),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 7; }
+    if verify_error(token,jwt.VerifyKey.Hs512(other_secret()),
+        jwt.no_time_validation()) != E_SIGNATURE { return 8; }
+
+    // A directly built HS512 token uses the same signing input layout.
+    let direct = hs512_token("{\"alg\":\"HS512\"}","{\"sub\":\"direct\"}",
+        test_secret());
+    if !verify_ok(direct,jwt.VerifyKey.Hs512(test_secret()),
+        jwt.no_time_validation()) { return 9; }
+    if !signature_matches_hs512(direct,test_secret()) { return 10; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// EdDSA
+
+func ed_public(seed Vec[u8]) Vec[u8] {
+    try {
+        return crypto.ed25519_public_key(seed);
+    } catch error crypto.CurveError {
+        return vec.make[u8](0,0);
+    }
+}
+
+func check_eddsa() i32 {
+    let seed = raw_url(RFC8037_SEED);
+    let public_key = raw_url(RFC8037_PUBLIC);
+    if vec.len(seed) != 32 { return 1; }
+    if vec.len(public_key) != 32 { return 2; }
+    let derived = ed_public(seed);
+    if b64(derived) != RFC8037_PUBLIC { return 3; }
+
+    // RFC 8037 A.3/A.4: the signature verifies over the exact JWS signing
+    // input with the RFC public key.
+    let parts = text.split(RFC8037_TOKEN,".");
+    if vec.len(parts) != 3 { return 5; }
+    let signature = raw_url(parts[2]);
+    if vec.len(signature) != 64 { return 6; }
+    if !crypto.ed25519_verify(public_key,text.bytes(RFC8037_SIGNING_INPUT),
+        signature) { return 7; }
+
+    // This module requires a JSON object payload, so the printable RFC
+    // payload must be rejected as invalid JSON rather than accepted as a JWT.
+    if unverified_error(RFC8037_TOKEN) != E_JSON { return 8; }
+    if verify_error(RFC8037_TOKEN,jwt.VerifyKey.EdDsa(public_key),
+        jwt.no_time_validation()) != E_JSON { return 9; }
+
+    // EdDSA over JSON claims. The RFC 8037 key pair is used for both sides.
+    var claims = jwt.empty_claims();
+    claims.iss = option.Option[string].Some("eddsa-issuer");
+    claims.exp = option.Option[i64].Some(9000);
+    vec.push(claims.aud,"api");
+    var token = "";
+    try {
+        token = jwt.sign(jwt.SigningKey.EdDsa(seed),
+            jwt.default_header(jwt.Algorithm.EdDsa),claims);
+    } catch error jwt.Error {
+        return 10;
+    }
+    let token_parts = text.split(token,".");
+    if vec.len(token_parts) != 3 { return 11; }
+    if segment_text(token_parts[0]) != "{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}" {
+        return 12;
+    }
+    if vec.len(raw_url(token_parts[2])) != 64 { return 13; }
+    if !signature_matches_eddsa(token,seed) { return 14; }
+    try {
+        let parsed = jwt.verify(token,jwt.VerifyKey.EdDsa(public_key),
+            jwt.default_validation(8999));
+        if jwt.algorithm_name(parsed.header.alg) != "EdDSA" { return 15; }
+        if !claim_string(parsed.claims,"iss","eddsa-issuer") { return 16; }
+        if !claim_i64(parsed.claims,"exp",9000) { return 17; }
+        if !audience_len(parsed.claims,1) { return 18; }
+    } catch error jwt.Error {
+        return 19;
+    }
+
+    // A different Ed25519 public key must not verify the token.
+    let other_public = ed_public(vec.make[u8](32,7));
+    if verify_ok(token,jwt.VerifyKey.EdDsa(other_public),
+        jwt.no_time_validation()) { return 20; }
+
+    // eddsa_token is an independent construction and also verifies.
+    let direct = eddsa_token("{\"alg\":\"EdDSA\"}","{\"sub\":\"ed\"}",seed);
+    if !verify_ok(direct,jwt.VerifyKey.EdDsa(public_key),
+        jwt.no_time_validation()) { return 21; }
+    if !signature_matches_eddsa(direct,seed) { return 22; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Algorithm pinning and confusion
+
+func check_algorithm_pinning() i32 {
+    let secret = test_secret();
+    let seed = raw_url(RFC8037_SEED);
+    let public_key = raw_url(RFC8037_PUBLIC);
+    let payload = "{\"sub\":\"pinned\"}";
+    let hs_token = hs256_token(HS256_HEADER,payload,secret);
+
+    var ed_token = "";
+    try {
+        ed_token = jwt.sign_claims(jwt.SigningKey.EdDsa(seed),jwt.empty_claims());
+    } catch error jwt.Error {
+        return 1;
+    }
+
+    if !verify_ok(hs_token,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) { return 2; }
+    if verify_error(hs_token,jwt.VerifyKey.Hs512(secret),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 3; }
+    if verify_error(hs_token,jwt.VerifyKey.EdDsa(public_key),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 4; }
+    if verify_error(ed_token,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 5; }
+    if verify_error(ed_token,jwt.VerifyKey.Hs512(secret),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 6; }
+
+    // "none" and unknown algorithms are rejected before key matching.
+    let none_token = hs256_token("{\"alg\":\"none\"}",payload,secret);
+    if verify_error(none_token,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_UNSUPPORTED { return 7; }
+    if unverified_error(none_token) != E_UNSUPPORTED { return 8; }
+    let unknown_token = hs256_token("{\"alg\":\"HS1\"}",payload,secret);
+    if verify_error(unknown_token,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_UNSUPPORTED { return 9; }
+    let es256_token = hs256_token("{\"alg\":\"ES256\"}",payload,secret);
+    if verify_error(es256_token,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_UNSUPPORTED { return 10; }
+
+    // A token lying about HS512 while signed with HS256 must fail under both
+    // pinned keys: mismatch for HS256, bad signature for HS512.
+    let lying = hs256_token("{\"alg\":\"HS512\"}",payload,secret);
+    if verify_error(lying,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 11; }
+    if verify_error(lying,jwt.VerifyKey.Hs512(secret),
+        jwt.no_time_validation()) != E_SIGNATURE { return 12; }
+
+    // A token lying about HS256 while signed with HS512 fails the same way.
+    let lying512 = hs512_token("{\"alg\":\"HS256\"}",payload,secret);
+    if verify_error(lying512,jwt.VerifyKey.Hs512(secret),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 13; }
+    if verify_error(lying512,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_SIGNATURE { return 14; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Tampering
+
+func check_tampering() i32 {
+    let key = jwt.VerifyKey.Hs256(test_secret());
+    let token = token_for("{\"sub\":\"alice\",\"exp\":100}");
+    if !verify_ok(token,key,jwt.default_validation(99)) { return 1; }
+    let parts = text.split(token,".");
+    if vec.len(parts) != 3 { return 2; }
+
+    // Header swap while keeping the original signature.
+    let other_header = b64(text.bytes("{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"x\"}"));
+    let header_tampered = replace_segment(token,0,other_header);
+    if verify_error(header_tampered,key,jwt.no_time_validation()) !=
+        E_SIGNATURE { return 3; }
+
+    // Payload swap while keeping the original signature.
+    let other_payload = b64(text.bytes("{\"sub\":\"mallory\",\"exp\":100}"));
+    let payload_tampered = replace_segment(token,1,other_payload);
+    if verify_error(payload_tampered,key,jwt.no_time_validation()) !=
+        E_SIGNATURE { return 4; }
+
+    // A valid but wrong signature.
+    let zeros = b64(vec.make[u8](32,0));
+    let signature_tampered = replace_segment(token,2,zeros);
+    if verify_error(signature_tampered,key,jwt.no_time_validation()) !=
+        E_SIGNATURE { return 5; }
+
+    // One flipped bit in the first signature byte.
+    let signature = raw_url(parts[2]);
+    let flipped = replace_segment(token,2,b64(flip_byte(signature,0,0)));
+    if verify_error(flipped,key,jwt.no_time_validation()) != E_SIGNATURE {
+        return 6;
+    }
+
+    // Last signature byte flipped.
+    let flipped_last = replace_segment(token,2,
+        b64(flip_byte(signature,31,7)));
+    if verify_error(flipped_last,key,jwt.no_time_validation()) != E_SIGNATURE {
+        return 7;
+    }
+
+    // Truncated to 31 bytes and extended to 33 bytes.
+    let short_signature = vec.make[u8](31,0);
+    for var index usize = 0; index < 31; index += 1 {
+        short_signature[index] = signature[index];
+    }
+    if verify_error(replace_segment(token,2,b64(short_signature)),key,
+        jwt.no_time_validation()) != E_SIGNATURE { return 8; }
+    let long_signature = vec.make[u8](33,0);
+    for var index usize = 0; index < 32; index += 1 {
+        long_signature[index] = signature[index];
+    }
+    if verify_error(replace_segment(token,2,b64(long_signature)),key,
+        jwt.no_time_validation()) != E_SIGNATURE { return 9; }
+
+    // HS512 verifier rejects a 32-byte HS256 signature.
+    if verify_error(token,jwt.VerifyKey.Hs512(test_secret()),
+        jwt.no_time_validation()) != E_ALG_MISMATCH { return 10; }
+    let hs512_token_value = hs512_token("{\"alg\":\"HS512\"}","{\"sub\":\"x\"}",
+        test_secret());
+    let hs512_parts = text.split(hs512_token_value,".");
+    let hs512_signature = raw_url(hs512_parts[2]);
+    let short512 = vec.make[u8](32,0);
+    for var index usize = 0; index < 32; index += 1 {
+        short512[index] = hs512_signature[index];
+    }
+    if verify_error(replace_segment(hs512_token_value,2,b64(short512)),
+        jwt.VerifyKey.Hs512(test_secret()),jwt.no_time_validation()) !=
+        E_SIGNATURE { return 11; }
+
+    // decode_unverified still accepts the tampered signature.
+    if unverified_error(signature_tampered) != 0 { return 12; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Malformed compact form and segments
+
+func check_malformed() i32 {
+    let token = token_for("{\"sub\":\"alice\"}");
+    let parts = text.split(token,".");
+    if vec.len(parts) != 3 { return 1; }
+
+    if unverified_error(parts[0] + "." + parts[1]) != E_FORMAT { return 2; }
+    if unverified_error(token + ".extra") != E_FORMAT { return 3; }
+    if unverified_error("." + parts[1] + "." + parts[2]) != E_FORMAT {
+        return 4;
+    }
+    if unverified_error(parts[0] + ".." + parts[2]) != E_FORMAT { return 5; }
+    if unverified_error(parts[0] + "." + parts[1] + ".") != E_FORMAT {
+        return 6;
+    }
+    if unverified_error("") != E_FORMAT { return 7; }
+
+    // Padded and non-URL-safe base64url.
+    let padded_header = b64(text.bytes("{\"alg\":\"HS256\"}")) + "=";
+    if unverified_error(crafted(padded_header,b64(text.bytes("{}")))) !=
+        E_ENCODING { return 8; }
+    if unverified_error(crafted("!!!!",b64(text.bytes("{}")))) != E_ENCODING {
+        return 9;
+    }
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":\"HS256\"}")),
+        b64(text.bytes("{}")) + "%")) != E_ENCODING { return 10; }
+    // Standard-alphabet '+' and '/' are not URL-safe.
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":\"HS256\"}")),
+        "+/AA")) != E_ENCODING { return 11; }
+
+    // Invalid UTF-8 in either decoded JSON segment.
+    if unverified_error(crafted(b64(hb("7bff7d")),b64(text.bytes("{}")))) !=
+        E_UTF8 { return 12; }
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":\"HS256\"}")),
+        b64(hb("7bff7d")))) != E_UTF8 { return 13; }
+
+    // Invalid JSON.
+    if unverified_error(crafted(b64(text.bytes("{")),b64(text.bytes("{}")))) !=
+        E_JSON { return 14; }
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":\"HS256\"}")),
+        b64(text.bytes("{")))) != E_JSON { return 15; }
+
+    // JSON values that are not objects.
+    if unverified_error(crafted(b64(text.bytes("[]")),b64(text.bytes("{}")))) !=
+        E_HEADER { return 16; }
+    if unverified_error(crafted(b64(text.bytes("\"text\"")),
+        b64(text.bytes("{}")))) != E_HEADER { return 17; }
+    if unverified_error(crafted(b64(text.bytes("123")),b64(text.bytes("{}")))) !=
+        E_HEADER { return 18; }
+    let good_header = b64(text.bytes("{\"alg\":\"HS256\"}"));
+    if unverified_error(crafted(good_header,b64(text.bytes("[]")))) !=
+        E_CLAIMS { return 19; }
+    if unverified_error(crafted(good_header,b64(text.bytes("\"text\"")))) !=
+        E_CLAIMS { return 20; }
+    if unverified_error(crafted(good_header,b64(text.bytes("null")))) !=
+        E_CLAIMS { return 21; }
+
+    // Header member types.
+    if unverified_error(crafted(b64(text.bytes("{\"typ\":\"JWT\"}")),
+        b64(text.bytes("{}")))) != E_HEADER { return 22; }
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":256}")),
+        b64(text.bytes("{}")))) != E_HEADER { return 23; }
+    if unverified_error(crafted(
+        b64(text.bytes("{\"alg\":\"HS256\",\"typ\":1}")),
+        b64(text.bytes("{}")))) != E_HEADER { return 24; }
+    if unverified_error(crafted(
+        b64(text.bytes("{\"alg\":\"HS256\",\"kid\":[]}")),
+        b64(text.bytes("{}")))) != E_HEADER { return 25; }
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":\"\"}")),
+        b64(text.bytes("{}")))) != E_UNSUPPORTED { return 26; }
+
+    // crit: RFC 7515 section 4.1.11 fails closed for any crit member. Since
+    // no critical extensions are implemented, an empty array is rejected too.
+    let secret = test_secret();
+    let crit_empty = hs256_token(
+        "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"crit\":[]}","{}",secret);
+    if verify_error(crit_empty,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_HEADER { return 27; }
+    let crit_value = hs256_token(
+        "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}","{}",secret);
+    if verify_error(crit_value,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_HEADER { return 28; }
+    let crit_string = hs256_token(
+        "{\"alg\":\"HS256\",\"crit\":\"exp\"}","{}",secret);
+    if verify_error(crit_string,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_HEADER { return 29; }
+    if unverified_error(crit_empty) != E_HEADER { return 34; }
+    if unverified_error(crit_value) != E_HEADER { return 35; }
+    if unverified_error(crit_string) != E_HEADER { return 36; }
+
+    // Claims member types other than aud/numeric dates.
+    if verify_error(token_for("{\"iss\":1}"),jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_CLAIMS { return 30; }
+    if verify_error(token_for("{\"sub\":[]}"),jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_CLAIMS { return 31; }
+    if verify_error(token_for("{\"jti\":true}"),jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) != E_CLAIMS { return 32; }
+
+    // JSON members after a UTF-8 BOM or with extra whitespace still parse.
+    let spaced = hs256_token(" {\"alg\" : \"HS256\" , \"typ\" : \"JWT\" } ",
+        "{ \"sub\" : \"spaced\" }",secret);
+    if !verify_ok(spaced,jwt.VerifyKey.Hs256(secret),
+        jwt.no_time_validation()) { return 33; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// aud forms
+
+func check_audience() i32 {
+    let key = jwt.VerifyKey.Hs256(test_secret());
+    let no_time = jwt.no_time_validation();
+
+    // Serialization: one value is a JSON string, several are an array, none
+    // is omitted.
+    var single = jwt.empty_claims();
+    vec.push(single.aud,"only");
+    var single_token = "";
+    try {
+        single_token = jwt.sign_claims(jwt.SigningKey.Hs256(test_secret()),
+            single);
+    } catch error jwt.Error {
+        return 1;
+    }
+    try {
+        let parsed = jwt.verify(single_token,key,no_time);
+        if !raw_field_string(parsed.raw_payload,"aud","only") { return 2; }
+        switch json.field(parsed.raw_payload,"aud") {
+            case option.Option.Some(value): {
+                switch value {
+                    case json.Value.String(item): {
+                        if item != "only" { return 3; }
+                    }
+                    case _: return 4;
+                }
+            }
+            case option.Option.None: return 5;
+        }
+        if !audience_len(parsed.claims,1) { return 6; }
+    } catch error jwt.Error {
+        return 7;
+    }
+
+    var several = jwt.empty_claims();
+    vec.push(several.aud,"first");
+    vec.push(several.aud,"second");
+    vec.push(several.aud,"third");
+    var several_token = "";
+    try {
+        several_token = jwt.sign_claims(jwt.SigningKey.Hs256(test_secret()),
+            several);
+    } catch error jwt.Error {
+        return 8;
+    }
+    try {
+        let parsed = jwt.verify(several_token,key,no_time);
+        if !audience_len(parsed.claims,3) { return 9; }
+        switch json.field(parsed.raw_payload,"aud") {
+            case option.Option.Some(value): {
+                switch value {
+                    case json.Value.Array(items): {
+                        if vec.len(items) != 3 { return 10; }
+                    }
+                    case _: return 11;
+                }
+            }
+            case option.Option.None: return 12;
+        }
+    } catch error jwt.Error {
+        return 13;
+    }
+
+    // Parsing: string, array and empty array are all valid; a non-string
+    // element or a non-string/non-array value is rejected.
+    if !claim_absent(jwt_claims_of("{}"),"aud") { return 14; }
+    if !verify_ok(token_for("{\"aud\":\"one\"}"),key,no_time) { return 15; }
+    if !verify_ok(token_for("{\"aud\":[\"one\",\"two\"]}"),key,no_time) {
+        return 16;
+    }
+    if !verify_ok(token_for("{\"aud\":[]}"),key,no_time) { return 17; }
+    if verify_error(token_for("{\"aud\":[\"one\",2]}"),key,no_time) !=
+        E_CLAIMS { return 18; }
+    if verify_error(token_for("{\"aud\":[[]]}"),key,no_time) != E_CLAIMS {
+        return 19;
+    }
+    if verify_error(token_for("{\"aud\":1}"),key,no_time) != E_CLAIMS {
+        return 20;
+    }
+    if verify_error(token_for("{\"aud\":null}"),key,no_time) != E_CLAIMS {
+        return 21;
+    }
+    if verify_error(token_for("{\"aud\":{}}"),key,no_time) != E_CLAIMS {
+        return 22;
+    }
+
+    // claim_get mirrors the serialized form.
+    let array_claims = jwt_claims_of("{\"aud\":[\"a\",\"b\"]}");
+    switch jwt.claim_get(array_claims,"aud") {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Array(items): {
+                    if vec.len(items) != 2 { return 23; }
+                }
+                case _: return 24;
+            }
+        }
+        case option.Option.None: return 25;
+    }
+    return 0;
+}
+
+func jwt_claims_of(payload_json string) jwt.Claims {
+    let token = token_for(payload_json);
+    var claims = jwt.empty_claims();
+    try {
+        let parsed = jwt.decode_unverified(token);
+        claims = parsed.claims;
+    } catch error jwt.Error {
+        return claims;
+    }
+    return claims;
+}
+
+// ---------------------------------------------------------------------------
+// NumericDate
+
+func check_numeric_dates() i32 {
+    let key = jwt.VerifyKey.Hs256(test_secret());
+    let no_time = jwt.no_time_validation();
+    let bad = [
+        "{\"exp\":\"123\"}",
+        "{\"exp\":true}",
+        "{\"exp\":false}",
+        "{\"exp\":null}",
+        "{\"exp\":1.5}",
+        "{\"exp\":1.0}",
+        "{\"exp\":1e3}",
+        "{\"exp\":-1.5}",
+        "{\"exp\":9223372036854775808}",
+        "{\"exp\":-9223372036854775809}",
+        "{\"nbf\":\"1\"}",
+        "{\"nbf\":1.5}",
+        "{\"nbf\":9223372036854775808}",
+        "{\"iat\":true}",
+        "{\"iat\":1e2}",
+        "{\"iat\":-9223372036854775809}",
+    ];
+    for var index usize = 0; index < vec.len(bad); index += 1 {
+        if verify_error(token_for(bad[index]),key,no_time) != E_CLAIMS {
+            return 1 + i32(index);
+        }
+    }
+
+    // Negative and zero NumericDates are legal signed integers.
+    if !verify_ok(token_for("{\"exp\":0}"),key,no_time) { return 30; }
+    if !verify_ok(token_for("{\"nbf\":-1}"),key,no_time) { return 31; }
+    if !verify_ok(token_for("{\"iat\":-1}"),key,no_time) { return 32; }
+    if !verify_ok(token_for(exp_payload(TEST_I64_MAX)),key,no_time) { return 33; }
+    if !verify_ok(token_for(exp_payload(TEST_I64_MIN)),key,no_time) { return 34; }
+
+    // sign must render the i64 extremes exactly, including I64_MIN whose
+    // magnitude does not fit in a positive i64.
+    var extremes = jwt.empty_claims();
+    extremes.exp = option.Option[i64].Some(TEST_I64_MAX);
+    extremes.nbf = option.Option[i64].Some(TEST_I64_MIN);
+    extremes.iat = option.Option[i64].Some(TEST_I64_MIN);
+    var extreme_token = "";
+    try {
+        extreme_token = jwt.sign_claims(jwt.SigningKey.Hs256(test_secret()),
+            extremes);
+    } catch error jwt.Error {
+        return 39;
+    }
+    let extreme_parts = text.split(extreme_token,".");
+    if segment_text(extreme_parts[1]) !=
+        "{\"exp\":9223372036854775807,\"nbf\":-9223372036854775808," +
+        "\"iat\":-9223372036854775808}" { return 40; }
+    try {
+        let parsed = jwt.verify(extreme_token,key,no_time);
+        if !claim_i64(parsed.claims,"exp",TEST_I64_MAX) { return 41; }
+        if !claim_i64(parsed.claims,"nbf",TEST_I64_MIN) { return 42; }
+        if !claim_i64(parsed.claims,"iat",TEST_I64_MIN) { return 43; }
+    } catch error jwt.Error {
+        return 44;
+    }
+
+    // claim_get returns a JSON number, not a string.
+    let claims = jwt_claims_of("{\"exp\":42}");
+    switch jwt.claim_get(claims,"exp") {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Number(token): {
+                    if token != "42" { return 35; }
+                }
+                case _: return 36;
+            }
+        }
+        case option.Option.None: return 37;
+    }
+    if !claim_i64(claims,"exp",42) { return 38; }
+    return 0;
+}
+
+func validate_error(claims jwt.Claims, options jwt.ValidationOptions) i32 {
+    try {
+        jwt.validate_claims(claims,options);
+        return 0;
+    } catch error jwt.Error {
+        switch error {
+            case jwt.Error.InvalidFormat: return E_FORMAT;
+            case jwt.Error.InvalidEncoding: return E_ENCODING;
+            case jwt.Error.InvalidUtf8: return E_UTF8;
+            case jwt.Error.InvalidJson: return E_JSON;
+            case jwt.Error.InvalidHeader: return E_HEADER;
+            case jwt.Error.InvalidClaims: return E_CLAIMS;
+            case jwt.Error.UnsupportedAlgorithm: return E_UNSUPPORTED;
+            case jwt.Error.AlgorithmMismatch: return E_ALG_MISMATCH;
+            case jwt.Error.InvalidKey: return E_KEY;
+            case jwt.Error.InvalidSignature: return E_SIGNATURE;
+            case jwt.Error.Expired: return E_EXPIRED;
+            case jwt.Error.NotYetValid: return E_NOT_YET;
+            case jwt.Error.IssuedInFuture: return E_IAT_FUTURE;
+            case jwt.Error.IssuerMismatch: return E_ISS;
+            case jwt.Error.SubjectMismatch: return E_SUB;
+            case jwt.Error.AudienceMismatch: return E_AUD;
+            case jwt.Error.MissingClaim: return E_MISSING;
+            case jwt.Error.InvalidValidationOptions: return E_OPTIONS;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time validation
+
+func check_time_validation() i32 {
+    // exp boundary and leeway.
+    if time_code(exp_payload(1000),999,0) != 0 { return 1; }
+    if time_code(exp_payload(1000),1000,0) != E_EXPIRED { return 2; }
+    if time_code(exp_payload(1000),1001,0) != E_EXPIRED { return 3; }
+    if time_code(exp_payload(1000),1000,1) != 0 { return 4; }
+    if time_code(exp_payload(1000),1001,1) != E_EXPIRED { return 5; }
+    if time_code(exp_payload(1000),999,1) != 0 { return 6; }
+
+    // nbf boundary and leeway.
+    if time_code(nbf_payload(1000),1000,0) != 0 { return 7; }
+    if time_code(nbf_payload(1000),999,0) != E_NOT_YET { return 8; }
+    if time_code(nbf_payload(1000),999,1) != 0 { return 9; }
+    if time_code(nbf_payload(1000),998,1) != E_NOT_YET { return 10; }
+
+    // iat boundary and leeway.
+    if time_code(iat_payload(1000),1000,0) != 0 { return 11; }
+    if time_code(iat_payload(1000),999,0) != E_IAT_FUTURE { return 12; }
+    if time_code(iat_payload(1001),1000,1) != 0 { return 13; }
+    if time_code(iat_payload(1002),1000,1) != E_IAT_FUTURE { return 14; }
+    if time_code(iat_payload(1002),1000,-1) != E_OPTIONS { return 15; }
+
+    // Overflow extremes: naive exp + leeway or nbf - leeway would wrap.
+    if time_code(exp_payload(TEST_I64_MAX),TEST_I64_MAX,0) != E_EXPIRED {
+        return 20;
+    }
+    if time_code(exp_payload(TEST_I64_MAX),TEST_I64_MAX,1) != 0 { return 21; }
+    if time_code(exp_payload(TEST_I64_MAX - 1),TEST_I64_MAX,1) != E_EXPIRED {
+        return 22;
+    }
+    if time_code(exp_payload(TEST_I64_MAX - 1),TEST_I64_MAX - 1,1) != 0 {
+        return 23;
+    }
+    if time_code(nbf_payload(TEST_I64_MIN),TEST_I64_MIN,0) != 0 { return 24; }
+    if time_code(nbf_payload(TEST_I64_MIN),TEST_I64_MIN,1) != 0 { return 25; }
+    if time_code(nbf_payload(TEST_I64_MIN + 1),TEST_I64_MIN,1) != 0 {
+        return 26;
+    }
+    if time_code(nbf_payload(TEST_I64_MIN + 2),TEST_I64_MIN,1) != E_NOT_YET {
+        return 27;
+    }
+    if time_code(iat_payload(TEST_I64_MAX),TEST_I64_MAX,1) != 0 { return 28; }
+    if time_code(iat_payload(TEST_I64_MAX),TEST_I64_MAX - 1,0) !=
+        E_IAT_FUTURE { return 29; }
+    if time_code(iat_payload(TEST_I64_MIN),TEST_I64_MIN,1) != 0 { return 30; }
+
+    // no_time_validation skips comparisons but still parses the claims.
+    let key = jwt.VerifyKey.Hs256(test_secret());
+    if !verify_ok(token_for(exp_payload(1)),key,jwt.no_time_validation()) {
+        return 31;
+    }
+    if !verify_ok(token_for("{\"nbf\":9223372036854775807}"),key,
+        jwt.no_time_validation()) { return 32; }
+
+    // check_iat can be disabled.
+    var options = jwt.default_validation(0);
+    options.check_iat = false;
+    if verify_error(token_for(iat_payload(TEST_I64_MAX)),key,options) != 0 {
+        return 33;
+    }
+
+    // Negative leeway is rejected even without any time claims.
+    var negative = jwt.default_validation(0);
+    negative.leeway_secs = -1;
+    if verify_error(token_for("{}"),key,negative) != E_OPTIONS { return 34; }
+    if verify_error(token_for(exp_payload(10)),key,negative) != E_OPTIONS {
+        return 35;
+    }
+    if validate_error(jwt.empty_claims(),negative) != E_OPTIONS {
+        return 36;
+    }
+
+    // require_exp / require_nbf with a supplied clock.
+    var require_exp = jwt.default_validation(5);
+    require_exp.require_exp = true;
+    if verify_error(token_for("{}"),key,require_exp) != E_MISSING { return 40; }
+    if verify_error(token_for("{\"exp\":10}"),key,require_exp) != 0 {
+        return 41;
+    }
+    var require_both = jwt.default_validation(5);
+    require_both.require_exp = true;
+    require_both.require_nbf = true;
+    if verify_error(token_for("{\"exp\":10}"),key,require_both) != E_MISSING {
+        return 42;
+    }
+    if verify_error(token_for("{\"exp\":10,\"nbf\":4}"),key,require_both) != 0 {
+        return 43;
+    }
+    var require_nbf = jwt.default_validation(5);
+    require_nbf.require_nbf = true;
+    if verify_error(token_for("{}"),key,require_nbf) != E_MISSING { return 44; }
+    if verify_error(token_for("{\"nbf\":4}"),key,require_nbf) != 0 {
+        return 45;
+    }
+
+    // A missing clock with any time requirement must fail closed even when a
+    // caller mutated no_time_validation().
+    var no_clock_exp = jwt.no_time_validation();
+    no_clock_exp.require_exp = true;
+    if verify_error(token_for("{}"),key,no_clock_exp) != E_OPTIONS { return 50; }
+    if verify_error(token_for("{\"exp\":10}"),key,no_clock_exp) != E_OPTIONS {
+        return 51;
+    }
+    var no_clock_nbf = jwt.no_time_validation();
+    no_clock_nbf.require_nbf = true;
+    if verify_error(token_for("{\"nbf\":10}"),key,no_clock_nbf) != E_OPTIONS {
+        return 52;
+    }
+    var no_clock_iat = jwt.no_time_validation();
+    no_clock_iat.check_iat = true;
+    if verify_error(token_for("{\"iat\":10}"),key,no_clock_iat) != E_OPTIONS {
+        return 53;
+    }
+    var bare = jwt.ValidationOptions(
+        now_unix: option.Option[i64].None,
+        leeway_secs: 0,
+        expected_iss: option.Option[string].None,
+        expected_sub: option.Option[string].None,
+        expected_aud: option.Option[string].None,
+        require_exp: false,
+        require_nbf: false,
+        check_iat: false,
+        validate_time: true);
+    if verify_error(token_for("{}"),key,bare) != E_OPTIONS { return 54; }
+    if verify_error(token_for(exp_payload(10)),key,bare) != E_OPTIONS {
+        return 55;
+    }
+    if verify_error(token_for(nbf_payload(10)),key,bare) != E_OPTIONS {
+        return 56;
+    }
+
+    // A supplied clock with validate_time false is contradictory.
+    var contradictory = jwt.default_validation(0);
+    contradictory.validate_time = false;
+    if verify_error(token_for("{}"),key,contradictory) != E_OPTIONS {
+        return 57;
+    }
+    // default_validation is the only supported time-checking configuration.
+    let baseline = jwt.default_validation(0);
+    if !baseline.validate_time { return 58; }
+    if option.is_none(baseline.now_unix) { return 59; }
+    let disabled = jwt.no_time_validation();
+    if disabled.validate_time { return 60; }
+    if option.is_some(disabled.now_unix) { return 61; }
+    if disabled.require_exp || disabled.require_nbf || disabled.check_iat {
+        return 62;
+    }
+
+    // Exhaustive matrix over (validate_time, has_now, require_exp, require_nbf, check_iat):
+    // every invalid combination must fail with InvalidValidationOptions in BOTH
+    // verify and validate_claims.
+    let empty_tok = token_for("{}");
+    let empty_cls = jwt.empty_claims();
+    for var vt i32 = 0; vt < 2; vt += 1 {
+        for var hn i32 = 0; hn < 2; hn += 1 {
+            for var re i32 = 0; re < 2; re += 1 {
+                for var rn i32 = 0; rn < 2; rn += 1 {
+                    for var ci i32 = 0; ci < 2; ci += 1 {
+                        let is_vt = vt == 1;
+                        let is_hn = hn == 1;
+                        let is_re = re == 1;
+                        let is_rn = rn == 1;
+                        let is_ci = ci == 1;
+                        let valid_combo = (is_vt && is_hn) ||
+                            (!is_vt && !is_hn && !is_re && !is_rn && !is_ci);
+                        if !valid_combo {
+                            var opt = jwt.ValidationOptions(
+                                now_unix: option.Option[i64].None,
+                                leeway_secs: 0,
+                                expected_iss: option.Option[string].None,
+                                expected_sub: option.Option[string].None,
+                                expected_aud: option.Option[string].None,
+                                require_exp: is_re,
+                                require_nbf: is_rn,
+                                check_iat: is_ci,
+                                validate_time: is_vt);
+                            if is_hn {
+                                opt.now_unix = option.Option[i64].Some(100);
+                            }
+                            if verify_error(empty_tok,key,opt) != E_OPTIONS {
+                                return 63;
+                            }
+                            var vc_err i32 = 0;
+                            try {
+                                jwt.validate_claims(empty_cls,opt);
+                            } catch error jwt.Error {
+                                switch error {
+                                    case jwt.Error.InvalidValidationOptions:
+                                        vc_err = E_OPTIONS;
+                                    default:
+                                        vc_err = 99;
+                                }
+                            }
+                            if vc_err != E_OPTIONS { return 64; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Negative leeway is rejected even when time validation is disabled.
+    var neg_disabled = jwt.no_time_validation();
+    neg_disabled.leeway_secs = -1;
+    if verify_error(empty_tok,key,neg_disabled) != E_OPTIONS { return 65; }
+    var neg_vc_err i32 = 0;
+    try {
+        jwt.validate_claims(empty_cls,neg_disabled);
+    } catch error jwt.Error {
+        switch error {
+            case jwt.Error.InvalidValidationOptions: neg_vc_err = E_OPTIONS;
+            default: neg_vc_err = 99;
+        }
+    }
+    if neg_vc_err != E_OPTIONS { return 66; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Expected iss/sub/aud
+
+func check_expectations() i32 {
+    let key = jwt.VerifyKey.Hs256(test_secret());
+    let token = token_for(
+        "{\"iss\":\"acme\",\"sub\":\"alice\",\"aud\":[\"api\",\"web\"]}");
+
+    var options = jwt.no_time_validation();
+    options.expected_iss = option.Option[string].Some("acme");
+    if verify_error(token,key,options) != 0 { return 1; }
+    options.expected_iss = option.Option[string].Some("other");
+    if verify_error(token,key,options) != E_ISS { return 2; }
+
+    var subject = jwt.no_time_validation();
+    subject.expected_sub = option.Option[string].Some("alice");
+    if verify_error(token,key,subject) != 0 { return 3; }
+    subject.expected_sub = option.Option[string].Some("bob");
+    if verify_error(token,key,subject) != E_SUB { return 4; }
+
+    var audience = jwt.no_time_validation();
+    audience.expected_aud = option.Option[string].Some("web");
+    if verify_error(token,key,audience) != 0 { return 5; }
+    audience.expected_aud = option.Option[string].Some("mobile");
+    if verify_error(token,key,audience) != E_AUD { return 6; }
+
+    var all = jwt.no_time_validation();
+    all.expected_iss = option.Option[string].Some("acme");
+    all.expected_sub = option.Option[string].Some("alice");
+    all.expected_aud = option.Option[string].Some("api");
+    if verify_error(token,key,all) != 0 { return 7; }
+
+    let empty = token_for("{}");
+    var missing_iss = jwt.no_time_validation();
+    missing_iss.expected_iss = option.Option[string].Some("acme");
+    if verify_error(empty,key,missing_iss) != E_MISSING { return 8; }
+    var missing_sub = jwt.no_time_validation();
+    missing_sub.expected_sub = option.Option[string].Some("alice");
+    if verify_error(empty,key,missing_sub) != E_MISSING { return 9; }
+    var missing_aud = jwt.no_time_validation();
+    missing_aud.expected_aud = option.Option[string].Some("api");
+    if verify_error(empty,key,missing_aud) != E_MISSING { return 10; }
+
+    // An empty aud array is a missing audience, not a match.
+    let empty_aud = token_for("{\"aud\":[]}");
+    if verify_error(empty_aud,key,missing_aud) != E_MISSING { return 11; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Custom header and claim round trip
+
+func check_custom_claims() i32 {
+    var header = jwt.default_header(jwt.Algorithm.Hs256);
+    header.kid = option.Option[string].Some("custom-key");
+    vec.push(header.extra,json.Member(name: "x-app",
+        value: json.Value.String("demo")));
+    vec.push(header.extra,json.Member(name: "x-version",
+        value: json.Value.Number("2")));
+
+    var claims = jwt.empty_claims();
+    claims.iss = option.Option[string].Some("custom-issuer");
+    vec.push(claims.extra,json.Member(name: "scope",
+        value: json.Value.String("read write")));
+    vec.push(claims.extra,json.Member(name: "count",
+        value: json.Value.Number("7")));
+    vec.push(claims.extra,json.Member(name: "admin",
+        value: json.Value.Bool(true)));
+    vec.push(claims.extra,json.Member(name: "nothing",
+        value: json.Value.Null));
+    vec.push(claims.extra,json.Member(name: "unicode",
+        value: json.Value.String("héllo 世界")));
+    var nested = vec.empty[json.Member]();
+    vec.push(nested,json.Member(name: "inner",
+        value: json.Value.String("value")));
+    vec.push(claims.extra,json.Member(name: "meta",
+        value: json.Value.Object(nested)));
+    var items = vec.empty[json.Value]();
+    vec.push(items,json.Value.String("x"));
+    vec.push(items,json.Value.Number("1"));
+    vec.push(items,json.Value.Bool(false));
+    vec.push(claims.extra,json.Member(name: "list",
+        value: json.Value.Array(items)));
+
+    var token = "";
+    try {
+        token = jwt.sign(jwt.SigningKey.Hs256(test_secret()),header,claims);
+    } catch error jwt.Error {
+        return 1;
+    }
+    try {
+        let parsed = jwt.verify(token,jwt.VerifyKey.Hs256(test_secret()),
+            jwt.no_time_validation());
+        if vec.len(parsed.header.extra) != 2 { return 2; }
+        if parsed.header.extra[0].name != "x-app" { return 3; }
+        if parsed.header.extra[1].name != "x-version" { return 4; }
+        if !claim_string(parsed.claims,"scope","read write") { return 5; }
+        if !claim_i64(parsed.claims,"count",7) { return 6; }
+        if !claim_bool(parsed.claims,"admin",true) { return 7; }
+        if !claim_string(parsed.claims,"unicode","héllo 世界") { return 8; }
+        switch jwt.claim_get(parsed.claims,"nothing") {
+            case option.Option.Some(value): {
+                switch value {
+                    case json.Value.Null: {}
+                    case _: return 9;
+                }
+            }
+            case option.Option.None: return 10;
+        }
+        switch jwt.claim_get(parsed.claims,"meta") {
+            case option.Option.Some(value): {
+                if !raw_field_string(value,"inner","value") { return 11; }
+            }
+            case option.Option.None: return 12;
+        }
+        if !claim_array_len(parsed.claims,"list",3) { return 13; }
+        if !raw_field_string(parsed.raw_header,"x-app","demo") { return 14; }
+        if !raw_field_string(parsed.raw_payload,"scope","read write") {
+            return 15;
+        }
+        if !claim_absent(parsed.claims,"missing") { return 16; }
+    } catch error jwt.Error {
+        return 20;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Reserved names and duplicate smuggling
+
+func check_reserved_smuggling() i32 {
+    let key = jwt.SigningKey.Hs256(test_secret());
+    let names = ["alg","typ","kid","crit"];
+    for var index usize = 0; index < vec.len(names); index += 1 {
+        var header = jwt.default_header(jwt.Algorithm.Hs256);
+        vec.push(header.extra,json.Member(name: names[index],
+            value: json.Value.String("x")));
+        if sign_error(key,header,jwt.empty_claims()) != E_HEADER {
+            return 1 + i32(index);
+        }
+    }
+    var duplicate_header = jwt.default_header(jwt.Algorithm.Hs256);
+    vec.push(duplicate_header.extra,json.Member(name: "x",
+        value: json.Value.Number("1")));
+    vec.push(duplicate_header.extra,json.Member(name: "x",
+        value: json.Value.Number("2")));
+    if sign_error(key,duplicate_header,jwt.empty_claims()) != E_HEADER {
+        return 10;
+    }
+
+    let claim_names = ["iss","sub","aud","exp","nbf","iat","jti"];
+    for var index usize = 0; index < vec.len(claim_names); index += 1 {
+        var claims = jwt.empty_claims();
+        vec.push(claims.extra,json.Member(name: claim_names[index],
+            value: json.Value.String("x")));
+        if sign_error(key,jwt.default_header(jwt.Algorithm.Hs256),claims) !=
+            E_CLAIMS { return 20 + i32(index); }
+    }
+    var duplicate_claims = jwt.empty_claims();
+    vec.push(duplicate_claims.extra,json.Member(name: "scope",
+        value: json.Value.String("a")));
+    vec.push(duplicate_claims.extra,json.Member(name: "scope",
+        value: json.Value.String("b")));
+    if sign_error(key,jwt.default_header(jwt.Algorithm.Hs256),
+        duplicate_claims) != E_CLAIMS { return 30; }
+
+    // Near-miss names are allowed.
+    var allowed = jwt.empty_claims();
+    vec.push(allowed.extra,json.Member(name: "expx",
+        value: json.Value.String("x")));
+    vec.push(allowed.extra,json.Member(name: "audience",
+        value: json.Value.String("x")));
+    vec.push(allowed.extra,json.Member(name: "Iss",
+        value: json.Value.String("x")));
+    if sign_error(key,jwt.default_header(jwt.Algorithm.Hs256),allowed) != 0 {
+        return 31;
+    }
+
+    // A caller cannot hide a conflicting exp by adding it to extra.
+    var conflict = jwt.empty_claims();
+    conflict.exp = option.Option[i64].Some(1);
+    vec.push(conflict.extra,json.Member(name: "exp",
+        value: json.Value.Number("9999999999")));
+    if sign_error(key,jwt.default_header(jwt.Algorithm.Hs256),conflict) !=
+        E_CLAIMS { return 32; }
+
+    // Parsed duplicate members follow std/json last-value-wins collapse:
+    // the last exp wins and the first member position is kept.
+    let duplicate_payload = token_for("{\"exp\":1,\"exp\":2}");
+    let claims = jwt_claims_of("{\"exp\":1,\"exp\":2}");
+    if !claim_i64(claims,"exp",2) { return 33; }
+    if verify_error(duplicate_payload,jwt.VerifyKey.Hs256(test_secret()),
+        jwt.no_time_validation()) != 0 { return 34; }
+    // Duplicate alg follows the same rule and the parsed value is pinned.
+    let last_none = hs256_token("{\"alg\":\"HS256\",\"alg\":\"none\"}","{}",
+        test_secret());
+    if verify_error(last_none,jwt.VerifyKey.Hs256(test_secret()),
+        jwt.no_time_validation()) != E_UNSUPPORTED { return 35; }
+    let last_hs256 = hs256_token("{\"alg\":\"none\",\"alg\":\"HS256\"}","{}",
+        test_secret());
+    if !verify_ok(last_hs256,jwt.VerifyKey.Hs256(test_secret()),
+        jwt.no_time_validation()) { return 36; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// decode_unverified
+
+func check_decode_unverified() i32 {
+    let key = jwt.VerifyKey.Hs256(test_secret());
+    let token = token_for("{\"sub\":\"decoded\",\"exp\":10}");
+    let parts = text.split(token,".");
+    let tampered = replace_segment(token,2,b64(vec.make[u8](32,0)));
+
+    if !verify_ok(token,key,jwt.no_time_validation()) { return 1; }
+    if unverified_error(tampered) != 0 { return 2; }
+    if verify_error(tampered,key,jwt.no_time_validation()) != E_SIGNATURE {
+        return 3;
+    }
+    // Expired tokens decode; decode does not run time validation.
+    if unverified_error(token_for(exp_payload(1))) != 0 { return 4; }
+
+    try {
+        let decoded = jwt.decode_unverified(tampered);
+        if jwt.algorithm_name(decoded.header.alg) != "HS256" { return 5; }
+        if !claim_string(decoded.claims,"sub","decoded") { return 6; }
+        if !claim_i64(decoded.claims,"exp",10) { return 7; }
+        if !raw_field_string(decoded.raw_payload,"sub","decoded") { return 8; }
+        if !raw_field_string(decoded.raw_header,"typ","JWT") { return 9; }
+    } catch error jwt.Error {
+        return 10;
+    }
+
+    if unverified_error("a.b") != E_FORMAT { return 11; }
+    if unverified_error(crafted("!!!!",b64(text.bytes("{}")))) != E_ENCODING {
+        return 12;
+    }
+    if unverified_error(crafted(b64(hb("7bff7d")),b64(text.bytes("{}")))) !=
+        E_UTF8 { return 13; }
+    if unverified_error(crafted(b64(text.bytes("{")),b64(text.bytes("{}")))) !=
+        E_JSON { return 14; }
+    if unverified_error(crafted(b64(text.bytes("[]")),b64(text.bytes("{}")))) !=
+        E_HEADER { return 15; }
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":\"HS256\"}")),
+        b64(text.bytes("[]")))) != E_CLAIMS { return 16; }
+    if unverified_error(crafted(b64(text.bytes("{\"alg\":\"none\"}")),
+        b64(text.bytes("{}")))) != E_UNSUPPORTED { return 17; }
+    // decode_unverified applies the same unconditional crit rejection.
+    if unverified_error(crafted(b64(text.bytes(
+        "{\"alg\":\"HS256\",\"crit\":[]}")),
+        b64(text.bytes("{}")))) != E_HEADER { return 18; }
+    if unverified_error(crafted(b64(text.bytes(
+        "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}")),
+        b64(text.bytes("{}")))) != E_HEADER { return 19; }
+    if unverified_error(crafted(b64(text.bytes(
+        "{\"alg\":\"HS256\",\"crit\":\"exp\"}")),
+        b64(text.bytes("{}")))) != E_HEADER { return 20; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Key validation and header/key agreement
+
+func check_key_validation() i32 {
+    let empty = vec.make[u8](0,0);
+    let hs256_header = jwt.default_header(jwt.Algorithm.Hs256);
+    let hs512_header = jwt.default_header(jwt.Algorithm.Hs512);
+    let eddsa_header = jwt.default_header(jwt.Algorithm.EdDsa);
+    let no_time = jwt.no_time_validation();
+
+    if sign_error(jwt.SigningKey.Hs256(empty),hs256_header,
+        jwt.empty_claims()) != E_KEY { return 1; }
+    if sign_error(jwt.SigningKey.Hs512(empty),hs512_header,
+        jwt.empty_claims()) != E_KEY { return 2; }
+    if sign_error(jwt.SigningKey.Hs256(vec.make[u8](31,1)),hs256_header,
+        jwt.empty_claims()) != E_KEY { return 21; }
+    if sign_error(jwt.SigningKey.Hs256(vec.make[u8](32,1)),hs256_header,
+        jwt.empty_claims()) != 0 { return 22; }
+    if sign_error(jwt.SigningKey.Hs512(vec.make[u8](63,2)),hs512_header,
+        jwt.empty_claims()) != E_KEY { return 23; }
+    if sign_error(jwt.SigningKey.Hs512(vec.make[u8](64,2)),hs512_header,
+        jwt.empty_claims()) != 0 { return 24; }
+    if sign_error(jwt.SigningKey.EdDsa(vec.make[u8](31,0)),eddsa_header,
+        jwt.empty_claims()) != E_KEY { return 3; }
+    if sign_error(jwt.SigningKey.EdDsa(vec.make[u8](33,0)),eddsa_header,
+        jwt.empty_claims()) != E_KEY { return 4; }
+
+    let token = token_for("{}");
+    if verify_error(token,jwt.VerifyKey.Hs256(empty),no_time) != E_KEY {
+        return 5;
+    }
+    if verify_error(token,jwt.VerifyKey.Hs512(empty),no_time) != E_KEY {
+        return 6;
+    }
+    if verify_error(token,jwt.VerifyKey.Hs256(vec.make[u8](31,1)),no_time) !=
+        E_KEY { return 25; }
+    let hs256_32 = hs256_token(HS256_HEADER,"{}",vec.make[u8](32,1));
+    if !verify_ok(hs256_32,jwt.VerifyKey.Hs256(vec.make[u8](32,1)),no_time) {
+        return 26;
+    }
+    if verify_error(token,jwt.VerifyKey.Hs512(vec.make[u8](63,2)),no_time) !=
+        E_KEY { return 27; }
+    let hs512_64 = hs512_token("{\"alg\":\"HS512\",\"typ\":\"JWT\"}","{}",
+        vec.make[u8](64,2));
+    if !verify_ok(hs512_64,jwt.VerifyKey.Hs512(vec.make[u8](64,2)),no_time) {
+        return 28;
+    }
+    if verify_error(token,jwt.VerifyKey.EdDsa(vec.make[u8](31,0)),no_time) !=
+        E_KEY { return 7; }
+    if verify_error(token,jwt.VerifyKey.EdDsa(vec.make[u8](33,0)),no_time) !=
+        E_KEY { return 8; }
+    // Key validation happens before parsing malformed tokens.
+    if verify_error("not-a-token",jwt.VerifyKey.Hs256(empty),no_time) != E_KEY {
+        return 9;
+    }
+
+    // Header and key algorithm must agree when signing.
+    if sign_error(jwt.SigningKey.Hs256(test_secret()),hs512_header,
+        jwt.empty_claims()) != E_ALG_MISMATCH { return 10; }
+    if sign_error(jwt.SigningKey.Hs512(test_secret()),hs256_header,
+        jwt.empty_claims()) != E_ALG_MISMATCH { return 11; }
+    if sign_error(jwt.SigningKey.EdDsa(raw_url(RFC8037_SEED)),hs256_header,
+        jwt.empty_claims()) != E_ALG_MISMATCH { return 12; }
+
+    // A 32-byte Ed25519 public key that is not a curve point is a signature
+    // failure, not a key-shape failure.
+    let ed_token = eddsa_token("{\"alg\":\"EdDSA\"}","{}",
+        raw_url(RFC8037_SEED));
+    if verify_error(ed_token,jwt.VerifyKey.EdDsa(vec.make[u8](32,0)),no_time) !=
+        E_SIGNATURE { return 13; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Driver
+
+func main() i32 throws os.Error {
+    let rfc7515 = check_rfc7515_hs256();
+    if rfc7515 != 0 {
+        io.println("stdlib_jwt: rfc7515 failed");
+        return 1000 + rfc7515;
+    }
+    let hs256 = check_hs256_sign();
+    if hs256 != 0 {
+        io.println("stdlib_jwt: hs256 failed");
+        return 2000 + hs256;
+    }
+    let hs512 = check_hs512();
+    if hs512 != 0 {
+        io.println("stdlib_jwt: hs512 failed");
+        return 3000 + hs512;
+    }
+    let eddsa = check_eddsa();
+    if eddsa != 0 {
+        io.println("stdlib_jwt: eddsa failed");
+        return 4000 + eddsa;
+    }
+    let pinning = check_algorithm_pinning();
+    if pinning != 0 {
+        io.println("stdlib_jwt: pinning failed");
+        return 5000 + pinning;
+    }
+    let tampering = check_tampering();
+    if tampering != 0 {
+        io.println("stdlib_jwt: tampering failed");
+        return 6000 + tampering;
+    }
+    let malformed = check_malformed();
+    if malformed != 0 {
+        io.println("stdlib_jwt: malformed failed");
+        return 7000 + malformed;
+    }
+    let audience = check_audience();
+    if audience != 0 {
+        io.println("stdlib_jwt: audience failed");
+        return 8000 + audience;
+    }
+    let dates = check_numeric_dates();
+    if dates != 0 {
+        io.println("stdlib_jwt: numeric dates failed");
+        return 9000 + dates;
+    }
+    let time = check_time_validation();
+    if time != 0 {
+        io.println("stdlib_jwt: time validation failed");
+        return 10000 + time;
+    }
+    let expectations = check_expectations();
+    if expectations != 0 {
+        io.println("stdlib_jwt: expectations failed");
+        return 11000 + expectations;
+    }
+    let custom = check_custom_claims();
+    if custom != 0 {
+        io.println("stdlib_jwt: custom claims failed");
+        return 12000 + custom;
+    }
+    let reserved = check_reserved_smuggling();
+    if reserved != 0 {
+        io.println("stdlib_jwt: reserved names failed");
+        return 13000 + reserved;
+    }
+    let decoded = check_decode_unverified();
+    if decoded != 0 {
+        io.println("stdlib_jwt: decode_unverified failed");
+        return 14000 + decoded;
+    }
+    let keys = check_key_validation();
+    if keys != 0 {
+        io.println("stdlib_jwt: key validation failed");
+        return 15000 + keys;
+    }
+    io.println("stdlib_jwt: ok");
+    return 0;
+}

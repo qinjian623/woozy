@@ -1,0 +1,963 @@
+// MIME media types, file extension lookup, Content-Disposition and RFC 7578
+// multipart/form-data parsing and encoding.
+//
+// This module is pure Wz. It only imports std/option, std/text and std/vec,
+// and has no C, OS, filesystem or network dependency.
+//
+// Media types (RFC 2045 / RFC 9110)
+// ---------------------------------
+// parse_media_type accepts OWS (SP / HTAB) around the whole value and around
+// the ";" separator. Type, subtype and parameter attribute names are ASCII
+// lowercased. Tokens are the HTTP/MIME tchar set. Parameter values are either
+// a non-empty token or a quoted-string with "\" escapes; CTLs (including bare
+// CR, LF, NUL and DEL) are rejected inside quoted strings. Duplicate parameter
+// names are rejected case-insensitively.
+//
+// format_media_type validates all tokens and values and emits the canonical
+// lower-case form. A parameter value that is empty or not a pure token is
+// quoted and "\" / "\"" are escaped.
+//
+// Content-Disposition (RFC 6266 / RFC 7578)
+// ----------------------------------------
+// parse_disposition uses the same token/quoted-string parameter grammar and
+// lowercases the disposition kind and parameter names. format_disposition
+// validates the kind and attributes, rejects CTLs in values, and always quotes
+// parameter values (the conventional Content-Disposition form).
+//
+// param_get performs an ASCII case-insensitive attribute lookup and returns the
+// first match. Extension lookups accept a leading dot and ignore ASCII case;
+// extension_by_type parses and discards media type parameters before mapping.
+//
+// Boundaries (RFC 2046 section 5.1.1)
+// ----------------------------------
+// is_valid_boundary requires 1..=70 bytes from the bchars set and rejects a
+// trailing space. A delimiter is only recognized at the start of the body or
+// immediately after CRLF / LF, and only when "--<boundary>" is followed by
+// optional OWS and CRLF / LF (next part) or by "--" plus optional OWS and EOF
+// / CRLF / LF (closing delimiter). This means "--abc" never matches inside a
+// line and never matches the prefix of "--abcdef".
+//
+// Multipart parsing
+// -----------------
+// parse_multipart accepts CRLF and bare LF line endings, preserves raw body
+// bytes exactly, removes the CRLF / LF that precedes a delimiter from the part
+// body, ignores a preamble before the first delimiter and an epilogue after
+// the closing delimiter, and requires the closing delimiter (Error.UnexpectedEof
+// otherwise).
+//
+// Limits are maximums, not sentinels: a value exactly equal to a limit is
+// accepted. Every limit must be greater than zero; a zero limit throws
+// Error.InvalidLimits. max_total_bytes bounds the whole input and is checked
+// before parsing; max_part_bytes bounds each part body (excluding the CRLF /
+// LF that belongs to the following delimiter) and is checked while scanning,
+// before the body is copied; max_headers_per_part counts header fields only
+// (not the terminating blank line); max_header_bytes counts header field bytes
+// including their line endings but not the terminating blank line. Both are
+// checked before the header line is parsed and stored.
+//
+// Part.content_type stores the trimmed original Content-Type value, while
+// Part.headers preserves every parsed header in order. A malformed
+// Content-Disposition or Content-Type header is reported as Error.InvalidHeader;
+// invalid UTF-8 in a header value is Error.InvalidUtf8.
+//
+// Multipart encoding
+// -------------------
+// encode_multipart emits canonical CRLF framing, always writes the generated
+// Content-Disposition and optional Content-Type first, skips any
+// Content-Disposition entry in Part.headers, skips a Content-Type entry when
+// Part.content_type already supplies one (but emits it when it does not), so
+// headers are never duplicated or lost. Extra header names and values are
+// validated, and Error.BoundaryCollision is thrown if a body contains
+// "\r\n--<boundary>", "\n--<boundary>" or starts with "--<boundary>".
+//
+// field_part creates a text form field with no Content-Type. file_part stores
+// the filename and uses the supplied Content-Type only when it is non-empty.
+package mime;
+
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub enum Error {
+    InvalidMediaType;
+    InvalidParameter;
+    DuplicateParameter;
+    InvalidDisposition;
+    InvalidBoundary;
+    BoundaryCollision;
+    InvalidHeader;
+    InvalidUtf8;
+    UnexpectedEof;
+    TooManyParts;
+    TooManyHeaders;
+    HeaderTooLarge;
+    PartTooLarge;
+    BodyTooLarge;
+    InvalidLimits;
+}
+
+pub struct Param { pub name string; pub value string; }
+
+pub struct MediaType {
+    pub type_name string;
+    pub subtype string;
+    pub params Vec[Param];
+}
+
+pub struct Disposition { pub kind string; pub params Vec[Param]; }
+
+pub struct PartHeader { pub name string; pub value string; }
+
+pub struct Part {
+    pub name string;
+    pub filename option.Option[string];
+    pub content_type option.Option[string];
+    pub headers Vec[PartHeader];
+    pub body Vec[u8];
+}
+
+pub struct Limits {
+    pub max_parts usize;
+    pub max_headers_per_part usize;
+    pub max_header_bytes usize;
+    pub max_part_bytes usize;
+    pub max_total_bytes usize;
+}
+
+pub const DEFAULT_MAX_PARTS usize = 1024;
+pub const DEFAULT_MAX_HEADERS_PER_PART usize = 64;
+pub const DEFAULT_MAX_HEADER_BYTES usize = 16384;
+pub const DEFAULT_MAX_PART_BYTES usize = 16777216;
+pub const DEFAULT_MAX_TOTAL_BYTES usize = 67108864;
+
+pub func default_limits() Limits {
+    return Limits(max_parts: DEFAULT_MAX_PARTS,
+        max_headers_per_part: DEFAULT_MAX_HEADERS_PER_PART,
+        max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+        max_part_bytes: DEFAULT_MAX_PART_BYTES,
+        max_total_bytes: DEFAULT_MAX_TOTAL_BYTES);
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+
+const CR u8 = 13;
+const LF u8 = 10;
+const SP u8 = 32;
+const HTAB u8 = 9;
+const QUOTE u8 = 34;
+const BACKSLASH u8 = 92;
+const SEMICOLON u8 = 59;
+const EQUALS u8 = 61;
+const COLON u8 = 58;
+const DASH u8 = 45;
+
+const DELIM_NONE usize = 0;
+const DELIM_NEXT usize = 1;
+const DELIM_CLOSE usize = 2;
+
+func is_ows(value u8) bool {
+    return value == SP || value == HTAB;
+}
+
+func is_digit(value u8) bool {
+    return value >= 48 && value <= 57;
+}
+
+func is_alpha(value u8) bool {
+    return (value >= 65 && value <= 90) || (value >= 97 && value <= 122);
+}
+
+// tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+//         "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+func is_tchar(value u8) bool {
+    if is_digit(value) || is_alpha(value) { return true; }
+    return value == 33 || value == 35 || value == 36 || value == 37 ||
+        value == 38 || value == 39 || value == 42 || value == 43 ||
+        value == 45 || value == 46 || value == 94 || value == 95 ||
+        value == 96 || value == 124 || value == 126;
+}
+
+// bcharsnospace = DIGIT / ALPHA / "'" / "(" / ")" / "+" / "_" / "," /
+//                 "-" / "." / "/" / ":" / "=" / "?"
+// bchars = bcharsnospace / " "
+func is_bchar(value u8) bool {
+    if is_digit(value) || is_alpha(value) { return true; }
+    return value == 39 || value == 40 || value == 41 || value == 43 ||
+        value == 95 || value == 44 || value == 45 || value == 46 ||
+        value == 47 || value == 58 || value == 61 || value == 63 ||
+        value == 32;
+}
+
+func is_ctl(value u8) bool {
+    return value < 32 || value == 127;
+}
+
+func range_to_string(data Vec[u8], start usize, end usize) string throws Error {
+    try {
+        return text.from_bytes_range(data, start, end);
+    } catch error text.Error {
+        throw Error.InvalidUtf8;
+    }
+}
+
+func bytes_to_string(data Vec[u8]) string throws Error {
+    try {
+        return text.from_bytes(data);
+    } catch error text.Error {
+        throw Error.InvalidUtf8;
+    }
+}
+
+func skip_ows(data Vec[u8], index inout usize, end usize) {
+    for index < end && is_ows(data[index]) { index += 1; }
+}
+
+func token_end(data Vec[u8], start usize, end usize) usize {
+    var index = start;
+    for index < end && is_tchar(data[index]) { index += 1; }
+    return index;
+}
+
+// ---------------------------------------------------------------------------
+// Quoted strings and parameters
+
+// parse_quoted consumes one quoted-string starting at the opening quote and
+// returns the unescaped value. Backslash escapes any non-CTL byte; bare CR, LF
+// and every other CTL are rejected.
+func parse_quoted(data Vec[u8], index inout usize, end usize) string throws Error {
+    index += 1;
+    var out = vec.empty[u8]();
+    for index < end {
+        let value = data[index];
+        if value == QUOTE {
+            index += 1;
+            return bytes_to_string(out);
+        }
+        if value == BACKSLASH {
+            index += 1;
+            if index >= end { throw Error.InvalidParameter; }
+            let escaped = data[index];
+            if is_ctl(escaped) && escaped != HTAB { throw Error.InvalidParameter; }
+            vec.push(out, escaped);
+            index += 1;
+        } else {
+            if is_ctl(value) && value != HTAB { throw Error.InvalidParameter; }
+            vec.push(out, value);
+            index += 1;
+        }
+    }
+    throw Error.InvalidParameter;
+}
+
+// parse_params parses *( OWS ";" OWS parameter ) from index to end. The
+// grammar is deliberate: OWS is accepted around ";" but not around "=".
+func parse_params(data Vec[u8], index inout usize, end usize) Vec[Param] throws Error {
+    var params = vec.empty[Param]();
+    for true {
+        skip_ows(data, inout index, end);
+        if index >= end { break; }
+        if data[index] != SEMICOLON { throw Error.InvalidParameter; }
+        index += 1;
+        skip_ows(data, inout index, end);
+        if index >= end { throw Error.InvalidParameter; }
+        let name_start = index;
+        index = token_end(data, index, end);
+        if index == name_start { throw Error.InvalidParameter; }
+        let name = text.ascii_lower(range_to_string(data, name_start, index));
+        if index >= end || data[index] != EQUALS { throw Error.InvalidParameter; }
+        index += 1;
+        if index >= end { throw Error.InvalidParameter; }
+        var value = "";
+        if data[index] == QUOTE {
+            value = parse_quoted(data, inout index, end);
+        } else {
+            let value_start = index;
+            index = token_end(data, index, end);
+            if index == value_start { throw Error.InvalidParameter; }
+            value = range_to_string(data, value_start, index);
+        }
+        for existing in params {
+            if existing.name == name { throw Error.DuplicateParameter; }
+        }
+        vec.push(params, Param(name:name, value:value));
+    }
+    return params;
+}
+
+pub func param_get(params Vec[Param], name string) option.Option[string] {
+    let wanted = text.ascii_lower(name);
+    for param in params {
+        if text.ascii_lower(param.name) == wanted {
+            return option.Option[string].Some(param.value);
+        }
+    }
+    return option.Option[string].None;
+}
+
+// ---------------------------------------------------------------------------
+// Media types
+
+pub func parse_media_type(input string) MediaType throws Error {
+    let data = text.bytes(input);
+    var begin usize = 0;
+    var end usize = vec.len(data);
+    for begin < end && is_ows(data[begin]) { begin += 1; }
+    for end > begin && is_ows(data[end - 1]) { end -= 1; }
+    if begin >= end { throw Error.InvalidMediaType; }
+    var index = begin;
+    let type_start = index;
+    index = token_end(data, index, end);
+    if index == type_start { throw Error.InvalidMediaType; }
+    let type_end = index;
+    if index >= end || data[index] != 47 { throw Error.InvalidMediaType; }
+    index += 1;
+    let subtype_start = index;
+    index = token_end(data, index, end);
+    if index == subtype_start { throw Error.InvalidMediaType; }
+    let subtype_end = index;
+    skip_ows(data, inout index, end);
+    if index < end && data[index] != SEMICOLON { throw Error.InvalidMediaType; }
+    let params = parse_params(data, inout index, end);
+    let type_name = text.ascii_lower(range_to_string(data, type_start, type_end));
+    let subtype = text.ascii_lower(range_to_string(data, subtype_start, subtype_end));
+    return MediaType(type_name:type_name, subtype:subtype, params:params);
+}
+
+func validate_token(value string, problem Error) string throws Error {
+    let data = text.bytes(value);
+    if vec.len(data) == 0 { throw problem; }
+    for byte in data {
+        if !is_tchar(byte) { throw problem; }
+    }
+    return text.ascii_lower(value);
+}
+
+func validate_param_value(value string) throws Error {
+    for byte in text.bytes(value) {
+        if is_ctl(byte) && byte != HTAB { throw Error.InvalidParameter; }
+    }
+}
+
+func is_pure_token(value string) bool {
+    let data = text.bytes(value);
+    if vec.len(data) == 0 { return false; }
+    for byte in data {
+        if !is_tchar(byte) { return false; }
+    }
+    return true;
+}
+
+// quote_value quotes one already validated parameter value. Only "\" and "\""
+// need escaping; non-ASCII UTF-8 bytes pass through unchanged.
+func quote_value(value string) string {
+    let data = text.bytes(value);
+    let length = vec.len(data);
+    var out = "\"";
+    var chunk_start usize = 0;
+    for var index usize = 0; index < length; index += 1 {
+        let byte = data[index];
+        if byte == BACKSLASH || byte == QUOTE {
+            if index > chunk_start {
+                out += text.compact_byte_slice(value, chunk_start, index);
+            }
+            if byte == BACKSLASH { out += "\\\\"; } else { out += "\\\""; }
+            chunk_start = index + 1;
+        }
+    }
+    if chunk_start < length {
+        out += text.compact_byte_slice(value, chunk_start, length);
+    }
+    out += "\"";
+    return out;
+}
+
+pub func format_media_type(mt MediaType) string throws Error {
+    let type_name = validate_token(mt.type_name, Error.InvalidMediaType);
+    let subtype = validate_token(mt.subtype, Error.InvalidMediaType);
+    var out = type_name + "/" + subtype;
+    var seen = vec.empty[string]();
+    for param in mt.params {
+        let name = validate_token(param.name, Error.InvalidParameter);
+        for existing in seen {
+            if existing == name { throw Error.DuplicateParameter; }
+        }
+        vec.push(seen, name);
+        validate_param_value(param.value);
+        out += "; " + name + "=";
+        if is_pure_token(param.value) {
+            out += param.value;
+        } else {
+            out += quote_value(param.value);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Content-Disposition
+
+pub func parse_disposition(input string) Disposition throws Error {
+    let data = text.bytes(input);
+    var begin usize = 0;
+    var end usize = vec.len(data);
+    for begin < end && is_ows(data[begin]) { begin += 1; }
+    for end > begin && is_ows(data[end - 1]) { end -= 1; }
+    if begin >= end { throw Error.InvalidDisposition; }
+    var index = begin;
+    let kind_start = index;
+    index = token_end(data, index, end);
+    if index == kind_start { throw Error.InvalidDisposition; }
+    let kind_end = index;
+    skip_ows(data, inout index, end);
+    if index < end && data[index] != SEMICOLON {
+        throw Error.InvalidDisposition;
+    }
+    let params = parse_params(data, inout index, end);
+    let kind = text.ascii_lower(range_to_string(data, kind_start, kind_end));
+    return Disposition(kind:kind, params:params);
+}
+
+pub func format_disposition(d Disposition) string throws Error {
+    let kind = validate_token(d.kind, Error.InvalidDisposition);
+    var out = kind;
+    var seen = vec.empty[string]();
+    for param in d.params {
+        let name = validate_token(param.name, Error.InvalidParameter);
+        for existing in seen {
+            if existing == name { throw Error.DuplicateParameter; }
+        }
+        vec.push(seen, name);
+        validate_param_value(param.value);
+        out += "; " + name + "=" + quote_value(param.value);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Extension lookup
+
+func type_by_extension_exact(ext string) option.Option[string] {
+    if ext == "html" || ext == "htm" { return option.Option[string].Some("text/html"); }
+    if ext == "xhtml" { return option.Option[string].Some("application/xhtml+xml"); }
+    if ext == "css" { return option.Option[string].Some("text/css"); }
+    if ext == "js" || ext == "mjs" { return option.Option[string].Some("text/javascript"); }
+    if ext == "json" { return option.Option[string].Some("application/json"); }
+    if ext == "xml" { return option.Option[string].Some("application/xml"); }
+    if ext == "txt" { return option.Option[string].Some("text/plain"); }
+    if ext == "csv" { return option.Option[string].Some("text/csv"); }
+    if ext == "md" { return option.Option[string].Some("text/markdown"); }
+    if ext == "pdf" { return option.Option[string].Some("application/pdf"); }
+    if ext == "png" { return option.Option[string].Some("image/png"); }
+    if ext == "jpg" || ext == "jpeg" { return option.Option[string].Some("image/jpeg"); }
+    if ext == "gif" { return option.Option[string].Some("image/gif"); }
+    if ext == "webp" { return option.Option[string].Some("image/webp"); }
+    if ext == "svg" { return option.Option[string].Some("image/svg+xml"); }
+    if ext == "ico" { return option.Option[string].Some("image/x-icon"); }
+    if ext == "avif" { return option.Option[string].Some("image/avif"); }
+    if ext == "wasm" { return option.Option[string].Some("application/wasm"); }
+    if ext == "zip" { return option.Option[string].Some("application/zip"); }
+    if ext == "gz" { return option.Option[string].Some("application/gzip"); }
+    if ext == "tar" { return option.Option[string].Some("application/x-tar"); }
+    if ext == "bz2" { return option.Option[string].Some("application/x-bzip2"); }
+    if ext == "xz" { return option.Option[string].Some("application/x-xz"); }
+    if ext == "mp3" { return option.Option[string].Some("audio/mpeg"); }
+    if ext == "ogg" { return option.Option[string].Some("audio/ogg"); }
+    if ext == "wav" { return option.Option[string].Some("audio/wav"); }
+    if ext == "mp4" { return option.Option[string].Some("video/mp4"); }
+    if ext == "webm" { return option.Option[string].Some("video/webm"); }
+    if ext == "woff" { return option.Option[string].Some("font/woff"); }
+    if ext == "woff2" { return option.Option[string].Some("font/woff2"); }
+    if ext == "ttf" { return option.Option[string].Some("font/ttf"); }
+    if ext == "otf" { return option.Option[string].Some("font/otf"); }
+    if ext == "toml" { return option.Option[string].Some("application/toml"); }
+    if ext == "yaml" || ext == "yml" { return option.Option[string].Some("application/yaml"); }
+    if ext == "bin" { return option.Option[string].Some("application/octet-stream"); }
+    return option.Option[string].None;
+}
+
+pub func type_by_extension(ext string) option.Option[string] {
+    var value = text.ascii_lower(ext);
+    let length = text.byte_len(value);
+    if length > 0 && text.byte_at(value, 0) == 46 {
+        value = text.compact_byte_slice(value, 1, length);
+    }
+    if text.byte_len(value) == 0 { return option.Option[string].None; }
+    for byte in text.bytes(value) {
+        if byte == 46 { return option.Option[string].None; }
+    }
+    return type_by_extension_exact(value);
+}
+
+func extension_by_type_exact(media_type string) option.Option[string] {
+    if media_type == "text/html" { return option.Option[string].Some(".html"); }
+    if media_type == "application/xhtml+xml" { return option.Option[string].Some(".xhtml"); }
+    if media_type == "text/css" { return option.Option[string].Some(".css"); }
+    if media_type == "text/javascript" || media_type == "application/javascript" {
+        return option.Option[string].Some(".js");
+    }
+    if media_type == "application/json" { return option.Option[string].Some(".json"); }
+    if media_type == "application/xml" || media_type == "text/xml" {
+        return option.Option[string].Some(".xml");
+    }
+    if media_type == "text/plain" { return option.Option[string].Some(".txt"); }
+    if media_type == "text/csv" { return option.Option[string].Some(".csv"); }
+    if media_type == "text/markdown" { return option.Option[string].Some(".md"); }
+    if media_type == "application/pdf" { return option.Option[string].Some(".pdf"); }
+    if media_type == "image/png" { return option.Option[string].Some(".png"); }
+    if media_type == "image/jpeg" { return option.Option[string].Some(".jpg"); }
+    if media_type == "image/gif" { return option.Option[string].Some(".gif"); }
+    if media_type == "image/webp" { return option.Option[string].Some(".webp"); }
+    if media_type == "image/svg+xml" { return option.Option[string].Some(".svg"); }
+    if media_type == "image/x-icon" || media_type == "image/vnd.microsoft.icon" {
+        return option.Option[string].Some(".ico");
+    }
+    if media_type == "image/avif" { return option.Option[string].Some(".avif"); }
+    if media_type == "application/wasm" { return option.Option[string].Some(".wasm"); }
+    if media_type == "application/zip" { return option.Option[string].Some(".zip"); }
+    if media_type == "application/gzip" || media_type == "application/x-gzip" {
+        return option.Option[string].Some(".gz");
+    }
+    if media_type == "application/x-tar" { return option.Option[string].Some(".tar"); }
+    if media_type == "application/x-bzip2" { return option.Option[string].Some(".bz2"); }
+    if media_type == "application/x-xz" { return option.Option[string].Some(".xz"); }
+    if media_type == "audio/mpeg" { return option.Option[string].Some(".mp3"); }
+    if media_type == "audio/ogg" { return option.Option[string].Some(".ogg"); }
+    if media_type == "audio/wav" || media_type == "audio/x-wav" {
+        return option.Option[string].Some(".wav");
+    }
+    if media_type == "video/mp4" { return option.Option[string].Some(".mp4"); }
+    if media_type == "video/webm" { return option.Option[string].Some(".webm"); }
+    if media_type == "font/woff" { return option.Option[string].Some(".woff"); }
+    if media_type == "font/woff2" { return option.Option[string].Some(".woff2"); }
+    if media_type == "font/ttf" || media_type == "application/x-font-ttf" {
+        return option.Option[string].Some(".ttf");
+    }
+    if media_type == "font/otf" { return option.Option[string].Some(".otf"); }
+    if media_type == "application/toml" { return option.Option[string].Some(".toml"); }
+    if media_type == "application/yaml" || media_type == "application/x-yaml" ||
+        media_type == "text/yaml" {
+        return option.Option[string].Some(".yaml");
+    }
+    if media_type == "application/octet-stream" {
+        return option.Option[string].Some(".bin");
+    }
+    return option.Option[string].None;
+}
+
+pub func extension_by_type(media_type string) option.Option[string] {
+    try {
+        let mt = parse_media_type(media_type);
+        return extension_by_type_exact(mt.type_name + "/" + mt.subtype);
+    } catch error Error {
+        return option.Option[string].None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boundaries
+
+pub func is_valid_boundary(boundary string) bool {
+    let data = text.bytes(boundary);
+    let length = vec.len(data);
+    if length == 0 || length > 70 { return false; }
+    for byte in data {
+        if !is_bchar(byte) { return false; }
+    }
+    if data[length - 1] == SP { return false; }
+    return true;
+}
+
+func boundary_marker(boundary string) Vec[u8] {
+    let boundary_bytes = text.bytes(boundary);
+    let length = vec.len(boundary_bytes);
+    let marker = vec.make[u8](length + 2, DASH);
+    for var index usize = 0; index < length; index += 1 {
+        marker[index + 2] = boundary_bytes[index];
+    }
+    return marker;
+}
+
+struct DelimMatch {
+    kind usize;
+    content_start usize;
+}
+
+func no_delimiter() DelimMatch {
+    return DelimMatch(kind:DELIM_NONE, content_start:0);
+}
+
+func match_delimiter(data Vec[u8], start usize, marker Vec[u8]) DelimMatch {
+    let length = vec.len(data);
+    let marker_length = vec.len(marker);
+    if start > length || length - start < marker_length {
+        return no_delimiter();
+    }
+    for var index usize = 0; index < marker_length; index += 1 {
+        if data[start + index] != marker[index] { return no_delimiter(); }
+    }
+    var index = start + marker_length;
+    // The closing form is "--<boundary>--" with no OWS between the boundary
+    // and the two dashes. Transport padding is only accepted after "--".
+    if index + 1 < length && data[index] == DASH && data[index + 1] == DASH {
+        index += 2;
+        for index < length && is_ows(data[index]) { index += 1; }
+        if index == length {
+            return DelimMatch(kind:DELIM_CLOSE, content_start:0);
+        }
+        if data[index] == LF {
+            return DelimMatch(kind:DELIM_CLOSE, content_start:0);
+        }
+        if data[index] == CR && index + 1 < length && data[index + 1] == LF {
+            return DelimMatch(kind:DELIM_CLOSE, content_start:0);
+        }
+        return no_delimiter();
+    }
+    // The next-part form allows transport padding after the boundary before
+    // the terminating CRLF / LF.
+    for index < length && is_ows(data[index]) { index += 1; }
+    if index < length && data[index] == LF {
+        return DelimMatch(kind:DELIM_NEXT, content_start:index + 1);
+    }
+    if index + 1 < length && data[index] == CR && data[index + 1] == LF {
+        return DelimMatch(kind:DELIM_NEXT, content_start:index + 2);
+    }
+    return no_delimiter();
+}
+
+func find_first_delimiter(data Vec[u8], marker Vec[u8]) DelimMatch {
+    let at_start = match_delimiter(data, 0, marker);
+    if at_start.kind != DELIM_NONE { return at_start; }
+    let length = vec.len(data);
+    var index usize = 0;
+    for index < length {
+        if data[index] == LF {
+            let match = match_delimiter(data, index + 1, marker);
+            if match.kind != DELIM_NONE { return match; }
+        }
+        index += 1;
+    }
+    return no_delimiter();
+}
+
+struct BodyMatch {
+    kind usize;
+    body_end usize;
+    content_start usize;
+}
+
+func find_body_delimiter(data Vec[u8], body_start usize, marker Vec[u8],
+    max_part_bytes usize) BodyMatch throws Error {
+    let length = vec.len(data);
+    var index = body_start;
+    for index < length {
+        if data[index] == LF {
+            var line_end_start = index;
+            if index > body_start && data[index - 1] == CR {
+                line_end_start = index - 1;
+            }
+            if line_end_start - body_start > max_part_bytes {
+                throw Error.PartTooLarge;
+            }
+            let match = match_delimiter(data, index + 1, marker);
+            if match.kind != DELIM_NONE {
+                return BodyMatch(kind:match.kind, body_end:line_end_start,
+                    content_start:match.content_start);
+            }
+        }
+        index += 1;
+    }
+    if length - body_start > max_part_bytes { throw Error.PartTooLarge; }
+    throw Error.UnexpectedEof;
+}
+
+// ---------------------------------------------------------------------------
+// Multipart parsing
+
+func require_limits(limits Limits) throws Error {
+    if limits.max_parts == 0 || limits.max_headers_per_part == 0 ||
+        limits.max_header_bytes == 0 || limits.max_part_bytes == 0 ||
+        limits.max_total_bytes == 0 {
+        throw Error.InvalidLimits;
+    }
+}
+
+func parse_header_disposition(value string) Disposition throws Error {
+    try {
+        return parse_disposition(value);
+    } catch error Error {
+        throw Error.InvalidHeader;
+    }
+}
+
+func validate_header_media_type(value string) throws Error {
+    try {
+        let parsed = parse_media_type(value);
+    } catch error Error {
+        throw Error.InvalidHeader;
+    }
+}
+
+struct HeaderScan {
+    headers Vec[PartHeader];
+    body_start usize;
+    name string;
+    filename option.Option[string];
+    content_type option.Option[string];
+}
+
+func parse_part_headers(data Vec[u8], content_start usize,
+    limits Limits) HeaderScan throws Error {
+    let length = vec.len(data);
+    var index = content_start;
+    var header_bytes usize = 0;
+    var headers = vec.empty[PartHeader]();
+    var name = "";
+    var filename = option.Option[string].None;
+    var content_type = option.Option[string].None;
+    var disposition_seen = false;
+    var content_type_seen = false;
+    for true {
+        var line_end = index;
+        for line_end < length && data[line_end] != LF { line_end += 1; }
+        // Hitting EOF before the header section's blank line means the part
+        // (and therefore the required closing delimiter) was truncated.
+        if line_end >= length { throw Error.UnexpectedEof; }
+        let has_cr = line_end > index && data[line_end - 1] == CR;
+        var value_end = line_end;
+        if has_cr { value_end = line_end - 1; }
+        if value_end == index {
+            return HeaderScan(headers:headers, body_start:line_end + 1,
+                name:name, filename:filename, content_type:content_type);
+        }
+        let line_bytes = line_end - index + 1;
+        header_bytes += line_bytes;
+        if header_bytes > limits.max_header_bytes {
+            throw Error.HeaderTooLarge;
+        }
+        if vec.len(headers) >= limits.max_headers_per_part {
+            throw Error.TooManyHeaders;
+        }
+        var colon = index;
+        for colon < value_end && data[colon] != COLON { colon += 1; }
+        if colon == index || colon == value_end { throw Error.InvalidHeader; }
+        for var position usize = index; position < colon; position += 1 {
+            if !is_tchar(data[position]) { throw Error.InvalidHeader; }
+        }
+        var value_start = colon + 1;
+        for value_start < value_end && is_ows(data[value_start]) {
+            value_start += 1;
+        }
+        var trimmed_end = value_end;
+        for trimmed_end > value_start && is_ows(data[trimmed_end - 1]) {
+            trimmed_end -= 1;
+        }
+        for var position usize = value_start; position < trimmed_end;
+            position += 1 {
+            let byte = data[position];
+            if byte == 0 || byte == CR || byte == LF ||
+                (byte < 32 && byte != HTAB) || byte == 127 {
+                throw Error.InvalidHeader;
+            }
+        }
+        let header_name = range_to_string(data, index, colon);
+        let header_value = range_to_string(data, value_start, trimmed_end);
+        vec.push(headers, PartHeader(name:header_name, value:header_value));
+        let lower_name = text.ascii_lower(header_name);
+        if lower_name == "content-disposition" {
+            if disposition_seen { throw Error.InvalidHeader; }
+            disposition_seen = true;
+            let disposition = parse_header_disposition(header_value);
+            switch param_get(disposition.params, "name") {
+                case option.Option.Some(value): name = value;
+                case option.Option.None: {}
+            }
+            filename = param_get(disposition.params, "filename");
+        } else if lower_name == "content-type" {
+            if content_type_seen { throw Error.InvalidHeader; }
+            content_type_seen = true;
+            validate_header_media_type(header_value);
+            content_type = option.Option[string].Some(header_value);
+        }
+        index = line_end + 1;
+    }
+    throw Error.InvalidHeader;
+}
+
+pub func parse_multipart(body Vec[u8], boundary string) Vec[Part] throws Error {
+    return parse_multipart_limited(body, boundary, default_limits());
+}
+
+pub func parse_multipart_limited(body Vec[u8], boundary string,
+    limits Limits) Vec[Part] throws Error {
+    require_limits(limits);
+    if !is_valid_boundary(boundary) { throw Error.InvalidBoundary; }
+    let length = vec.len(body);
+    if length > limits.max_total_bytes { throw Error.BodyTooLarge; }
+    let marker = boundary_marker(boundary);
+    let first = find_first_delimiter(body, marker);
+    if first.kind == DELIM_NONE { throw Error.UnexpectedEof; }
+    var parts = vec.empty[Part]();
+    if first.kind == DELIM_CLOSE { return parts; }
+    var content_start = first.content_start;
+    for true {
+        if vec.len(parts) >= limits.max_parts { throw Error.TooManyParts; }
+        let scan = parse_part_headers(body, content_start, limits);
+        let body_match = find_body_delimiter(body, scan.body_start, marker,
+            limits.max_part_bytes);
+        let body_length = body_match.body_end - scan.body_start;
+        if body_length > limits.max_part_bytes { throw Error.PartTooLarge; }
+        let part_body = body[scan.body_start:body_match.body_end];
+        vec.push(parts, Part(name:scan.name, filename:scan.filename,
+            content_type:scan.content_type, headers:scan.headers,
+            body:part_body));
+        if body_match.kind == DELIM_CLOSE { break; }
+        content_start = body_match.content_start;
+    }
+    return parts;
+}
+
+// ---------------------------------------------------------------------------
+// Multipart encoding
+
+func append_string(out Vec[u8], value string) {
+    text.append_byte_range(out, value, 0, text.byte_len(value));
+}
+
+func append_crlf(out Vec[u8]) {
+    vec.push(out, CR);
+    vec.push(out, LF);
+}
+
+func matches_at(data Vec[u8], start usize, needle Vec[u8]) bool {
+    let length = vec.len(data);
+    let needle_length = vec.len(needle);
+    if start > length || length - start < needle_length { return false; }
+    for var index usize = 0; index < needle_length; index += 1 {
+        if data[start + index] != needle[index] { return false; }
+    }
+    return true;
+}
+
+func body_has_boundary(body Vec[u8], marker Vec[u8]) bool {
+    if matches_at(body, 0, marker) { return true; }
+    let length = vec.len(body);
+    var index usize = 0;
+    for index < length {
+        if body[index] == LF && matches_at(body, index + 1, marker) {
+            return true;
+        }
+        index += 1;
+    }
+    return false;
+}
+
+func validate_header_name(name string) throws Error {
+    let data = text.bytes(name);
+    if vec.len(data) == 0 { throw Error.InvalidHeader; }
+    for byte in data {
+        if !is_tchar(byte) { throw Error.InvalidHeader; }
+    }
+}
+
+func validate_header_value(value string) throws Error {
+    for byte in text.bytes(value) {
+        if byte == 0 || byte == CR || byte == LF ||
+            (byte < 32 && byte != HTAB) || byte == 127 {
+            throw Error.InvalidHeader;
+        }
+    }
+}
+
+pub func encode_multipart(parts Vec[Part], boundary string) Vec[u8] throws Error {
+    if !is_valid_boundary(boundary) { throw Error.InvalidBoundary; }
+    let marker = boundary_marker(boundary);
+    var out = vec.empty[u8]();
+    for part in parts {
+        var content_type_text = "";
+        var has_content_type = false;
+        switch part.content_type {
+            case option.Option.Some(value): {
+                content_type_text = format_media_type(parse_media_type(value));
+                has_content_type = true;
+            }
+            case option.Option.None: {}
+        }
+        var disposition_params = vec.empty[Param]();
+        vec.push(disposition_params, Param(name:"name", value:part.name));
+        switch part.filename {
+            case option.Option.Some(value):
+                vec.push(disposition_params, Param(name:"filename", value:value));
+            case option.Option.None: {}
+        }
+        let disposition_text = format_disposition(
+            Disposition(kind:"form-data", params:disposition_params));
+        if body_has_boundary(part.body, marker) {
+            throw Error.BoundaryCollision;
+        }
+        vec.push(out, DASH);
+        vec.push(out, DASH);
+        append_string(out, boundary);
+        append_crlf(out);
+        append_string(out, "Content-Disposition: ");
+        append_string(out, disposition_text);
+        append_crlf(out);
+        if has_content_type {
+            append_string(out, "Content-Type: ");
+            append_string(out, content_type_text);
+            append_crlf(out);
+        }
+        var extra_content_type_seen = false;
+        for header in part.headers {
+            let lower_name = text.ascii_lower(header.name);
+            if lower_name == "content-disposition" {
+                continue;
+            }
+            if lower_name == "content-type" && has_content_type {
+                continue;
+            }
+            if lower_name == "content-type" {
+                if extra_content_type_seen { throw Error.InvalidHeader; }
+                extra_content_type_seen = true;
+            }
+            validate_header_name(header.name);
+            validate_header_value(header.value);
+            if lower_name == "content-type" {
+                validate_header_media_type(header.value);
+            }
+            append_string(out, header.name);
+            append_string(out, ": ");
+            append_string(out, header.value);
+            append_crlf(out);
+        }
+        append_crlf(out);
+        vec.extend(out, part.body);
+        append_crlf(out);
+    }
+    vec.push(out, DASH);
+    vec.push(out, DASH);
+    append_string(out, boundary);
+    vec.push(out, DASH);
+    vec.push(out, DASH);
+    append_crlf(out);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Convenience constructors
+
+pub func field_part(name string, value string) Part {
+    return Part(name:name, filename:option.Option[string].None,
+        content_type:option.Option[string].None,
+        headers:vec.empty[PartHeader](), body:text.bytes(value));
+}
+
+pub func file_part(name string, filename string, content_type string,
+    data Vec[u8]) Part {
+    var content = option.Option[string].None;
+    if text.byte_len(content_type) != 0 {
+        content = option.Option[string].Some(content_type);
+    }
+    return Part(name:name, filename:option.Option[string].Some(filename),
+        content_type:content, headers:vec.empty[PartHeader](), body:data);
+}

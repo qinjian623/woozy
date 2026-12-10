@@ -1,0 +1,1308 @@
+// Behaviour checks for std/metrics.
+//
+// main returns 0 only when every check passes. Each test returns a unique
+// non-zero code on failure; unexpected typed errors are reported as
+// 900 + the metrics.Error variant number.
+package app;
+
+import "std/math" as math;
+import "std/metrics" as metrics;
+import "std/os" as os;
+import "std/text" as text;
+import "std/thread" as thread;
+import "std/vec" as vec;
+
+func error_number(problem metrics.Error) i32 {
+    switch problem {
+        case metrics.Error.InvalidMetricName:
+            return 1;
+        case metrics.Error.InvalidLabelName:
+            return 2;
+        case metrics.Error.DuplicateLabelName:
+            return 3;
+        case metrics.Error.ReservedLabelName:
+            return 4;
+        case metrics.Error.InvalidBuckets:
+            return 5;
+        case metrics.Error.MetricAlreadyExists:
+            return 6;
+        case metrics.Error.MetricNotFound:
+            return 7;
+        case metrics.Error.MetricKindMismatch:
+            return 8;
+        case metrics.Error.LabelMismatch:
+            return 9;
+        case metrics.Error.InvalidValue:
+            return 10;
+    }
+}
+
+func same_error(actual metrics.Error, expected metrics.Error) bool {
+    return error_number(actual) == error_number(expected);
+}
+
+func nan_value() f64 {
+    let zero = 0.0;
+    return zero / zero;
+}
+
+func positive_inf() f64 {
+    let zero = 0.0;
+    return 1.0 / zero;
+}
+
+func negative_inf() f64 {
+    let zero = 0.0;
+    return -1.0 / zero;
+}
+
+func no_labels() Vec[metrics.Label] {
+    return vec.empty[metrics.Label]();
+}
+
+func names_eq(actual Vec[string], expected Vec[string]) bool {
+    if vec.len(actual) != vec.len(expected) {
+        return false;
+    }
+    for var index usize = 0; index < vec.len(actual); index += 1 {
+        if actual[index] != expected[index] {
+            return false;
+        }
+    }
+    return true;
+}
+
+func snapshots_equal(left metrics.HistogramSnapshot,
+    right metrics.HistogramSnapshot) bool {
+    if left.count != right.count || left.sum != right.sum ||
+    vec.len(left.buckets) != vec.len(right.buckets) {
+        return false;
+    }
+    for var index usize = 0; index < vec.len(left.buckets); index += 1 {
+        if left.buckets[index].upper_bound != right.buckets[index].upper_bound ||
+        left.buckets[index].cumulative_count !=
+        right.buckets[index].cumulative_count {
+            return false;
+        }
+    }
+    return true;
+}
+
+func text_eq(actual string, expected string, code i32) i32 {
+    if actual != expected {
+        return code;
+    }
+    return 0;
+}
+
+func expect_register_counter(reg metrics.Registry, name string, labels Vec[string],
+    expected metrics.Error, code i32) i32 {
+    try {
+        metrics.register_counter(reg, name, "help", labels);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_register_histogram(reg metrics.Registry, name string,
+    labels Vec[string], buckets Vec[f64],
+    expected metrics.Error, code i32) i32 {
+    try {
+        metrics.register_histogram(reg, name, "help", labels, buckets);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_counter_add(reg metrics.Registry, name string, labels Vec[metrics.Label],
+    delta f64, expected metrics.Error, code i32) i32 {
+    try {
+        metrics.counter_add(reg, name, labels, delta);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_counter_inc(reg metrics.Registry, name string, labels Vec[metrics.Label],
+    expected metrics.Error, code i32) i32 {
+    try {
+        metrics.counter_inc(reg, name, labels);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_gauge_inc(reg metrics.Registry, name string, labels Vec[metrics.Label],
+    expected metrics.Error, code i32) i32 {
+    try {
+        metrics.gauge_inc(reg, name, labels);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_gauge_set(reg metrics.Registry, name string, labels Vec[metrics.Label],
+    value f64, expected metrics.Error, code i32) i32 {
+    try {
+        metrics.gauge_set(reg, name, labels, value);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_gauge_add(reg metrics.Registry, name string, labels Vec[metrics.Label],
+    delta f64, expected metrics.Error, code i32) i32 {
+    try {
+        metrics.gauge_add(reg, name, labels, delta);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_gauge_sub(reg metrics.Registry, name string, labels Vec[metrics.Label],
+    delta f64, expected metrics.Error, code i32) i32 {
+    try {
+        metrics.gauge_sub(reg, name, labels, delta);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+func expect_histogram_observe(reg metrics.Registry, name string,
+    labels Vec[metrics.Label], value f64,
+    expected metrics.Error, code i32) i32 {
+    try {
+        metrics.histogram_observe(reg, name, labels, value);
+    } catch error metrics.Error {
+        if same_error(error, expected) {
+            return 0;
+        }
+        return code;
+    }
+    return code;
+}
+
+// ---------------------------------------------------------------------------
+// Counter and gauge CRUD
+
+func test_counter_gauge() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    metrics.register_counter(reg, "http_requests_total", "Total HTTP requests",
+        ["method", "status"]);
+    let status_first = [
+        metrics.label("status", "200"),
+        metrics.label("method", "get")
+    ];
+    let method_first = [
+        metrics.label("method", "get"),
+        metrics.label("status", "200")
+    ];
+    if metrics.counter_get(reg, "http_requests_total", status_first) != 0.0 {
+        return 10;
+    }
+    metrics.counter_inc(reg, "http_requests_total", method_first);
+    metrics.counter_add(reg, "http_requests_total", status_first, 2.5);
+    if metrics.counter_get(reg, "http_requests_total", method_first) != 3.5 {
+        return 11;
+    }
+    let other_status = [
+        metrics.label("method", "get"),
+        metrics.label("status", "500")
+    ];
+    metrics.counter_inc(reg, "http_requests_total", other_status);
+    if metrics.counter_get(reg, "http_requests_total", method_first) != 3.5 {
+        return 12;
+    }
+    if metrics.counter_get(reg, "http_requests_total", other_status) != 1.0 {
+        return 13;
+    }
+
+    metrics.register_counter(reg, "builds_total", "Builds", vec.empty[string]());
+    metrics.counter_inc(reg, "builds_total", no_labels());
+    metrics.counter_add(reg, "builds_total", no_labels(), 2.0);
+    if metrics.counter_get(reg, "builds_total", no_labels()) != 3.0 {
+        return 14;
+    }
+
+    metrics.register_gauge(reg, "temperature_celsius", "Current temperature",
+        ["room"]);
+    let room = [metrics.label("room", "lab")];
+    if metrics.gauge_get(reg, "temperature_celsius", room) != 0.0 {
+        return 15;
+    }
+    metrics.gauge_set(reg, "temperature_celsius", room, 20.5);
+    metrics.gauge_inc(reg, "temperature_celsius", room);
+    if metrics.gauge_get(reg, "temperature_celsius", room) != 21.5 {
+        return 16;
+    }
+    metrics.gauge_dec(reg, "temperature_celsius", room);
+    metrics.gauge_add(reg, "temperature_celsius", room, 1.25);
+    metrics.gauge_sub(reg, "temperature_celsius", room, 0.75);
+    if metrics.gauge_get(reg, "temperature_celsius", room) != 21.0 {
+        return 17;
+    }
+    metrics.gauge_set(reg, "temperature_celsius", room, -5.0);
+    if metrics.gauge_get(reg, "temperature_celsius", room) != -5.0 {
+        return 18;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Prometheus exposition
+
+func test_exposition() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    metrics.register_gauge(reg, "z_gauge", "Z gauge", vec.empty[string]());
+    metrics.register_counter(reg, "a_counter", "A counter", vec.empty[string]());
+    metrics.register_histogram(reg, "m_hist", "M hist", ["method"],
+        [1.0, 2.5]);
+
+    let empty_expected =
+    "# HELP a_counter A counter\n" +
+    "# TYPE a_counter counter\n" +
+    "# HELP m_hist M hist\n" +
+    "# TYPE m_hist histogram\n" +
+    "# HELP z_gauge Z gauge\n" +
+    "# TYPE z_gauge gauge\n";
+    var code = text_eq(metrics.render_prometheus(reg), empty_expected, 20);
+    if code != 0 {
+        return code;
+    }
+
+    metrics.counter_inc(reg, "a_counter", no_labels());
+    metrics.counter_inc(reg, "a_counter", no_labels());
+    metrics.gauge_set(reg, "z_gauge", no_labels(), 3.0);
+    metrics.histogram_observe(reg, "m_hist", [metrics.label("method", "b")], 1.0);
+    metrics.histogram_observe(reg, "m_hist", [metrics.label("method", "b")], 4.0);
+    metrics.histogram_observe(reg, "m_hist", [metrics.label("method", "a")], -1.0);
+
+    let expected =
+    "# HELP a_counter A counter\n" +
+    "# TYPE a_counter counter\n" +
+    "a_counter 2\n" +
+    "# HELP m_hist M hist\n" +
+    "# TYPE m_hist histogram\n" +
+    "m_hist_bucket{method=\"a\",le=\"1\"} 1\n" +
+    "m_hist_bucket{method=\"a\",le=\"2.5\"} 1\n" +
+    "m_hist_bucket{method=\"a\",le=\"+Inf\"} 1\n" +
+    "m_hist_sum{method=\"a\"} -1\n" +
+    "m_hist_count{method=\"a\"} 1\n" +
+    "m_hist_bucket{method=\"b\",le=\"1\"} 1\n" +
+    "m_hist_bucket{method=\"b\",le=\"2.5\"} 1\n" +
+    "m_hist_bucket{method=\"b\",le=\"+Inf\"} 2\n" +
+    "m_hist_sum{method=\"b\"} 5\n" +
+    "m_hist_count{method=\"b\"} 2\n" +
+    "# HELP z_gauge Z gauge\n" +
+    "# TYPE z_gauge gauge\n" +
+    "z_gauge 3\n";
+    code = text_eq(metrics.render_prometheus(reg), expected, 21);
+    if code != 0 {
+        return code;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// HELP and label-value escaping; label names are canonicalized
+
+func test_escaping() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    metrics.register_gauge(reg, "escape_gauge", "path\\line\nnext", ["key"]);
+    metrics.gauge_set(reg, "escape_gauge",
+        [metrics.label("key", "a\\b\"c\nd")], 1.0);
+
+    metrics.register_counter(reg, "label_order_total", "Label order",
+        ["zeta", "alpha"]);
+    metrics.counter_inc(reg, "label_order_total", [
+            metrics.label("zeta", "z"),
+            metrics.label("alpha", "a")
+        ]);
+    metrics.counter_inc(reg, "label_order_total", [
+            metrics.label("alpha", "a"),
+            metrics.label("zeta", "z")
+        ]);
+
+    let expected =
+    "# HELP escape_gauge path\\\\line\\nnext\n" +
+    "# TYPE escape_gauge gauge\n" +
+    "escape_gauge{key=\"a\\\\b\\\"c\\nd\"} 1\n" +
+    "# HELP label_order_total Label order\n" +
+    "# TYPE label_order_total counter\n" +
+    "label_order_total{alpha=\"a\",zeta=\"z\"} 2\n";
+    return text_eq(metrics.render_prometheus(reg), expected, 30);
+}
+
+// ---------------------------------------------------------------------------
+// Special floating-point exposition values
+
+func test_special_floats() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    metrics.register_gauge(reg, "special_gauge", "Special", ["kind"]);
+    metrics.gauge_set(reg, "special_gauge", [metrics.label("kind", "pos")],
+        positive_inf());
+    metrics.gauge_set(reg, "special_gauge", [metrics.label("kind", "neg")],
+        negative_inf());
+    metrics.gauge_set(reg, "special_gauge", [metrics.label("kind", "zero")],
+        -0.0);
+    let expected =
+    "# HELP special_gauge Special\n" +
+    "# TYPE special_gauge gauge\n" +
+    "special_gauge{kind=\"neg\"} -Inf\n" +
+    "special_gauge{kind=\"pos\"} +Inf\n" +
+    "special_gauge{kind=\"zero\"} 0\n";
+    return text_eq(metrics.render_prometheus(reg), expected, 35);
+}
+
+// ---------------------------------------------------------------------------
+// Failed updates are atomic: no series creation, bucket/count/sum mutation,
+// or exposition change.
+
+func test_atomic_failed_updates() i32 throws metrics.Error {
+    let hist_reg = metrics.new_registry();
+    metrics.register_histogram(hist_reg, "atomic_hist", "Atomic hist", ["kind"],
+        [1.0, 2.0]);
+
+    let pos_labels = [metrics.label("kind", "pos")];
+    metrics.histogram_observe(hist_reg, "atomic_hist", pos_labels, positive_inf());
+    let pos_render = metrics.render_prometheus(hist_reg);
+    let pos_snapshot = metrics.histogram_snapshot(hist_reg, "atomic_hist",
+        pos_labels);
+    var code = expect_histogram_observe(hist_reg, "atomic_hist", pos_labels,
+        negative_inf(), metrics.Error.InvalidValue, 270);
+    if code != 0 {
+        return code;
+    }
+    if metrics.render_prometheus(hist_reg) != pos_render {
+        return 271;
+    }
+    if !snapshots_equal(metrics.histogram_snapshot(hist_reg, "atomic_hist",
+            pos_labels), pos_snapshot) {
+        return 272;
+    }
+    if pos_snapshot.count != 1 || pos_snapshot.sum != positive_inf() {
+        return 273;
+    }
+    for bucket in pos_snapshot.buckets {
+        if bucket.cumulative_count != 0 {
+            return 274;
+        }
+    }
+
+    let neg_labels = [metrics.label("kind", "neg")];
+    metrics.histogram_observe(hist_reg, "atomic_hist", neg_labels, negative_inf());
+    let neg_render = metrics.render_prometheus(hist_reg);
+    let neg_snapshot = metrics.histogram_snapshot(hist_reg, "atomic_hist",
+        neg_labels);
+    code = expect_histogram_observe(hist_reg, "atomic_hist", neg_labels,
+        positive_inf(), metrics.Error.InvalidValue, 275);
+    if code != 0 {
+        return code;
+    }
+    if metrics.render_prometheus(hist_reg) != neg_render {
+        return 276;
+    }
+    if !snapshots_equal(metrics.histogram_snapshot(hist_reg, "atomic_hist",
+            neg_labels), neg_snapshot) {
+        return 277;
+    }
+    if neg_snapshot.count != 1 || neg_snapshot.sum != negative_inf() {
+        return 278;
+    }
+    for bucket in neg_snapshot.buckets {
+        if bucket.cumulative_count != 1 {
+            return 279;
+        }
+    }
+
+    let ghost_reg = metrics.new_registry();
+    metrics.register_histogram(ghost_reg, "ghost_hist", "Ghost", ["kind"],
+        [1.0]);
+    let ghost_before = metrics.render_prometheus(ghost_reg);
+    code = expect_histogram_observe(ghost_reg, "ghost_hist",
+        [metrics.label("kind", "ghost")], nan_value(),
+        metrics.Error.InvalidValue, 280);
+    if code != 0 {
+        return code;
+    }
+    if metrics.render_prometheus(ghost_reg) != ghost_before {
+        return 281;
+    }
+
+    let gauge_reg = metrics.new_registry();
+    metrics.register_gauge(gauge_reg, "atomic_gauge", "Atomic gauge", ["kind"]);
+    let existing = [metrics.label("kind", "existing")];
+    metrics.gauge_set(gauge_reg, "atomic_gauge", existing, positive_inf());
+    let gauge_render = metrics.render_prometheus(gauge_reg);
+    code = expect_gauge_add(gauge_reg, "atomic_gauge", existing, negative_inf(),
+        metrics.Error.InvalidValue, 282);
+    if code != 0 {
+        return code;
+    }
+    if metrics.render_prometheus(gauge_reg) != gauge_render {
+        return 283;
+    }
+    if !math.isinf(metrics.gauge_get(gauge_reg, "atomic_gauge", existing)) {
+        return 284;
+    }
+    code = expect_gauge_sub(gauge_reg, "atomic_gauge", existing, positive_inf(),
+        metrics.Error.InvalidValue, 285);
+    if code != 0 {
+        return code;
+    }
+    if metrics.render_prometheus(gauge_reg) != gauge_render {
+        return 286;
+    }
+
+    code = expect_gauge_add(gauge_reg, "atomic_gauge",
+        [metrics.label("kind", "new_add")], nan_value(),
+        metrics.Error.InvalidValue, 287);
+    if code != 0 {
+        return code;
+    }
+    if metrics.render_prometheus(gauge_reg) != gauge_render {
+        return 288;
+    }
+    code = expect_gauge_sub(gauge_reg, "atomic_gauge",
+        [metrics.label("kind", "new_sub")], nan_value(),
+        metrics.Error.InvalidValue, 289);
+    if code != 0 {
+        return code;
+    }
+    if metrics.render_prometheus(gauge_reg) != gauge_render {
+        return 290;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Histogram cumulative buckets, boundaries, negatives, +Inf, and defaults
+
+func test_histogram() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    metrics.register_histogram(reg, "request_seconds", "Request seconds",
+        vec.empty[string](), [0.5, 1.0, 2.5]);
+
+    let before = metrics.histogram_snapshot(reg, "request_seconds", no_labels());
+    if vec.len(before.buckets) != 3 || before.count != 0 || before.sum != 0.0 {
+        return 40;
+    }
+    for bucket in before.buckets {
+        if bucket.cumulative_count != 0 {
+            return 41;
+        }
+    }
+
+    metrics.histogram_observe(reg, "request_seconds", no_labels(), -2.0);
+    metrics.histogram_observe(reg, "request_seconds", no_labels(), 0.5);
+    metrics.histogram_observe(reg, "request_seconds", no_labels(), 1.0);
+    metrics.histogram_observe(reg, "request_seconds", no_labels(), 2.5);
+    metrics.histogram_observe(reg, "request_seconds", no_labels(), 4.0);
+
+    let snapshot = metrics.histogram_snapshot(reg, "request_seconds", no_labels());
+    if vec.len(snapshot.buckets) != 3 {
+        return 42;
+    }
+    if snapshot.buckets[0].upper_bound != 0.5 ||
+    snapshot.buckets[0].cumulative_count != 2 {
+        return 43;
+    }
+    if snapshot.buckets[1].upper_bound != 1.0 ||
+    snapshot.buckets[1].cumulative_count != 3 {
+        return 44;
+    }
+    if snapshot.buckets[2].upper_bound != 2.5 ||
+    snapshot.buckets[2].cumulative_count != 4 {
+        return 45;
+    }
+    if snapshot.count != 5 || snapshot.sum != 6.0 {
+        return 46;
+    }
+
+    let expected =
+    "# HELP request_seconds Request seconds\n" +
+    "# TYPE request_seconds histogram\n" +
+    "request_seconds_bucket{le=\"0.5\"} 2\n" +
+    "request_seconds_bucket{le=\"1\"} 3\n" +
+    "request_seconds_bucket{le=\"2.5\"} 4\n" +
+    "request_seconds_bucket{le=\"+Inf\"} 5\n" +
+    "request_seconds_sum 6\n" +
+    "request_seconds_count 5\n";
+    let code = text_eq(metrics.render_prometheus(reg), expected, 47);
+    if code != 0 {
+        return code;
+    }
+
+    let empty_reg = metrics.new_registry();
+    metrics.register_histogram(empty_reg, "empty_hist", "Empty histogram",
+        vec.empty[string](), vec.empty[f64]());
+    metrics.histogram_observe(empty_reg, "empty_hist", no_labels(), 1.5);
+    metrics.histogram_observe(empty_reg, "empty_hist", no_labels(), -2.0);
+    let empty_snapshot = metrics.histogram_snapshot(empty_reg, "empty_hist",
+        no_labels());
+    if vec.len(empty_snapshot.buckets) != 0 || empty_snapshot.count != 2 ||
+    empty_snapshot.sum != -0.5 {
+        return 48;
+    }
+    let empty_expected =
+    "# HELP empty_hist Empty histogram\n" +
+    "# TYPE empty_hist histogram\n" +
+    "empty_hist_bucket{le=\"+Inf\"} 2\n" +
+    "empty_hist_sum -0.5\n" +
+    "empty_hist_count 2\n";
+    let empty_code = text_eq(metrics.render_prometheus(empty_reg), empty_expected,
+        49);
+    if empty_code != 0 {
+        return empty_code;
+    }
+
+    let defaults = metrics.default_buckets();
+    if vec.len(defaults) != 11 {
+        return 50;
+    }
+    let expected_defaults = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
+        1.0, 2.5, 5.0, 10.0];
+    for var index usize = 0; index < vec.len(expected_defaults); index += 1 {
+        if defaults[index] != expected_defaults[index] {
+            return 51;
+        }
+    }
+
+    let default_reg = metrics.new_registry();
+    metrics.register_histogram(default_reg, "default_latency_seconds",
+        "Default latency", vec.empty[string](), defaults);
+    metrics.histogram_observe(default_reg, "default_latency_seconds", no_labels(),
+        0.003);
+    metrics.histogram_observe(default_reg, "default_latency_seconds", no_labels(),
+        0.005);
+    metrics.histogram_observe(default_reg, "default_latency_seconds", no_labels(),
+        12.0);
+    let default_snapshot = metrics.histogram_snapshot(default_reg,
+        "default_latency_seconds", no_labels());
+    if vec.len(default_snapshot.buckets) != 11 ||
+    default_snapshot.count != 3 {
+        return 52;
+    }
+    for bucket in default_snapshot.buckets {
+        if bucket.cumulative_count != 2 {
+            return 53;
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Validation errors and post-error lock usability
+
+func test_validation() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    var code = expect_register_counter(reg, "", vec.empty[string](),
+        metrics.Error.InvalidMetricName, 70);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(reg, "1leading", vec.empty[string](),
+        metrics.Error.InvalidMetricName, 71);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(reg, "bad-name", vec.empty[string](),
+        metrics.Error.InvalidMetricName, 72);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(reg, "bad name", vec.empty[string](),
+        metrics.Error.InvalidMetricName, 73);
+    if code != 0 {
+        return code;
+    }
+    metrics.register_counter(reg, "ok:name_9", "Valid name",
+        vec.empty[string]());
+
+    code = expect_register_counter(reg, "label_target_total", [""],
+        metrics.Error.InvalidLabelName, 74);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(reg, "label_target_total", ["1bad"],
+        metrics.Error.InvalidLabelName, 75);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(reg, "label_target_total",
+        ["bad-name"], metrics.Error.InvalidLabelName, 76);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(reg, "label_target_total",
+        ["__reserved"], metrics.Error.ReservedLabelName, 77);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(reg, "label_target_total", ["a", "a"],
+        metrics.Error.DuplicateLabelName, 78);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_histogram(reg, "label_hist", ["le"], [1.0],
+        metrics.Error.ReservedLabelName, 79);
+    if code != 0 {
+        return code;
+    }
+
+    metrics.register_counter(reg, "le_counter_total", "le is allowed here",
+        ["le"]);
+    metrics.counter_inc(reg, "le_counter_total", [metrics.label("le", "v")]);
+    if metrics.counter_get(reg, "le_counter_total",
+        [metrics.label("le", "v")]) != 1.0 {
+        return 80;
+    }
+
+    code = expect_register_histogram(reg, "bad_buckets_a", vec.empty[string](),
+        [1.0, 1.0], metrics.Error.InvalidBuckets, 81);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_histogram(reg, "bad_buckets_b", vec.empty[string](),
+        [2.0, 1.0], metrics.Error.InvalidBuckets, 82);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_histogram(reg, "bad_buckets_c", vec.empty[string](),
+        [1.0, positive_inf()], metrics.Error.InvalidBuckets, 83);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_histogram(reg, "bad_buckets_d", vec.empty[string](),
+        [nan_value()], metrics.Error.InvalidBuckets, 84);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_histogram(reg, "bad_buckets_e", vec.empty[string](),
+        [-1.0, negative_inf()], metrics.Error.InvalidBuckets, 85);
+    if code != 0 {
+        return code;
+    }
+    metrics.register_histogram(reg, "empty_buckets_hist", "Empty buckets",
+        vec.empty[string](), vec.empty[f64]());
+
+    let collisions = metrics.new_registry();
+    metrics.register_histogram(collisions, "foo", "foo", vec.empty[string](),
+        [1.0]);
+    code = expect_register_counter(collisions, "foo_bucket", vec.empty[string](),
+        metrics.Error.MetricAlreadyExists, 86);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(collisions, "foo_sum", vec.empty[string](),
+        metrics.Error.MetricAlreadyExists, 87);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(collisions, "foo_count", vec.empty[string](),
+        metrics.Error.MetricAlreadyExists, 88);
+    if code != 0 {
+        return code;
+    }
+    code = expect_register_counter(collisions, "foo", vec.empty[string](),
+        metrics.Error.MetricAlreadyExists, 89);
+    if code != 0 {
+        return code;
+    }
+
+    let reverse = metrics.new_registry();
+    metrics.register_counter(reverse, "bar_bucket", "bar", vec.empty[string]());
+    code = expect_register_histogram(reverse, "bar", vec.empty[string](),
+        [1.0], metrics.Error.MetricAlreadyExists, 90);
+    if code != 0 {
+        return code;
+    }
+    let hist_reverse = metrics.new_registry();
+    metrics.register_histogram(hist_reverse, "baz", "baz", vec.empty[string](),
+        [1.0]);
+    code = expect_register_histogram(hist_reverse, "baz_sum", vec.empty[string](),
+        [1.0], metrics.Error.MetricAlreadyExists, 91);
+    if code != 0 {
+        return code;
+    }
+
+    let ops = metrics.new_registry();
+    code = expect_counter_inc(ops, "missing_total", no_labels(),
+        metrics.Error.MetricNotFound, 92);
+    if code != 0 {
+        return code;
+    }
+    metrics.register_counter(ops, "present_total", "present",
+        vec.empty[string]());
+    code = expect_counter_inc(ops, "present_total",
+        [metrics.label("extra", "v")], metrics.Error.LabelMismatch, 93);
+    if code != 0 {
+        return code;
+    }
+    metrics.register_counter(ops, "labeled_total", "labeled", ["a", "b"]);
+    code = expect_counter_inc(ops, "labeled_total",
+        [metrics.label("a", "1")], metrics.Error.LabelMismatch, 94);
+    if code != 0 {
+        return code;
+    }
+    code = expect_counter_inc(ops, "labeled_total", [
+            metrics.label("a", "1"),
+            metrics.label("b", "2"),
+            metrics.label("c", "3")
+        ], metrics.Error.LabelMismatch, 95);
+    if code != 0 {
+        return code;
+    }
+    code = expect_counter_inc(ops, "labeled_total", [
+            metrics.label("a", "1"),
+            metrics.label("a", "2")
+        ], metrics.Error.DuplicateLabelName, 96);
+    if code != 0 {
+        return code;
+    }
+    code = expect_gauge_inc(ops, "labeled_total", [
+            metrics.label("a", "1"),
+            metrics.label("b", "2")
+        ], metrics.Error.MetricKindMismatch, 97);
+    if code != 0 {
+        return code;
+    }
+    if metrics.counter_get(ops, "labeled_total", [
+            metrics.label("b", "2"),
+            metrics.label("a", "1")
+        ]) != 0.0 {
+        return 98;
+    }
+
+    metrics.register_counter(ops, "value_counter_total", "value counter",
+        vec.empty[string]());
+    code = expect_counter_add(ops, "value_counter_total", no_labels(), -1.0,
+        metrics.Error.InvalidValue, 99);
+    if code != 0 {
+        return code;
+    }
+    code = expect_counter_add(ops, "value_counter_total", no_labels(), nan_value(),
+        metrics.Error.InvalidValue, 100);
+    if code != 0 {
+        return code;
+    }
+    code = expect_counter_add(ops, "value_counter_total", no_labels(),
+        positive_inf(), metrics.Error.InvalidValue, 101);
+    if code != 0 {
+        return code;
+    }
+    code = expect_counter_add(ops, "value_counter_total", no_labels(),
+        negative_inf(), metrics.Error.InvalidValue, 102);
+    if code != 0 {
+        return code;
+    }
+    metrics.counter_add(ops, "value_counter_total", no_labels(), 0.0);
+    if metrics.counter_get(ops, "value_counter_total", no_labels()) != 0.0 {
+        return 103;
+    }
+
+    metrics.register_gauge(ops, "value_gauge", "value gauge", vec.empty[string]());
+    code = expect_gauge_set(ops, "value_gauge", no_labels(), nan_value(),
+        metrics.Error.InvalidValue, 104);
+    if code != 0 {
+        return code;
+    }
+    code = expect_gauge_add(ops, "value_gauge", no_labels(), nan_value(),
+        metrics.Error.InvalidValue, 105);
+    if code != 0 {
+        return code;
+    }
+    code = expect_gauge_sub(ops, "value_gauge", no_labels(), nan_value(),
+        metrics.Error.InvalidValue, 106);
+    if code != 0 {
+        return code;
+    }
+    metrics.gauge_set(ops, "value_gauge", no_labels(), positive_inf());
+    if !math.isinf(metrics.gauge_get(ops, "value_gauge", no_labels())) {
+        return 107;
+    }
+    code = expect_gauge_add(ops, "value_gauge", no_labels(), negative_inf(),
+        metrics.Error.InvalidValue, 108);
+    if code != 0 {
+        return code;
+    }
+    metrics.gauge_set(ops, "value_gauge", no_labels(), -5.0);
+    if metrics.gauge_get(ops, "value_gauge", no_labels()) != -5.0 {
+        return 109;
+    }
+
+    metrics.register_histogram(ops, "value_hist", "value hist",
+        vec.empty[string](), [1.0]);
+    code = expect_histogram_observe(ops, "value_hist", no_labels(), nan_value(),
+        metrics.Error.InvalidValue, 110);
+    if code != 0 {
+        return code;
+    }
+
+    // Every error above held the registry mutex. These operations would
+    // deadlock (or fail) if any throw had leaked the lock.
+    metrics.counter_inc(ops, "value_counter_total", no_labels());
+    if metrics.counter_get(ops, "value_counter_total", no_labels()) != 1.0 {
+        return 111;
+    }
+    metrics.histogram_observe(ops, "value_hist", no_labels(), 1.0);
+    let after_error_snapshot = metrics.histogram_snapshot(ops, "value_hist",
+        no_labels());
+    if after_error_snapshot.count != 1 {
+        return 112;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// reset and metric_names
+
+func test_reset_and_names() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    metrics.register_counter(reg, "zeta_total", "Zeta", vec.empty[string]());
+    metrics.register_gauge(reg, "alpha_gauge", "Alpha", vec.empty[string]());
+    metrics.register_histogram(reg, "middle_hist", "Middle",
+        vec.empty[string](), [1.0]);
+
+    metrics.counter_inc(reg, "zeta_total", no_labels());
+    metrics.gauge_set(reg, "alpha_gauge", no_labels(), 7.0);
+    metrics.histogram_observe(reg, "middle_hist", no_labels(), 0.5);
+
+    let names = metrics.metric_names(reg);
+    if !names_eq(names, ["alpha_gauge", "middle_hist", "zeta_total"]) {
+        return 200;
+    }
+
+    metrics.reset(reg);
+    let after_names = metrics.metric_names(reg);
+    if !names_eq(after_names, ["alpha_gauge", "middle_hist", "zeta_total"]) {
+        return 201;
+    }
+    if metrics.counter_get(reg, "zeta_total", no_labels()) != 0.0 {
+        return 202;
+    }
+    if metrics.gauge_get(reg, "alpha_gauge", no_labels()) != 0.0 {
+        return 203;
+    }
+    let snapshot = metrics.histogram_snapshot(reg, "middle_hist", no_labels());
+    if vec.len(snapshot.buckets) != 1 || snapshot.count != 0 ||
+    snapshot.sum != 0.0 || snapshot.buckets[0].cumulative_count != 0 {
+        return 204;
+    }
+
+    let expected =
+    "# HELP alpha_gauge Alpha\n" +
+    "# TYPE alpha_gauge gauge\n" +
+    "# HELP middle_hist Middle\n" +
+    "# TYPE middle_hist histogram\n" +
+    "# HELP zeta_total Zeta\n" +
+    "# TYPE zeta_total counter\n";
+    return text_eq(metrics.render_prometheus(reg), expected, 205);
+}
+
+// ---------------------------------------------------------------------------
+// Copy-shared registry handles
+
+func bump_copy(reg metrics.Registry) throws metrics.Error {
+    metrics.counter_inc(reg, "shared_total", no_labels());
+}
+
+func test_copy_shared() i32 throws metrics.Error {
+    let reg = metrics.new_registry();
+    metrics.register_counter(reg, "shared_total", "Shared", vec.empty[string]());
+    let alias = reg;
+    metrics.counter_inc(reg, "shared_total", no_labels());
+    if metrics.counter_get(alias, "shared_total", no_labels()) != 1.0 {
+        return 230;
+    }
+    bump_copy(alias);
+    if metrics.counter_get(reg, "shared_total", no_labels()) != 2.0 {
+        return 231;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent updates through copy-shared Registry values
+
+struct CounterWork {
+    reg metrics.Registry;
+    rounds i64;
+}
+
+func counter_worker(work CounterWork) i64 {
+    let labels = vec.empty[metrics.Label]();
+    for var index i64 = 0; index < work.rounds; index += 1 {
+        try {
+            metrics.counter_inc(work.reg, "concurrent_counter_total", labels);
+            metrics.histogram_observe(work.reg, "concurrent_hist", labels,
+                f64(index % 4));
+        } catch error metrics.Error {
+            return 1;
+        }
+    }
+    return work.rounds;
+}
+
+func test_concurrency() i32 throws os.Error {
+    let workers_count i64 = 4;
+    let rounds i64 = 2000;
+    let reg = metrics.new_registry();
+    try {
+        metrics.register_counter(reg, "concurrent_counter_total", "Concurrent",
+            vec.empty[string]());
+        metrics.register_histogram(reg, "concurrent_hist", "Concurrent hist",
+            vec.empty[string](), [1.0, 2.0]);
+    } catch error metrics.Error {
+        return 250 + error_number(error);
+    }
+
+    let work = CounterWork(reg: reg, rounds: rounds);
+    let workers = [
+        thread.spawn[CounterWork](counter_worker, work),
+        thread.spawn[CounterWork](counter_worker, work),
+        thread.spawn[CounterWork](counter_worker, work),
+        thread.spawn[CounterWork](counter_worker, work)
+    ];
+    for worker in workers {
+        if thread.join(worker) != rounds {
+            return 251;
+        }
+    }
+
+    try {
+        if metrics.counter_get(reg, "concurrent_counter_total", no_labels()) !=
+        f64(workers_count * rounds) {
+            return 252;
+        }
+        let snapshot = metrics.histogram_snapshot(reg, "concurrent_hist",
+            no_labels());
+        if snapshot.count != u64(workers_count * rounds) {
+            return 253;
+        }
+        if snapshot.buckets[0].cumulative_count != u64(4000) {
+            return 254;
+        }
+        if snapshot.buckets[1].cumulative_count != u64(6000) {
+            return 255;
+        }
+        if snapshot.sum != 12000.0 {
+            return 256;
+        }
+    } catch error metrics.Error {
+        return 260 + error_number(error);
+    }
+    return 0;
+}
+
+func test_review_regressions() i32 throws metrics.Error {
+    // 1. Multi-label tuple sorting without key-concatenation collisions:
+    //    ("a", "bc") vs ("ab", "c") must remain distinct and ordered cleanly.
+    let sort_reg = metrics.new_registry();
+    let pair_names = vec.empty[string]();
+    vec.push(pair_names, "k1");
+    vec.push(pair_names, "k2");
+    metrics.register_counter(sort_reg, "tuple_total", "Tuple sort test", pair_names);
+
+    let ab_c = vec.empty[metrics.Label]();
+    vec.push(ab_c, metrics.label("k1", "ab"));
+    vec.push(ab_c, metrics.label("k2", "c"));
+    metrics.counter_add(sort_reg, "tuple_total", ab_c, 7.0);
+
+    let a_bc = vec.empty[metrics.Label]();
+    vec.push(a_bc, metrics.label("k1", "a"));
+    vec.push(a_bc, metrics.label("k2", "bc"));
+    metrics.counter_add(sort_reg, "tuple_total", a_bc, 3.0);
+
+    if metrics.counter_get(sort_reg, "tuple_total", a_bc) != 3.0 {
+        return 270;
+    }
+    if metrics.counter_get(sort_reg, "tuple_total", ab_c) != 7.0 {
+        return 271;
+    }
+    let expected_tuple =
+        "# HELP tuple_total Tuple sort test\n" +
+        "# TYPE tuple_total counter\n" +
+        "tuple_total{k1=\"a\",k2=\"bc\"} 3\n" +
+        "tuple_total{k1=\"ab\",k2=\"c\"} 7\n";
+    let tuple_cmp = text_eq(metrics.render_prometheus(sort_reg), expected_tuple, 272);
+    if tuple_cmp != 0 {
+        return tuple_cmp;
+    }
+
+    // 2. Reverse derived-name collision for _sum and _count before histogram.
+    let sum_reg = metrics.new_registry();
+    metrics.register_counter(sum_reg, "req_sum", "Existing sum", vec.empty[string]());
+    let before_sum_text = metrics.render_prometheus(sum_reg);
+    let sum_code = expect_register_histogram(
+        sum_reg, "req", vec.empty[string](), metrics.default_buckets(),
+        metrics.Error.MetricAlreadyExists, 273);
+    if sum_code != 0 {
+        return sum_code;
+    }
+    let expected_sum_names = vec.empty[string]();
+    vec.push(expected_sum_names, "req_sum");
+    if !names_eq(metrics.metric_names(sum_reg), expected_sum_names) {
+        return 274;
+    }
+    if metrics.render_prometheus(sum_reg) != before_sum_text {
+        return 275;
+    }
+
+    let count_reg = metrics.new_registry();
+    metrics.register_gauge(count_reg, "req_count", "Existing count", vec.empty[string]());
+    let before_count_text = metrics.render_prometheus(count_reg);
+    let count_code = expect_register_histogram(
+        count_reg, "req", vec.empty[string](), metrics.default_buckets(),
+        metrics.Error.MetricAlreadyExists, 276);
+    if count_code != 0 {
+        return count_code;
+    }
+    let expected_count_names = vec.empty[string]();
+    vec.push(expected_count_names, "req_count");
+    if !names_eq(metrics.metric_names(count_reg), expected_count_names) {
+        return 277;
+    }
+    if metrics.render_prometheus(count_reg) != before_count_text {
+        return 278;
+    }
+
+    // 3. Mutable Vec isolation on registration inputs and returned snapshots/names.
+    let iso_reg = metrics.new_registry();
+    let reg_labels = vec.empty[string]();
+    vec.push(reg_labels, "env");
+    let reg_buckets = vec.empty[f64]();
+    vec.push(reg_buckets, 1.0);
+    vec.push(reg_buckets, 5.0);
+    metrics.register_histogram(iso_reg, "iso_lat", "Isolation test", reg_labels, reg_buckets);
+
+    // Mutate caller-owned Vecs after registration.
+    vec.push(reg_labels, "mutated");
+    reg_labels[0] = "corrupted";
+    vec.push(reg_buckets, 10.0);
+    reg_buckets[0] = 999.0;
+
+    let env_prod = vec.empty[metrics.Label]();
+    vec.push(env_prod, metrics.label("env", "prod"));
+    metrics.histogram_observe(iso_reg, "iso_lat", env_prod, 0.5);
+    let snap1 = metrics.histogram_snapshot(iso_reg, "iso_lat", env_prod);
+    let text_before_mut = metrics.render_prometheus(iso_reg);
+
+    // Mutate returned metric_names and snapshot.buckets Vecs.
+    let returned_names = metrics.metric_names(iso_reg);
+    vec.push(returned_names, "fake_metric");
+    returned_names[0] = "tampered";
+    vec.push(snap1.buckets, metrics.BucketCount(upper_bound: 42.0, cumulative_count: 99));
+    snap1.buckets[0] = metrics.BucketCount(upper_bound: 777.0, cumulative_count: 88);
+
+    let expected_iso_names = vec.empty[string]();
+    vec.push(expected_iso_names, "iso_lat");
+    if !names_eq(metrics.metric_names(iso_reg), expected_iso_names) {
+        return 279;
+    }
+    let snap2 = metrics.histogram_snapshot(iso_reg, "iso_lat", env_prod);
+    if vec.len(snap2.buckets) != 2 || snap2.buckets[0].upper_bound != 1.0 ||
+    snap2.buckets[0].cumulative_count != 1 || snap2.count != 1 || snap2.sum != 0.5 {
+        return 280;
+    }
+    if metrics.render_prometheus(iso_reg) != text_before_mut {
+        return 281;
+    }
+
+    // 4. Existing-series NaN atomicity for histogram_observe and gauge_add/sub.
+    let nan_reg = metrics.new_registry();
+    let h_buckets = vec.empty[f64]();
+    vec.push(h_buckets, 2.0);
+    metrics.register_histogram(nan_reg, "h_nan", "Hist NaN", vec.empty[string](), h_buckets);
+    metrics.register_gauge(nan_reg, "g_nan", "Gauge NaN", vec.empty[string]());
+    metrics.histogram_observe(nan_reg, "h_nan", no_labels(), 1.5);
+    metrics.gauge_set(nan_reg, "g_nan", no_labels(), 12.5);
+
+    let h_before = metrics.histogram_snapshot(nan_reg, "h_nan", no_labels());
+    let g_before = metrics.gauge_get(nan_reg, "g_nan", no_labels());
+    let text_nan_before = metrics.render_prometheus(nan_reg);
+
+    var h_threw = false;
+    try {
+        metrics.histogram_observe(nan_reg, "h_nan", no_labels(), nan_value());
+    } catch error metrics.Error {
+        if !same_error(error, metrics.Error.InvalidValue) {
+            return 282;
+        }
+        h_threw = true;
+    }
+    if !h_threw {
+        return 283;
+    }
+
+    var g_add_threw = false;
+    try {
+        metrics.gauge_add(nan_reg, "g_nan", no_labels(), nan_value());
+    } catch error metrics.Error {
+        if !same_error(error, metrics.Error.InvalidValue) {
+            return 284;
+        }
+        g_add_threw = true;
+    }
+    if !g_add_threw {
+        return 285;
+    }
+
+    var g_sub_threw = false;
+    try {
+        metrics.gauge_sub(nan_reg, "g_nan", no_labels(), nan_value());
+    } catch error metrics.Error {
+        if !same_error(error, metrics.Error.InvalidValue) {
+            return 286;
+        }
+        g_sub_threw = true;
+    }
+    if !g_sub_threw {
+        return 287;
+    }
+
+    if !snapshots_equal(metrics.histogram_snapshot(nan_reg, "h_nan", no_labels()), h_before) {
+        return 288;
+    }
+    if metrics.gauge_get(nan_reg, "g_nan", no_labels()) != g_before {
+        return 289;
+    }
+    if metrics.render_prometheus(nan_reg) != text_nan_before {
+        return 290;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+func run_tests() i32 throws os.Error {
+    var code i32 = 0;
+
+    try {
+        code = test_counter_gauge();
+    } catch error metrics.Error {
+        return 900 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_exposition();
+    } catch error metrics.Error {
+        return 910 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_escaping();
+    } catch error metrics.Error {
+        return 920 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_special_floats();
+    } catch error metrics.Error {
+        return 925 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_atomic_failed_updates();
+    } catch error metrics.Error {
+        return 927 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_histogram();
+    } catch error metrics.Error {
+        return 930 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_validation();
+    } catch error metrics.Error {
+        return 940 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_reset_and_names();
+    } catch error metrics.Error {
+        return 950 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_copy_shared();
+    } catch error metrics.Error {
+        return 960 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    try {
+        code = test_review_regressions();
+    } catch error metrics.Error {
+        return 970 + error_number(error);
+    }
+    if code != 0 {
+        return code;
+    }
+
+    return test_concurrency();
+}
+
+func main() i32 throws os.Error {
+    return run_tests();
+}

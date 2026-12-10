@@ -1,0 +1,876 @@
+// RFC 7515 JSON Web Signature (JWS) compact serialization and RFC 7519 JSON
+// Web Token (JWT) support in pure Woozy.
+//
+// Supported algorithms: HS256, HS512 and EdDSA (Ed25519). "none" and every
+// other algorithm are rejected. A verifier always pins the algorithm through
+// its VerifyKey, and the token header's "alg" must equal it, so a token
+// signed with one algorithm cannot be replayed as another. HMAC secrets must
+// be non-empty, and Ed25519 seeds and public keys must be exactly 32 bytes.
+//
+// Parsing is strict: the compact form has exactly three non-empty segments,
+// every segment is raw (unpadded) base64url, and the decoded header and
+// payload must be valid UTF-8 JSON objects. std/json collapses duplicate
+// member names with last-value-wins and keeps the first member position;
+// this module does not reject duplicate names in parsed input. The signature
+// covers the original bytes and this module makes decisions only from
+// std/json's parsed value, so a duplicate cannot bypass verification here;
+// an application that re-reads the raw JSON with a first-value-wins parser
+// can still observe different claims. Callers that build values with sign
+// cannot smuggle duplicates: reserved names and repeated names in a Header
+// or Claims extra member are rejected.
+//
+// The header "crit" member is rejected whenever it is present: an empty
+// array, a non-empty array and a non-array value all fail with
+// Error.InvalidHeader. No critical extensions are implemented, and RFC 7515
+// section 4.1.11 requires a recipient that does not understand a "crit"
+// member to reject the JWS, so this module fails closed even for an empty
+// array. Header "typ" and "kid" must be strings when present.
+//
+// Claims "aud" accepts a JSON string or a JSON array of strings (RFC 7519
+// section 4.1.3); an array with a non-string element is rejected. It is
+// serialized as a string when it has one value, as an array when it has more,
+// and omitted when empty. NumericDate claims exp, nbf and iat must be integer
+// JSON numbers in the i64 range; strings, booleans, fractions, exponents and
+// out-of-range values are rejected.
+//
+// Time validation is overflow safe: the code never adds or subtracts the
+// leeway when that would cross the i64 range. A token is expired when
+// now >= exp + leeway, not yet valid when now < nbf - leeway, and issued in
+// the future when iat > now + leeway. Boundaries are inclusive as written,
+// so leeway 0 rejects now == exp and now < nbf.
+//
+// ValidationOptions.validate_time makes the time policy explicit.
+// default_validation supplies a clock and sets validate_time true.
+// no_time_validation sets now_unix None, validate_time false and every time
+// flag false, which is the only combination that skips time comparisons. A
+// validate_time true with a None clock, or a validate_time false with a Some
+// clock or with require_exp, require_nbf or check_iat set, is rejected with
+// InvalidValidationOptions. Mutating a no_time_validation value to enable a
+// time requirement therefore fails closed instead of silently skipping the
+// check. When time checks are explicitly disabled, exp/nbf/iat are still
+// parsed and structurally validated, and iss/sub/aud checks still run.
+//
+// Only the pure std/base64, std/crypto, std/json, std/option, std/text and
+// std/vec modules are used. No C, OpenSSL or operating-system resource is
+// involved, and malformed input never Panics.
+package jwt;
+
+import "std/base64" as base64;
+import "std/crypto" as crypto;
+import "std/json" as json;
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const I64_MAX_VALUE i64 = 9223372036854775807;
+const I64_MIN_VALUE i64 = -9223372036854775807 - 1;
+
+pub enum Algorithm {
+    Hs256;
+    Hs512;
+    EdDsa;
+}
+
+pub func algorithm_name(alg Algorithm) string {
+    switch alg {
+        case Algorithm.Hs256: return "HS256";
+        case Algorithm.Hs512: return "HS512";
+        case Algorithm.EdDsa: return "EdDSA";
+    }
+}
+
+// Error covers compact serialization, encoding, JSON, key and claims
+// validation failures. InvalidFormat is a wrong segment count or an empty
+// segment; InvalidEncoding is a base64url failure; InvalidUtf8 and
+// InvalidJson cover the decoded segment; InvalidHeader and InvalidClaims
+// cover the parsed structure. UnsupportedAlgorithm is "none" or an unknown
+// "alg"; a mismatch with the caller's key is AlgorithmMismatch.
+pub enum Error {
+    InvalidFormat;
+    InvalidEncoding;
+    InvalidUtf8;
+    InvalidJson;
+    InvalidHeader;
+    InvalidClaims;
+    UnsupportedAlgorithm;
+    AlgorithmMismatch;
+    InvalidKey;
+    InvalidSignature;
+    Expired;
+    NotYetValid;
+    IssuedInFuture;
+    IssuerMismatch;
+    SubjectMismatch;
+    AudienceMismatch;
+    MissingClaim;
+    InvalidValidationOptions;
+}
+
+pub enum SigningKey {
+    Hs256(secret Vec[u8]);
+    Hs512(secret Vec[u8]);
+    EdDsa(seed Vec[u8]);
+}
+
+pub enum VerifyKey {
+    Hs256(secret Vec[u8]);
+    Hs512(secret Vec[u8]);
+    EdDsa(public_key Vec[u8]);
+}
+
+pub struct Header {
+    pub alg Algorithm;
+    pub typ option.Option[string];
+    pub kid option.Option[string];
+    pub extra Vec[json.Member];
+}
+
+pub struct Claims {
+    pub iss option.Option[string];
+    pub sub option.Option[string];
+    pub aud Vec[string];
+    pub exp option.Option[i64];
+    pub nbf option.Option[i64];
+    pub iat option.Option[i64];
+    pub jti option.Option[string];
+    pub extra Vec[json.Member];
+}
+
+pub struct Token {
+    pub header Header;
+    pub claims Claims;
+    pub raw_header json.Value;
+    pub raw_payload json.Value;
+}
+
+pub struct ValidationOptions {
+    pub now_unix option.Option[i64];
+    pub leeway_secs i64;
+    pub expected_iss option.Option[string];
+    pub expected_sub option.Option[string];
+    pub expected_aud option.Option[string];
+    pub require_exp bool;
+    pub require_nbf bool;
+    pub check_iat bool;
+    // validate_time true requires now_unix to be Some. The only combination
+    // that skips time comparisons is validate_time false, now_unix None and
+    // every time flag false, as produced by no_time_validation().
+    pub validate_time bool;
+}
+
+pub func default_header(alg Algorithm) Header {
+    return Header(
+        alg: alg,
+        typ: option.Option[string].Some("JWT"),
+        kid: option.Option[string].None,
+        extra: vec.empty[json.Member]());
+}
+
+pub func empty_claims() Claims {
+    return Claims(
+        iss: option.Option[string].None,
+        sub: option.Option[string].None,
+        aud: vec.empty[string](),
+        exp: option.Option[i64].None,
+        nbf: option.Option[i64].None,
+        iat: option.Option[i64].None,
+        jti: option.Option[string].None,
+        extra: vec.empty[json.Member]());
+}
+
+pub func default_validation(now_unix i64) ValidationOptions {
+    return ValidationOptions(
+        now_unix: option.Option[i64].Some(now_unix),
+        leeway_secs: 0,
+        expected_iss: option.Option[string].None,
+        expected_sub: option.Option[string].None,
+        expected_aud: option.Option[string].None,
+        require_exp: false,
+        require_nbf: false,
+        check_iat: true,
+        validate_time: true);
+}
+
+pub func no_time_validation() ValidationOptions {
+    return ValidationOptions(
+        now_unix: option.Option[i64].None,
+        leeway_secs: 0,
+        expected_iss: option.Option[string].None,
+        expected_sub: option.Option[string].None,
+        expected_aud: option.Option[string].None,
+        require_exp: false,
+        require_nbf: false,
+        check_iat: false,
+        validate_time: false);
+}
+
+// ---------------------------------------------------------------------------
+// Algorithms and keys
+
+func algorithm_code(alg Algorithm) i32 {
+    switch alg {
+        case Algorithm.Hs256: return 1;
+        case Algorithm.Hs512: return 2;
+        case Algorithm.EdDsa: return 3;
+    }
+}
+
+func same_algorithm(left Algorithm, right Algorithm) bool {
+    return algorithm_code(left) == algorithm_code(right);
+}
+
+func algorithm_from_name(name string) Algorithm throws Error {
+    if name == "HS256" { return Algorithm.Hs256; }
+    if name == "HS512" { return Algorithm.Hs512; }
+    if name == "EdDSA" { return Algorithm.EdDsa; }
+    throw Error.UnsupportedAlgorithm;
+}
+
+func signing_algorithm(key SigningKey) Algorithm {
+    switch key {
+        case SigningKey.Hs256(secret): return Algorithm.Hs256;
+        case SigningKey.Hs512(secret): return Algorithm.Hs512;
+        case SigningKey.EdDsa(seed): return Algorithm.EdDsa;
+    }
+}
+
+func verifying_algorithm(key VerifyKey) Algorithm {
+    switch key {
+        case VerifyKey.Hs256(secret): return Algorithm.Hs256;
+        case VerifyKey.Hs512(secret): return Algorithm.Hs512;
+        case VerifyKey.EdDsa(public_key): return Algorithm.EdDsa;
+    }
+}
+
+func signing_key_valid(key SigningKey) bool {
+    switch key {
+        case SigningKey.Hs256(secret): return vec.len(secret) >= 32;
+        case SigningKey.Hs512(secret): return vec.len(secret) >= 64;
+        case SigningKey.EdDsa(seed): return vec.len(seed) == 32;
+    }
+}
+
+func verifying_key_valid(key VerifyKey) bool {
+    switch key {
+        case VerifyKey.Hs256(secret): return vec.len(secret) >= 32;
+        case VerifyKey.Hs512(secret): return vec.len(secret) >= 64;
+        case VerifyKey.EdDsa(public_key): return vec.len(public_key) == 32;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim names
+
+func is_reserved_header(name string) bool {
+    return name == "alg" || name == "typ" || name == "kid" || name == "crit";
+}
+
+func is_reserved_claim(name string) bool {
+    return name == "iss" || name == "sub" || name == "aud" ||
+        name == "exp" || name == "nbf" || name == "iat" || name == "jti";
+}
+
+// ---------------------------------------------------------------------------
+// JSON construction
+
+// i64_text renders an i64 without strconv. The magnitude is computed in u64
+// so I64_MIN does not overflow.
+func i64_text(value i64) string {
+    if value == 0 { return "0"; }
+    let negative = value < 0;
+    var magnitude u64 = 0;
+    if negative {
+        magnitude = u64(-(value + 1)) + 1;
+    } else {
+        magnitude = u64(value);
+    }
+    let digits = "0123456789";
+    var output = "";
+    for magnitude > 0 {
+        let digit = usize(magnitude % 10);
+        output = text.compact_byte_slice(digits,digit,digit + 1) + output;
+        magnitude = magnitude / 10;
+    }
+    if negative { return "-" + output; }
+    return output;
+}
+
+func append_extra(out inout Vec[json.Member], member json.Member,
+                   reserved_header bool) throws Error {
+    var reserved = false;
+    if reserved_header {
+        reserved = is_reserved_header(member.name);
+    } else {
+        reserved = is_reserved_claim(member.name);
+    }
+    if reserved {
+        if reserved_header { throw Error.InvalidHeader; }
+        throw Error.InvalidClaims;
+    }
+    var index usize = 0;
+    for index < vec.len(out) {
+        if out[index].name == member.name {
+            if reserved_header { throw Error.InvalidHeader; }
+            throw Error.InvalidClaims;
+        }
+        index += 1;
+    }
+    vec.push(out,member);
+}
+
+func header_value(header Header) json.Value throws Error {
+    var members = vec.empty[json.Member]();
+    vec.push(members,json.Member(name: "alg",
+        value: json.Value.String(algorithm_name(header.alg))));
+    switch header.typ {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "typ",value: json.Value.String(value)));
+        }
+        case option.Option.None: {}
+    }
+    switch header.kid {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "kid",value: json.Value.String(value)));
+        }
+        case option.Option.None: {}
+    }
+    for member in header.extra {
+        append_extra(inout members,member,true);
+    }
+    return json.Value.Object(members);
+}
+
+func claims_value(claims Claims) json.Value throws Error {
+    var members = vec.empty[json.Member]();
+    switch claims.iss {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "iss",value: json.Value.String(value)));
+        }
+        case option.Option.None: {}
+    }
+    switch claims.sub {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "sub",value: json.Value.String(value)));
+        }
+        case option.Option.None: {}
+    }
+    let audience_count = vec.len(claims.aud);
+    if audience_count == 1 {
+        vec.push(members,json.Member(name: "aud",
+            value: json.Value.String(claims.aud[0])));
+    } else if audience_count > 1 {
+        var items = vec.empty[json.Value]();
+        for value in claims.aud {
+            vec.push(items,json.Value.String(value));
+        }
+        vec.push(members,json.Member(name: "aud",value: json.Value.Array(items)));
+    }
+    switch claims.exp {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "exp",
+                value: json.Value.Number(i64_text(value))));
+        }
+        case option.Option.None: {}
+    }
+    switch claims.nbf {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "nbf",
+                value: json.Value.Number(i64_text(value))));
+        }
+        case option.Option.None: {}
+    }
+    switch claims.iat {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "iat",
+                value: json.Value.Number(i64_text(value))));
+        }
+        case option.Option.None: {}
+    }
+    switch claims.jti {
+        case option.Option.Some(value): {
+            vec.push(members,json.Member(name: "jti",value: json.Value.String(value)));
+        }
+        case option.Option.None: {}
+    }
+    for member in claims.extra {
+        append_extra(inout members,member,false);
+    }
+    return json.Value.Object(members);
+}
+
+func serialize_header(header Header) string throws Error {
+    try {
+        return json.serialize(header_value(header));
+    } catch error json.Error {
+        throw Error.InvalidHeader;
+    }
+}
+
+func serialize_claims(claims Claims) string throws Error {
+    try {
+        return json.serialize(claims_value(claims));
+    } catch error json.Error {
+        throw Error.InvalidClaims;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signing
+
+func sign_bytes(key SigningKey, message Vec[u8]) Vec[u8] throws Error {
+    switch key {
+        case SigningKey.Hs256(secret): return crypto.hmac_sha256(secret,message);
+        case SigningKey.Hs512(secret): return crypto.hmac_sha512(secret,message);
+        case SigningKey.EdDsa(seed): {
+            try {
+                return crypto.ed25519_sign(seed,message);
+            } catch error crypto.CurveError {
+                throw Error.InvalidKey;
+            }
+        }
+    }
+}
+
+func assemble(key SigningKey, header_json string, payload_json string) string throws Error {
+    let header_segment = base64.encode_raw_url(text.bytes(header_json));
+    let payload_segment = base64.encode_raw_url(text.bytes(payload_json));
+    let signing_input = header_segment + "." + payload_segment;
+    let signature = sign_bytes(key,text.bytes(signing_input));
+    return signing_input + "." + base64.encode_raw_url(signature);
+}
+
+// sign serializes header and claims, then signs the exact compact bytes.
+// header.alg must equal the algorithm of key. Reserved or repeated names in
+// header.extra and claims.extra are rejected so callers cannot smuggle a
+// second, conflicting value for a field this module controls.
+pub func sign(key SigningKey, header Header, claims Claims) string throws Error {
+    if !signing_key_valid(key) { throw Error.InvalidKey; }
+    if !same_algorithm(header.alg,signing_algorithm(key)) {
+        throw Error.AlgorithmMismatch;
+    }
+    let header_json = serialize_header(header);
+    let payload_json = serialize_claims(claims);
+    return assemble(key,header_json,payload_json);
+}
+
+pub func sign_claims(key SigningKey, claims Claims) string throws Error {
+    return sign(key,default_header(signing_algorithm(key)),claims);
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+
+struct ParsedToken {
+    header Header;
+    claims Claims;
+    raw_header json.Value;
+    raw_payload json.Value;
+    signing_input string;
+    signature Vec[u8];
+}
+
+func decode_segment(segment string) Vec[u8] throws Error {
+    try {
+        return base64.decode_raw_url(segment);
+    } catch error base64.Error {
+        throw Error.InvalidEncoding;
+    }
+}
+
+func parse_json_object(segment string) json.Value throws Error {
+    let bytes = decode_segment(segment);
+    var source = "";
+    try {
+        source = text.from_bytes(bytes);
+    } catch error text.Error {
+        throw Error.InvalidUtf8;
+    }
+    try {
+        return json.parse(source);
+    } catch error json.Error {
+        throw Error.InvalidJson;
+    }
+}
+
+func parse_header_value(value json.Value) Header throws Error {
+    switch value {
+        case json.Value.Object(members): {
+            var alg_name = "";
+            var alg_found = false;
+            var typ = option.Option[string].None;
+            var kid = option.Option[string].None;
+            var extra = vec.empty[json.Member]();
+            for member in members {
+                if member.name == "alg" {
+                    switch member.value {
+                        case json.Value.String(name): {
+                            alg_name = name;
+                            alg_found = true;
+                        }
+                        case _: throw Error.InvalidHeader;
+                    }
+                } else if member.name == "typ" {
+                    switch member.value {
+                        case json.Value.String(name): {
+                            typ = option.Option[string].Some(name);
+                        }
+                        case _: throw Error.InvalidHeader;
+                    }
+                } else if member.name == "kid" {
+                    switch member.value {
+                        case json.Value.String(name): {
+                            kid = option.Option[string].Some(name);
+                        }
+                        case _: throw Error.InvalidHeader;
+                    }
+                } else if member.name == "crit" {
+                    // RFC 7515 section 4.1.11: no critical extension is
+                    // implemented, so any crit member fails closed, including
+                    // an empty array and a non-array value.
+                    throw Error.InvalidHeader;
+                } else {
+                    vec.push(extra,member);
+                }
+            }
+            if !alg_found { throw Error.InvalidHeader; }
+            return Header(
+                alg: algorithm_from_name(alg_name),
+                typ: typ,
+                kid: kid,
+                extra: extra);
+        }
+        case _: throw Error.InvalidHeader;
+    }
+}
+
+func parse_numeric_date(value json.Value) option.Option[i64] throws Error {
+    switch value {
+        case json.Value.Number(_): {
+            try {
+                return option.Option[i64].Some(json.as_i64(value));
+            } catch error json.Error {
+                throw Error.InvalidClaims;
+            }
+        }
+        case _: throw Error.InvalidClaims;
+    }
+}
+
+func parse_audience(value json.Value) Vec[string] throws Error {
+    switch value {
+        case json.Value.String(item): {
+            var audience = vec.empty[string]();
+            vec.push(audience,item);
+            return audience;
+        }
+        case json.Value.Array(items): {
+            var audience = vec.empty[string]();
+            for item in items {
+                switch item {
+                    case json.Value.String(text_value): {
+                        vec.push(audience,text_value);
+                    }
+                    case _: throw Error.InvalidClaims;
+                }
+            }
+            return audience;
+        }
+        case _: throw Error.InvalidClaims;
+    }
+}
+
+func parse_claims_value(value json.Value) Claims throws Error {
+    switch value {
+        case json.Value.Object(members): {
+            var iss = option.Option[string].None;
+            var sub = option.Option[string].None;
+            var aud = vec.empty[string]();
+            var exp = option.Option[i64].None;
+            var nbf = option.Option[i64].None;
+            var iat = option.Option[i64].None;
+            var jti = option.Option[string].None;
+            var extra = vec.empty[json.Member]();
+            for member in members {
+                if member.name == "iss" {
+                    switch member.value {
+                        case json.Value.String(item): {
+                            iss = option.Option[string].Some(item);
+                        }
+                        case _: throw Error.InvalidClaims;
+                    }
+                } else if member.name == "sub" {
+                    switch member.value {
+                        case json.Value.String(item): {
+                            sub = option.Option[string].Some(item);
+                        }
+                        case _: throw Error.InvalidClaims;
+                    }
+                } else if member.name == "aud" {
+                    aud = parse_audience(member.value);
+                } else if member.name == "exp" {
+                    exp = parse_numeric_date(member.value);
+                } else if member.name == "nbf" {
+                    nbf = parse_numeric_date(member.value);
+                } else if member.name == "iat" {
+                    iat = parse_numeric_date(member.value);
+                } else if member.name == "jti" {
+                    switch member.value {
+                        case json.Value.String(item): {
+                            jti = option.Option[string].Some(item);
+                        }
+                        case _: throw Error.InvalidClaims;
+                    }
+                } else {
+                    vec.push(extra,member);
+                }
+            }
+            return Claims(
+                iss: iss,
+                sub: sub,
+                aud: aud,
+                exp: exp,
+                nbf: nbf,
+                iat: iat,
+                jti: jti,
+                extra: extra);
+        }
+        case _: throw Error.InvalidClaims;
+    }
+}
+
+func parse_compact(token string) ParsedToken throws Error {
+    let segments = text.split(token,".");
+    if vec.len(segments) != 3 { throw Error.InvalidFormat; }
+    for var index usize = 0; index < 3; index += 1 {
+        if text.byte_len(segments[index]) == 0 { throw Error.InvalidFormat; }
+    }
+    let raw_header = parse_json_object(segments[0]);
+    let header = parse_header_value(raw_header);
+    let raw_payload = parse_json_object(segments[1]);
+    let claims = parse_claims_value(raw_payload);
+    let signature = decode_segment(segments[2]);
+    return ParsedToken(
+        header: header,
+        claims: claims,
+        raw_header: raw_header,
+        raw_payload: raw_payload,
+        signing_input: segments[0] + "." + segments[1],
+        signature: signature);
+}
+
+// decode_unverified parses and structurally validates a compact JWS without
+// checking the signature or running claims validation. It still rejects any
+// "crit" header, "none" and unknown algorithms.
+pub func decode_unverified(token string) Token throws Error {
+    let parsed = parse_compact(token);
+    return Token(
+        header: parsed.header,
+        claims: parsed.claims,
+        raw_header: parsed.raw_header,
+        raw_payload: parsed.raw_payload);
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+
+func verify_signature(key VerifyKey, message Vec[u8], signature Vec[u8]) bool {
+    switch key {
+        case VerifyKey.Hs256(secret): {
+            if vec.len(signature) != 32 { return false; }
+            let mac = crypto.hmac_sha256(secret,message);
+            return crypto.constant_time_equal(mac,signature);
+        }
+        case VerifyKey.Hs512(secret): {
+            if vec.len(signature) != 64 { return false; }
+            let mac = crypto.hmac_sha512(secret,message);
+            return crypto.constant_time_equal(mac,signature);
+        }
+        case VerifyKey.EdDsa(public_key): {
+            if vec.len(signature) != 64 { return false; }
+            return crypto.ed25519_verify(public_key,message,signature);
+        }
+    }
+}
+
+// verify parses token, requires the header "alg" to match key's algorithm,
+// verifies the signature over the original compact segments, then validates
+// the claims with options.
+pub func verify(token string, key VerifyKey, options ValidationOptions) Token throws Error {
+    if !verifying_key_valid(key) { throw Error.InvalidKey; }
+    let parsed = parse_compact(token);
+    if !same_algorithm(parsed.header.alg,verifying_algorithm(key)) {
+        throw Error.AlgorithmMismatch;
+    }
+    if !verify_signature(key,text.bytes(parsed.signing_input),parsed.signature) {
+        throw Error.InvalidSignature;
+    }
+    validate_claims(parsed.claims,options);
+    return Token(
+        header: parsed.header,
+        claims: parsed.claims,
+        raw_header: parsed.raw_header,
+        raw_payload: parsed.raw_payload);
+}
+
+// ---------------------------------------------------------------------------
+// Claims validation
+
+func expired_at(now i64, exp i64, leeway i64) bool {
+    if leeway > 0 && exp > I64_MAX_VALUE - leeway { return false; }
+    return now >= exp + leeway;
+}
+
+func not_yet_valid_at(now i64, nbf i64, leeway i64) bool {
+    if leeway > 0 && nbf < I64_MIN_VALUE + leeway { return false; }
+    return now < nbf - leeway;
+}
+
+func issued_in_future_at(now i64, iat i64, leeway i64) bool {
+    if leeway > 0 && now > I64_MAX_VALUE - leeway { return false; }
+    return iat > now + leeway;
+}
+
+// validate_claims checks the option combination, then presence requirements
+// and expected iss/sub/aud, then exp, nbf and (when check_iat is set) iat
+// against now_unix. Time comparisons run only for the explicit
+// default_validation-style combination validate_time true + now_unix Some;
+// every contradictory combination is InvalidValidationOptions. When an
+// expected issuer, subject or audience is configured but the claim is absent,
+// MissingClaim is reported; a present but different value reports the
+// specific mismatch error. check_iat only compares an existing iat; it does
+// not require the claim to be present.
+pub func validate_claims(claims Claims, options ValidationOptions) throws Error {
+    if options.leeway_secs < 0 { throw Error.InvalidValidationOptions; }
+    if options.validate_time {
+        if option.is_none(options.now_unix) {
+            throw Error.InvalidValidationOptions;
+        }
+    } else {
+        if option.is_some(options.now_unix) || options.require_exp ||
+           options.require_nbf || options.check_iat {
+            throw Error.InvalidValidationOptions;
+        }
+    }
+    if options.require_exp && option.is_none(claims.exp) {
+        throw Error.MissingClaim;
+    }
+    if options.require_nbf && option.is_none(claims.nbf) {
+        throw Error.MissingClaim;
+    }
+    switch options.expected_iss {
+        case option.Option.Some(expected): {
+            switch claims.iss {
+                case option.Option.Some(actual): {
+                    if actual != expected { throw Error.IssuerMismatch; }
+                }
+                case option.Option.None: throw Error.MissingClaim;
+            }
+        }
+        case option.Option.None: {}
+    }
+    switch options.expected_sub {
+        case option.Option.Some(expected): {
+            switch claims.sub {
+                case option.Option.Some(actual): {
+                    if actual != expected { throw Error.SubjectMismatch; }
+                }
+                case option.Option.None: throw Error.MissingClaim;
+            }
+        }
+        case option.Option.None: {}
+    }
+    switch options.expected_aud {
+        case option.Option.Some(expected): {
+            if vec.len(claims.aud) == 0 { throw Error.MissingClaim; }
+            var found = false;
+            for value in claims.aud {
+                if value == expected { found = true; }
+            }
+            if !found { throw Error.AudienceMismatch; }
+        }
+        case option.Option.None: {}
+    }
+    switch options.now_unix {
+        case option.Option.Some(now): {
+            switch claims.exp {
+                case option.Option.Some(value): {
+                    if expired_at(now,value,options.leeway_secs) {
+                        throw Error.Expired;
+                    }
+                }
+                case option.Option.None: {}
+            }
+            switch claims.nbf {
+                case option.Option.Some(value): {
+                    if not_yet_valid_at(now,value,options.leeway_secs) {
+                        throw Error.NotYetValid;
+                    }
+                }
+                case option.Option.None: {}
+            }
+            if options.check_iat {
+                switch claims.iat {
+                    case option.Option.Some(value): {
+                        if issued_in_future_at(now,value,options.leeway_secs) {
+                            throw Error.IssuedInFuture;
+                        }
+                    }
+                    case option.Option.None: {}
+                }
+            }
+        }
+        case option.Option.None: {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim lookup
+
+func optional_string_value(value option.Option[string]) option.Option[json.Value] {
+    switch value {
+        case option.Option.Some(item): {
+            return option.Option[json.Value].Some(json.Value.String(item));
+        }
+        case option.Option.None: return option.Option[json.Value].None;
+    }
+}
+
+func optional_number_value(value option.Option[i64]) option.Option[json.Value] {
+    switch value {
+        case option.Option.Some(item): {
+            return option.Option[json.Value].Some(json.Value.Number(i64_text(item)));
+        }
+        case option.Option.None: return option.Option[json.Value].None;
+    }
+}
+
+// claim_get returns the value a claim would have when serialized, including
+// the RFC 7519 aud string/array choice, or None when the claim is absent.
+// Unknown claims are searched in extra with the first match returned; parsed
+// tokens never contain repeated names because std/json collapses them.
+pub func claim_get(claims Claims, name string) option.Option[json.Value] {
+    if name == "iss" { return optional_string_value(claims.iss); }
+    if name == "sub" { return optional_string_value(claims.sub); }
+    if name == "jti" { return optional_string_value(claims.jti); }
+    if name == "exp" { return optional_number_value(claims.exp); }
+    if name == "nbf" { return optional_number_value(claims.nbf); }
+    if name == "iat" { return optional_number_value(claims.iat); }
+    if name == "aud" {
+        let count = vec.len(claims.aud);
+        if count == 0 { return option.Option[json.Value].None; }
+        if count == 1 {
+            return option.Option[json.Value].Some(json.Value.String(claims.aud[0]));
+        }
+        var items = vec.empty[json.Value]();
+        for value in claims.aud {
+            vec.push(items,json.Value.String(value));
+        }
+        return option.Option[json.Value].Some(json.Value.Array(items));
+    }
+    for member in claims.extra {
+        if member.name == name {
+            return option.Option[json.Value].Some(member.value);
+        }
+    }
+    return option.Option[json.Value].None;
+}

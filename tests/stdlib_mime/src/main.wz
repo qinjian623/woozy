@@ -1,0 +1,953 @@
+// Pure behaviour checks for std/mime. main returns 0 only when every check
+// passes; each non-zero code identifies the first failing check.
+//
+// The suite covers media type parsing/formatting (tokens, OWS, quoted strings,
+// escapes, duplicates, invalid input), parameter lookup, extension <-> MIME
+// mappings, Content-Disposition parsing/formatting and CR/LF injection,
+// RFC 2046 boundary validation, multipart round trips with text and binary
+// parts, preamble/epilogue, CRLF and LF framing, the "--boundary" prefix trap,
+// missing closing delimiters, boundary-collision rejection, all five Limits
+// rejections and InvalidLimits.
+package app;
+
+import "std/mime" as mime;
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+func mime_error_code(problem mime.Error) i32 {
+    switch problem {
+        case mime.Error.InvalidMediaType: return 1;
+        case mime.Error.InvalidParameter: return 2;
+        case mime.Error.DuplicateParameter: return 3;
+        case mime.Error.InvalidDisposition: return 4;
+        case mime.Error.InvalidBoundary: return 5;
+        case mime.Error.BoundaryCollision: return 6;
+        case mime.Error.InvalidHeader: return 7;
+        case mime.Error.InvalidUtf8: return 8;
+        case mime.Error.UnexpectedEof: return 9;
+        case mime.Error.TooManyParts: return 10;
+        case mime.Error.TooManyHeaders: return 11;
+        case mime.Error.HeaderTooLarge: return 12;
+        case mime.Error.PartTooLarge: return 13;
+        case mime.Error.BodyTooLarge: return 14;
+        case mime.Error.InvalidLimits: return 15;
+    }
+}
+
+func media_parse_error(input string) i32 {
+    try {
+        let parsed = mime.parse_media_type(input);
+        return 0;
+    } catch error mime.Error {
+        return mime_error_code(error);
+    }
+}
+
+func media_format_error(mt mime.MediaType) i32 {
+    try {
+        let formatted = mime.format_media_type(mt);
+        return 0;
+    } catch error mime.Error {
+        return mime_error_code(error);
+    }
+}
+
+func disposition_parse_error(input string) i32 {
+    try {
+        let parsed = mime.parse_disposition(input);
+        return 0;
+    } catch error mime.Error {
+        return mime_error_code(error);
+    }
+}
+
+func disposition_format_error(d mime.Disposition) i32 {
+    try {
+        let formatted = mime.format_disposition(d);
+        return 0;
+    } catch error mime.Error {
+        return mime_error_code(error);
+    }
+}
+
+func parse_multipart_error(body Vec[u8], boundary string,
+    limits mime.Limits) i32 {
+    try {
+        let parts = mime.parse_multipart_limited(body, boundary, limits);
+        return 0;
+    } catch error mime.Error {
+        return mime_error_code(error);
+    }
+}
+
+func encode_multipart_error(parts Vec[mime.Part], boundary string) i32 {
+    try {
+        let encoded = mime.encode_multipart(parts, boundary);
+        return 0;
+    } catch error mime.Error {
+        return mime_error_code(error);
+    }
+}
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func same_params(left Vec[mime.Param], right Vec[mime.Param]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index].name != right[index].name ||
+            left[index].value != right[index].value {
+            return false;
+        }
+    }
+    return true;
+}
+
+func option_string_is(value option.Option[string], expected string) bool {
+    switch value {
+        case option.Option.Some(actual): return actual == expected;
+        case option.Option.None: return false;
+    }
+}
+
+func option_string_is_none(value option.Option[string]) bool {
+    switch value {
+        case option.Option.Some(actual): return false;
+        case option.Option.None: return true;
+    }
+}
+
+func limits_of(max_parts usize, max_headers_per_part usize,
+    max_header_bytes usize, max_part_bytes usize,
+    max_total_bytes usize) mime.Limits {
+    return mime.Limits(max_parts:max_parts,
+        max_headers_per_part:max_headers_per_part,
+        max_header_bytes:max_header_bytes,
+        max_part_bytes:max_part_bytes,
+        max_total_bytes:max_total_bytes);
+}
+
+func append_string(out Vec[u8], value string) {
+    text.append_byte_range(out, value, 0, text.byte_len(value));
+}
+
+func append_crlf(out Vec[u8]) {
+    vec.push(out, 13);
+    vec.push(out, 10);
+}
+
+func single_part(name string, body Vec[u8]) mime.Part {
+    return mime.Part(name:name, filename:option.Option[string].None,
+        content_type:option.Option[string].None,
+        headers:vec.empty[mime.PartHeader](), body:body);
+}
+
+func find_part(parts Vec[mime.Part], name string) option.Option[mime.Part] {
+    for part in parts {
+        if part.name == name { return option.Option[mime.Part].Some(part); }
+    }
+    return option.Option[mime.Part].None;
+}
+
+func part_body_is(parts Vec[mime.Part], name string, expected Vec[u8]) bool {
+    switch find_part(parts, name) {
+        case option.Option.Some(part): return same_bytes(part.body, expected);
+        case option.Option.None: return false;
+    }
+}
+
+func binary_sample() Vec[u8] {
+    let out = text.bytes("A");
+    vec.push(out, 0);
+    vec.push(out, 255);
+    vec.push(out, 13);
+    vec.push(out, 10);
+    vec.push(out, 45);
+    vec.push(out, 45);
+    vec.push(out, 67);
+    vec.push(out, 200);
+    vec.push(out, 9);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Media type parsing
+
+func check_media_parse() i32 {
+    try {
+        let mt = mime.parse_media_type("  Text/HTML ; Charset=UTF-8 ");
+        if mt.type_name != "text" || mt.subtype != "html" { return 1; }
+        if !same_params(mt.params,
+            [mime.Param(name:"charset", value:"UTF-8")]) { return 2; }
+    } catch error mime.Error { return 3; }
+    try {
+        let mt = mime.parse_media_type(
+            "text/plain; charset=\"utf-8\"; title=\"a \\\"quoted\\\" \\\\ path\"");
+        if mt.type_name != "text" || mt.subtype != "plain" { return 4; }
+        if vec.len(mt.params) != 2 { return 5; }
+        if mt.params[0].name != "charset" ||
+            mt.params[0].value != "utf-8" { return 6; }
+        if mt.params[1].name != "title" ||
+            mt.params[1].value != "a \"quoted\" \\ path" { return 7; }
+    } catch error mime.Error { return 8; }
+    try {
+        let mt = mime.parse_media_type("application/json");
+        if mt.type_name != "application" || mt.subtype != "json" { return 9; }
+        if vec.len(mt.params) != 0 { return 10; }
+    } catch error mime.Error { return 11; }
+    try {
+        let mt = mime.parse_media_type("text/plain; x=\"\"");
+        if vec.len(mt.params) != 1 || mt.params[0].value != "" { return 12; }
+    } catch error mime.Error { return 13; }
+    try {
+        let mt = mime.parse_media_type("TEXT/PLAIN; CHARSET=utf-8; LEVEL=1");
+        if mt.type_name != "text" || mt.subtype != "plain" { return 14; }
+        if mt.params[0].name != "charset" ||
+            mt.params[0].value != "utf-8" { return 15; }
+        if mt.params[1].name != "level" || mt.params[1].value != "1" {
+            return 16;
+        }
+    } catch error mime.Error { return 17; }
+    if media_parse_error("") != 1 { return 18; }
+    if media_parse_error("text") != 1 { return 19; }
+    if media_parse_error("/plain") != 1 { return 20; }
+    if media_parse_error("text/") != 1 { return 21; }
+    if media_parse_error("text/pl ain") != 1 { return 22; }
+    if media_parse_error("text/plain extra") != 1 { return 23; }
+    if media_parse_error("text/plain\r\nX: y") != 1 { return 24; }
+    if media_parse_error("text/plain;") != 2 { return 25; }
+    if media_parse_error("text/plain; x") != 2 { return 26; }
+    if media_parse_error("text/plain; x=") != 2 { return 27; }
+    if media_parse_error("text/plain; =y") != 2 { return 28; }
+    if media_parse_error("text/plain; x=\"unterminated") != 2 { return 29; }
+    if media_parse_error("text/plain; x=\"a\r\nb\"") != 2 { return 30; }
+    var ctl_val = "";
+    try { ctl_val = text.from_bytes([97, 1, 98]); } catch error text.Error { return 31; }
+    if media_parse_error("text/plain; x=\"" + ctl_val + "\"") != 2 { return 31; }
+    try {
+        let htab_mt = mime.parse_media_type("text/plain; x=\"a\tb\"; y=\"c\\\td\"");
+        if !option_string_is(mime.param_get(htab_mt.params, "x"), "a\tb") { return 38; }
+        if !option_string_is(mime.param_get(htab_mt.params, "y"), "c\td") { return 39; }
+    } catch error mime.Error { return 40; }
+    if media_parse_error("text/plain; x=a; X=b") != 3 { return 32; }
+    if media_parse_error("text/plain; x=a b") != 2 { return 33; }
+    if media_parse_error("text/plain; x =y") != 2 { return 34; }
+    if media_parse_error("text/plain; x= y") != 2 { return 35; }
+    if media_parse_error("text/plain; x=a;") != 2 { return 36; }
+    if media_parse_error("text/plain; x=\"abc\\") != 2 { return 37; }
+    return 0;
+}
+
+func check_media_format() i32 {
+    try {
+        let text_value = mime.format_media_type(mime.MediaType(
+            type_name:"Text", subtype:"HTML",
+            params:[mime.Param(name:"Charset", value:"utf-8")]));
+        if text_value != "text/html; charset=utf-8" { return 1; }
+    } catch error mime.Error { return 2; }
+    try {
+        let text_value = mime.format_media_type(mime.MediaType(
+            type_name:"text", subtype:"plain",
+            params:[mime.Param(name:"note", value:"a b")]));
+        if text_value != "text/plain; note=\"a b\"" { return 3; }
+    } catch error mime.Error { return 4; }
+    try {
+        let text_value = mime.format_media_type(mime.MediaType(
+            type_name:"text", subtype:"plain",
+            params:[mime.Param(name:"note", value:"a\"b\\c")]));
+        if text_value != "text/plain; note=\"a\\\"b\\\\c\"" { return 5; }
+    } catch error mime.Error { return 6; }
+    try {
+        let text_value = mime.format_media_type(mime.MediaType(
+            type_name:"text", subtype:"plain",
+            params:[mime.Param(name:"note", value:"")]));
+        if text_value != "text/plain; note=\"\"" { return 7; }
+    } catch error mime.Error { return 8; }
+    try {
+        let text_value = mime.format_media_type(mime.MediaType(
+            type_name:"text", subtype:"plain",
+            params:[mime.Param(name:"path", value:"a/b")]));
+        if text_value != "text/plain; path=\"a/b\"" { return 9; }
+    } catch error mime.Error { return 10; }
+    try {
+        let text_value = mime.format_media_type(mime.MediaType(
+            type_name:"text", subtype:"plain",
+            params:[mime.Param(name:"note", value:"héllo")]));
+        if text_value != "text/plain; note=\"héllo\"" { return 11; }
+    } catch error mime.Error { return 12; }
+    if media_format_error(mime.MediaType(type_name:"text", subtype:"plain",
+        params:[mime.Param(name:"note", value:"a"),
+        mime.Param(name:"NOTE", value:"b")])) != 3 { return 13; }
+    if media_format_error(mime.MediaType(type_name:"text/plain", subtype:"x",
+        params:vec.empty[mime.Param]())) != 1 { return 14; }
+    if media_format_error(mime.MediaType(type_name:"text", subtype:"",
+        params:vec.empty[mime.Param]())) != 1 { return 15; }
+    if media_format_error(mime.MediaType(type_name:"text", subtype:"plain",
+        params:[mime.Param(name:"na me", value:"v")])) != 2 { return 16; }
+    if media_format_error(mime.MediaType(type_name:"text", subtype:"plain",
+        params:[mime.Param(name:"note", value:"a\rb")])) != 2 { return 17; }
+    if media_format_error(mime.MediaType(type_name:"text", subtype:"plain",
+        params:[mime.Param(name:"note", value:"a\nb")])) != 2 { return 18; }
+    if media_format_error(mime.MediaType(type_name:"text", subtype:"plain",
+        params:[mime.Param(name:"note", value:"a\0b")])) != 2 { return 19; }
+    var ctl_fmt_val = "";
+    try { ctl_fmt_val = text.from_bytes([97, 7, 98]); } catch error text.Error { return 20; }
+    if media_format_error(mime.MediaType(type_name:"text", subtype:"plain",
+        params:[mime.Param(name:"note", value:ctl_fmt_val)])) != 2 { return 20; }
+    try {
+        let htab_fmt = mime.format_media_type(mime.MediaType(
+            type_name:"text", subtype:"plain",
+            params:[mime.Param(name:"note", value:"a\tb")]));
+        if htab_fmt != "text/plain; note=\"a\tb\"" { return 21; }
+        let htab_rt = mime.parse_media_type(htab_fmt);
+        if !option_string_is(mime.param_get(htab_rt.params, "note"), "a\tb") { return 22; }
+    } catch error mime.Error { return 23; }
+    return 0;
+}
+
+func check_param_get() i32 {
+    let params = [mime.Param(name:"Charset", value:"utf-8"),
+        mime.Param(name:"level", value:"2")];
+    if !option_string_is(mime.param_get(params, "charset"), "utf-8") {
+        return 1;
+    }
+    if !option_string_is(mime.param_get(params, "CHARSET"), "utf-8") {
+        return 2;
+    }
+    if !option_string_is(mime.param_get(params, "Level"), "2") { return 3; }
+    if !option_string_is_none(mime.param_get(params, "missing")) {
+        return 4;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Extension lookup
+
+func check_extensions() i32 {
+    if !option_string_is(mime.type_by_extension(".JSON"), "application/json") {
+        return 1;
+    }
+    if !option_string_is(mime.type_by_extension("json"), "application/json") {
+        return 2;
+    }
+    if !option_string_is(mime.type_by_extension(".HtM"), "text/html") {
+        return 3;
+    }
+    if !option_string_is(mime.type_by_extension("jpeg"), "image/jpeg") {
+        return 4;
+    }
+    if !option_string_is(mime.type_by_extension("svg"), "image/svg+xml") {
+        return 5;
+    }
+    if !option_string_is(mime.type_by_extension("woff2"), "font/woff2") {
+        return 6;
+    }
+    if !option_string_is(mime.type_by_extension("tar"), "application/x-tar") {
+        return 7;
+    }
+    if !option_string_is(mime.type_by_extension("bin"),
+        "application/octet-stream") { return 8; }
+    if !option_string_is(mime.type_by_extension("yml"), "application/yaml") {
+        return 9;
+    }
+    if !option_string_is_none(mime.type_by_extension("unknown")) { return 10; }
+    if !option_string_is_none(mime.type_by_extension("")) { return 11; }
+    if !option_string_is_none(mime.type_by_extension("..json")) { return 12; }
+    if !option_string_is_none(mime.type_by_extension("foo.json")) {
+        return 13;
+    }
+    if !option_string_is(mime.extension_by_type("application/json; charset=utf-8"),
+        ".json") { return 14; }
+    if !option_string_is(mime.extension_by_type("IMAGE/PNG"), ".png") {
+        return 15;
+    }
+    if !option_string_is(mime.extension_by_type("text/html;charset=UTF-8"),
+        ".html") { return 16; }
+    if !option_string_is(mime.extension_by_type("image/jpeg"), ".jpg") {
+        return 17;
+    }
+    if !option_string_is(mime.extension_by_type("text/plain"), ".txt") {
+        return 18;
+    }
+    if !option_string_is(mime.extension_by_type("application/octet-stream"),
+        ".bin") { return 19; }
+    if !option_string_is_none(mime.extension_by_type("application/x-nope")) {
+        return 20;
+    }
+    if !option_string_is_none(mime.extension_by_type("not a media type")) {
+        return 21;
+    }
+    let extensions = ["html", "htm", "css", "js", "mjs", "json", "xml", "txt",
+        "csv", "md", "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
+        "avif", "wasm", "zip", "gz", "tar", "bz2", "xz", "mp3", "ogg", "wav",
+        "mp4", "webm", "woff", "woff2", "ttf", "otf", "toml", "yaml", "yml",
+        "bin"];
+    for extension in extensions {
+        if option_string_is_none(mime.type_by_extension(extension)) {
+            return 22;
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Content-Disposition
+
+func check_disposition_parse() i32 {
+    try {
+        let d = mime.parse_disposition(
+            " form-data ; name=file ; filename=\"a b.txt\" ");
+        if d.kind != "form-data" { return 1; }
+        if !same_params(d.params, [mime.Param(name:"name", value:"file"),
+            mime.Param(name:"filename", value:"a b.txt")]) { return 2; }
+    } catch error mime.Error { return 3; }
+    try {
+        let d = mime.parse_disposition("INLINE");
+        if d.kind != "inline" || vec.len(d.params) != 0 { return 4; }
+    } catch error mime.Error { return 5; }
+    try {
+        let d = mime.parse_disposition(
+            "attachment; filename=\"a\\\"b\\\\c.txt\"");
+        if d.kind != "attachment" { return 6; }
+        if !option_string_is(mime.param_get(d.params, "filename"),
+            "a\"b\\c.txt") { return 7; }
+    } catch error mime.Error { return 8; }
+    if disposition_parse_error("form-data; name=a; NAME=b") != 3 {
+        return 9;
+    }
+    if disposition_parse_error("form data") != 4 { return 10; }
+    if disposition_parse_error("") != 4 { return 11; }
+    if disposition_parse_error("form-data; name") != 2 { return 12; }
+    if disposition_parse_error("form-data; name=\"a\r\nb\"") != 2 {
+        return 13;
+    }
+    if disposition_parse_error("form-data; name=a\tb") != 2 { return 14; }
+    if disposition_parse_error("form-data; name=a;") != 2 { return 15; }
+    return 0;
+}
+
+func check_disposition_format() i32 {
+    try {
+        let formatted = mime.format_disposition(mime.Disposition(
+            kind:"FORM-DATA", params:[mime.Param(name:"NAME", value:"field"),
+            mime.Param(name:"filename", value:"a.txt")]));
+        if formatted != "form-data; name=\"field\"; filename=\"a.txt\"" {
+            return 1;
+        }
+    } catch error mime.Error { return 2; }
+    try {
+        let formatted = mime.format_disposition(mime.Disposition(
+            kind:"attachment", params:[mime.Param(name:"filename",
+            value:"a\"b\\c.txt")]));
+        if formatted != "attachment; filename=\"a\\\"b\\\\c.txt\"" {
+            return 3;
+        }
+    } catch error mime.Error { return 4; }
+    try {
+        let formatted = mime.format_disposition(mime.Disposition(
+            kind:"inline", params:[mime.Param(name:"x", value:"")]));
+        if formatted != "inline; x=\"\"" { return 5; }
+    } catch error mime.Error { return 6; }
+    if disposition_format_error(mime.Disposition(kind:"form data",
+        params:vec.empty[mime.Param]())) != 4 { return 7; }
+    if disposition_format_error(mime.Disposition(kind:"form-data",
+        params:[mime.Param(name:"name", value:"a"),
+        mime.Param(name:"NAME", value:"b")])) != 3 { return 8; }
+    if disposition_format_error(mime.Disposition(kind:"form-data",
+        params:[mime.Param(name:"na me", value:"a")])) != 2 { return 9; }
+    if disposition_format_error(mime.Disposition(kind:"form-data",
+        params:[mime.Param(name:"name", value:"a\rb")])) != 2 { return 10; }
+    if disposition_format_error(mime.Disposition(kind:"form-data",
+        params:[mime.Param(name:"name", value:"a\nb")])) != 2 { return 11; }
+    if disposition_format_error(mime.Disposition(kind:"form-data",
+        params:[mime.Param(name:"name", value:"a\0b")])) != 2 { return 12; }
+    var ctl_disp_val = "";
+    try { ctl_disp_val = text.from_bytes([97, 1, 98]); } catch error text.Error { return 13; }
+    if disposition_format_error(mime.Disposition(kind:"form-data",
+        params:[mime.Param(name:"name", value:ctl_disp_val)])) != 2 { return 13; }
+    try {
+        let htab_disp = mime.format_disposition(mime.Disposition(kind:"form-data",
+            params:[mime.Param(name:"name", value:"a\tb")]));
+        if htab_disp != "form-data; name=\"a\tb\"" { return 14; }
+        let parsed_disp = mime.parse_disposition(htab_disp);
+        if !option_string_is(mime.param_get(parsed_disp.params, "name"), "a\tb") { return 15; }
+    } catch error mime.Error { return 16; }
+    if !option_string_is(mime.type_by_extension(".xhtml"), "application/xhtml+xml") { return 17; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Boundaries
+
+func check_boundary() i32 {
+    if !mime.is_valid_boundary("a") { return 1; }
+    if !mime.is_valid_boundary("----WoozyBoundary_123") { return 2; }
+    if !mime.is_valid_boundary("a b") { return 3; }
+    if !mime.is_valid_boundary("'()+_,-./:=?") { return 4; }
+    if !mime.is_valid_boundary(text.repeat("a", 70)) { return 5; }
+    if mime.is_valid_boundary("") { return 6; }
+    if mime.is_valid_boundary(text.repeat("a", 71)) { return 7; }
+    if mime.is_valid_boundary("a ") { return 8; }
+    if mime.is_valid_boundary("a*b") { return 9; }
+    if mime.is_valid_boundary("a@b") { return 10; }
+    if mime.is_valid_boundary("a\rb") { return 11; }
+    if mime.is_valid_boundary("a\nb") { return 12; }
+    if mime.is_valid_boundary("é") { return 13; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Multipart round trips
+
+func check_multipart_roundtrip() i32 {
+    let parts = [mime.field_part("alpha", "one"),
+        mime.field_part("beta", "two"),
+        mime.field_part("empty", "")];
+    var encoded = vec.empty[u8]();
+    try {
+        encoded = mime.encode_multipart(parts, "----Woozy");
+    } catch error mime.Error { return 1; }
+    var parsed = vec.empty[mime.Part]();
+    try {
+        parsed = mime.parse_multipart(encoded, "----Woozy");
+    } catch error mime.Error { return 2; }
+    if vec.len(parsed) != 3 { return 3; }
+    if !part_body_is(parsed, "alpha", text.bytes("one")) { return 4; }
+    if !part_body_is(parsed, "beta", text.bytes("two")) { return 5; }
+    if !part_body_is(parsed, "empty", vec.empty[u8]()) { return 6; }
+    let expected = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n");
+    var encoded_simple = vec.empty[u8]();
+    try {
+        encoded_simple = mime.encode_multipart([mime.field_part("a", "1")], "b");
+    } catch error mime.Error { return 7; }
+    if !same_bytes(encoded_simple, expected) { return 8; }
+    let binary = binary_sample();
+    var file_encoded = vec.empty[u8]();
+    try {
+        file_encoded = mime.encode_multipart(
+            [mime.file_part("upload", "blob.bin", "application/octet-stream",
+                binary)], "----Woozy");
+    } catch error mime.Error { return 9; }
+    var file_parsed = vec.empty[mime.Part]();
+    try {
+        file_parsed = mime.parse_multipart(file_encoded, "----Woozy");
+    } catch error mime.Error { return 10; }
+    if vec.len(file_parsed) != 1 { return 11; }
+    if file_parsed[0].name != "upload" { return 12; }
+    if !option_string_is(file_parsed[0].filename, "blob.bin") { return 13; }
+    if !option_string_is(file_parsed[0].content_type,
+        "application/octet-stream") { return 14; }
+    if !same_bytes(file_parsed[0].body, binary) { return 15; }
+    let expected_file = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nabc\r\n--b--\r\n");
+    var file_expected_encoded = vec.empty[u8]();
+    try {
+        file_expected_encoded = mime.encode_multipart(
+            [mime.file_part("f", "a.txt", "text/plain", text.bytes("abc"))],
+            "b");
+    } catch error mime.Error { return 31; }
+    if !same_bytes(file_expected_encoded, expected_file) { return 32; }
+    let quoted_name = "a\"b\\c";
+    let quoted_filename = "réport \"x\".txt";
+    var quoted_encoded = vec.empty[u8]();
+    try {
+        quoted_encoded = mime.encode_multipart(
+            [mime.file_part(quoted_name, quoted_filename, "text/plain",
+                text.bytes("payload"))], "b");
+    } catch error mime.Error { return 16; }
+    var quoted_parsed = vec.empty[mime.Part]();
+    try {
+        quoted_parsed = mime.parse_multipart(quoted_encoded, "b");
+    } catch error mime.Error { return 17; }
+    if vec.len(quoted_parsed) != 1 { return 18; }
+    if quoted_parsed[0].name != quoted_name { return 19; }
+    if !option_string_is(quoted_parsed[0].filename, quoted_filename) {
+        return 20;
+    }
+    if !option_string_is(quoted_parsed[0].content_type, "text/plain") {
+        return 21;
+    }
+    var custom = single_part("custom", text.bytes("value"));
+    vec.push(custom.headers, mime.PartHeader(name:"X-Custom", value:"v1"));
+    var custom_encoded = vec.empty[u8]();
+    try {
+        custom_encoded = mime.encode_multipart([custom], "b");
+    } catch error mime.Error { return 22; }
+    var custom_parsed = vec.empty[mime.Part]();
+    try {
+        custom_parsed = mime.parse_multipart(custom_encoded, "b");
+    } catch error mime.Error { return 23; }
+    if vec.len(custom_parsed) != 1 { return 24; }
+    if vec.len(custom_parsed[0].headers) != 2 { return 25; }
+    if custom_parsed[0].headers[1].name != "X-Custom" ||
+        custom_parsed[0].headers[1].value != "v1" { return 26; }
+    var bare_newlines = text.bytes("a");
+    vec.push(bare_newlines, 13);
+    vec.push(bare_newlines, 98);
+    vec.push(bare_newlines, 10);
+    vec.push(bare_newlines, 99);
+    vec.push(bare_newlines, 0);
+    vec.push(bare_newlines, 255);
+    var bare_encoded = vec.empty[u8]();
+    try {
+        bare_encoded = mime.encode_multipart(
+            [mime.file_part("raw", "raw.bin", "application/octet-stream",
+                bare_newlines)], "----Woozy");
+    } catch error mime.Error { return 33; }
+    var bare_parsed = vec.empty[mime.Part]();
+    try {
+        bare_parsed = mime.parse_multipart(bare_encoded, "----Woozy");
+    } catch error mime.Error { return 34; }
+    if vec.len(bare_parsed) != 1 { return 35; }
+    if !same_bytes(bare_parsed[0].body, bare_newlines) { return 36; }
+    let newline_values = ["line\r\n", "line\n", "line\r", "line\r\n\r\n"];
+    for value in newline_values {
+        var newline_encoded = vec.empty[u8]();
+        try {
+            newline_encoded = mime.encode_multipart(
+                [mime.field_part("n", value)], "b");
+        } catch error mime.Error { return 27; }
+        var newline_parsed = vec.empty[mime.Part]();
+        try {
+            newline_parsed = mime.parse_multipart(newline_encoded, "b");
+        } catch error mime.Error { return 28; }
+        if vec.len(newline_parsed) != 1 { return 29; }
+        if !part_body_is(newline_parsed, "n", text.bytes(value)) {
+            return 30;
+        }
+    }
+    return 0;
+}
+
+func check_multipart_headers_not_duplicated() i32 {
+    var part = single_part("a", text.bytes("v"));
+    part.content_type = option.Option[string].Some("text/plain");
+    vec.push(part.headers, mime.PartHeader(name:"Content-Disposition",
+        value:"form-data; name=\"stale\""));
+    vec.push(part.headers, mime.PartHeader(name:"Content-Type",
+        value:"application/json"));
+    vec.push(part.headers, mime.PartHeader(name:"X-Keep", value:"yes"));
+    var encoded = vec.empty[u8]();
+    try {
+        encoded = mime.encode_multipart([part], "b");
+    } catch error mime.Error { return 1; }
+    var as_text = "";
+    try {
+        as_text = text.from_bytes(encoded);
+    } catch error text.Error { return 2; }
+    if text.count(as_text, "Content-Disposition:") != 1 { return 3; }
+    if text.count(as_text, "Content-Type:") != 1 { return 4; }
+    if text.contains(as_text, "stale") { return 5; }
+    if text.contains(as_text, "application/json") { return 6; }
+    if !text.contains(as_text, "X-Keep: yes") { return 7; }
+    var type_only = single_part("a", text.bytes("v"));
+    vec.push(type_only.headers,
+        mime.PartHeader(name:"Content-Type", value:"text/plain"));
+    var type_encoded = vec.empty[u8]();
+    try {
+        type_encoded = mime.encode_multipart([type_only], "b");
+    } catch error mime.Error { return 8; }
+    var type_text = "";
+    try {
+        type_text = text.from_bytes(type_encoded);
+    } catch error text.Error { return 9; }
+    if text.count(type_text, "Content-Type:") != 1 { return 10; }
+    var type_parsed = vec.empty[mime.Part]();
+    try {
+        type_parsed = mime.parse_multipart(type_encoded, "b");
+    } catch error mime.Error { return 11; }
+    if vec.len(type_parsed) != 1 { return 12; }
+    if !option_string_is(type_parsed[0].content_type, "text/plain") {
+        return 13;
+    }
+    var duplicate_extra_type = single_part("a", text.bytes("v"));
+    vec.push(duplicate_extra_type.headers,
+        mime.PartHeader(name:"Content-Type", value:"text/plain"));
+    vec.push(duplicate_extra_type.headers,
+        mime.PartHeader(name:"content-type", value:"text/html"));
+    if encode_multipart_error([duplicate_extra_type], "b") != 7 {
+        return 14;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Multipart syntax, framing and errors
+
+func check_multipart_syntax() i32 {
+    let preamble = text.bytes(
+        "before --b\r\npreamble text\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue\r\n--b--\r\nepilogue");
+    var preamble_parts = vec.empty[mime.Part]();
+    try {
+        preamble_parts = mime.parse_multipart(preamble, "b");
+    } catch error mime.Error { return 1; }
+    if vec.len(preamble_parts) != 1 { return 2; }
+    if !part_body_is(preamble_parts, "a", text.bytes("value")) { return 3; }
+    let lf_only = text.bytes(
+        "--b\nContent-Disposition: form-data; name=\"a\"\n\nhello\n--b--\n");
+    var lf_parts = vec.empty[mime.Part]();
+    try {
+        lf_parts = mime.parse_multipart(lf_only, "b");
+    } catch error mime.Error { return 4; }
+    if vec.len(lf_parts) != 1 { return 5; }
+    if !part_body_is(lf_parts, "a", text.bytes("hello")) { return 6; }
+    let mid_line = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello --b world\r\n--b--\r\n");
+    var mid_parts = vec.empty[mime.Part]();
+    try {
+        mid_parts = mime.parse_multipart(mid_line, "b");
+    } catch error mime.Error { return 7; }
+    if vec.len(mid_parts) != 1 { return 8; }
+    if !part_body_is(mid_parts, "a", text.bytes("hello --b world")) {
+        return 9;
+    }
+    let prefix_trap = text.bytes(
+        "--abc\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\npre\r\n--abcdef\r\n--abc--\r\n");
+    var prefix_parts = vec.empty[mime.Part]();
+    try {
+        prefix_parts = mime.parse_multipart(prefix_trap, "abc");
+    } catch error mime.Error { return 10; }
+    if vec.len(prefix_parts) != 1 { return 11; }
+    if !part_body_is(prefix_parts, "x", text.bytes("pre\r\n--abcdef")) {
+        return 12;
+    }
+    let ows = text.bytes(
+        "--b  \r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b--  ");
+    var ows_parts = vec.empty[mime.Part]();
+    try {
+        ows_parts = mime.parse_multipart(ows, "b");
+    } catch error mime.Error { return 13; }
+    if vec.len(ows_parts) != 1 { return 14; }
+    if !part_body_is(ows_parts, "a", text.bytes("v")) { return 15; }
+    var empty_parts = vec.empty[mime.Part]();
+    try {
+        empty_parts = mime.parse_multipart(text.bytes("--b--\r\n"), "b");
+    } catch error mime.Error { return 16; }
+    if vec.len(empty_parts) != 0 { return 17; }
+    let missing_close = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue\r\n");
+    if parse_multipart_error(missing_close, "b", mime.default_limits()) != 9 {
+        return 18;
+    }
+    let padded_close = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b  --\r\n");
+    if parse_multipart_error(padded_close, "b", mime.default_limits()) != 9 {
+        return 19;
+    }
+    let trailing_next = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b\r\n");
+    if parse_multipart_error(trailing_next, "b", mime.default_limits()) != 9 {
+        return 20;
+    }
+    var zero_encoded = vec.empty[u8]();
+    try {
+        zero_encoded = mime.encode_multipart(vec.empty[mime.Part](), "b");
+    } catch error mime.Error { return 21; }
+    if !same_bytes(zero_encoded, text.bytes("--b--\r\n")) { return 22; }
+    var zero_parsed = vec.empty[mime.Part]();
+    try {
+        zero_parsed = mime.parse_multipart(zero_encoded, "b");
+    } catch error mime.Error { return 23; }
+    if vec.len(zero_parsed) != 0 { return 24; }
+    let tab_padding = text.bytes(
+        "--b\t\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b--\t\r\n");
+    var tab_parts = vec.empty[mime.Part]();
+    try {
+        tab_parts = mime.parse_multipart(tab_padding, "b");
+    } catch error mime.Error { return 25; }
+    if vec.len(tab_parts) != 1 { return 26; }
+    if !part_body_is(tab_parts, "a", text.bytes("v")) { return 27; }
+    return 0;
+}
+
+func check_multipart_header_errors() i32 {
+    let no_colon = text.bytes("--b\r\nBadHeader\r\n\r\nx\r\n--b--\r\n");
+    if parse_multipart_error(no_colon, "b", mime.default_limits()) != 7 {
+        return 1;
+    }
+    let bad_name = text.bytes("--b\r\nBad Header: x\r\n\r\nx\r\n--b--\r\n");
+    if parse_multipart_error(bad_name, "b", mime.default_limits()) != 7 {
+        return 2;
+    }
+    let duplicate_disposition = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nx\r\n--b--\r\n");
+    if parse_multipart_error(duplicate_disposition, "b",
+        mime.default_limits()) != 7 { return 3; }
+    let duplicate_type = text.bytes(
+        "--b\r\nContent-Type: text/plain\r\nContent-Type: text/html\r\n\r\nx\r\n--b--\r\n");
+    if parse_multipart_error(duplicate_type, "b",
+        mime.default_limits()) != 7 { return 4; }
+    let bad_disposition = text.bytes(
+        "--b\r\nContent-Disposition: form data\r\n\r\nx\r\n--b--\r\n");
+    if parse_multipart_error(bad_disposition, "b",
+        mime.default_limits()) != 7 { return 5; }
+    let bad_type = text.bytes(
+        "--b\r\nContent-Type: text/plain extra\r\n\r\nx\r\n--b--\r\n");
+    if parse_multipart_error(bad_type, "b", mime.default_limits()) != 7 {
+        return 6;
+    }
+    let invalid_utf8 = text.bytes("--b\r\nX-Name: ");
+    vec.push(invalid_utf8, 255);
+    append_string(invalid_utf8, "\r\n\r\nx\r\n--b--\r\n");
+    if parse_multipart_error(invalid_utf8, "b", mime.default_limits()) != 8 {
+        return 7;
+    }
+    if parse_multipart_error(text.bytes("--b--\r\n"), "",
+        mime.default_limits()) != 5 { return 8; }
+    if encode_multipart_error([mime.field_part("a", "v")], "a*b") != 5 {
+        return 9;
+    }
+    var bad_header = single_part("a", text.bytes("v"));
+    vec.push(bad_header.headers,
+        mime.PartHeader(name:"X-Test", value:"a\r\nX-Evil: b"));
+    if encode_multipart_error([bad_header], "b") != 7 { return 10; }
+    var bad_header_name = single_part("a", text.bytes("v"));
+    vec.push(bad_header_name.headers,
+        mime.PartHeader(name:"Bad Name", value:"v"));
+    if encode_multipart_error([bad_header_name], "b") != 7 { return 11; }
+    if encode_multipart_error([mime.field_part("a\r\nInjected", "v")], "b") != 2 {
+        return 12;
+    }
+    if encode_multipart_error([mime.file_part("a", "x\0y.txt", "text/plain",
+        text.bytes("v"))], "b") != 2 { return 13; }
+    if encode_multipart_error([mime.file_part("a", "x.txt",
+        "text/plain\r\nX-Evil: y", text.bytes("v"))], "b") != 1 {
+        return 14;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Multipart boundary collisions
+
+func check_multipart_collision() i32 {
+    if encode_multipart_error([mime.field_part("a", "x\r\n--b")], "b") != 6 {
+        return 1;
+    }
+    if encode_multipart_error([mime.field_part("a", "x\n--b")], "b") != 6 {
+        return 2;
+    }
+    if encode_multipart_error([mime.field_part("a", "--b")], "b") != 6 {
+        return 3;
+    }
+    if encode_multipart_error([mime.field_part("a", "x\n--bb")], "b") != 6 {
+        return 4;
+    }
+    let safe = mime.field_part("a", "hello --b world");
+    var encoded = vec.empty[u8]();
+    try {
+        encoded = mime.encode_multipart([safe], "b");
+    } catch error mime.Error { return 5; }
+    var parsed = vec.empty[mime.Part]();
+    try {
+        parsed = mime.parse_multipart(encoded, "b");
+    } catch error mime.Error { return 6; }
+    if vec.len(parsed) != 1 { return 7; }
+    if !part_body_is(parsed, "a", text.bytes("hello --b world")) {
+        return 8;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+
+func check_limits() i32 {
+    let defaults = mime.default_limits();
+    if defaults.max_parts != 1024 ||
+        defaults.max_headers_per_part != 64 ||
+        defaults.max_header_bytes != 16384 ||
+        defaults.max_part_bytes != 16777216 ||
+        defaults.max_total_bytes != 67108864 {
+        return 1;
+    }
+    var two_parts = vec.empty[u8]();
+    try {
+        two_parts = mime.encode_multipart(
+            [mime.field_part("a", "1"), mime.field_part("b", "2")], "b");
+    } catch error mime.Error { return 2; }
+    if parse_multipart_error(two_parts, "b",
+        limits_of(1, 64, 16384, 16777216, 67108864)) != 10 { return 3; }
+    if parse_multipart_error(two_parts, "b",
+        limits_of(2, 64, 16384, 16777216, 67108864)) != 0 { return 4; }
+    let many_headers = text.bytes(
+        "--b\r\nX-A: 1\r\nX-B: 2\r\n\r\nv\r\n--b--\r\n");
+    if parse_multipart_error(many_headers, "b",
+        limits_of(10, 1, 16384, 16384, 16384)) != 11 { return 5; }
+    if parse_multipart_error(many_headers, "b",
+        limits_of(10, 2, 16384, 16384, 16384)) != 0 { return 6; }
+    if parse_multipart_error(many_headers, "b",
+        limits_of(10, 10, 10, 16384, 16384)) != 12 { return 7; }
+    let one_part = text.bytes(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--b--\r\n");
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 10, 16384, 4, 16384)) != 13 { return 8; }
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 10, 16384, 5, 16384)) != 0 { return 9; }
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 10, 16384, 16384, 5)) != 14 { return 10; }
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 10, 16384, 16384, vec.len(one_part))) != 0 {
+        return 11;
+    }
+    if parse_multipart_error(one_part, "b",
+        limits_of(0, 10, 16384, 16384, 16384)) != 15 { return 12; }
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 0, 16384, 16384, 16384)) != 15 { return 13; }
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 10, 0, 16384, 16384)) != 15 { return 14; }
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 10, 16384, 0, 16384)) != 15 { return 15; }
+    if parse_multipart_error(one_part, "b",
+        limits_of(10, 10, 16384, 16384, 0)) != 15 { return 16; }
+    let exact_header = text.bytes("--b\r\nX-A: 1\r\n\r\nv\r\n--b--\r\n");
+    if parse_multipart_error(exact_header, "b",
+        limits_of(10, 10, 8, 16384, 16384)) != 0 { return 17; }
+    if parse_multipart_error(exact_header, "b",
+        limits_of(10, 10, 7, 16384, 16384)) != 12 { return 18; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+func main() i32 {
+    var result = check_media_parse();
+    if result != 0 { return 100 + result; }
+    result = check_media_format();
+    if result != 0 { return 200 + result; }
+    result = check_param_get();
+    if result != 0 { return 300 + result; }
+    result = check_extensions();
+    if result != 0 { return 400 + result; }
+    result = check_disposition_parse();
+    if result != 0 { return 500 + result; }
+    result = check_disposition_format();
+    if result != 0 { return 600 + result; }
+    result = check_boundary();
+    if result != 0 { return 700 + result; }
+    result = check_multipart_roundtrip();
+    if result != 0 { return 800 + result; }
+    result = check_multipart_headers_not_duplicated();
+    if result != 0 { return 900 + result; }
+    result = check_multipart_syntax();
+    if result != 0 { return 1000 + result; }
+    result = check_multipart_header_errors();
+    if result != 0 { return 1100 + result; }
+    result = check_multipart_collision();
+    if result != 0 { return 1200 + result; }
+    result = check_limits();
+    if result != 0 { return 1300 + result; }
+    return 0;
+}

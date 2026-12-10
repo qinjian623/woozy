@@ -1,0 +1,1650 @@
+// Behaviour checks for std/http_router.
+//
+// Covers deterministic static > :param > *wildcard precedence regardless of
+// registration order, multi-level backtracking, percent-decoded params with
+// "%2F" kept inside one segment, raw wildcard remainders, query extraction,
+// 404 / 405 with a sorted Allow header, case-sensitive methods, HEAD body
+// stripping (including 400/404/405, explicit and custom handlers) with
+// Content-Length preservation, auto_options, ignore_trailing_slash, uniform
+// malformed-percent/UTF-8 rejection on every path shape, duplicate-slash
+// rejection, pattern/method/duplicate validation, per-method param names,
+// nested route groups with global + group middleware order, middleware
+// short-circuiting and response mutation, atomic group mounting, http.Error
+// propagation, custom 404/405 handlers and the std/http_server adapter.
+package app;
+
+import "std/http" as http;
+import "std/http_router" as router;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/url" as url;
+import "std/vec" as vec;
+
+struct Report {
+    failures Vec[string];
+    checks i32;
+}
+
+func new_report() Report {
+    return Report(failures:vec.empty[string](), checks:0);
+}
+
+func bool_text(value bool) string {
+    if value { return "true"; }
+    return "false";
+}
+
+func add_failure(report inout Report, message string) {
+    vec.push(report.failures, message);
+}
+
+func fail(report inout Report, message string) {
+    add_failure(inout report, message);
+}
+
+func expect_text(
+    report inout Report,
+    label string,
+    actual string,
+    expected string) {
+    report.checks += 1;
+    if actual != expected {
+        add_failure(inout report,
+            label + ": expected [" + expected + "] got [" + actual + "]");
+    }
+}
+
+func expect_number(
+    report inout Report,
+    label string,
+    actual i32,
+    expected i32) {
+    expect_text(inout report, label,
+        strconv.format_i64(i64(actual)), strconv.format_i64(i64(expected)));
+}
+
+func expect_flag(
+    report inout Report,
+    label string,
+    actual bool,
+    expected bool) {
+    report.checks += 1;
+    if actual != expected {
+        add_failure(inout report, label + ": expected " + bool_text(expected) +
+            " got " + bool_text(actual));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness helpers
+
+func request(method string, target string) http.Request {
+    return http.Request(
+        method:method,
+        target:target,
+        version:"HTTP/1.1",
+        headers:vec.empty[http.Header](),
+        body:vec.empty[u8](),
+        trailers:vec.empty[http.Header]());
+}
+
+func request_with_header(
+    method string,
+    target string,
+    name string,
+    value string) http.Request {
+    let headers = vec.empty[http.Header]();
+    vec.push(headers, http.text_header(name, value));
+    return http.Request(
+        method:method,
+        target:target,
+        version:"HTTP/1.1",
+        headers:headers,
+        body:vec.empty[u8](),
+        trailers:vec.empty[http.Header]());
+}
+
+func dispatch_ok(r router.Router, req http.Request) http.Response {
+    try {
+        return router.dispatch(r, req);
+    } catch error http.Error {
+        return router.text_response(599, "harness-http-error");
+    }
+}
+
+func body_text(resp http.Response) string {
+    try {
+        return http.value_text(resp.body);
+    } catch error http.Error {
+        return "<invalid-utf8>";
+    }
+}
+
+func header_value(resp http.Response, name string) string {
+    try {
+        switch http.header_text(resp.headers, name) {
+            case option.Option.Some(value): return value;
+            case option.Option.None: return "";
+        }
+    } catch error http.Error {
+        return "<invalid-header>";
+    }
+}
+
+func header_or_empty(req http.Request, name string) string {
+    try {
+        switch http.header_text(req.headers, name) {
+            case option.Option.Some(value): return value;
+            case option.Option.None: return "";
+        }
+    } catch error http.Error {
+        return "";
+    }
+}
+
+func param_or(ctx router.Context, name string, fallback string) string {
+    switch router.param(ctx, name) {
+        case option.Option.Some(value): return value;
+        case option.Option.None: return fallback;
+    }
+}
+
+func find_param(params Vec[router.Param], name string) string {
+    for item in params {
+        if item.name == name { return item.value; }
+    }
+    return "<missing>";
+}
+
+func join_compact(values Vec[string]) string {
+    return text.join(values, ",");
+}
+
+func error_number(error router.Error) i32 {
+    switch error {
+        case router.Error.InvalidMethod: return 1;
+        case router.Error.InvalidPattern: return 2;
+        case router.Error.InvalidParamName: return 3;
+        case router.Error.DuplicateParamName: return 4;
+        case router.Error.WildcardNotLast: return 5;
+        case router.Error.DuplicateRoute: return 6;
+        case router.Error.InvalidPrefix: return 7;
+        case router.Error.InvalidTarget: return 8;
+    }
+}
+
+func expect_response(
+    report inout Report,
+    label string,
+    resp http.Response,
+    status i32,
+    body string) {
+    expect_number(inout report, label + ".status", resp.status, status);
+    expect_text(inout report, label + ".body", body_text(resp), body);
+}
+
+func expect_header(
+    report inout Report,
+    label string,
+    resp http.Response,
+    name string,
+    expected string) {
+    expect_text(inout report, label + "." + name, header_value(resp, name),
+        expected);
+}
+
+func add_ok(
+    report inout Report,
+    r inout router.Router,
+    label string,
+    method string,
+    pattern string,
+    handler func(router.Context) http.Response throws http.Error) {
+    try {
+        router.add_route(inout r, method, pattern, handler);
+    } catch error router.Error {
+        add_failure(inout report, label + ": unexpected registration error");
+    }
+}
+
+func add_error(
+    report inout Report,
+    r inout router.Router,
+    label string,
+    method string,
+    pattern string,
+    expected i32) {
+    try {
+        router.add_route(inout r, method, pattern, echo_handler);
+        add_failure(inout report,
+            label + ": expected error " + strconv.format_i64(i64(expected)) +
+            " but registration succeeded");
+    } catch error router.Error {
+        expect_number(inout report, label, error_number(error), expected);
+    }
+}
+
+func group_error(
+    report inout Report,
+    label string,
+    prefix string,
+    expected i32) {
+    try {
+        let created = router.group(prefix);
+        expect_text(inout report, label + ".unexpected", created.prefix, "");
+    } catch error router.Error {
+        expect_number(inout report, label, error_number(error), expected);
+    }
+}
+
+func expect_found(
+    report inout Report,
+    r router.Router,
+    label string,
+    method string,
+    target string,
+    pattern string,
+    param_name string,
+    param_value string) {
+    try {
+        switch router.match_target(r, method, target) {
+            case router.MatchResult.Found(matched):
+                expect_text(inout report, label + ".pattern", matched.pattern,
+                    pattern);
+                expect_text(inout report, label + ".param",
+                    find_param(matched.params, param_name), param_value);
+            case router.MatchResult.MethodNotAllowed(allowed):
+                add_failure(inout report,
+                    label + ": expected Found, got MethodNotAllowed");
+            case router.MatchResult.NotFound:
+                add_failure(inout report, label + ": expected Found, got NotFound");
+        }
+    } catch error router.Error {
+        add_failure(inout report, label + ": unexpected match_target error");
+    }
+}
+
+func expect_not_found(
+    report inout Report,
+    r router.Router,
+    label string,
+    method string,
+    target string) {
+    try {
+        switch router.match_target(r, method, target) {
+            case router.MatchResult.Found(matched):
+                add_failure(inout report, label + ": expected NotFound, got Found");
+            case router.MatchResult.MethodNotAllowed(allowed):
+                add_failure(inout report,
+                    label + ": expected NotFound, got MethodNotAllowed");
+            case router.MatchResult.NotFound:
+                report.checks += 1;
+        }
+    } catch error router.Error {
+        add_failure(inout report, label + ": unexpected match_target error");
+    }
+}
+
+func expect_allowed(
+    report inout Report,
+    r router.Router,
+    label string,
+    method string,
+    target string,
+    expected string) {
+    try {
+        switch router.match_target(r, method, target) {
+            case router.MatchResult.Found(matched):
+                add_failure(inout report,
+                    label + ": expected MethodNotAllowed, got Found");
+            case router.MatchResult.MethodNotAllowed(allowed):
+                expect_text(inout report, label + ".allowed", join_compact(allowed),
+                    expected);
+            case router.MatchResult.NotFound:
+                add_failure(inout report,
+                    label + ": expected MethodNotAllowed, got NotFound");
+        }
+    } catch error router.Error {
+        add_failure(inout report, label + ": unexpected match_target error");
+    }
+}
+
+func target_error(
+    report inout Report,
+    r router.Router,
+    label string,
+    method string,
+    target string,
+    expected i32) {
+    try {
+        switch router.match_target(r, method, target) {
+            case router.MatchResult.Found(matched):
+                add_failure(inout report, label + ": expected error, got Found");
+            case router.MatchResult.MethodNotAllowed(allowed):
+                add_failure(inout report,
+                    label + ": expected error, got MethodNotAllowed");
+            case router.MatchResult.NotFound:
+                add_failure(inout report, label + ": expected error, got NotFound");
+        }
+    } catch error router.Error {
+        expect_number(inout report, label, error_number(error), expected);
+    }
+}
+
+func http_error_is_busy(error http.Error) bool {
+    switch error {
+        case http.Error.ReaderBusy: return true;
+        default: return false;
+    }
+}
+
+func expect_dispatch_error(
+    report inout Report,
+    label string,
+    r router.Router,
+    req http.Request) {
+    try {
+        let resp = router.dispatch(r, req);
+        add_failure(inout report,
+            label + ": expected http.Error, got status " +
+            strconv.format_i64(i64(resp.status)));
+    } catch error http.Error {
+        expect_flag(inout report, label, http_error_is_busy(error), true);
+    }
+}
+
+func expect_adapter_error(
+    report inout Report,
+    label string,
+    handler func(http.Request) http.Response throws http.Error,
+    req http.Request) {
+    try {
+        let resp = handler(req);
+        add_failure(inout report,
+            label + ": expected http.Error, got status " +
+            strconv.format_i64(i64(resp.status)));
+    } catch error http.Error {
+        expect_flag(inout report, label, http_error_is_busy(error), true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+func echo_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "echo");
+}
+
+func id_param_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "id:" + param_or(ctx, "id", "<missing>"));
+}
+
+func user_id_param_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200,
+        "user_id:" + param_or(ctx, "user_id", "<missing>"));
+}
+
+func static_files_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "static");
+}
+
+func param_files_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200,
+        "param:" + param_or(ctx, "id", "<missing>"));
+}
+
+func wildcard_files_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200,
+        "wild:" + param_or(ctx, "rest", "<missing>"));
+}
+
+func static4_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "static4");
+}
+
+func q_param_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "q:" + param_or(ctx, "q", "<missing>"));
+}
+
+func p_param_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "p:" + param_or(ctx, "p", "<missing>"));
+}
+
+func pq_param_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "pq:" +
+        param_or(ctx, "p", "<missing>") + "," +
+        param_or(ctx, "q", "<missing>"));
+}
+
+func static5_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "static5");
+}
+
+func item_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200,
+        "item:" + param_or(ctx, "id", "<missing>"));
+}
+
+func wildcard_raw_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200,
+        "raw:" + param_or(ctx, "filepath", "<missing>"));
+}
+
+func other_wildcard_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200,
+        "other:" + param_or(ctx, "other", "<missing>"));
+}
+
+func context_reporter(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, ctx.path + "|" + ctx.raw_query + "|" +
+        ctx.route_pattern + "|" + param_or(ctx, "id", "<missing>"));
+}
+
+func only_get_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "only-get");
+}
+
+func post_only_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "post-only");
+}
+
+func thing_handler(ctx router.Context) http.Response throws http.Error {
+    var resp = router.text_response(200, "body");
+    router.response_add_header(inout resp, "X-Origin", "get");
+    return resp;
+}
+
+func head_thing_handler(ctx router.Context) http.Response throws http.Error {
+    var resp = router.text_response(200, "head-body");
+    router.response_add_header(inout resp, "Content-Length", "9");
+    return resp;
+}
+
+func framed_handler(ctx router.Context) http.Response throws http.Error {
+    var resp = router.text_response(200, "body");
+    router.response_add_header(inout resp, "Content-Length", "4");
+    return resp;
+}
+
+func case_upper_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "upper");
+}
+
+func case_lower_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "lower");
+}
+
+func foo_title_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "Foo");
+}
+
+func foo_upper_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "FOO");
+}
+
+func throwing_handler(ctx router.Context) http.Response throws http.Error {
+    throw http.Error.ReaderBusy;
+}
+
+func throwing_middleware(
+    ctx router.Context,
+    next func(router.Context) http.Response throws http.Error) http.Response throws http.Error {
+    throw http.Error.ReaderBusy;
+}
+
+func plain_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "plain");
+}
+
+func slash_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "slash");
+}
+
+func root_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(200, "root");
+}
+
+func custom_not_found_handler(ctx router.Context) http.Response throws http.Error {
+    return router.text_response(418, "custom-404:" + ctx.path);
+}
+
+func custom_mna_handler(
+    ctx router.Context,
+    allowed Vec[string]) http.Response throws http.Error {
+    var resp = router.text_response(409,
+        "custom-405:" + text.join(allowed, "|"));
+    router.response_add_header(inout resp, "Allow", text.join(allowed, ","));
+    return resp;
+}
+
+// ---------------------------------------------------------------------------
+// Middleware factories
+
+func logging_middleware(
+    log Vec[string],
+    tag string) (func(router.Context, func(router.Context) http.Response throws http.Error) http.Response throws http.Error) {
+    return func(
+        ctx router.Context,
+        next func(router.Context) http.Response throws http.Error) http.Response throws http.Error {
+        vec.push(log, tag + "-before");
+        let response = next(ctx);
+        vec.push(log, tag + "-after");
+        return response;
+    };
+}
+
+func auth_middleware(
+    log Vec[string],
+    token string) (func(router.Context, func(router.Context) http.Response throws http.Error) http.Response throws http.Error) {
+    return func(
+        ctx router.Context,
+        next func(router.Context) http.Response throws http.Error) http.Response throws http.Error {
+        if header_or_empty(ctx.request, "Authorization") != token {
+            vec.push(log, "auth-deny");
+            return router.text_response(401, "denied");
+        }
+        vec.push(log, "auth-ok");
+        return next(ctx);
+    };
+}
+
+func header_middleware(
+    name string,
+    value string) (func(router.Context, func(router.Context) http.Response throws http.Error) http.Response throws http.Error) {
+    return func(
+        ctx router.Context,
+        next func(router.Context) http.Response throws http.Error) http.Response throws http.Error {
+        var response = next(ctx);
+        router.response_add_header(inout response, name, value);
+        return response;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+func test_config_and_helpers(report inout Report) {
+    let config = router.default_config();
+    expect_flag(inout report, "default_config.ignore_trailing_slash",
+        config.ignore_trailing_slash, false);
+    expect_flag(inout report, "default_config.auto_head", config.auto_head, true);
+    expect_flag(inout report, "default_config.auto_options",
+        config.auto_options, false);
+    let fresh = router.new_router();
+    expect_flag(inout report, "new_router.auto_head", fresh.config.auto_head, true);
+
+    let resp = router.text_response(204, "");
+    expect_number(inout report, "text_response.status", resp.status, 204);
+    expect_text(inout report, "text_response.reason",
+        header_value(resp, "Content-Type"), "text/plain; charset=utf-8");
+    expect_text(inout report, "text_response.body", body_text(resp), "");
+
+    let missing = router.param(router.Context(
+        request:request("GET", "/"),
+        params:vec.empty[router.Param](),
+        route_pattern:"",
+        path:"/",
+        raw_query:""), "id");
+    expect_flag(inout report, "param.missing", option.is_none(missing), true);
+
+    let methods = vec.empty[string]();
+    vec.push(methods, "GET");
+    vec.push(methods, "HEAD");
+    expect_text(inout report, "join_methods", router.join_methods(methods),
+        "GET, HEAD");
+
+    // Convenience registration helpers.
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.get(inout r, "/m/get", echo_handler);
+        router.post(inout r, "/m/post", echo_handler);
+        router.put(inout r, "/m/put", echo_handler);
+        router.patch(inout r, "/m/patch", echo_handler);
+        router.delete(inout r, "/m/delete", echo_handler);
+        router.head(inout r, "/m/head", echo_handler);
+        router.options(inout r, "/m/options", echo_handler);
+    } catch error router.Error {
+        add_failure(inout report, "convenience helpers: unexpected error");
+        built = false;
+    }
+    if built {
+        expect_response(inout report, "convenience.get",
+            dispatch_ok(r, request("GET", "/m/get")), 200, "echo");
+        expect_response(inout report, "convenience.options",
+            dispatch_ok(r, request("OPTIONS", "/m/options")), 200, "echo");
+        expect_response(inout report, "convenience.put",
+            dispatch_ok(r, request("PUT", "/m/put")), 200, "echo");
+    }
+}
+
+func build_precedence_router(pattern string, descending bool) router.Router throws router.Error {
+    var r = router.new_router();
+    if descending {
+        router.add_route(inout r, "GET", "/files/new/edit", static_files_handler);
+        router.add_route(inout r, "GET", "/files/:id/view", param_files_handler);
+        router.add_route(inout r, "GET", "/files/*rest", wildcard_files_handler);
+    } else {
+        router.add_route(inout r, "GET", "/files/*rest", wildcard_files_handler);
+        router.add_route(inout r, "GET", "/files/:id/view", param_files_handler);
+        router.add_route(inout r, "GET", "/files/new/edit", static_files_handler);
+    }
+    return r;
+}
+
+func check_precedence(report inout Report, r router.Router, tag string) {
+    expect_response(inout report, tag + ".static",
+        dispatch_ok(r, request("GET", "/files/new/edit")), 200, "static");
+    expect_response(inout report, tag + ".param",
+        dispatch_ok(r, request("GET", "/files/42/view")), 200, "param:42");
+    expect_response(inout report, tag + ".backtrack",
+        dispatch_ok(r, request("GET", "/files/new/view")), 200, "param:new");
+    expect_response(inout report, tag + ".wildcard",
+        dispatch_ok(r, request("GET", "/files/new/other/x")), 200,
+        "wild:new/other/x");
+    expect_response(inout report, tag + ".wildcard-short",
+        dispatch_ok(r, request("GET", "/files/a/b")), 200, "wild:a/b");
+    expect_response(inout report, tag + ".wildcard-empty",
+        dispatch_ok(r, request("GET", "/files")), 200, "wild:");
+    expect_response(inout report, tag + ".root-miss",
+        dispatch_ok(r, request("GET", "/")), 404, "Not Found");
+}
+
+func test_precedence(report inout Report) {
+    var ascending = router.new_router();
+    var descending = router.new_router();
+    var built = true;
+    try {
+        ascending = build_precedence_router("", false);
+        descending = build_precedence_router("", true);
+    } catch error router.Error {
+        add_failure(inout report, "precedence: unexpected registration error");
+        built = false;
+    }
+    if built {
+        check_precedence(inout report, ascending, "precedence.ascending");
+        check_precedence(inout report, descending, "precedence.descending");
+        expect_allowed(inout report, ascending, "precedence.match-allowed",
+            "POST", "/files/x", "GET,HEAD");
+        expect_found(inout report, ascending, "precedence.match-static",
+            "GET", "/files/new/edit", "/files/new/edit", "rest", "<missing>");
+        expect_found(inout report, ascending, "precedence.match-param",
+            "GET", "/files/new/view", "/files/:id/view", "id", "new");
+        expect_found(inout report, ascending, "precedence.match-wildcard",
+            "GET", "/files/a/b/c", "/files/*rest", "rest", "a/b/c");
+    }
+}
+
+func test_backtracking(report inout Report) {
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/a/:p/:q/d", pq_param_handler);
+        router.add_route(inout r, "GET", "/a/b/c/d/e", static5_handler);
+        router.add_route(inout r, "GET", "/a/:p/c/d", p_param_handler);
+        router.add_route(inout r, "GET", "/a/b/:q/d", q_param_handler);
+        router.add_route(inout r, "GET", "/a/b/c/d", static4_handler);
+    } catch error router.Error {
+        add_failure(inout report, "backtracking: unexpected registration error");
+        built = false;
+    }
+    if !built { return; }
+    expect_response(inout report, "backtracking.static4",
+        dispatch_ok(r, request("GET", "/a/b/c/d")), 200, "static4");
+    expect_response(inout report, "backtracking.q",
+        dispatch_ok(r, request("GET", "/a/b/z/d")), 200, "q:z");
+    expect_response(inout report, "backtracking.p",
+        dispatch_ok(r, request("GET", "/a/x/c/d")), 200, "p:x");
+    expect_response(inout report, "backtracking.pq",
+        dispatch_ok(r, request("GET", "/a/x/y/d")), 200, "pq:x,y");
+    expect_response(inout report, "backtracking.longer-static",
+        dispatch_ok(r, request("GET", "/a/b/c/d/e")), 200, "static5");
+    expect_response(inout report, "backtracking.too-long",
+        dispatch_ok(r, request("GET", "/a/b/c/d/e/f")), 404, "Not Found");
+    expect_response(inout report, "backtracking.too-short",
+        dispatch_ok(r, request("GET", "/a/b/c")), 404, "Not Found");
+    expect_found(inout report, r, "backtracking.match-q", "GET", "/a/b/z/d",
+        "/a/b/:q/d", "q", "z");
+    expect_found(inout report, r, "backtracking.match-p", "GET", "/a/x/c/d",
+        "/a/:p/c/d", "p", "x");
+}
+
+func test_percent_decoding(report inout Report) {
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/items/:id", item_handler);
+        router.add_route(inout r, "GET", "/static/*filepath", wildcard_raw_handler);
+        router.add_route(inout r, "GET", "/wild-root/*rest", wildcard_files_handler);
+        router.add_route(inout r, "GET", "/fixed", static_files_handler);
+    } catch error router.Error {
+        add_failure(inout report, "percent: unexpected registration error");
+        built = false;
+    }
+    if built {
+        expect_response(inout report, "percent.slash-in-param",
+            dispatch_ok(r, request("GET", "/items/a%2Fb")), 200, "item:a/b");
+        expect_response(inout report, "percent.slash-does-not-split",
+            dispatch_ok(r, request("GET", "/items/a%2Fb/extra")), 404,
+            "Not Found");
+        expect_response(inout report, "percent.space",
+            dispatch_ok(r, request("GET", "/items/hello%20world")), 200,
+            "item:hello world");
+        expect_response(inout report, "percent.utf8",
+            dispatch_ok(r, request("GET", "/items/%E4%BD%A0%E5%A5%BD")), 200,
+            "item:你好");
+        expect_response(inout report, "percent.percent",
+            dispatch_ok(r, request("GET", "/items/100%25")), 200, "item:100%");
+        expect_response(inout report, "percent.wildcard-raw",
+            dispatch_ok(r, request("GET", "/static/a%2Fb/c")), 200,
+            "raw:a%2Fb/c");
+        expect_response(inout report, "percent.wildcard-empty",
+            dispatch_ok(r, request("GET", "/static/")), 200, "raw:");
+        expect_response(inout report, "percent.wildcard-double-slash-rejected",
+            dispatch_ok(r, request("GET", "/static/a//b")), 400, "Bad Request");
+        target_error(inout report, r, "percent.match-wildcard-double-slash",
+            "GET", "/static/a//b", 8);
+        expect_response(inout report, "percent.wildcard-root-empty",
+            dispatch_ok(r, request("GET", "/wild-root")), 200, "wild:");
+        expect_found(inout report, r, "percent.match-decoded", "GET",
+            "/items/a%2Fb", "/items/:id", "id", "a/b");
+        expect_found(inout report, r, "percent.match-wildcard", "GET",
+            "/static/a%2Fb/c", "/static/*filepath", "filepath", "a%2Fb/c");
+    }
+    // Malformed escapes are rejected before matching: 400 and Error.InvalidTarget.
+    expect_response(inout report, "percent.bad-escape",
+        dispatch_ok(r, request("GET", "/items/%zz")), 400, "Bad Request");
+    expect_response(inout report, "percent.truncated-escape",
+        dispatch_ok(r, request("GET", "/items/%4")), 400, "Bad Request");
+    expect_response(inout report, "percent.invalid-utf8",
+        dispatch_ok(r, request("GET", "/items/%FF")), 400, "Bad Request");
+    target_error(inout report, r, "percent.match-bad-escape", "GET",
+        "/items/%zz", 8);
+    target_error(inout report, r, "percent.match-invalid-utf8", "GET",
+        "/items/%FF", 8);
+    // Invalid UTF-8 is rejected uniformly for static, param, wildcard and
+    // unmatched paths, not only where a :param would bind.
+    expect_response(inout report, "percent.invalid-utf8-static",
+        dispatch_ok(r, request("GET", "/fixed%FF")), 400, "Bad Request");
+    expect_response(inout report, "percent.invalid-utf8-wildcard",
+        dispatch_ok(r, request("GET", "/static/%FF")), 400, "Bad Request");
+    expect_response(inout report, "percent.invalid-utf8-unmatched",
+        dispatch_ok(r, request("GET", "/none/%FF")), 400, "Bad Request");
+    target_error(inout report, r, "percent.match-invalid-utf8-static", "GET",
+        "/fixed%FF", 8);
+    target_error(inout report, r, "percent.match-invalid-utf8-wildcard", "GET",
+        "/static/%FF", 8);
+    target_error(inout report, r, "percent.match-invalid-utf8-unmatched", "GET",
+        "/none/%FF", 8);
+    // The query string is not path-decoded, but forbidden target bytes are.
+    expect_response(inout report, "percent.query-malformed-allowed",
+        dispatch_ok(r, request("GET", "/items/7?x=%zz")), 200, "item:7");
+    expect_response(inout report, "target.fragment-in-query",
+        dispatch_ok(r, request("GET", "/users/7?x=#fragment")), 400,
+        "Bad Request");
+    target_error(inout report, r, "target.match-fragment-in-query", "GET",
+        "/users/7?x=#fragment", 8);
+    expect_response(inout report, "target.control-in-query",
+        dispatch_ok(r, request("GET", "/items/7?x=1\t2")), 400, "Bad Request");
+    target_error(inout report, r, "target.match-control-in-query", "GET",
+        "/items/7?x=1\t2", 8);
+    expect_response(inout report, "target.no-leading-slash",
+        dispatch_ok(r, request("GET", "items")), 400, "Bad Request");
+    expect_response(inout report, "target.fragment",
+        dispatch_ok(r, request("GET", "/items/1#frag")), 400, "Bad Request");
+    expect_response(inout report, "target.empty",
+        dispatch_ok(r, request("GET", "")), 400, "Bad Request");
+    expect_response(inout report, "target.bad-method",
+        dispatch_ok(r, request("GE T", "/items/1")), 400, "Bad Request");
+    target_error(inout report, r, "target.match-fragment", "GET",
+        "/items/1#frag", 8);
+    target_error(inout report, r, "target.match-method", "GE T", "/items/1", 1);
+}
+
+func test_query_context(report inout Report) {
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/users/:id", context_reporter);
+    } catch error router.Error {
+        add_failure(inout report, "query: unexpected registration error");
+        built = false;
+    }
+    if !built { return; }
+    expect_response(inout report, "query.full",
+        dispatch_ok(r, request("GET", "/users/7?limit=10&x=1")), 200,
+        "/users/7|limit=10&x=1|/users/:id|7");
+    expect_response(inout report, "query.none",
+        dispatch_ok(r, request("GET", "/users/7")), 200,
+        "/users/7||/users/:id|7");
+    expect_response(inout report, "query.empty",
+        dispatch_ok(r, request("GET", "/users/7?")), 200,
+        "/users/7||/users/:id|7");
+    expect_response(inout report, "query.second-question",
+        dispatch_ok(r, request("GET", "/users/7?a=1?b=2")), 200,
+        "/users/7|a=1?b=2|/users/:id|7");
+    expect_response(inout report, "query.ignored-for-match",
+        dispatch_ok(r, request("GET", "/users/7?next=/a/b")), 200,
+        "/users/7|next=/a/b|/users/:id|7");
+
+    // The raw query stays undecoded; std/url can decode it on demand.
+    let resp = dispatch_ok(r, request("GET", "/users/9?name=a%20b&tag=x+y"));
+    let raw = "/users/9|name=a%20b&tag=x+y|/users/:id|9";
+    expect_text(inout report, "query.raw-bytes", body_text(resp), raw);
+    try {
+        let params = url.parse_query("name=a%20b&tag=x+y");
+        expect_number(inout report, "query.parse-count", i32(vec.len(params)), 2);
+        if vec.len(params) == 2 {
+            expect_text(inout report, "query.parse-name", params[0].value, "a b");
+            expect_text(inout report, "query.parse-tag", params[1].value, "x y");
+        }
+    } catch error url.Error {
+        add_failure(inout report, "query.parse: unexpected url error");
+    }
+    expect_found(inout report, r, "query.match", "GET", "/users/7?x=1",
+        "/users/:id", "id", "7");
+}
+
+func test_status_and_allow(report inout Report) {
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "POST", "/r", echo_handler);
+        router.add_route(inout r, "GET", "/r", echo_handler);
+        router.add_route(inout r, "DELETE", "/r", echo_handler);
+        router.add_route(inout r, "PATCH", "/r", echo_handler);
+        router.add_route(inout r, "GET", "/only-get", only_get_handler);
+        router.add_route(inout r, "POST", "/post-only", post_only_handler);
+        router.add_route(inout r, "PUT", "/items/:id", echo_handler);
+        // Two GET routes can match the same path with different structures.
+        router.add_route(inout r, "GET", "/d/:x", echo_handler);
+        router.add_route(inout r, "GET", "/d/*rest", echo_handler);
+    } catch error router.Error {
+        add_failure(inout report, "status: unexpected registration error");
+        built = false;
+    }
+    if built {
+        expect_response(inout report, "status.delete",
+            dispatch_ok(r, request("DELETE", "/r")), 200, "echo");
+        let not_allowed = dispatch_ok(r, request("PUT", "/r"));
+        expect_response(inout report, "status.405", not_allowed, 405,
+            "Method Not Allowed");
+        expect_header(inout report, "status.405", not_allowed, "Allow",
+            "DELETE, GET, HEAD, PATCH, POST");
+        let missing = dispatch_ok(r, request("PUT", "/missing"));
+        expect_response(inout report, "status.404", missing, 404, "Not Found");
+        expect_header(inout report, "status.404", missing, "Allow", "");
+        expect_header(inout report, "status.404-no-allow",
+            dispatch_ok(r, request("PUT", "/missing")), "Allow", "");
+
+        let items = dispatch_ok(r, request("PATCH", "/items/9"));
+        expect_response(inout report, "status.items-405", items, 405,
+            "Method Not Allowed");
+        expect_header(inout report, "status.items-405", items, "Allow", "PUT");
+
+        let options = dispatch_ok(r, request("OPTIONS", "/r"));
+        expect_response(inout report, "status.options-405", options, 405,
+            "Method Not Allowed");
+        expect_header(inout report, "status.options-405", options, "Allow",
+            "DELETE, GET, HEAD, PATCH, POST");
+
+        expect_allowed(inout report, r, "status.match-allowed", "PUT", "/r",
+            "DELETE,GET,HEAD,PATCH,POST");
+        expect_not_found(inout report, r, "status.match-missing", "PUT",
+            "/missing");
+        expect_allowed(inout report, r, "status.match-items", "PATCH",
+            "/items/9", "PUT");
+        expect_allowed(inout report, r, "status.match-dedupe", "POST", "/d/1",
+            "GET,HEAD");
+    }
+
+    // auto_options: 204 + Allow for an implicit OPTIONS, explicit route wins.
+    var auto = router.new_router_with(router.Config(
+        ignore_trailing_slash:false, auto_head:true, auto_options:true));
+    var auto_built = true;
+    try {
+        router.add_route(inout auto, "GET", "/opt", only_get_handler);
+        router.add_route(inout auto, "OPTIONS", "/explicit", echo_handler);
+        router.add_route(inout auto, "GET", "/explicit", only_get_handler);
+    } catch error router.Error {
+        add_failure(inout report, "status.auto: unexpected registration error");
+        auto_built = false;
+    }
+    if auto_built {
+        let implicit = dispatch_ok(auto, request("OPTIONS", "/opt"));
+        expect_response(inout report, "status.auto-options", implicit, 204, "");
+        expect_header(inout report, "status.auto-options", implicit, "Allow",
+            "GET, HEAD, OPTIONS");
+        expect_response(inout report, "status.auto-explicit",
+            dispatch_ok(auto, request("OPTIONS", "/explicit")), 200, "echo");
+        expect_response(inout report, "status.auto-missing",
+            dispatch_ok(auto, request("OPTIONS", "/nope")), 404, "Not Found");
+        expect_allowed(inout report, auto, "status.match-auto", "OPTIONS",
+            "/opt", "GET,HEAD,OPTIONS");
+    }
+}
+
+func test_auto_head(report inout Report) {
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/thing", thing_handler);
+        router.add_route(inout r, "GET", "/framed", framed_handler);
+        router.add_route(inout r, "POST", "/post-only", post_only_handler);
+        router.use_middleware(inout r, header_middleware("X-MW", "1"));
+    } catch error router.Error {
+        add_failure(inout report, "auto_head: unexpected registration error");
+        built = false;
+    }
+    if built {
+        let get = dispatch_ok(r, request("GET", "/thing"));
+        expect_response(inout report, "auto_head.get", get, 200, "body");
+        expect_header(inout report, "auto_head.get", get, "X-Origin", "get");
+        let head = dispatch_ok(r, request("HEAD", "/thing"));
+        expect_response(inout report, "auto_head.head", head, 200, "");
+        expect_header(inout report, "auto_head.head", head, "X-Origin", "get");
+        expect_header(inout report, "auto_head.head-middleware", head, "X-MW",
+            "1");
+        let framed_get = dispatch_ok(r, request("GET", "/framed"));
+        expect_response(inout report, "auto_head.framed-get", framed_get, 200,
+            "body");
+        expect_header(inout report, "auto_head.framed-get", framed_get,
+            "Content-Length", "4");
+        let framed_head = dispatch_ok(r, request("HEAD", "/framed"));
+        expect_response(inout report, "auto_head.framed-head", framed_head, 200,
+            "");
+        expect_header(inout report, "auto_head.framed-head", framed_head,
+            "Content-Length", "4");
+        expect_response(inout report, "auto_head.head-missing",
+            dispatch_ok(r, request("HEAD", "/missing")), 404, "");
+        let post_only = dispatch_ok(r, request("HEAD", "/post-only"));
+        expect_response(inout report, "auto_head.head-post-only", post_only, 405,
+            "");
+        expect_header(inout report, "auto_head.head-post-only", post_only,
+            "Allow", "POST");
+        expect_response(inout report, "auto_head.head-bad-target",
+            dispatch_ok(r, request("HEAD", "/bad#frag")), 400, "");
+        expect_found(inout report, r, "auto_head.match", "HEAD", "/thing",
+            "/thing", "rest", "<missing>");
+    }
+
+    // auto_head disabled: HEAD does not fall back to GET.
+    var strict = router.new_router_with(router.Config(
+        ignore_trailing_slash:false, auto_head:false, auto_options:false));
+    var strict_built = true;
+    try {
+        router.add_route(inout strict, "GET", "/thing", thing_handler);
+    } catch error router.Error {
+        add_failure(inout report, "auto_head.strict: unexpected error");
+        strict_built = false;
+    }
+    if strict_built {
+        let blocked = dispatch_ok(strict, request("HEAD", "/thing"));
+        expect_response(inout report, "auto_head.strict", blocked, 405, "");
+        expect_header(inout report, "auto_head.strict", blocked, "Allow", "GET");
+        expect_allowed(inout report, strict, "auto_head.strict-match", "HEAD",
+            "/thing", "GET");
+    }
+
+    // An explicit HEAD route takes precedence over the GET fallback.
+    var explicit = router.new_router();
+    var explicit_built = true;
+    try {
+        router.add_route(inout explicit, "GET", "/thing", thing_handler);
+        router.add_route(inout explicit, "HEAD", "/thing", head_thing_handler);
+    } catch error router.Error {
+        add_failure(inout report, "auto_head.explicit: unexpected error");
+        explicit_built = false;
+    }
+    if explicit_built {
+        let explicit_head = dispatch_ok(explicit, request("HEAD", "/thing"));
+        // An explicit HEAD route's body is stripped too, but its headers stay.
+        expect_response(inout report, "auto_head.explicit", explicit_head, 200,
+            "");
+        expect_header(inout report, "auto_head.explicit", explicit_head,
+            "Content-Length", "9");
+        expect_found(inout report, explicit, "auto_head.explicit-match", "HEAD",
+            "/thing", "/thing", "rest", "<missing>");
+    }
+}
+
+func test_trailing_slash(report inout Report) {
+    // Default: trailing slash is significant.
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/users", plain_handler);
+        router.add_route(inout r, "GET", "/users/", slash_handler);
+        router.add_route(inout r, "GET", "/", root_handler);
+        router.add_route(inout r, "GET", "/param/:id", item_handler);
+    } catch error router.Error {
+        add_failure(inout report, "trailing.default: unexpected error");
+        built = false;
+    }
+    if built {
+        expect_response(inout report, "trailing.plain",
+            dispatch_ok(r, request("GET", "/users")), 200, "plain");
+        expect_response(inout report, "trailing.slash",
+            dispatch_ok(r, request("GET", "/users/")), 200, "slash");
+        expect_response(inout report, "trailing.root",
+            dispatch_ok(r, request("GET", "/")), 200, "root");
+        expect_response(inout report, "trailing.root-extra",
+            dispatch_ok(r, request("GET", "//")), 400, "Bad Request");
+        expect_response(inout report, "trailing.param",
+            dispatch_ok(r, request("GET", "/param/5")), 200, "item:5");
+        expect_response(inout report, "trailing.param-slash",
+            dispatch_ok(r, request("GET", "/param/5/")), 404, "Not Found");
+        expect_found(inout report, r, "trailing.match-plain", "GET", "/users",
+            "/users", "rest", "<missing>");
+        expect_found(inout report, r, "trailing.match-slash", "GET", "/users/",
+            "/users/", "rest", "<missing>");
+    }
+
+    // ignore_trailing_slash: both spellings match and collide on registration.
+    var loose = router.new_router_with(router.Config(
+        ignore_trailing_slash:true, auto_head:true, auto_options:false));
+    var loose_built = true;
+    try {
+        router.add_route(inout loose, "GET", "/users", plain_handler);
+        router.add_route(inout loose, "GET", "/", root_handler);
+        router.add_route(inout loose, "GET", "/items/:id", item_handler);
+    } catch error router.Error {
+        add_failure(inout report, "trailing.loose: unexpected error");
+        loose_built = false;
+    }
+    if loose_built {
+        expect_response(inout report, "trailing.loose-slash",
+            dispatch_ok(loose, request("GET", "/users/")), 200, "plain");
+        expect_response(inout report, "trailing.loose-plain",
+            dispatch_ok(loose, request("GET", "/users")), 200, "plain");
+        expect_response(inout report, "trailing.loose-root",
+            dispatch_ok(loose, request("GET", "/")), 200, "root");
+        expect_response(inout report, "trailing.loose-param-slash",
+            dispatch_ok(loose, request("GET", "/items/5/")), 200, "item:5");
+        expect_found(inout report, loose, "trailing.loose-match", "GET",
+            "/users/", "/users", "rest", "<missing>");
+    }
+    add_error(inout report, inout loose, "trailing.loose-duplicate", "GET", "/users/", 6);
+    add_error(inout report, inout loose, "trailing.loose-double", "GET", "/users//", 2);
+
+    // Duplicate slashes are rejected before the one trailing slash is removed.
+    var empty_loose = router.new_router_with(router.Config(
+        ignore_trailing_slash:true, auto_head:true, auto_options:false));
+    add_error(inout report, inout empty_loose, "trailing.empty-double", "GET",
+        "/new//", 2);
+    add_error(inout report, inout empty_loose, "trailing.empty-root-double", "GET",
+        "//", 2);
+
+    // Request targets containing duplicate slashes must be rejected (InvalidTarget / 400)
+    // in both strict and ignore_trailing_slash modes, never collapsing "//" to "/".
+    var strict_slash = router.new_router();
+    add_ok(inout report, inout strict_slash, "dup.strict-root", "GET", "/", root_handler);
+    add_ok(inout report, inout strict_slash, "dup.strict-param", "GET", "/new/:id", id_param_handler);
+    add_ok(inout report, inout strict_slash, "dup.strict-wild", "GET", "/api/*rest", wildcard_files_handler);
+    target_error(inout report, strict_slash, "dup.strict-match-root", "GET", "//", 8);
+    target_error(inout report, strict_slash, "dup.strict-match-trailing", "GET", "/new//", 8);
+    target_error(inout report, strict_slash, "dup.strict-match-wild", "GET", "/api//", 8);
+    expect_response(inout report, "dup.strict-dispatch-root",
+        dispatch_ok(strict_slash, request("GET", "//")), 400, "Bad Request");
+    expect_response(inout report, "dup.strict-dispatch-trailing",
+        dispatch_ok(strict_slash, request("GET", "/new//")), 400, "Bad Request");
+    expect_response(inout report, "dup.strict-dispatch-wild",
+        dispatch_ok(strict_slash, request("GET", "/api//")), 400, "Bad Request");
+
+    var loose_slash = router.new_router_with(router.Config(
+        ignore_trailing_slash:true, auto_head:true, auto_options:false));
+    add_ok(inout report, inout loose_slash, "dup.loose-root", "GET", "/", root_handler);
+    add_ok(inout report, inout loose_slash, "dup.loose-param", "GET", "/new/:id", id_param_handler);
+    add_ok(inout report, inout loose_slash, "dup.loose-wild", "GET", "/api/*rest", wildcard_files_handler);
+    target_error(inout report, loose_slash, "dup.loose-match-root", "GET", "//", 8);
+    target_error(inout report, loose_slash, "dup.loose-match-trailing", "GET", "/new//", 8);
+    target_error(inout report, loose_slash, "dup.loose-match-wild", "GET", "/api//", 8);
+    expect_response(inout report, "dup.loose-dispatch-root",
+        dispatch_ok(loose_slash, request("GET", "//")), 400, "Bad Request");
+    expect_response(inout report, "dup.loose-dispatch-trailing",
+        dispatch_ok(loose_slash, request("GET", "/new//")), 400, "Bad Request");
+    expect_response(inout report, "dup.loose-dispatch-wild",
+        dispatch_ok(loose_slash, request("GET", "/api//")), 400, "Bad Request");
+}
+
+func test_validation(report inout Report) {
+    var r = router.new_router();
+    add_error(inout report, inout r, "invalid.method-empty", "", "/x", 1);
+    add_error(inout report, inout r, "invalid.method-space", "GE T", "/x", 1);
+    add_error(inout report, inout r, "invalid.method-tab", "GE\tT", "/x", 1);
+    add_error(inout report, inout r, "invalid.method-slash", "GE/T", "/x", 1);
+    add_error(inout report, inout r, "invalid.pattern-empty", "GET", "", 2);
+    add_error(inout report, inout r, "invalid.pattern-no-slash", "GET", "users", 2);
+    add_error(inout report, inout r, "invalid.pattern-query", "GET", "/a?b", 2);
+    add_error(inout report, inout r, "invalid.pattern-fragment", "GET", "/a#b", 2);
+    add_error(inout report, inout r, "invalid.pattern-double-slash", "GET", "/a//b", 2);
+    add_error(inout report, inout r, "invalid.pattern-root-double-slash", "GET",
+        "//", 2);
+    add_error(inout report, inout r, "invalid.pattern-trailing-double", "GET",
+        "/users//", 2);
+    add_error(inout report, inout r, "invalid.param-empty", "GET", "/:", 3);
+    add_error(inout report, inout r, "invalid.param-digit", "GET", "/:1abc", 3);
+    add_error(inout report, inout r, "invalid.param-dash", "GET", "/:a-b", 3);
+    add_error(inout report, inout r, "invalid.wildcard-empty", "GET", "/*", 3);
+    add_error(inout report, inout r, "invalid.param-duplicate", "GET", "/:id/:id", 4);
+    add_error(inout report, inout r, "invalid.wildcard-not-last", "GET", "/*rest/x", 5);
+    add_error(inout report, inout r, "invalid.wildcard-not-last-param", "GET",
+        "/*a/:b", 5);
+
+    add_ok(inout report, inout r, "valid.param", "GET", "/users/:id",
+        id_param_handler);
+    add_error(inout report, inout r, "invalid.duplicate-structural", "GET",
+        "/users/:uid", 6);
+    add_error(inout report, inout r, "invalid.duplicate-exact", "GET", "/users/:id", 6);
+    add_ok(inout report, inout r, "valid.other-method-same-path", "DELETE",
+        "/users/:user_id", user_id_param_handler);
+    add_error(inout report, inout r, "invalid.duplicate-wildcard", "DELETE",
+        "/users/:uid", 6);
+    add_ok(inout report, inout r, "valid.root", "GET", "/", root_handler);
+    add_ok(inout report, inout r, "valid.trailing", "GET", "/trail/",
+        slash_handler);
+    add_ok(inout report, inout r, "valid.wildcard", "GET", "/files/*rest",
+        wildcard_files_handler);
+    add_error(inout report, inout r, "invalid.duplicate-wildcard-structural", "GET",
+        "/files/*other", 6);
+    add_ok(inout report, inout r, "valid.wildcard-other-method", "DELETE",
+        "/files/*other", echo_handler);
+
+    // A rejected registration leaves the router usable.
+    expect_response(inout report, "validation.after-rejections",
+        dispatch_ok(r, request("GET", "/users/1")), 200, "id:1");
+    expect_response(inout report, "validation.root",
+        dispatch_ok(r, request("GET", "/")), 200, "root");
+}
+
+func test_param_names_per_method(report inout Report) {
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/users/:id", id_param_handler);
+        router.add_route(inout r, "DELETE", "/users/:user_id",
+            user_id_param_handler);
+        router.add_route(inout r, "GET", "/files/*rest", wildcard_files_handler);
+        router.add_route(inout r, "DELETE", "/files/*other", other_wildcard_handler);
+    } catch error router.Error {
+        add_failure(inout report, "param-names: unexpected registration error");
+        built = false;
+    }
+    if !built { return; }
+    expect_response(inout report, "param-names.get",
+        dispatch_ok(r, request("GET", "/users/9")), 200, "id:9");
+    expect_response(inout report, "param-names.delete",
+        dispatch_ok(r, request("DELETE", "/users/9")), 200, "user_id:9");
+    expect_response(inout report, "param-names.wildcard-get",
+        dispatch_ok(r, request("GET", "/files/a/b")), 200, "wild:a/b");
+    expect_response(inout report, "param-names.wildcard-delete",
+        dispatch_ok(r, request("DELETE", "/files/a/b")), 200, "other:a/b");
+    expect_found(inout report, r, "param-names.match-get", "GET", "/users/9",
+        "/users/:id", "id", "9");
+    expect_found(inout report, r, "param-names.match-delete", "DELETE",
+        "/users/9", "/users/:user_id", "user_id", "9");
+    // Methods are case-sensitive: "get" is not "GET".
+    expect_allowed(inout report, r, "param-names.match-lowercase", "get",
+        "/users/9", "DELETE,GET,HEAD");
+}
+
+func test_method_case_sensitivity(report inout Report) {
+    var r = router.new_router();
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/case", case_upper_handler);
+        router.add_route(inout r, "get", "/case", case_lower_handler);
+        router.add_route(inout r, "Foo", "/mixed", foo_title_handler);
+        router.add_route(inout r, "FOO", "/mixed", foo_upper_handler);
+    } catch error router.Error {
+        add_failure(inout report, "method-case: unexpected registration error");
+        built = false;
+    }
+    if built {
+        expect_response(inout report, "method-case.GET",
+            dispatch_ok(r, request("GET", "/case")), 200, "upper");
+        expect_response(inout report, "method-case.get",
+            dispatch_ok(r, request("get", "/case")), 200, "lower");
+        expect_response(inout report, "method-case.Foo",
+            dispatch_ok(r, request("Foo", "/mixed")), 200, "Foo");
+        expect_response(inout report, "method-case.FOO",
+            dispatch_ok(r, request("FOO", "/mixed")), 200, "FOO");
+        expect_response(inout report, "method-case.GeT-miss",
+            dispatch_ok(r, request("GeT", "/case")), 405,
+            "Method Not Allowed");
+        expect_allowed(inout report, r, "method-case.allow", "POST", "/case",
+            "GET,HEAD,get");
+        expect_allowed(inout report, r, "method-case.allow-mixed", "POST",
+            "/mixed", "FOO,Foo");
+        expect_found(inout report, r, "method-case.match", "get", "/case",
+            "/case", "rest", "<missing>");
+    }
+    // Case-distinct methods do not collide with each other, but each method
+    // is still checked for structural duplicates on its own.
+    add_error(inout report, inout r, "method-case.duplicate-upper", "GET",
+        "/case", 6);
+    add_error(inout report, inout r, "method-case.duplicate-lower", "get",
+        "/case", 6);
+}
+
+func test_groups_and_middleware(report inout Report) {
+    let log = vec.empty[string]();
+    var r = router.new_router();
+    router.use_middleware(inout r, logging_middleware(log, "g1"));
+    router.use_middleware(inout r, logging_middleware(log, "g2"));
+    var built = true;
+    try {
+        var api = router.group("/api");
+        router.group_use(inout api, logging_middleware(log, "api"));
+        let api_user = func(ctx router.Context) http.Response throws http.Error {
+            vec.push(log, "handler");
+            return router.text_response(200,
+                "user:" + param_or(ctx, "id", "<missing>"));
+        };
+        router.group_get(inout api, "/users/:id", api_user);
+        var v1 = router.group_child(inout api, "/v1");
+        let v1_item = func(ctx router.Context) http.Response throws http.Error {
+            vec.push(log, "handler-v1");
+            return router.text_response(200,
+                "item:" + param_or(ctx, "name", "<missing>"));
+        };
+        // Registered before the group middleware: mounting still applies it.
+        router.group_get(inout v1, "/items/:name", v1_item);
+        router.group_use(inout v1, logging_middleware(log, "v1"));
+        let api_root = func(ctx router.Context) http.Response throws http.Error {
+            vec.push(log, "handler-root");
+            return router.text_response(200, "api-root");
+        };
+        router.group_get(inout api, "/", api_root);
+        router.group_get(inout api, "/static/*rest", wildcard_files_handler);
+        router.mount_group(inout r, api);
+    } catch error router.Error {
+        add_failure(inout report, "groups: unexpected registration error");
+        built = false;
+    }
+    if built {
+        vec.clear(log);
+        let users = dispatch_ok(r, request("GET", "/api/users/5"));
+        expect_response(inout report, "groups.users", users, 200, "user:5");
+        expect_text(inout report, "groups.order.users", text.join(log, ","),
+            "g1-before,g2-before,api-before,handler,api-after,g2-after,g1-after");
+        expect_found(inout report, r, "groups.match", "GET", "/api/users/5",
+            "/api/users/:id", "id", "5");
+
+        vec.clear(log);
+        let items = dispatch_ok(r, request("GET", "/api/v1/items/pen"));
+        expect_response(inout report, "groups.nested", items, 200, "item:pen");
+        expect_text(inout report, "groups.order.nested", text.join(log, ","),
+            "g1-before,g2-before,api-before,v1-before,handler-v1,v1-after,api-after,g2-after,g1-after");
+
+        vec.clear(log);
+        expect_response(inout report, "groups.root",
+            dispatch_ok(r, request("GET", "/api")), 200, "api-root");
+        expect_text(inout report, "groups.order.root", text.join(log, ","),
+            "g1-before,g2-before,api-before,handler-root,api-after,g2-after,g1-after");
+
+        expect_response(inout report, "groups.static",
+            dispatch_ok(r, request("GET", "/api/static/a/b")), 200, "wild:a/b");
+        expect_found(inout report, r, "groups.match-nested", "GET",
+            "/api/v1/items/pen", "/api/v1/items/:name", "name", "pen");
+    }
+
+    // Prefix validation and joining.
+    group_error(inout report, "prefix.no-slash", "api", 7);
+    group_error(inout report, "prefix.empty", "", 7);
+    group_error(inout report, "prefix.query", "/api?x", 7);
+    group_error(inout report, "prefix.fragment", "/api#x", 7);
+    group_error(inout report, "prefix.double-slash", "/api//v1", 7);
+    group_error(inout report, "prefix.trailing-double-slash", "/api//", 7);
+
+    // An invalid group route pattern is rejected when it is added.
+    try {
+        var bad = router.group("/api");
+        router.group_get(inout bad, "/a//b", echo_handler);
+        add_failure(inout report, "groups.invalid-pattern: expected error");
+    } catch error router.Error {
+        expect_number(inout report, "groups.invalid-pattern",
+            error_number(error), 2);
+    }
+
+    // Mounting the same group twice reports DuplicateRoute.
+    var dup = router.new_router();
+    try {
+        var g = router.group("/api");
+        router.group_get(inout g, "/x", echo_handler);
+        router.mount_group(inout dup, g);
+        try {
+            router.mount_group(inout dup, g);
+            add_failure(inout report, "groups.duplicate-mount: expected error");
+        } catch error router.Error {
+            expect_number(inout report, "groups.duplicate-mount",
+                error_number(error), 6);
+        }
+    } catch error router.Error {
+        add_failure(inout report,
+            "groups.duplicate-mount: unexpected first mount error");
+    }
+
+    // Group middleware added after route registration still applies.
+    let late_log = vec.empty[string]();
+    var late = router.new_router();
+    try {
+        var g = router.group("/late");
+        router.group_get(inout g, "/x", echo_handler);
+        router.group_use(inout g, logging_middleware(late_log, "late"));
+        router.mount_group(inout late, g);
+    } catch error router.Error {
+        add_failure(inout report, "groups.late: unexpected error");
+    }
+    vec.clear(late_log);
+    expect_response(inout report, "groups.late.route",
+        dispatch_ok(late, request("GET", "/late/x")), 200, "echo");
+    expect_text(inout report, "groups.late.order", text.join(late_log, ","),
+        "late-before,late-after");
+}
+
+func test_middleware_short_circuit(report inout Report) {
+    let log = vec.empty[string]();
+    var r = router.new_router();
+    router.use_middleware(inout r, auth_middleware(log, "secret"));
+    router.use_middleware(inout r, logging_middleware(log, "after"));
+    let handler = func(ctx router.Context) http.Response throws http.Error {
+        vec.push(log, "handler");
+        return router.text_response(201, "secret-body");
+    };
+    add_ok(inout report, inout r, "middleware.route", "GET", "/private", handler);
+
+    vec.clear(log);
+    let denied = dispatch_ok(r, request("GET", "/private"));
+    expect_response(inout report, "middleware.denied", denied, 401, "denied");
+    expect_text(inout report, "middleware.denied.order", text.join(log, ","),
+        "auth-deny");
+
+    vec.clear(log);
+    let allowed = dispatch_ok(r,
+        request_with_header("GET", "/private", "Authorization", "secret"));
+    expect_response(inout report, "middleware.allowed", allowed, 201,
+        "secret-body");
+    expect_text(inout report, "middleware.allowed.order", text.join(log, ","),
+        "auth-ok,after-before,handler,after-after");
+
+    // Middleware only wraps matched routes; a 404 bypasses it.
+    vec.clear(log);
+    expect_response(inout report, "middleware.404",
+        dispatch_ok(r, request("GET", "/unknown")), 404, "Not Found");
+    expect_text(inout report, "middleware.404.order", text.join(log, ","), "");
+}
+
+func test_response_header_mutation(report inout Report) {
+    var r = router.new_router();
+    router.use_middleware(inout r, header_middleware("X-Middleware", "yes"));
+    router.use_middleware(inout r, header_middleware("X-Second", "2"));
+    let handler = func(ctx router.Context) http.Response throws http.Error {
+        var resp = router.text_response(202, "accepted");
+        router.response_add_header(inout resp, "X-Handler", "h");
+        return resp;
+    };
+    add_ok(inout report, inout r, "headers.route", "GET", "/headers", handler);
+    let resp = dispatch_ok(r, request("GET", "/headers"));
+    expect_response(inout report, "headers.response", resp, 202, "accepted");
+    expect_header(inout report, "headers.response", resp, "X-Middleware", "yes");
+    expect_header(inout report, "headers.response", resp, "X-Second", "2");
+    expect_header(inout report, "headers.response", resp, "X-Handler", "h");
+    expect_header(inout report, "headers.response", resp, "Content-Type",
+        "text/plain; charset=utf-8");
+}
+
+func test_custom_handlers(report inout Report) {
+    var r = router.new_router();
+    router.set_not_found(inout r, custom_not_found_handler);
+    router.set_method_not_allowed(inout r, custom_mna_handler);
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/c", echo_handler);
+        router.add_route(inout r, "POST", "/c2", echo_handler);
+    } catch error router.Error {
+        add_failure(inout report, "custom: unexpected registration error");
+        built = false;
+    }
+    if !built { return; }
+    let missing = dispatch_ok(r, request("GET", "/missing"));
+    expect_response(inout report, "custom.404", missing, 418,
+        "custom-404:/missing");
+    let blocked = dispatch_ok(r, request("POST", "/c"));
+    expect_response(inout report, "custom.405", blocked, 409,
+        "custom-405:GET|HEAD");
+    expect_header(inout report, "custom.405", blocked, "Allow", "GET,HEAD");
+    // Custom handler responses are stripped too when the request is HEAD, but
+    // their status and headers survive.
+    let head_missing = dispatch_ok(r, request("HEAD", "/missing"));
+    expect_response(inout report, "custom.404-head", head_missing, 418, "");
+    expect_header(inout report, "custom.404-head", head_missing,
+        "Content-Type", "text/plain; charset=utf-8");
+    // HEAD /c2 has no GET route, so it reaches the custom 405 handler.
+    let head_blocked = dispatch_ok(r, request("HEAD", "/c2"));
+    expect_response(inout report, "custom.405-head", head_blocked, 409, "");
+    expect_header(inout report, "custom.405-head", head_blocked, "Allow",
+        "POST");
+    // Custom handlers do not change the pure matching result.
+    expect_allowed(inout report, r, "custom.match", "POST", "/c", "GET,HEAD");
+}
+
+func call_handler(
+    handler func(http.Request) http.Response throws http.Error,
+    req http.Request) http.Response throws http.Error {
+    return handler(req);
+}
+
+func test_error_propagation(report inout Report) {
+    var handler_router = router.new_router();
+    var handler_built = true;
+    try {
+        router.add_route(inout handler_router, "GET", "/throw", throwing_handler);
+    } catch error router.Error {
+        add_failure(inout report, "errors.handler: unexpected registration error");
+        handler_built = false;
+    }
+    if handler_built {
+        expect_dispatch_error(inout report, "errors.handler",
+            handler_router, request("GET", "/throw"));
+        expect_dispatch_error(inout report, "errors.handler-head",
+            handler_router, request("HEAD", "/throw"));
+        let adapter func(http.Request) http.Response throws http.Error =
+            router.as_handler(handler_router);
+        expect_adapter_error(inout report, "errors.handler-adapter", adapter,
+            request("GET", "/throw"));
+    }
+
+    var middleware_router = router.new_router();
+    router.use_middleware(inout middleware_router, throwing_middleware);
+    var middleware_built = true;
+    try {
+        router.add_route(inout middleware_router, "GET", "/mw", echo_handler);
+    } catch error router.Error {
+        add_failure(inout report,
+            "errors.middleware: unexpected registration error");
+        middleware_built = false;
+    }
+    if middleware_built {
+        expect_dispatch_error(inout report, "errors.middleware",
+            middleware_router, request("GET", "/mw"));
+        let adapter func(http.Request) http.Response throws http.Error =
+            router.as_handler(middleware_router);
+        expect_adapter_error(inout report, "errors.middleware-adapter", adapter,
+            request("GET", "/mw"));
+    }
+}
+
+func test_group_mount_atomicity(report inout Report) {
+    // Mutating a mounted Group must not change the Router that already exists.
+    var r = router.new_router();
+    let late_log = vec.empty[string]();
+    var built = true;
+    try {
+        var g = router.group("/iso");
+        router.group_get(inout g, "/x", echo_handler);
+        router.mount_group(inout r, g);
+        router.group_get(inout g, "/y", echo_handler);
+        router.group_use(inout g, logging_middleware(late_log, "late"));
+    } catch error router.Error {
+        add_failure(inout report, "atomic.isolation: unexpected error");
+        built = false;
+    }
+    if built {
+        expect_response(inout report, "atomic.isolation.x",
+            dispatch_ok(r, request("GET", "/iso/x")), 200, "echo");
+        expect_response(inout report, "atomic.isolation.y",
+            dispatch_ok(r, request("GET", "/iso/y")), 404, "Not Found");
+        expect_text(inout report, "atomic.isolation.middleware",
+            text.join(late_log, ","), "");
+    }
+
+    // A conflict with an existing route rejects the whole mount.
+    var conflict = router.new_router();
+    add_ok(inout report, inout conflict, "atomic.conflict.setup", "GET",
+        "/keep", echo_handler);
+    var conflict_ok = true;
+    try {
+        var g = router.group("/");
+        router.group_get(inout g, "/new", only_get_handler);
+        router.group_get(inout g, "/keep", echo_handler);
+        try {
+            router.mount_group(inout conflict, g);
+            add_failure(inout report,
+                "atomic.conflict: expected duplicate mount error");
+        } catch error router.Error {
+            expect_number(inout report, "atomic.conflict", error_number(error),
+                6);
+        }
+    } catch error router.Error {
+        add_failure(inout report, "atomic.conflict.setup: unexpected error");
+        conflict_ok = false;
+    }
+    if conflict_ok {
+        expect_response(inout report, "atomic.conflict.no-partial",
+            dispatch_ok(conflict, request("GET", "/new")), 404, "Not Found");
+        expect_response(inout report, "atomic.conflict.kept",
+            dispatch_ok(conflict, request("GET", "/keep")), 200, "echo");
+    }
+
+    // A duplicate inside the group is found while staging, before any merge.
+    var inside = router.new_router();
+    add_ok(inout report, inout inside, "atomic.inside.setup", "GET",
+        "/anchor", echo_handler);
+    var inside_ok = true;
+    try {
+        var g = router.group("/z");
+        router.group_get(inout g, "/a", echo_handler);
+        router.group_get(inout g, "/a", echo_handler);
+        try {
+            router.mount_group(inout inside, g);
+            add_failure(inout report,
+                "atomic.inside: expected duplicate mount error");
+        } catch error router.Error {
+            expect_number(inout report, "atomic.inside", error_number(error), 6);
+        }
+    } catch error router.Error {
+        add_failure(inout report, "atomic.inside.setup: unexpected error");
+        inside_ok = false;
+    }
+    if inside_ok {
+        expect_response(inout report, "atomic.inside.no-partial",
+            dispatch_ok(inside, request("GET", "/z/a")), 404, "Not Found");
+        expect_response(inout report, "atomic.inside.kept",
+            dispatch_ok(inside, request("GET", "/anchor")), 200, "echo");
+    }
+
+    // An invalid joined pattern discovered at mount also leaves r unchanged.
+    var badjoin = router.new_router();
+    add_ok(inout report, inout badjoin, "atomic.badjoin.setup", "GET",
+        "/anchor2", echo_handler);
+    var badjoin_ok = true;
+    try {
+        var g = router.group("/*rest");
+        router.group_get(inout g, "/x", echo_handler);
+        try {
+            router.mount_group(inout badjoin, g);
+            add_failure(inout report,
+                "atomic.badjoin: expected invalid pattern mount error");
+        } catch error router.Error {
+            expect_number(inout report, "atomic.badjoin", error_number(error), 5);
+        }
+    } catch error router.Error {
+        add_failure(inout report, "atomic.badjoin.setup: unexpected error");
+        badjoin_ok = false;
+    }
+    if badjoin_ok {
+        expect_response(inout report, "atomic.badjoin.no-partial",
+            dispatch_ok(badjoin, request("GET", "/x")), 404, "Not Found");
+        expect_response(inout report, "atomic.badjoin.kept",
+            dispatch_ok(badjoin, request("GET", "/anchor2")), 200, "echo");
+    }
+}
+
+func test_as_handler(report inout Report) {
+    var r = router.new_router();
+    router.use_middleware(inout r, header_middleware("X-Adapter", "yes"));
+    var built = true;
+    try {
+        router.add_route(inout r, "GET", "/as/:id", id_param_handler);
+    } catch error router.Error {
+        add_failure(inout report, "as_handler: unexpected registration error");
+        built = false;
+    }
+    if !built { return; }
+    let adapter func(http.Request) http.Response throws http.Error =
+        router.as_handler(r);
+    try {
+        let get = call_handler(adapter, request("GET", "/as/bob"));
+        expect_response(inout report, "as_handler.get", get, 200, "id:bob");
+        expect_header(inout report, "as_handler.get", get, "X-Adapter", "yes");
+        let head = call_handler(adapter, request("HEAD", "/as/bob"));
+        expect_response(inout report, "as_handler.head", head, 200, "");
+        let missing = call_handler(adapter, request("GET", "/nope"));
+        expect_response(inout report, "as_handler.404", missing, 404,
+            "Not Found");
+    } catch error http.Error {
+        add_failure(inout report, "as_handler: unexpected http.Error");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+
+func main() i32 throws os.Error {
+    var report = new_report();
+    test_config_and_helpers(inout report);
+    test_precedence(inout report);
+    test_backtracking(inout report);
+    test_percent_decoding(inout report);
+    test_query_context(inout report);
+    test_status_and_allow(inout report);
+    test_auto_head(inout report);
+    test_trailing_slash(inout report);
+    test_validation(inout report);
+    test_param_names_per_method(inout report);
+    test_method_case_sensitivity(inout report);
+    test_groups_and_middleware(inout report);
+    test_middleware_short_circuit(inout report);
+    test_response_header_mutation(inout report);
+    test_custom_handlers(inout report);
+    test_error_propagation(inout report);
+    test_group_mount_atomicity(inout report);
+    test_as_handler(inout report);
+    if vec.len(report.failures) != 0 {
+        io.println("stdlib_http_router: " +
+            strconv.format_i64(i64(vec.len(report.failures))) +
+            " failure(s) out of " + strconv.format_i64(i64(report.checks)) +
+            " checks");
+        for message in report.failures {
+            io.println("FAIL " + message);
+        }
+        return 1;
+    }
+    io.println("stdlib_http_router: ok (" +
+        strconv.format_i64(i64(report.checks)) + " checks)");
+    return 0;
+}

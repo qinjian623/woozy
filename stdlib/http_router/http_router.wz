@@ -1,0 +1,1047 @@
+// Pure HTTP method/path router for Woozy HTTP services.
+//
+// The router owns no sockets and no event loop: it maps an http.Request to an
+// http.Response, so it composes with std/http_server through as_handler.
+//
+// Pattern grammar
+//   "/"                          root
+//   "/users"                     static segment
+//   "/users/:id/posts/:post_id"  :param segments
+//   "/static/*filepath"          *wildcard, only as the final segment
+//
+// A pattern must start with '/', must not contain '?' or '#', may not contain
+// an empty interior segment ("/a//b"), and a param/wildcard name must match
+// [a-zA-Z_][a-zA-Z0-9_]*. Names must be unique inside one pattern. A single
+// trailing slash is allowed: when Config.ignore_trailing_slash is false
+// "/users" and "/users/" are different patterns and different request paths;
+// when it is true at most that one trailing slash is removed, so both are
+// normalized to "/users" at registration and match time. A duplicate slash
+// ("//", "/users//", "/api//") is rejected before that normalization.
+//
+// Matching
+//   Precedence at every path segment is fixed and independent of registration
+//   order: static literal > :param > *wildcard. Routes are kept in that order
+//   and each candidate is tried completely, so a static branch that fails
+//   backtracks into param and wildcard routes.
+//
+//   The request path is split on RAW '/' bytes first. Each bound :param
+//   segment is then percent-decoded, so "%2F" stays inside one param value and
+//   never creates a new segment. Static segments are compared against the raw
+//   request bytes (they are not decoded). A *wildcard binds the remaining raw
+//   segments joined with '/', keeping their original percent encoding so the
+//   segment structure is never ambiguous.
+//
+//   Every path segment is percent-decoded and checked for valid UTF-8 before
+//   any route is attempted, so a malformed escape ('%' not starting %HEXDIG
+//   HEXDIG) or an invalid UTF-8 sequence such as "%FF" always makes
+//   match_target throw Error.InvalidTarget and dispatch answer 400, whether the
+//   path would have matched a static, param, wildcard or no route at all. The
+//   whole target (path and query) is checked first: '#' and control bytes are
+//   forbidden. An invalid method (empty, or not an RFC 9110 token) and a target
+//   that is empty or does not start with '/' also answer 400.
+//
+//   Methods are case-sensitive per RFC 9110: "GET" and "get" are distinct
+//   tokens and separate route table entries.
+//
+//   The query string is not decoded by the router. Context.raw_query holds the
+//   bytes after the first '?' and Context.path the raw path before it.
+//
+// 404 / 405
+//   When the path matches routes only for other methods, match_target returns
+//   MethodNotAllowed with a sorted, deduplicated Allow list, and dispatch runs
+//   the 405 handler, whose default response carries "Allow: <methods>". With
+//   Config.auto_head a GET route also allows HEAD and a HEAD request is
+//   dispatched to the GET route. Every response to a HEAD request, including
+//   400/404/405, custom handler and explicit HEAD route responses, is returned
+//   with its body stripped while status and headers (including any
+//   Content-Length set by a handler) are preserved. With
+//   Config.auto_options an unmatched OPTIONS request for a known path answers
+//   204 with the Allow header.
+//
+//   match_target never synthesizes the auto_head GET fallback differently from
+//   dispatch: it also returns Found with the GET route's pattern and params.
+//   For auto_options it reports MethodNotAllowed with the OPTIONS entry in the
+//   Allow list, because there is no route to name; dispatch answers 204.
+//
+// Middleware
+//   Global middleware runs outermost in registration order; route group
+//   middleware runs after it, outer group before inner group. A middleware may
+//   short-circuit by returning without calling next, and may modify the
+//   response returned by next before returning it. Middleware wraps matched
+//   routes only: 400, 404, 405 and the synthesized 204 OPTIONS response are
+//   produced without running it.
+//
+//   Group middleware is collected when the group is mounted, so group_use may
+//   be called before or after the group's routes are registered, and nested
+//   groups inherit the parent chain of the mount that installs them.
+//   mount_group validates the whole flattened group and every conflict before
+//   touching the router, so a failing mount leaves the Router unchanged;
+//   mutating a Group after it was mounted does not change that Router.
+//
+// Deviations from the task sketch
+//   Woozy has no variadic parameters, so use_middleware takes exactly one
+//   middleware; use_middlewares installs a Vec in order. Function type aliases
+//   do not exist in the language, so Handler and Middleware appear spelled out.
+package http_router;
+
+import "std/http" as http;
+import "std/option" as option;
+import "std/text" as text;
+import "std/url" as url;
+import "std/vec" as vec;
+
+const SEGMENT_STATIC u8 = 0;
+const SEGMENT_PARAM u8 = 1;
+const SEGMENT_WILDCARD u8 = 2;
+
+const SLASH u8 = 47;
+const QUESTION u8 = 63;
+const HASH u8 = 35;
+const COLON u8 = 58;
+const STAR u8 = 42;
+const PERCENT u8 = 37;
+
+pub enum Error {
+    InvalidMethod;
+    InvalidPattern;
+    InvalidParamName;
+    DuplicateParamName;
+    WildcardNotLast;
+    DuplicateRoute;
+    InvalidPrefix;
+    InvalidTarget;
+}
+
+pub struct Param {
+    pub name string;
+    pub value string;
+}
+
+pub struct Context {
+    pub request http.Request;
+    pub params Vec[Param];
+    pub route_pattern string;
+    pub path string;
+    pub raw_query string;
+}
+
+pub struct RouteMatch {
+    pub pattern string;
+    pub params Vec[Param];
+}
+
+pub enum MatchResult {
+    Found(matched RouteMatch);
+    MethodNotAllowed(allowed Vec[string]);
+    NotFound;
+}
+
+pub struct Config {
+    pub ignore_trailing_slash bool;
+    pub auto_head bool;
+    pub auto_options bool;
+}
+
+pub func default_config() Config {
+    return Config(
+        ignore_trailing_slash:false,
+        auto_head:true,
+        auto_options:false);
+}
+
+struct Segment {
+    kind u8;
+    value string;
+}
+
+struct Route {
+    method string;
+    pattern string;
+    segments Vec[Segment];
+    handler func(Context) http.Response throws http.Error;
+    middleware Vec[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error];
+}
+
+pub struct Router {
+    pub config Config;
+    routes Vec[Route];
+    middleware Vec[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error];
+    not_found func(Context) http.Response throws http.Error;
+    method_not_allowed func(Context, Vec[string]) http.Response throws http.Error;
+}
+
+struct GroupRoute {
+    method string;
+    pattern string;
+    handler func(Context) http.Response throws http.Error;
+}
+
+pub struct Group {
+    pub prefix string;
+    middleware Vec[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error];
+    routes Vec[GroupRoute];
+    groups Vec[Group];
+}
+
+struct Target {
+    path string;
+    raw_query string;
+}
+
+struct RouteHit {
+    pattern string;
+    params Vec[Param];
+    route Route;
+}
+
+// ---------------------------------------------------------------------------
+// Byte predicates
+
+func byte_is_alpha(value u8) bool {
+    return (value >= 65 && value <= 90) || (value >= 97 && value <= 122);
+}
+
+func byte_is_digit(value u8) bool {
+    return value >= 48 && value <= 57;
+}
+
+func byte_is_hex(value u8) bool {
+    return byte_is_digit(value) || (value >= 65 && value <= 70) ||
+        (value >= 97 && value <= 102);
+}
+
+// RFC 9110 tchar: "!#$%&'*+-.^_`|~" plus ALPHA / DIGIT.
+func byte_is_token(value u8) bool {
+    if byte_is_alpha(value) || byte_is_digit(value) { return true; }
+    if value == 33 || value == 35 || value == 36 || value == 37 || value == 38 ||
+       value == 39 || value == 42 || value == 43 || value == 45 || value == 46 ||
+       value == 94 || value == 95 || value == 96 || value == 124 || value == 126 {
+        return true;
+    }
+    return false;
+}
+
+func valid_param_name(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    let first = text.byte_at(value, 0);
+    if !byte_is_alpha(first) && first != 95 { return false; }
+    for var index usize = 1; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if !byte_is_alpha(byte) && !byte_is_digit(byte) && byte != 95 {
+            return false;
+        }
+    }
+    return true;
+}
+
+func valid_method_token(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    for var index usize = 0; index < length; index += 1 {
+        if !byte_is_token(text.byte_at(value, index)) { return false; }
+    }
+    return true;
+}
+
+// validate_method checks a non-empty RFC 9110 tchar token and returns it
+// unchanged: HTTP methods are case-sensitive, so "GET" and "get" are distinct.
+func validate_method(method string) string throws Error {
+    if !valid_method_token(method) { throw Error.InvalidMethod; }
+    return method;
+}
+
+// ---------------------------------------------------------------------------
+// Pattern and prefix preparation
+
+func has_duplicate_slash(value string) bool {
+    let length = text.byte_len(value);
+    for var index usize = 1; index < length; index += 1 {
+        if text.byte_at(value, index - 1) == SLASH &&
+           text.byte_at(value, index) == SLASH {
+            return true;
+        }
+    }
+    return false;
+}
+
+// strip_one_trailing_slash removes at most one trailing '/' and never strips
+// the root '/'. Duplicate slashes are rejected before this runs.
+func strip_one_trailing_slash(value string) string {
+    let length = text.byte_len(value);
+    if length <= 1 { return value; }
+    if text.byte_at(value, length - 1) != SLASH { return value; }
+    return text.compact_byte_slice(value, 0, length - 1);
+}
+
+func prepare_pattern(pattern string, ignore_trailing_slash bool) string throws Error {
+    let length = text.byte_len(pattern);
+    if length == 0 { throw Error.InvalidPattern; }
+    if text.byte_at(pattern, 0) != SLASH { throw Error.InvalidPattern; }
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(pattern, index);
+        if byte == QUESTION || byte == HASH { throw Error.InvalidPattern; }
+    }
+    if has_duplicate_slash(pattern) { throw Error.InvalidPattern; }
+    if !ignore_trailing_slash || length == 1 { return pattern; }
+    return strip_one_trailing_slash(pattern);
+}
+
+func prepare_prefix(prefix string) string throws Error {
+    let length = text.byte_len(prefix);
+    if length == 0 { throw Error.InvalidPrefix; }
+    if text.byte_at(prefix, 0) != SLASH { throw Error.InvalidPrefix; }
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(prefix, index);
+        if byte == QUESTION || byte == HASH { throw Error.InvalidPrefix; }
+    }
+    if has_duplicate_slash(prefix) { throw Error.InvalidPrefix; }
+    let normalized = strip_one_trailing_slash(prefix);
+    if normalized == "/" { return ""; }
+    let pieces = text.split(
+        text.compact_byte_slice(normalized, 1, text.byte_len(normalized)), "/");
+    for piece in pieces {
+        if text.byte_len(piece) == 0 { throw Error.InvalidPrefix; }
+    }
+    return normalized;
+}
+
+func join_prefix(prefix string, part string) string {
+    if text.byte_len(prefix) == 0 { return part; }
+    if text.byte_len(part) == 0 { return prefix; }
+    if part == "/" { return prefix; }
+    return prefix + part;
+}
+
+func name_seen(names Vec[string], name string) bool {
+    for item in names {
+        if item == name { return true; }
+    }
+    return false;
+}
+
+func parse_pattern(pattern string) Vec[Segment] throws Error {
+    let length = text.byte_len(pattern);
+    if length == 0 { throw Error.InvalidPattern; }
+    if text.byte_at(pattern, 0) != SLASH { throw Error.InvalidPattern; }
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(pattern, index);
+        if byte == QUESTION || byte == HASH { throw Error.InvalidPattern; }
+    }
+    let out = vec.empty[Segment]();
+    if length == 1 { return out; }
+    let pieces = text.split(text.compact_byte_slice(pattern, 1, length), "/");
+    let count = vec.len(pieces);
+    let names = vec.empty[string]();
+    for var index usize = 0; index < count; index += 1 {
+        let piece = pieces[index];
+        if text.byte_len(piece) == 0 {
+            if index + 1 != count { throw Error.InvalidPattern; }
+            vec.push(out, Segment(kind:SEGMENT_STATIC, value:""));
+            continue;
+        }
+        let first = text.byte_at(piece, 0);
+        if first == COLON {
+            let name = text.compact_byte_slice(piece, 1, text.byte_len(piece));
+            if !valid_param_name(name) { throw Error.InvalidParamName; }
+            if name_seen(names, name) { throw Error.DuplicateParamName; }
+            vec.push(names, name);
+            vec.push(out, Segment(kind:SEGMENT_PARAM, value:name));
+        } else if first == STAR {
+            let name = text.compact_byte_slice(piece, 1, text.byte_len(piece));
+            if !valid_param_name(name) { throw Error.InvalidParamName; }
+            if index + 1 != count { throw Error.WildcardNotLast; }
+            if name_seen(names, name) { throw Error.DuplicateParamName; }
+            vec.push(names, name);
+            vec.push(out, Segment(kind:SEGMENT_WILDCARD, value:name));
+        } else {
+            vec.push(out, Segment(kind:SEGMENT_STATIC, value:piece));
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Target and path handling
+
+func hex_digit(value u8) bool {
+    return byte_is_hex(value);
+}
+
+// validate_percent_encoding rejects a '%' that does not start a complete
+// %HEXDIG HEXDIG triplet. The decoded byte value is not checked for UTF-8.
+func validate_percent_encoding(value string) bool {
+    let length = text.byte_len(value);
+    var index usize = 0;
+    for index < length {
+        index += 1;
+        if text.byte_at(value, index - 1) != PERCENT { continue; }
+        if index + 1 >= length { return false; }
+        if !hex_digit(text.byte_at(value, index)) { return false; }
+        if !hex_digit(text.byte_at(value, index + 1)) { return false; }
+        index += 2;
+    }
+    return true;
+}
+
+// valid_target_bytes rejects bytes RFC 9110 forbids in a request target:
+// control bytes (including tab and space) and the fragment delimiter '#'.
+func valid_target_bytes(target string) bool {
+    let length = text.byte_len(target);
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(target, index);
+        if byte == HASH || byte <= 32 || byte == 127 { return false; }
+    }
+    return true;
+}
+
+func split_target(target string) Target throws Error {
+    let length = text.byte_len(target);
+    if length == 0 { throw Error.InvalidTarget; }
+    if text.byte_at(target, 0) != SLASH { throw Error.InvalidTarget; }
+    if !valid_target_bytes(target) { throw Error.InvalidTarget; }
+    var path_end = length;
+    var query_start = length;
+    for var index usize = 0; index < length; index += 1 {
+        if text.byte_at(target, index) == QUESTION {
+            path_end = index;
+            query_start = index + 1;
+            break;
+        }
+    }
+    let path = text.compact_byte_slice(target, 0, path_end);
+    if !validate_percent_encoding(path) { throw Error.InvalidTarget; }
+    return Target(
+        path:path,
+        raw_query:text.compact_byte_slice(target, query_start, length));
+}
+
+func split_path(path string, ignore_trailing_slash bool) Vec[string] throws Error {
+    let length = text.byte_len(path);
+    if length == 0 { throw Error.InvalidTarget; }
+    if text.byte_at(path, 0) != SLASH { throw Error.InvalidTarget; }
+    if has_duplicate_slash(path) { throw Error.InvalidTarget; }
+    var end = length;
+    if ignore_trailing_slash && length != 1 {
+        if text.byte_at(path, end - 1) == SLASH { end -= 1; }
+    }
+    let out = vec.empty[string]();
+    if end == 1 { return out; }
+    let pieces = text.split(text.compact_byte_slice(path, 1, end), "/");
+    for piece in pieces { vec.push(out, piece); }
+    // Validate percent-decoding and decoded UTF-8 for EVERY segment before any
+    // route is attempted, so one target is accepted or rejected uniformly.
+    for piece in out {
+        decode_segment(piece);
+    }
+    return out;
+}
+
+func decode_segment(value string) string throws Error {
+    try {
+        return url.percent_decode(value);
+    } catch error url.Error {
+        throw Error.InvalidTarget;
+    }
+}
+
+func join_raw_segments(segments Vec[string], start usize) string {
+    let count = vec.len(segments);
+    if start >= count { return ""; }
+    return text.join(segments[start:count], "/");
+}
+
+// ---------------------------------------------------------------------------
+// Matching
+
+func match_segments(
+    segments Vec[Segment],
+    raw Vec[string],
+    segment_index usize,
+    raw_index usize,
+    params Vec[Param]) bool throws Error {
+    if segment_index == vec.len(segments) {
+        return raw_index == vec.len(raw);
+    }
+    let segment = segments[segment_index];
+    if segment.kind == SEGMENT_STATIC {
+        if raw_index >= vec.len(raw) { return false; }
+        if raw[raw_index] != segment.value { return false; }
+        return match_segments(segments, raw, segment_index + 1, raw_index + 1,
+            params);
+    }
+    if segment.kind == SEGMENT_PARAM {
+        if raw_index >= vec.len(raw) { return false; }
+        let saved = vec.len(params);
+        let value = decode_segment(raw[raw_index]);
+        vec.push(params, Param(name:segment.value, value:value));
+        if match_segments(segments, raw, segment_index + 1, raw_index + 1,
+            params) {
+            return true;
+        }
+        vec.resize(params, saved, Param(name:"", value:""));
+        return false;
+    }
+    // The last segment is a wildcard: it consumes every remaining raw segment.
+    vec.push(params, Param(
+        name:segment.value,
+        value:join_raw_segments(raw, raw_index)));
+    return true;
+}
+
+func route_matches(route Route, raw Vec[string], params Vec[Param]) bool throws Error {
+    return match_segments(route.segments, raw, 0, 0, params);
+}
+
+func find_route(r Router, method string, raw Vec[string]) option.Option[RouteHit] throws Error {
+    for route in r.routes {
+        if route.method != method { continue; }
+        let params = vec.empty[Param]();
+        if route_matches(route, raw, params) {
+            return option.Option[RouteHit].Some(RouteHit(
+                pattern:route.pattern, params:params, route:route));
+        }
+    }
+    return option.Option[RouteHit].None;
+}
+
+// find_dispatch_route applies the auto_head fallback: a HEAD request with no
+// explicit HEAD route reuses the GET route. The caller detects the fallback
+// by comparing hit.route.method with the request method.
+func find_dispatch_route(
+    r Router,
+    method string,
+    raw Vec[string]) option.Option[RouteHit] throws Error {
+    switch find_route(r, method, raw) {
+        case option.Option.Some(hit):
+            return option.Option[RouteHit].Some(hit);
+        case option.Option.None:
+            if method == "HEAD" && r.config.auto_head {
+                return find_route(r, "GET", raw);
+            }
+            return option.Option[RouteHit].None;
+    }
+}
+
+func push_unique(values Vec[string], value string) {
+    for item in values {
+        if item == value { return; }
+    }
+    vec.push(values, value);
+}
+
+func sort_strings(values Vec[string]) {
+    let count = vec.len(values);
+    for var index usize = 1; index < count; index += 1 {
+        let current = values[index];
+        var position = index;
+        for position > 0 && current < values[position - 1] {
+            values[position] = values[position - 1];
+            position -= 1;
+        }
+        values[position] = current;
+    }
+}
+
+func collect_allowed(r Router, raw Vec[string]) Vec[string] throws Error {
+    let out = vec.empty[string]();
+    var saw_get = false;
+    for route in r.routes {
+        let params = vec.empty[Param]();
+        if !route_matches(route, raw, params) { continue; }
+        push_unique(out, route.method);
+        if route.method == "GET" { saw_get = true; }
+    }
+    if r.config.auto_head && saw_get { push_unique(out, "HEAD"); }
+    if r.config.auto_options && vec.len(out) != 0 {
+        push_unique(out, "OPTIONS");
+    }
+    sort_strings(out);
+    return out;
+}
+
+func segments_less(left Vec[Segment], right Vec[Segment]) bool {
+    let left_length = vec.len(left);
+    let right_length = vec.len(right);
+    var index usize = 0;
+    for index < left_length && index < right_length {
+        if left[index].kind != right[index].kind {
+            return left[index].kind < right[index].kind;
+        }
+        index += 1;
+    }
+    return left_length < right_length;
+}
+
+func same_structure(left Vec[Segment], right Vec[Segment]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index].kind != right[index].kind { return false; }
+        if left[index].kind == SEGMENT_STATIC &&
+           left[index].value != right[index].value {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+
+func reason_text(status i32) string {
+    switch status {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 304: return "Not Modified";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
+        case 418: return "I'm a Teapot";
+        case 500: return "Internal Server Error";
+        default: return "";
+    }
+}
+
+// text_response builds a complete HTTP/1.1 response with a plain-text
+// Content-Type. The reason phrase follows reason_text and is empty for an
+// unknown status.
+pub func text_response(status i32, body string) http.Response {
+    let headers = vec.empty[http.Header]();
+    vec.push(headers,
+        http.text_header("Content-Type", "text/plain; charset=utf-8"));
+    return http.Response(
+        version:"HTTP/1.1",
+        status:status,
+        reason:text.bytes(reason_text(status)),
+        headers:headers,
+        body:text.bytes(body),
+        trailers:vec.empty[http.Header]());
+}
+
+pub func response_add_header(
+    resp inout http.Response,
+    name string,
+    value string) {
+    vec.push(resp.headers, http.text_header(name, value));
+}
+
+pub func join_methods(allowed Vec[string]) string {
+    return text.join(allowed, ", ");
+}
+
+pub func param(ctx Context, name string) option.Option[string] {
+    for item in ctx.params {
+        if item.name == name {
+            return option.Option[string].Some(item.value);
+        }
+    }
+    return option.Option[string].None;
+}
+
+// ---------------------------------------------------------------------------
+// Default fallbacks
+
+func default_not_found(ctx Context) http.Response throws http.Error {
+    return text_response(404, "Not Found");
+}
+
+func default_method_not_allowed(
+    ctx Context,
+    allowed Vec[string]) http.Response throws http.Error {
+    var resp = text_response(405, "Method Not Allowed");
+    response_add_header(inout resp, "Allow", join_methods(allowed));
+    return resp;
+}
+
+// ---------------------------------------------------------------------------
+// Router construction and registration
+
+pub func new_router() Router {
+    return new_router_with(default_config());
+}
+
+pub func new_router_with(config Config) Router {
+    return Router(
+        config:config,
+        routes:vec.empty[Route](),
+        middleware:vec.empty[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error](),
+        not_found:default_not_found,
+        method_not_allowed:default_method_not_allowed);
+}
+
+// use_middleware installs one global middleware. Middleware runs outermost
+// first: the first call is the outermost wrapper.
+pub func use_middleware(
+    r inout Router,
+    middleware func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error) {
+    vec.push(r.middleware, middleware);
+}
+
+// use_middlewares installs global middleware in Vec order.
+pub func use_middlewares(
+    r inout Router,
+    middlewares Vec[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error]) {
+    for middleware in middlewares { vec.push(r.middleware, middleware); }
+}
+
+func insert_route_sorted(routes Vec[Route], route Route) {
+    var position usize = 0;
+    for position < vec.len(routes) &&
+        !segments_less(route.segments, routes[position].segments) {
+        position += 1;
+    }
+    vec.insert(routes, position, route);
+}
+
+func add_route_full(
+    r inout Router,
+    method string,
+    pattern string,
+    handler func(Context) http.Response throws http.Error,
+    middleware Vec[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error]) throws Error {
+    let checked_method = validate_method(method);
+    let prepared = prepare_pattern(pattern, r.config.ignore_trailing_slash);
+    let segments = parse_pattern(prepared);
+    for route in r.routes {
+        if route.method == checked_method &&
+           same_structure(route.segments, segments) {
+            throw Error.DuplicateRoute;
+        }
+    }
+    insert_route_sorted(r.routes, Route(
+        method:checked_method,
+        pattern:prepared,
+        segments:segments,
+        handler:handler,
+        middleware:middleware));
+}
+
+pub func add_route(
+    r inout Router,
+    method string,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route_full(inout r, method, pattern, handler,
+        vec.empty[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error]());
+}
+
+pub func get(
+    r inout Router,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route(inout r, "GET", pattern, handler);
+}
+
+pub func post(
+    r inout Router,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route(inout r, "POST", pattern, handler);
+}
+
+pub func put(
+    r inout Router,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route(inout r, "PUT", pattern, handler);
+}
+
+pub func patch(
+    r inout Router,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route(inout r, "PATCH", pattern, handler);
+}
+
+pub func delete(
+    r inout Router,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route(inout r, "DELETE", pattern, handler);
+}
+
+pub func head(
+    r inout Router,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route(inout r, "HEAD", pattern, handler);
+}
+
+pub func options(
+    r inout Router,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    add_route(inout r, "OPTIONS", pattern, handler);
+}
+
+pub func set_not_found(
+    r inout Router,
+    handler func(Context) http.Response throws http.Error) {
+    r.not_found = handler;
+}
+
+pub func set_method_not_allowed(
+    r inout Router,
+    handler func(Context, Vec[string]) http.Response throws http.Error) {
+    r.method_not_allowed = handler;
+}
+
+// ---------------------------------------------------------------------------
+// Route groups
+
+pub func group(prefix string) Group throws Error {
+    let normalized = prepare_prefix(prefix);
+    return Group(
+        prefix:normalized,
+        middleware:vec.empty[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error](),
+        routes:vec.empty[GroupRoute](),
+        groups:vec.empty[Group]());
+}
+
+// group_child creates a nested group. The child's prefix is relative to the
+// parent and is joined when the parent is mounted; the child shares the
+// parent's group tree through the returned handle.
+pub func group_child(g inout Group, prefix string) Group throws Error {
+    let child = group(prefix);
+    vec.push(g.groups, child);
+    return child;
+}
+
+pub func group_use(
+    g inout Group,
+    middleware func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error) {
+    vec.push(g.middleware, middleware);
+}
+
+pub func group_add(
+    g inout Group,
+    method string,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    let checked_method = validate_method(method);
+    let prepared = prepare_pattern(pattern, false);
+    parse_pattern(prepared);
+    vec.push(g.routes, GroupRoute(
+        method:checked_method, pattern:prepared, handler:handler));
+}
+
+pub func group_get(
+    g inout Group,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    group_add(inout g, "GET", pattern, handler);
+}
+
+pub func group_post(
+    g inout Group,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    group_add(inout g, "POST", pattern, handler);
+}
+
+pub func group_put(
+    g inout Group,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    group_add(inout g, "PUT", pattern, handler);
+}
+
+pub func group_patch(
+    g inout Group,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    group_add(inout g, "PATCH", pattern, handler);
+}
+
+pub func group_delete(
+    g inout Group,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    group_add(inout g, "DELETE", pattern, handler);
+}
+
+pub func group_head(
+    g inout Group,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    group_add(inout g, "HEAD", pattern, handler);
+}
+
+pub func group_options(
+    g inout Group,
+    pattern string,
+    handler func(Context) http.Response throws http.Error) throws Error {
+    group_add(inout g, "OPTIONS", pattern, handler);
+}
+
+func mount_group_into(
+    r inout Router,
+    g Group,
+    parent_prefix string,
+    parent_middleware Vec[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error]) throws Error {
+    let prefix = join_prefix(parent_prefix, g.prefix);
+    let middleware = vec.empty[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error]();
+    for item in parent_middleware { vec.push(middleware, item); }
+    for item in g.middleware { vec.push(middleware, item); }
+    for route in g.routes {
+        add_route_full(inout r, route.method,
+            join_prefix(prefix, route.pattern), route.handler, middleware);
+    }
+    for child in g.groups {
+        mount_group_into(inout r, child, prefix, middleware);
+    }
+}
+
+// mount_group flattens and validates the whole group into a staging router
+// first, then checks every staged route against the existing table, and only
+// then merges. A failed mount therefore leaves r unchanged.
+pub func mount_group(r inout Router, g Group) throws Error {
+    var staged = new_router_with(r.config);
+    mount_group_into(inout staged, g, "",
+        vec.empty[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error]());
+    for route in staged.routes {
+        for existing in r.routes {
+            if existing.method == route.method &&
+               same_structure(existing.segments, route.segments) {
+                throw Error.DuplicateRoute;
+            }
+        }
+    }
+    for route in staged.routes {
+        insert_route_sorted(r.routes, route);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Matching and dispatch
+
+pub func match_target(
+    r Router,
+    method string,
+    target string) MatchResult throws Error {
+    let checked_method = validate_method(method);
+    let parsed = split_target(target);
+    let raw = split_path(parsed.path, r.config.ignore_trailing_slash);
+    switch find_dispatch_route(r, checked_method, raw) {
+        case option.Option.Some(hit):
+            return MatchResult.Found(RouteMatch(
+                pattern:hit.pattern, params:hit.params));
+        case option.Option.None:
+            break;
+    }
+    let allowed = collect_allowed(r, raw);
+    if vec.len(allowed) == 0 { return MatchResult.NotFound; }
+    return MatchResult.MethodNotAllowed(allowed);
+}
+
+func run_chain(
+    middlewares Vec[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error],
+    index usize,
+    ctx Context,
+    handler func(Context) http.Response throws http.Error) http.Response throws http.Error {
+    if index >= vec.len(middlewares) {
+        return handler(ctx);
+    }
+    let middleware = middlewares[index];
+    let next_index = index + 1;
+    let next = func(inner Context) http.Response throws http.Error {
+        return run_chain(middlewares, next_index, inner, handler);
+    };
+    return middleware(ctx, next);
+}
+
+func execute(
+    r Router,
+    hit RouteHit,
+    request http.Request,
+    target Target) http.Response throws http.Error {
+    let ctx = Context(
+        request:request,
+        params:hit.params,
+        route_pattern:hit.pattern,
+        path:target.path,
+        raw_query:target.raw_query);
+    let middlewares = vec.empty[func(Context, func(Context) http.Response throws http.Error) http.Response throws http.Error]();
+    for middleware in r.middleware { vec.push(middlewares, middleware); }
+    for middleware in hit.route.middleware { vec.push(middlewares, middleware); }
+    return run_chain(middlewares, 0, ctx, hit.route.handler);
+}
+
+// head_body_stripped returns a HEAD response with an empty body while leaving
+// status and headers (including a handler-supplied Content-Length) untouched.
+func head_body_stripped(method string, resp http.Response) http.Response {
+    if method != "HEAD" { return resp; }
+    var out = resp;
+    out.body = vec.empty[u8]();
+    return out;
+}
+
+pub func dispatch(r Router, req http.Request) http.Response throws http.Error {
+    var target = Target(path:"", raw_query:"");
+    var raw = vec.empty[string]();
+    try {
+        target = split_target(req.target);
+        raw = split_path(target.path, r.config.ignore_trailing_slash);
+    } catch error Error {
+        return head_body_stripped(req.method, text_response(400, "Bad Request"));
+    }
+    var method = req.method;
+    try {
+        method = validate_method(req.method);
+    } catch error Error {
+        return head_body_stripped(req.method, text_response(400, "Bad Request"));
+    }
+    var hit = option.Option[RouteHit].None;
+    try {
+        hit = find_dispatch_route(r, method, raw);
+    } catch error Error {
+        return head_body_stripped(req.method, text_response(400, "Bad Request"));
+    }
+    switch hit {
+        case option.Option.Some(found):
+            return head_body_stripped(req.method,
+                execute(r, found, req, target));
+        case option.Option.None:
+            break;
+    }
+    var allowed = vec.empty[string]();
+    try {
+        allowed = collect_allowed(r, raw);
+    } catch error Error {
+        return head_body_stripped(req.method, text_response(400, "Bad Request"));
+    }
+    if vec.len(allowed) == 0 {
+        return head_body_stripped(req.method, r.not_found(Context(
+            request:req,
+            params:vec.empty[Param](),
+            route_pattern:"",
+            path:target.path,
+            raw_query:target.raw_query)));
+    }
+    if method == "OPTIONS" && r.config.auto_options {
+        var resp = text_response(204, "");
+        response_add_header(inout resp, "Allow", join_methods(allowed));
+        return head_body_stripped(req.method, resp);
+    }
+    return head_body_stripped(req.method, r.method_not_allowed(Context(
+        request:req,
+        params:vec.empty[Param](),
+        route_pattern:"",
+        path:target.path,
+        raw_query:target.raw_query), allowed));
+}
+
+// as_handler adapts a router to the std/http_server handler type.
+pub func as_handler(
+    r Router) (func(http.Request) http.Response throws http.Error) {
+    return func(request http.Request) http.Response throws http.Error {
+        return dispatch(r, request);
+    };
+}
