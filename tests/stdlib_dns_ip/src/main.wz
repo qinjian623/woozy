@@ -1,0 +1,1164 @@
+// Behaviour checks for std/ip and std/dns.
+//
+// The IP vectors cover strict IPv4 parsing, RFC 5952 IPv6 canonical
+// formatting (including the single-zero-group rule, longest-run tie breaking
+// and IPv4-mapped addresses), IPv4/IPv6 embedded suffixes, CIDR validation,
+// prefix 0/32/128 subnet edges, conversions and address classification.
+//
+// The DNS vectors cover exact RFC 1035 query wire bytes, name encoding and
+// decoding, a real compressed response packet with c0 0c pointers in owner
+// names and inside CNAME, MX, NS and SRV RDATA, A/AAAA/CNAME/MX/TXT/SRV RDATA
+// helpers, full message encode/decode round-trips and the DoS rejections for
+// pointer loops, forward/out-of-bounds pointers, reserved label bits,
+// oversized labels and names, truncated packets, trailing bytes and oversized
+// section counts. main returns 0 only when every check passes.
+package app;
+
+import "std/dns" as dns;
+import "std/hex" as hex;
+import "std/io" as io;
+import "std/ip" as ip;
+import "std/option" as option;
+import "std/os" as os;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const REAL_RESPONSE_HEX string =
+    "abcd81800001000300010002076578616d706c6503636f6d0000010001c00c000500010000012c000603777777c00cc029000100010000012c0004c0000201c00c000f00010000012c0009000a046d61696cc00cc00c000200010000012c0006036e7331c00cc060001c00010000012c001020010db8000000000000000000000001045f736970045f746370c00c002100010000012c000c000100021f9003736970c00c";
+
+// ---------------------------------------------------------------------------
+// Output and assertions
+// ---------------------------------------------------------------------------
+
+func say(value string) {
+    try {
+        io.println(value);
+    } catch error os.Error {}
+}
+
+func check(failures inout usize, name string, condition bool) {
+    if condition { return; }
+    say("FAIL " + name);
+    failures += 1;
+}
+
+func check_text(failures inout usize, name string, actual string, expected string) {
+    if actual == expected { return; }
+    say("FAIL " + name + ": got [" + actual + "] want [" + expected + "]");
+    failures += 1;
+}
+
+func check_i32(failures inout usize, name string, actual i32, expected i32) {
+    if actual == expected { return; }
+    say("FAIL " + name);
+    failures += 1;
+}
+
+func hb(value string) Vec[u8] {
+    try {
+        return hex.decode(value);
+    } catch error hex.Error {
+        return vec.empty[u8]();
+    }
+}
+
+func same_bytes(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func concat_bytes(left Vec[u8], right Vec[u8]) Vec[u8] {
+    let out = vec.empty[u8]();
+    for value in left { vec.push(out,value); }
+    for value in right { vec.push(out,value); }
+    return out;
+}
+
+func prefix_bytes(data Vec[u8], count usize) Vec[u8] {
+    let out = vec.make[u8](count,0);
+    for var index usize = 0; index < count; index += 1 {
+        out[index] = data[index];
+    }
+    return out;
+}
+
+// Build a backward-only pointer chain with `nodes` pointer records. The first
+// pointer is at offset 2 and points at the root byte at offset 0; every later
+// pointer points at its immediate predecessor. Following the chain from the
+// final pointer therefore needs exactly `nodes` jumps.
+func pointer_chain(nodes usize) Vec[u8] {
+    let out = vec.empty[u8]();
+    vec.push(out,0);
+    vec.push(out,0);
+    for var node usize = 1; node <= nodes; node += 1 {
+        let target = (node - 1) * 2;
+        vec.push(out,u8(0xc0 | u8((target >> 8) & 0x3f)));
+        vec.push(out,u8(target & 0xff));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// IP status helpers
+// ---------------------------------------------------------------------------
+
+// 1 InvalidAddress, 2 InvalidPrefix.
+func ip_code(value ip.Error) i32 {
+    switch value {
+        case ip.Error.InvalidAddress: return 1;
+        case ip.Error.InvalidPrefix: return 2;
+    }
+}
+
+func v4_status(value string) i32 {
+    try {
+        let parsed = ip.parse_v4(value);
+        return 0;
+    } catch error ip.Error {
+        return ip_code(error);
+    }
+}
+
+func v6_status(value string) i32 {
+    try {
+        let parsed = ip.parse_v6(value);
+        return 0;
+    } catch error ip.Error {
+        return ip_code(error);
+    }
+}
+
+func cidr_status(value string) i32 {
+    try {
+        let parsed = ip.parse_cidr(value);
+        return 0;
+    } catch error ip.Error {
+        return ip_code(error);
+    }
+}
+
+func v4_text(value string) string {
+    try {
+        return ip.format_v4(ip.parse_v4(value));
+    } catch error ip.Error {
+        return "!";
+    }
+}
+
+func v6_text(value string) string {
+    try {
+        return ip.format_v6(ip.parse_v6(value));
+    } catch error ip.Error {
+        return "!";
+    }
+}
+
+func addr_text(value string) string {
+    try {
+        return ip.format_addr(ip.parse_addr(value));
+    } catch error ip.Error {
+        return "!";
+    }
+}
+
+func cidr_text(value string) string {
+    try {
+        return ip.format_cidr(ip.parse_cidr(value));
+    } catch error ip.Error {
+        return "!";
+    }
+}
+
+func network_text(value string) string {
+    try {
+        return ip.format_addr(ip.cidr_network(ip.parse_cidr(value)));
+    } catch error ip.Error {
+        return "!";
+    }
+}
+
+func broadcast_text(value string) string {
+    try {
+        let net = ip.parse_cidr(value);
+        switch ip.cidr_broadcast_v4(net) {
+            case option.Option.Some(addr): return ip.format_v4(addr);
+            case option.Option.None: return "none";
+        }
+    } catch error ip.Error {
+        return "!";
+    }
+}
+
+func contains_text(net_value string, addr_value string) bool {
+    try {
+        return ip.cidr_contains(ip.parse_cidr(net_value),ip.parse_addr(addr_value));
+    } catch error ip.Error {
+        return false;
+    }
+}
+
+func cidr_new_status(addr ip.IpAddr, prefix u8) i32 {
+    try {
+        let net = ip.cidr_new(addr,prefix);
+        return 0;
+    } catch error ip.Error {
+        return ip_code(error);
+    }
+}
+
+func broadcast_is_none(net ip.Cidr) bool {
+    switch ip.cidr_broadcast_v4(net) {
+        case option.Option.Some(_): return false;
+        case option.Option.None: return true;
+    }
+}
+
+func v4_bytes_status(data Vec[u8]) i32 {
+    try {
+        let parsed = ip.bytes_to_v4(data);
+        return 0;
+    } catch error ip.Error {
+        return ip_code(error);
+    }
+}
+
+func v6_bytes_status(data Vec[u8]) i32 {
+    try {
+        let parsed = ip.bytes_to_v6(data);
+        return 0;
+    } catch error ip.Error {
+        return ip_code(error);
+    }
+}
+
+func is_loopback_text(value string) bool {
+    try { return ip.is_loopback(ip.parse_addr(value)); }
+    catch error ip.Error { return false; }
+}
+
+func is_unspecified_text(value string) bool {
+    try { return ip.is_unspecified(ip.parse_addr(value)); }
+    catch error ip.Error { return false; }
+}
+
+func is_private_text(value string) bool {
+    try { return ip.is_private(ip.parse_addr(value)); }
+    catch error ip.Error { return false; }
+}
+
+func is_link_local_text(value string) bool {
+    try { return ip.is_link_local(ip.parse_addr(value)); }
+    catch error ip.Error { return false; }
+}
+
+func is_multicast_text(value string) bool {
+    try { return ip.is_multicast(ip.parse_addr(value)); }
+    catch error ip.Error { return false; }
+}
+
+func equals_text(left string, right string) bool {
+    try {
+        return ip.equals(ip.parse_addr(left),ip.parse_addr(right));
+    } catch error ip.Error {
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNS status helpers
+// ---------------------------------------------------------------------------
+
+// 1 UnexpectedEof, 2 TrailingBytes, 3 InvalidName, 4 LabelTooLong,
+// 5 NameTooLong, 6 InvalidPointer, 7 PointerLoop, 8 InvalidRdata,
+// 9 LimitExceeded, 10 InvalidUtf8.
+func dns_code(value dns.Error) i32 {
+    switch value {
+        case dns.Error.UnexpectedEof: return 1;
+        case dns.Error.TrailingBytes: return 2;
+        case dns.Error.InvalidName: return 3;
+        case dns.Error.LabelTooLong: return 4;
+        case dns.Error.NameTooLong: return 5;
+        case dns.Error.InvalidPointer: return 6;
+        case dns.Error.PointerLoop: return 7;
+        case dns.Error.InvalidRdata: return 8;
+        case dns.Error.LimitExceeded: return 9;
+        case dns.Error.InvalidUtf8: return 10;
+    }
+}
+
+func encode_name_status(value string) i32 {
+    try {
+        let encoded = dns.encode_name(value);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func name_hex(value string) string {
+    try {
+        return hex.encode(dns.encode_name(value));
+    } catch error dns.Error {
+        return "!";
+    }
+}
+
+func name_status(packet Vec[u8], offset usize) i32 {
+    try {
+        let decoded = dns.decode_name(packet,offset);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func name_text(packet Vec[u8], offset usize) string {
+    try {
+        return dns.decode_name(packet,offset).name;
+    } catch error dns.Error {
+        return "!";
+    }
+}
+
+func name_next(packet Vec[u8], offset usize) usize {
+    try {
+        return dns.decode_name(packet,offset).next_offset;
+    } catch error dns.Error {
+        return 0;
+    }
+}
+
+func message_status(packet Vec[u8]) i32 {
+    try {
+        let decoded = dns.decode_message(packet);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func message_bytes(value dns.Message) Vec[u8] {
+    try {
+        return dns.encode_message(value);
+    } catch error dns.Error {
+        return vec.empty[u8]();
+    }
+}
+
+func encode_message_status(value dns.Message) i32 {
+    try {
+        let encoded = dns.encode_message(value);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func rdata_a_status(value Vec[u8]) i32 {
+    try {
+        let parsed = dns.parse_rdata_a(value);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func rdata_aaaa_status(value Vec[u8]) i32 {
+    try {
+        let parsed = dns.parse_rdata_aaaa(value);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func rdata_txt_status(value Vec[u8]) i32 {
+    try {
+        let parsed = dns.parse_rdata_txt(value);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func rdata_name_status(packet Vec[u8], offset usize, length usize) i32 {
+    try {
+        let parsed = dns.parse_rdata_name(packet,offset,length);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func mx_status(packet Vec[u8], record dns.Record) i32 {
+    try {
+        let parsed = dns.parse_rdata_mx(packet,record);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func srv_status(packet Vec[u8], record dns.Record) i32 {
+    try {
+        let parsed = dns.parse_rdata_srv(packet,record);
+        return 0;
+    } catch error dns.Error {
+        return dns_code(error);
+    }
+}
+
+func name_bytes(value string) Vec[u8] {
+    try {
+        return dns.encode_name(value);
+    } catch error dns.Error {
+        return vec.empty[u8]();
+    }
+}
+
+func record_name_text(packet Vec[u8], rdata Vec[u8]) string {
+    try {
+        return dns.decode_record_name(packet,rdata);
+    } catch error dns.Error {
+        return "!";
+    }
+}
+
+func mx_exchange_text(packet Vec[u8], record dns.Record) string {
+    try {
+        return dns.parse_rdata_mx(packet,record).exchange;
+    } catch error dns.Error {
+        return "!";
+    }
+}
+
+func srv_target_text(packet Vec[u8], record dns.Record) string {
+    try {
+        return dns.parse_rdata_srv(packet,record).target;
+    } catch error dns.Error {
+        return "!";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPv4
+// ---------------------------------------------------------------------------
+
+func check_ipv4(failures inout usize) {
+    check_text(inout failures,"v4-format-basic",v4_text("192.0.2.1"),"192.0.2.1");
+    check_text(inout failures,"v4-format-zero",v4_text("0.0.0.0"),"0.0.0.0");
+    check_text(inout failures,"v4-format-max",v4_text("255.255.255.255"),"255.255.255.255");
+    check_text(inout failures,"v4-format-loopback",v4_text("127.0.0.1"),"127.0.0.1");
+    check_text(inout failures,"v4-format-leading-single-zero",v4_text("0.1.2.3"),"0.1.2.3");
+
+    let invalid = ["01.2.3.4","00.0.0.0","1.2.3.004","256.0.0.1",
+        "1.2.3","1.2.3.4.5","1..3.4",".1.2.3.4","1.2.3.4.",
+        " 1.2.3.4","1.2.3.4 ","1.2.3.-1","1.2.3.4a","1.2.3.4\n",
+        "\u{0661}.2.3.4","1.2.3.4/24"];
+    for value in invalid {
+        check_i32(inout failures,"v4-reject:" + value,v4_status(value),1);
+    }
+    check_i32(inout failures,"v4-empty",v4_status(""),1);
+    check_i32(inout failures,"v4-double-leading-zero",v4_status("00.0.0.1"),1);
+}
+
+// ---------------------------------------------------------------------------
+// IPv6
+// ---------------------------------------------------------------------------
+
+func check_ipv6(failures inout usize) {
+    check_text(inout failures,"v6-rfc5952-vector",
+        v6_text("2001:0db8:0000:0000:0000:ff00:0042:8329"),
+        "2001:db8::ff00:42:8329");
+    check_text(inout failures,"v6-single-zero-not-compressed",
+        v6_text("2001:db8:0:1:1:1:1:1"),"2001:db8:0:1:1:1:1:1");
+    check_text(inout failures,"v6-longest-run",
+        v6_text("2001:0:0:1:0:0:0:1"),"2001:0:0:1::1");
+    check_text(inout failures,"v6-tie-first-run",
+        v6_text("2001:db8:0:0:1:0:0:1"),"2001:db8::1:0:0:1");
+    check_text(inout failures,"v6-unspecified",v6_text("::"),"::");
+    check_text(inout failures,"v6-loopback",v6_text("::1"),"::1");
+    check_text(inout failures,"v6-trailing-compression",v6_text("1::"),"1::");
+    check_text(inout failures,"v6-single-zero-at-start",
+        v6_text("0:1:2:3:4:5:6:7"),"0:1:2:3:4:5:6:7");
+    check_text(inout failures,"v6-mapped-dotted",
+        v6_text("::ffff:192.0.2.1"),"::ffff:192.0.2.1");
+    check_text(inout failures,"v6-nat64-embedded-v4",
+        v6_text("64:ff9b::192.0.2.33"),"64:ff9b::c000:221");
+    check_text(inout failures,"v6-full",
+        v6_text("1:2:3:4:5:6:7:8"),"1:2:3:4:5:6:7:8");
+    check_text(inout failures,"v6-strip-leading-zeroes",
+        v6_text("0001:0002:0003:0004:0005:0006:0007:0008"),
+        "1:2:3:4:5:6:7:8");
+    check_text(inout failures,"v6-lowercase",
+        v6_text("ABCD:EF01:2345:6789:ABCD:EF01:2345:6789"),
+        "abcd:ef01:2345:6789:abcd:ef01:2345:6789");
+    check_text(inout failures,"v6-link-local",v6_text("fe80::1"),"fe80::1");
+    check_text(inout failures,"v6-end-run",v6_text("2001:db8::"),"2001:db8::");
+    check_text(inout failures,"v6-nonmapped-v4-suffix",
+        v6_text("::ffff:0:192.0.2.1"),"::ffff:0:c000:201");
+    check_text(inout failures,"v6-full-v4-suffix",
+        v6_text("1:2:3:4:5:6:192.0.2.1"),"1:2:3:4:5:6:c000:201");
+    check_text(inout failures,"v6-compatible-v4",
+        v6_text("::192.0.2.1"),"::c000:201");
+    check_text(inout failures,"v6-one-zero-group-via-compression",
+        v6_text("1:2:3:4:5:6:7::"),"1:2:3:4:5:6:7:0");
+    check_text(inout failures,"v6-two-zero-groups-via-compression",
+        v6_text("1:2:3:4:5:6::"),"1:2:3:4:5:6::");
+    check_text(inout failures,"v6-parse-addr",addr_text("::ffff:192.0.2.1"),
+        "::ffff:192.0.2.1");
+
+    let invalid = ["1::2::3",":::",":1:2:3:4:5:6:7","1:2:3:4:5:6:7:",
+        "1:2:3:4:5:6:7","1:2:3:4:5:6:7:8:9","12345::","gggg::",
+        "1:2:3:4:5:6:7:8::","::ffff:192.0.2.256","::ffff:192.0.2",
+        "::ffff:1.2.3.04","1.2.3.4::","::ffff:192.0.2.1:5","",
+        "1:2:3:4:5:6:7:8:","1::2::3::4"];
+    for value in invalid {
+        check_i32(inout failures,"v6-reject:" + value,v6_status(value),1);
+    }
+    check_i32(inout failures,"v6-reject-empty",v6_status(""),1);
+}
+
+// ---------------------------------------------------------------------------
+// CIDR, conversions and classification
+// ---------------------------------------------------------------------------
+
+func check_cidr(failures inout usize) {
+    check_text(inout failures,"cidr-v4-format",
+        cidr_text("192.168.1.130/24"),"192.168.1.130/24");
+    check_text(inout failures,"cidr-v4-network",
+        network_text("192.168.1.130/24"),"192.168.1.0");
+    check_text(inout failures,"cidr-v4-broadcast",
+        broadcast_text("192.168.1.130/24"),"192.168.1.255");
+    check(inout failures,"cidr-v4-contains-inside",
+        contains_text("192.168.1.0/24","192.168.1.200"));
+    check(inout failures,"cidr-v4-contains-outside",
+        !contains_text("192.168.1.0/24","192.168.2.1"));
+    check(inout failures,"cidr-v4-family-mismatch",
+        !contains_text("192.168.1.0/24","::1"));
+
+    check_text(inout failures,"cidr-v4-zero-network",
+        network_text("203.0.113.9/0"),"0.0.0.0");
+    check_text(inout failures,"cidr-v4-zero-broadcast",
+        broadcast_text("203.0.113.9/0"),"255.255.255.255");
+    check(inout failures,"cidr-v4-zero-contains",
+        contains_text("0.0.0.0/0","255.255.255.255"));
+    check(inout failures,"cidr-v4-zero-not-v6",
+        !contains_text("0.0.0.0/0","::1"));
+    check_text(inout failures,"cidr-v4-1-network",
+        network_text("200.1.2.3/1"),"128.0.0.0");
+    check(inout failures,"cidr-v4-1-contains",
+        contains_text("128.0.0.0/1","200.1.1.1"));
+    check(inout failures,"cidr-v4-1-rejects",
+        !contains_text("128.0.0.0/1","127.0.0.1"));
+    check_text(inout failures,"cidr-v4-31-network",
+        network_text("192.0.2.6/31"),"192.0.2.6");
+    check_text(inout failures,"cidr-v4-31-broadcast",
+        broadcast_text("192.0.2.6/31"),"192.0.2.7");
+
+    check_text(inout failures,"cidr-v4-host-network",
+        network_text("192.0.2.7/32"),"192.0.2.7");
+    check_text(inout failures,"cidr-v4-host-broadcast",
+        broadcast_text("192.0.2.7/32"),"192.0.2.7");
+    check(inout failures,"cidr-v4-host-contains-self",
+        contains_text("192.0.2.7/32","192.0.2.7"));
+    check(inout failures,"cidr-v4-host-rejects-neighbour",
+        !contains_text("192.0.2.7/32","192.0.2.8"));
+
+    check_text(inout failures,"cidr-v6-zero-network",
+        network_text("2001:db8::1/0"),"::");
+    check(inout failures,"cidr-v6-zero-contains",
+        contains_text("::/0","ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+    check(inout failures,"cidr-v6-zero-not-v4",
+        !contains_text("::/0","192.0.2.1"));
+    check_text(inout failures,"cidr-v6-host-network",
+        network_text("2001:db8::dead/128"),"2001:db8::dead");
+    check(inout failures,"cidr-v6-host-contains",
+        contains_text("2001:db8::dead/128","2001:db8::dead"));
+    check(inout failures,"cidr-v6-host-rejects-neighbour",
+        !contains_text("2001:db8::dead/128","2001:db8::deaf"));
+    check_text(inout failures,"cidr-v6-64-network",
+        network_text("2001:db8:abcd:1234::1/64"),
+        "2001:db8:abcd:1234::");
+    check_text(inout failures,"cidr-v6-60-network",
+        network_text("2001:db8:abcd:1234::1/60"),
+        "2001:db8:abcd:1230::");
+    check_text(inout failures,"cidr-v6-1-network",
+        network_text("c000::1/1"),"8000::");
+    check(inout failures,"cidr-v6-1-contains",
+        contains_text("8000::/1","9fff::1"));
+    check(inout failures,"cidr-v6-1-rejects",
+        !contains_text("8000::/1","7fff::1"));
+
+    check_text(inout failures,"cidr-v6-broadcast-none",
+        broadcast_text("2001:db8::/32"),"none");
+    check_text(inout failures,"cidr-v4-broadcast-v6-none",
+        broadcast_text("::/0"),"none");
+
+    let valid = ["0.0.0.0/0","255.255.255.255/32","::/0","::1/128",
+        "2001:db8::/32","10.0.0.0/8"];
+    for value in valid {
+        check_i32(inout failures,"cidr-valid:" + value,cidr_status(value),0);
+    }
+    let invalid = ["1.2.3.4","1.2.3.4/","/24","1.2.3.4/33",
+        "1.2.3.4/-1","1.2.3.4/08","1.2.3.4/8/9","1.2.3.4/abc",
+        "::/129","1.2.3.4/ 8","1.2.3.4/+8","::1/0128","1.2.3.4/032"];
+    for value in invalid {
+        check_i32(inout failures,"cidr-reject:" + value,cidr_status(value),2);
+    }
+    check_i32(inout failures,"cidr-empty",cidr_status(""),2);
+
+    try {
+        let v4 = ip.parse_addr("192.0.2.1");
+        let v6 = ip.parse_addr("2001:db8::1");
+        let v4_33 = ip.Cidr(addr:v4,prefix:33);
+        let v4_64 = ip.Cidr(addr:v4,prefix:64);
+        let v6_129 = ip.Cidr(addr:v6,prefix:129);
+        let v6_144 = ip.Cidr(addr:v6,prefix:144);
+        check(inout failures,"cidr-invalid-v4-33",!ip.cidr_is_valid(v4_33));
+        check(inout failures,"cidr-invalid-v4-64",!ip.cidr_is_valid(v4_64));
+        check(inout failures,"cidr-invalid-v6-129",!ip.cidr_is_valid(v6_129));
+        check(inout failures,"cidr-invalid-v6-144",!ip.cidr_is_valid(v6_144));
+        check(inout failures,"cidr-invalid-v4-33-contains",
+            !ip.cidr_contains(v4_33,v4));
+        check(inout failures,"cidr-invalid-v4-64-contains",
+            !ip.cidr_contains(v4_64,v4));
+        check(inout failures,"cidr-invalid-v6-129-contains",
+            !ip.cidr_contains(v6_129,v6));
+        check(inout failures,"cidr-invalid-v6-144-contains",
+            !ip.cidr_contains(v6_144,v6));
+        check(inout failures,"cidr-invalid-v4-33-broadcast",
+            broadcast_is_none(v4_33));
+        check(inout failures,"cidr-invalid-v4-64-broadcast",
+            broadcast_is_none(v4_64));
+        check(inout failures,"cidr-invalid-v6-broadcast",
+            broadcast_is_none(v6_144));
+        check_text(inout failures,"cidr-invalid-v4-33-network",
+            ip.format_addr(ip.cidr_network(v4_33)),"192.0.2.1");
+        check_text(inout failures,"cidr-invalid-v4-64-network",
+            ip.format_addr(ip.cidr_network(v4_64)),"192.0.2.1");
+        check_text(inout failures,"cidr-invalid-v6-129-network",
+            ip.format_addr(ip.cidr_network(v6_129)),"2001:db8::1");
+        check_text(inout failures,"cidr-invalid-v6-144-network",
+            ip.format_addr(ip.cidr_network(v6_144)),"2001:db8::1");
+        check_text(inout failures,"cidr-invalid-v4-33-format",
+            ip.format_cidr(v4_33),"192.0.2.1/33");
+        check_text(inout failures,"cidr-invalid-v6-144-format",
+            ip.format_cidr(v6_144),"2001:db8::1/144");
+        check_i32(inout failures,"cidr-new-v4-33",cidr_new_status(v4,33),2);
+        check_i32(inout failures,"cidr-new-v4-24",cidr_new_status(v4,24),0);
+        check_i32(inout failures,"cidr-new-v6-144",cidr_new_status(v6,144),2);
+        check_i32(inout failures,"cidr-new-v6-128",cidr_new_status(v6,128),0);
+    } catch error ip.Error {
+        check(inout failures,"cidr-invalid-direct-parse",false);
+    }
+}
+
+func check_conversions(failures inout usize) {
+    try {
+        let addr = ip.parse_v4("192.0.2.1");
+        check(inout failures,"v4-u32-value",ip.v4_to_u32(addr) == u32(0xc0000201));
+        check_text(inout failures,"v4-u32-roundtrip",
+            ip.format_v4(ip.u32_to_v4(ip.v4_to_u32(addr))),"192.0.2.1");
+        check_text(inout failures,"v4-bytes",
+            hex.encode(ip.v4_to_bytes(addr)),"c0000201");
+        check_text(inout failures,"v4-bytes-roundtrip",
+            ip.format_v4(ip.bytes_to_v4(hb("c0000201"))),"192.0.2.1");
+
+        let addr6 = ip.parse_v6("2001:db8::1");
+        check_text(inout failures,"v6-bytes",
+            hex.encode(ip.v6_to_bytes(addr6)),
+            "20010db8000000000000000000000001");
+        check_text(inout failures,"v6-bytes-roundtrip",
+            ip.format_v6(ip.bytes_to_v6(ip.v6_to_bytes(addr6))),
+            "2001:db8::1");
+
+        check(inout failures,"equals-same-v4",
+            ip.equals(ip.parse_addr("192.0.2.1"),ip.parse_addr("192.0.2.1")));
+        check(inout failures,"equals-different-v4",
+            !ip.equals(ip.parse_addr("192.0.2.1"),ip.parse_addr("192.0.2.2")));
+        check(inout failures,"equals-same-v6",
+            ip.equals(ip.parse_addr("2001:db8::1"),ip.parse_addr("2001:db8::1")));
+        check(inout failures,"equals-family-mismatch",
+            !ip.equals(ip.parse_addr("192.0.2.1"),ip.parse_addr("::ffff:192.0.2.1")));
+    } catch error ip.Error {
+        check(inout failures,"conversions-parse",false);
+    }
+    check_i32(inout failures,"v4-bytes-short",v4_bytes_status(hb("c00002")),1);
+    check_i32(inout failures,"v4-bytes-long",v4_bytes_status(hb("c000020100")),1);
+    check_i32(inout failures,"v6-bytes-short",v6_bytes_status(hb("20010db8")),1);
+    check_i32(inout failures,"v6-bytes-long",
+        v6_bytes_status(hb("20010db800000000000000000000000100")),1);
+    check(inout failures,"equals-v4-literal",equals_text("10.0.0.1","10.0.0.1"));
+    check(inout failures,"equals-v6-literal",
+        equals_text("2001:0db8::1","2001:db8:0:0:0:0:0:1"));
+}
+
+func check_classification(failures inout usize) {
+    check(inout failures,"loopback-v4",is_loopback_text("127.0.0.1"));
+    check(inout failures,"loopback-v4-high",is_loopback_text("127.255.255.255"));
+    check(inout failures,"loopback-v4-no",!is_loopback_text("128.0.0.1"));
+    check(inout failures,"loopback-v6",is_loopback_text("::1"));
+    check(inout failures,"loopback-v6-no",!is_loopback_text("::2"));
+    check(inout failures,"loopback-unspecified-no",!is_loopback_text("0.0.0.0"));
+
+    check(inout failures,"unspecified-v4",is_unspecified_text("0.0.0.0"));
+    check(inout failures,"unspecified-v4-no",!is_unspecified_text("0.0.0.1"));
+    check(inout failures,"unspecified-v6",is_unspecified_text("::"));
+    check(inout failures,"unspecified-v6-no",!is_unspecified_text("::1"));
+
+    check(inout failures,"private-10",is_private_text("10.1.2.3"));
+    check(inout failures,"private-172-low",is_private_text("172.16.0.1"));
+    check(inout failures,"private-172-high",is_private_text("172.31.255.255"));
+    check(inout failures,"private-172-outside",!is_private_text("172.32.0.1"));
+    check(inout failures,"private-192",is_private_text("192.168.1.1"));
+    check(inout failures,"private-192-outside",!is_private_text("192.169.1.1"));
+    check(inout failures,"private-v6",is_private_text("fc00::1"));
+    check(inout failures,"private-v6-high",is_private_text("fdff::1"));
+    check(inout failures,"private-v6-no",!is_private_text("fe00::1"));
+
+    check(inout failures,"link-local-v4",is_link_local_text("169.254.1.1"));
+    check(inout failures,"link-local-v4-no",!is_link_local_text("169.255.1.1"));
+    check(inout failures,"link-local-v6",is_link_local_text("fe80::1"));
+    check(inout failures,"link-local-v6-high",is_link_local_text("febf::1"));
+    check(inout failures,"link-local-v6-no",!is_link_local_text("fec0::1"));
+
+    check(inout failures,"multicast-v4",is_multicast_text("224.0.0.1"));
+    check(inout failures,"multicast-v4-high",is_multicast_text("239.255.255.255"));
+    check(inout failures,"multicast-v4-no",!is_multicast_text("240.0.0.1"));
+    check(inout failures,"multicast-v6",is_multicast_text("ff02::1"));
+    check(inout failures,"multicast-v6-no",!is_multicast_text("fe80::1"));
+}
+
+// ---------------------------------------------------------------------------
+// DNS names
+// ---------------------------------------------------------------------------
+
+func check_dns_names(failures inout usize) {
+    check_text(inout failures,"name-root-empty",name_hex(""),"00");
+    check_text(inout failures,"name-root-dot",name_hex("."),"00");
+    check_text(inout failures,"name-example",
+        name_hex("example.com"),"076578616d706c6503636f6d00");
+    check_text(inout failures,"name-trailing-dot",
+        name_hex("example.com."),"076578616d706c6503636f6d00");
+    check_text(inout failures,"name-labels",
+        name_hex("a.b.c"),"01610162016300");
+    check_text(inout failures,"name-root-decode",
+        name_text(hb("00"),0),"");
+    check_text(inout failures,"name-example-decode",
+        name_text(hb("076578616d706c6503636f6d00"),0),"example.com");
+    check(inout failures,"name-next-offset",
+        name_next(hb("076578616d706c6503636f6d00"),0) == 13);
+
+    check_i32(inout failures,"name-empty-label",encode_name_status("a..b"),3);
+    check_i32(inout failures,"name-leading-dot",encode_name_status(".a"),3);
+    check_i32(inout failures,"name-double-leading-dot",encode_name_status(".."),3);
+    check_i32(inout failures,"name-trailing-double-dot",
+        encode_name_status("a.."),3);
+    check_i32(inout failures,"name-nul",encode_name_status("a\u{00}b"),3);
+    check_i32(inout failures,"name-label-too-long",
+        encode_name_status(text.repeat("a",64)),4);
+    let long_name = text.repeat("a",63) + "." + text.repeat("b",63) + "." +
+        text.repeat("c",63) + "." + text.repeat("d",63);
+    check_i32(inout failures,"name-too-long",encode_name_status(long_name),5);
+    let max_name = text.repeat("a",63) + "." + text.repeat("b",63) + "." +
+        text.repeat("c",63) + "." + text.repeat("d",61);
+    check_i32(inout failures,"name-wire-max",encode_name_status(max_name),0);
+    let over_name = text.repeat("a",63) + "." + text.repeat("b",63) + "." +
+        text.repeat("c",63) + "." + text.repeat("d",62);
+    check_i32(inout failures,"name-wire-over",encode_name_status(over_name),5);
+
+    check_i32(inout failures,"name-reserved-40",name_status(hb("4000"),0),3);
+    check_i32(inout failures,"name-reserved-80",name_status(hb("8000"),0),3);
+    check_i32(inout failures,"name-truncated-label",
+        name_status(hb("0561"),0),1);
+    check_i32(inout failures,"name-truncated-pointer",
+        name_status(hb("00c0"),1),1);
+    check_i32(inout failures,"name-invalid-utf8",
+        name_status(hb("01ff00"),0),10);
+    check_i32(inout failures,"name-nul-in-label",
+        name_status(hb("0361006200"),0),3);
+    check_i32(inout failures,"name-self-pointer",
+        name_status(hb("000000000000000000000000c00c"),12),7);
+    check_i32(inout failures,"name-two-pointer-loop",
+        name_status(hb("c002c000"),0),7);
+    check_i32(inout failures,"name-three-pointer-loop",
+        name_status(hb("c002c004c000"),0),7);
+    check_i32(inout failures,"name-pointer-out-of-bounds",
+        name_status(hb("c0ff"),0),6);
+    let jump_limit_packet = pointer_chain(64);
+    check_i32(inout failures,"name-jump-limit-allowed",
+        name_status(jump_limit_packet,128),0);
+    check_text(inout failures,"name-jump-limit-root",
+        name_text(jump_limit_packet,128),"");
+    let jump_over_packet = pointer_chain(65);
+    check_i32(inout failures,"name-jump-limit-exceeded",
+        name_status(jump_over_packet,130),7);
+
+    let long_packet = vec.empty[u8]();
+    for var label usize = 0; label < 4; label += 1 {
+        vec.push(long_packet,63);
+        for var index usize = 0; index < 63; index += 1 {
+            vec.push(long_packet,u8(97));
+        }
+    }
+    vec.push(long_packet,0);
+    check_i32(inout failures,"name-wire-too-long",
+        name_status(long_packet,0),5);
+    let max_packet = vec.empty[u8]();
+    for var label usize = 0; label < 3; label += 1 {
+        vec.push(max_packet,63);
+        for var index usize = 0; index < 63; index += 1 {
+            vec.push(max_packet,u8(97));
+        }
+    }
+    vec.push(max_packet,61);
+    for var index usize = 0; index < 61; index += 1 {
+        vec.push(max_packet,u8(98));
+    }
+    vec.push(max_packet,0);
+    check_i32(inout failures,"name-wire-max-decode",name_status(max_packet,0),0);
+
+    let pointer_packet = hb("076578616d706c6503636f6d00c000");
+    check_text(inout failures,"name-pointer-decode",
+        name_text(pointer_packet,13),"example.com");
+    check(inout failures,"name-pointer-next",name_next(pointer_packet,13) == 15);
+}
+
+// ---------------------------------------------------------------------------
+// DNS queries and messages
+// ---------------------------------------------------------------------------
+
+func build_message() dns.Message {
+    let questions = vec.empty[dns.Question]();
+    vec.push(questions,dns.Question(name:"example.com",qtype:dns.TYPE_A,
+        qclass:dns.CLASS_IN));
+
+    let answers = vec.empty[dns.Record]();
+    vec.push(answers,dns.Record(name:"example.com",rtype:dns.TYPE_A,
+        rclass:dns.CLASS_IN,ttl:300,
+        rdata:[u8(192),u8(0),u8(2),u8(1)],rdata_offset:0));
+    vec.push(answers,dns.Record(name:"example.com",rtype:dns.TYPE_AAAA,
+        rclass:dns.CLASS_IN,ttl:300,
+        rdata:[u8(0x20),u8(0x01),u8(0x0d),u8(0xb8),u8(0),u8(0),u8(0),u8(0),
+            u8(0),u8(0),u8(0),u8(0),u8(0),u8(0),u8(0),u8(1)],
+        rdata_offset:0));
+    vec.push(answers,dns.Record(name:"example.com",rtype:dns.TYPE_MX,
+        rclass:dns.CLASS_IN,ttl:300,
+        rdata:concat_bytes([u8(0),u8(10)],name_bytes("mail.example.com")),
+        rdata_offset:0));
+
+    let authorities = vec.empty[dns.Record]();
+    vec.push(authorities,dns.Record(name:"example.com",rtype:dns.TYPE_NS,
+        rclass:dns.CLASS_IN,ttl:300,
+        rdata:name_bytes("ns1.example.com"),rdata_offset:0));
+
+    let additionals = vec.empty[dns.Record]();
+    vec.push(additionals,dns.Record(name:"ns1.example.com",rtype:dns.TYPE_A,
+        rclass:dns.CLASS_IN,ttl:300,
+        rdata:[u8(192),u8(0),u8(2),u8(53)],rdata_offset:0));
+    vec.push(additionals,dns.Record(name:"example.com",rtype:dns.TYPE_TXT,
+        rclass:dns.CLASS_IN,ttl:300,
+        rdata:hb("0568656c6c6f05776f726c64"),rdata_offset:0));
+    vec.push(additionals,dns.Record(name:"_sip._tcp.example.com",
+        rtype:dns.TYPE_SRV,rclass:dns.CLASS_IN,ttl:300,
+        rdata:concat_bytes(
+            [u8(0),u8(1),u8(0),u8(2),u8(0x1f),u8(0x90)],
+            name_bytes("sip.example.com")),rdata_offset:0));
+
+    return dns.Message(
+        header:dns.Header(id:0x1234,qr:true,opcode:dns.OPCODE_QUERY,aa:true,
+            tc:false,rd:true,ra:true,rcode:dns.RCODE_NOERROR),
+        questions:questions,answers:answers,authorities:authorities,
+        additionals:additionals);
+}
+
+func check_dns_query(failures inout usize) {
+    let expected = "123401000001000000000000" +
+        "076578616d706c6503636f6d00" + "00010001";
+    try {
+        let query = dns.encode_query(0x1234,"example.com",dns.TYPE_A,true);
+        check_text(inout failures,"query-wire",hex.encode(query),expected);
+        let message = dns.decode_message(query);
+        check(inout failures,"query-id",message.header.id == 0x1234);
+        check(inout failures,"query-qr",!message.header.qr);
+        check(inout failures,"query-rd",message.header.rd);
+        check(inout failures,"query-counts",
+            vec.len(message.questions) == 1 && vec.len(message.answers) == 0 &&
+            vec.len(message.authorities) == 0 && vec.len(message.additionals) == 0);
+        check_text(inout failures,"query-name",
+            message.questions[0].name,"example.com");
+        check(inout failures,"query-type",
+            message.questions[0].qtype == dns.TYPE_A);
+        check(inout failures,"query-class",
+            message.questions[0].qclass == dns.CLASS_IN);
+
+        let no_rd = dns.encode_query(1,"",dns.TYPE_NS,false);
+        check_text(inout failures,"query-no-rd",
+            hex.encode(prefix_bytes(no_rd,12)),
+            "000100000001000000000000");
+        check_text(inout failures,"query-root-name",
+            name_text(no_rd,12),"");
+    } catch error dns.Error {
+        check(inout failures,"query-decode",false);
+    }
+}
+
+func check_dns_roundtrip(failures inout usize) {
+    let original = build_message();
+    let encoded = message_bytes(original);
+    check(inout failures,"roundtrip-encoded-nonempty",vec.len(encoded) > 0);
+    try {
+        let decoded = dns.decode_message(encoded);
+        check(inout failures,"roundtrip-id",decoded.header.id == 0x1234);
+        check(inout failures,"roundtrip-qr",decoded.header.qr);
+        check(inout failures,"roundtrip-aa",decoded.header.aa);
+        check(inout failures,"roundtrip-rd",decoded.header.rd);
+        check(inout failures,"roundtrip-ra",decoded.header.ra);
+        check(inout failures,"roundtrip-rcode",
+            decoded.header.rcode == dns.RCODE_NOERROR);
+        check(inout failures,"roundtrip-counts",
+            vec.len(decoded.questions) == 1 && vec.len(decoded.answers) == 3 &&
+            vec.len(decoded.authorities) == 1 && vec.len(decoded.additionals) == 3);
+        check_text(inout failures,"roundtrip-question",
+            decoded.questions[0].name,"example.com");
+        check_text(inout failures,"roundtrip-a-name",
+            decoded.answers[0].name,"example.com");
+        check(inout failures,"roundtrip-a-ttl",decoded.answers[0].ttl == 300);
+        check_text(inout failures,"roundtrip-a",
+            ip.format_v4(dns.parse_rdata_a(decoded.answers[0].rdata)),
+            "192.0.2.1");
+        check_text(inout failures,"roundtrip-aaaa",
+            ip.format_v6(dns.parse_rdata_aaaa(decoded.answers[1].rdata)),
+            "2001:db8::1");
+        let mx = dns.parse_rdata_mx(encoded,decoded.answers[2]);
+        check(inout failures,"roundtrip-mx-preference",mx.preference == 10);
+        check_text(inout failures,"roundtrip-mx-name",
+            mx.exchange,"mail.example.com");
+        check_text(inout failures,"roundtrip-ns",
+            dns.parse_rdata_name(encoded,decoded.authorities[0].rdata_offset,
+                vec.len(decoded.authorities[0].rdata)),"ns1.example.com");
+        let txt = dns.parse_rdata_txt(decoded.additionals[1].rdata);
+        check(inout failures,"roundtrip-txt-count",vec.len(txt) == 2);
+        if vec.len(txt) == 2 {
+            check(inout failures,"roundtrip-txt-first",
+                same_bytes(txt[0],hb("68656c6c6f")));
+            check(inout failures,"roundtrip-txt-second",
+                same_bytes(txt[1],hb("776f726c64")));
+        }
+        let srv = dns.parse_rdata_srv(encoded,decoded.additionals[2]);
+        check(inout failures,"roundtrip-srv-priority",srv.priority == 1);
+        check(inout failures,"roundtrip-srv-weight",srv.weight == 2);
+        check(inout failures,"roundtrip-srv-port",srv.port == 8080);
+        check_text(inout failures,"roundtrip-srv-target",
+            srv.target,"sip.example.com");
+
+        let reencoded = message_bytes(decoded);
+        check(inout failures,"roundtrip-reencode",
+            same_bytes(reencoded,encoded));
+    } catch error dns.Error {
+        check(inout failures,"roundtrip-decode",false);
+    }
+}
+
+func check_dns_compressed(failures inout usize) {
+    let packet = hb(REAL_RESPONSE_HEX);
+    check(inout failures,"compressed-packet-loaded",vec.len(packet) == 164);
+    try {
+        let message = dns.decode_message(packet);
+        check(inout failures,"compressed-id",message.header.id == 0xabcd);
+        check(inout failures,"compressed-qr",message.header.qr);
+        check(inout failures,"compressed-aa",!message.header.aa);
+        check(inout failures,"compressed-rd",message.header.rd);
+        check(inout failures,"compressed-ra",message.header.ra);
+        check(inout failures,"compressed-rcode",
+            message.header.rcode == dns.RCODE_NOERROR);
+        check(inout failures,"compressed-counts",
+            vec.len(message.questions) == 1 && vec.len(message.answers) == 3 &&
+            vec.len(message.authorities) == 1 && vec.len(message.additionals) == 2);
+        check_text(inout failures,"compressed-question",
+            message.questions[0].name,"example.com");
+        check_text(inout failures,"compressed-answer0-name",
+            message.answers[0].name,"example.com");
+        check_text(inout failures,"compressed-answer1-name",
+            message.answers[1].name,"www.example.com");
+        check_text(inout failures,"compressed-answer2-name",
+            message.answers[2].name,"example.com");
+        check_text(inout failures,"compressed-authority-name",
+            message.authorities[0].name,"example.com");
+        check_text(inout failures,"compressed-additional0-name",
+            message.additionals[0].name,"ns1.example.com");
+        check_text(inout failures,"compressed-additional1-name",
+            message.additionals[1].name,"_sip._tcp.example.com");
+
+        check(inout failures,"compressed-cname-type",
+            message.answers[0].rtype == dns.TYPE_CNAME);
+        check(inout failures,"compressed-a-type",
+            message.answers[1].rtype == dns.TYPE_A);
+        check(inout failures,"compressed-mx-type",
+            message.answers[2].rtype == dns.TYPE_MX);
+        check(inout failures,"compressed-ns-type",
+            message.authorities[0].rtype == dns.TYPE_NS);
+        check(inout failures,"compressed-aaaa-type",
+            message.additionals[0].rtype == dns.TYPE_AAAA);
+        check(inout failures,"compressed-srv-type",
+            message.additionals[1].rtype == dns.TYPE_SRV);
+
+        check_text(inout failures,"compressed-cname-rdata",
+            dns.parse_rdata_name(packet,message.answers[0].rdata_offset,
+                vec.len(message.answers[0].rdata)),"www.example.com");
+        check_text(inout failures,"compressed-a-rdata",
+            ip.format_v4(dns.parse_rdata_a(message.answers[1].rdata)),
+            "192.0.2.1");
+        let mx = dns.parse_rdata_mx(packet,message.answers[2]);
+        check(inout failures,"compressed-mx-preference",mx.preference == 10);
+        check_text(inout failures,"compressed-mx-exchange",
+            mx.exchange,"mail.example.com");
+        check_text(inout failures,"compressed-ns-rdata",
+            dns.parse_rdata_name(packet,message.authorities[0].rdata_offset,
+                vec.len(message.authorities[0].rdata)),"ns1.example.com");
+        check_text(inout failures,"compressed-aaaa-rdata",
+            ip.format_v6(dns.parse_rdata_aaaa(message.additionals[0].rdata)),
+            "2001:db8::1");
+        let srv = dns.parse_rdata_srv(packet,message.additionals[1]);
+        check(inout failures,"compressed-srv-priority",srv.priority == 1);
+        check(inout failures,"compressed-srv-weight",srv.weight == 2);
+        check(inout failures,"compressed-srv-port",srv.port == 8080);
+        check_text(inout failures,"compressed-srv-target",
+            srv.target,"sip.example.com");
+        check_text(inout failures,"compressed-record-name-helper",
+            record_name_text(packet,message.answers[0].rdata),
+            "www.example.com");
+        check_text(inout failures,"compressed-record-name-standalone",
+            record_name_text(hb("00"),hb("0361626300")),"abc");
+
+        check_text(inout failures,"compressed-direct-name",
+            name_text(packet,12),"example.com");
+        check(inout failures,"compressed-direct-name-next",
+            name_next(packet,12) == 25);
+        check_text(inout failures,"compressed-pointer-name",
+            name_text(packet,47),"www.example.com");
+        check(inout failures,"compressed-pointer-next",
+            name_next(packet,47) == 49);
+        check_text(inout failures,"compressed-mixed-name",
+            name_text(packet,130),"_sip._tcp.example.com");
+        check(inout failures,"compressed-mixed-next",
+            name_next(packet,130) == 142);
+    } catch error dns.Error {
+        check(inout failures,"compressed-decode",false);
+    }
+}
+
+func check_dns_rejections(failures inout usize) {
+    let query = hb("123401000001000000000000076578616d706c6503636f6d0000010001");
+    check_i32(inout failures,"message-truncated-header",
+        message_status(prefix_bytes(query,11)),1);
+    check_i32(inout failures,"message-truncated-question",
+        message_status(prefix_bytes(query,vec.len(query) - 1)),1);
+    check_i32(inout failures,"message-trailing-byte",
+        message_status(concat_bytes(query,hb("00"))),2);
+    check_i32(inout failures,"message-huge-counts",
+        message_status(hb("000000001001000000000000")),9);
+    check_i32(inout failures,"message-max-allowed-counts",
+        message_status(hb("000000001000000000000000")),1);
+    check_i32(inout failures,"message-max-counts",
+        message_status(hb("00000000ffffffffffffffff")),9);
+
+    let valid = message_bytes(build_message());
+    check_i32(inout failures,"message-truncated-rdata",
+        message_status(prefix_bytes(valid,vec.len(valid) - 1)),1);
+
+    check_i32(inout failures,"rdata-a-short",
+        rdata_a_status(hb("c00002")),8);
+    check_i32(inout failures,"rdata-a-long",
+        rdata_a_status(hb("c000020100")),8);
+    check_i32(inout failures,"rdata-aaaa-short",
+        rdata_aaaa_status(hb("20010db80000000000000000000000")),8);
+    check_i32(inout failures,"rdata-name-valid",
+        rdata_name_status(hb("0361626300"),0,5),0);
+    check_i32(inout failures,"rdata-name-length-mismatch",
+        rdata_name_status(hb("0361626300"),0,4),8);
+    check_i32(inout failures,"rdata-name-offset-out-of-bounds",
+        rdata_name_status(hb("0361626300"),6,1),1);
+
+    check_i32(inout failures,"rdata-txt-truncated",
+        rdata_txt_status(hb("036162")),8);
+    check_i32(inout failures,"rdata-txt-truncated-header",
+        rdata_txt_status(hb("05")),8);
+    check_i32(inout failures,"rdata-txt-empty",rdata_txt_status(hb("")),0);
+    let txt = hb("03616263000178");
+    check_i32(inout failures,"rdata-txt-valid",rdata_txt_status(txt),0);
+
+    let bad_mx = dns.Record(name:"x",rtype:dns.TYPE_MX,rclass:dns.CLASS_IN,
+        ttl:0,rdata:[u8(0),u8(1)],rdata_offset:0);
+    check_i32(inout failures,"rdata-mx-short",mx_status(hb("0000"),bad_mx),8);
+    let bad_srv = dns.Record(name:"x",rtype:dns.TYPE_SRV,rclass:dns.CLASS_IN,
+        ttl:0,rdata:hb("00010002001f"),rdata_offset:0);
+    check_i32(inout failures,"rdata-srv-short",srv_status(hb("0000"),bad_srv),8);
+    let standalone_mx = dns.Record(name:"example.com",rtype:dns.TYPE_MX,
+        rclass:dns.CLASS_IN,ttl:0,
+        rdata:concat_bytes([u8(0),u8(20)],name_bytes("mx.example.com")),
+        rdata_offset:0);
+    check_text(inout failures,"rdata-mx-standalone",
+        mx_exchange_text(hb(""),standalone_mx),"mx.example.com");
+    let standalone_srv = dns.Record(name:"example.com",rtype:dns.TYPE_SRV,
+        rclass:dns.CLASS_IN,ttl:0,
+        rdata:concat_bytes(
+            [u8(0),u8(5),u8(0),u8(6),u8(0x1f),u8(0x90)],
+            name_bytes("srv.example.com")),rdata_offset:0);
+    check_text(inout failures,"rdata-srv-standalone",
+        srv_target_text(hb(""),standalone_srv),"srv.example.com");
+
+    let mx_trailing_data = concat_bytes(
+        concat_bytes([u8(0),u8(10)],name_bytes("mail.example.com")),hb("ff"));
+    let mx_trailing = dns.Record(name:"example.com",rtype:dns.TYPE_MX,
+        rclass:dns.CLASS_IN,ttl:0,rdata:mx_trailing_data,rdata_offset:0);
+    check_i32(inout failures,"rdata-mx-trailing-garbage",
+        mx_status(mx_trailing_data,mx_trailing),8);
+    let srv_trailing_data = concat_bytes(
+        concat_bytes([u8(0),u8(1),u8(0),u8(2),u8(0x1f),u8(0x90)],
+            name_bytes("sip.example.com")),hb("ff"));
+    let srv_trailing = dns.Record(name:"example.com",rtype:dns.TYPE_SRV,
+        rclass:dns.CLASS_IN,ttl:0,rdata:srv_trailing_data,rdata_offset:0);
+    check_i32(inout failures,"rdata-srv-trailing-garbage",
+        srv_status(srv_trailing_data,srv_trailing),8);
+
+    let huge = vec.make[u8](65536,0);
+    let huge_record = dns.Record(name:"x",rtype:dns.TYPE_TXT,
+        rclass:dns.CLASS_IN,ttl:0,rdata:huge,rdata_offset:0);
+    let answers = vec.empty[dns.Record]();
+    vec.push(answers,huge_record);
+    let huge_message = dns.Message(
+        header:dns.Header(id:1,qr:true,opcode:dns.OPCODE_QUERY,aa:false,
+            tc:false,rd:false,ra:false,rcode:dns.RCODE_NOERROR),
+        questions:vec.empty[dns.Question](),answers:answers,
+        authorities:vec.empty[dns.Record](),additionals:vec.empty[dns.Record]());
+    check_i32(inout failures,"encode-rdata-too-large",
+        encode_message_status(huge_message),9);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+func main() i32 {
+    var failures usize = 0;
+    check_ipv4(inout failures);
+    check_ipv6(inout failures);
+    check_cidr(inout failures);
+    check_conversions(inout failures);
+    check_classification(inout failures);
+    check_dns_names(inout failures);
+    check_dns_query(inout failures);
+    check_dns_roundtrip(inout failures);
+    check_dns_compressed(inout failures);
+    check_dns_rejections(inout failures);
+    if failures != 0 {
+        say("failures recorded");
+        return 1;
+    }
+    return 0;
+}

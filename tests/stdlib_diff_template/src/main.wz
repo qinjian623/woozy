@@ -1,0 +1,1496 @@
+// Behaviour checks for std/diff and std/template.
+//
+// std/diff: empty/identical/single-edit cases, the classic Myers
+// "ABCABBA" -> "CBABAC" shortest edit script, deterministic pseudo-random
+// minimality against a dynamic-programming oracle, the DEFAULT_MAX_DIFF_D
+// linear fallback, apply_edits round trips and rejection, and
+// unified_diff -> parse_unified_diff -> apply_hunks round trips with 0, 1 and
+// 3 lines of context plus malformed, mismatched and out-of-order patch
+// rejection.
+//
+// std/template: literals, lookup, dotted paths, missing paths, truthiness for
+// all six Value variants, if/else, each/else, @index/@first/@last/current
+// scope, nesting, comments, whitespace trimming, HTML escaping versus raw
+// interpolation, and every compile/render error variant including DepthLimit
+// and OutputLimit.
+//
+// main returns 0 only when every check passes.
+package app;
+
+import "std/diff" as diff;
+import "std/io" as io;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/template" as tmpl;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+func same_strings(left Vec[string], right Vec[string]) bool {
+    if vec.len(left) != vec.len(right) {
+        return false;
+    }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] {
+            return false;
+        }
+    }
+    return true;
+}
+
+func edit_kind_number(kind diff.EditKind) i32 {
+    switch kind {
+        case diff.EditKind.Equal: return 0;
+        case diff.EditKind.Delete: return 1;
+        case diff.EditKind.Insert: return 2;
+    }
+}
+
+func check_edit(edits Vec[diff.Edit], index usize, kind diff.EditKind,
+    old_line usize, new_line usize, value string) bool {
+    if index >= vec.len(edits) {
+        return false;
+    }
+    let edit = edits[index];
+    if edit_kind_number(edit.kind) != edit_kind_number(kind) {
+        return false;
+    }
+    return edit.old_line == old_line && edit.new_line == new_line &&
+        edit.text == value;
+}
+
+func edit_distance(edits Vec[diff.Edit]) i64 {
+    var distance i64 = 0;
+    for edit in edits {
+        switch edit.kind {
+            case diff.EditKind.Equal: {}
+            case diff.EditKind.Delete: distance += 1;
+            case diff.EditKind.Insert: distance += 1;
+        }
+    }
+    return distance;
+}
+
+func diff_error_number(problem diff.Error) i32 {
+    switch problem {
+        case diff.Error.InvalidPatch: return 1;
+        case diff.Error.ContextMismatch: return 2;
+        case diff.Error.LineOutOfRange: return 3;
+        case diff.Error.LimitExceeded: return 4;
+    }
+}
+
+func template_error_number(problem tmpl.Error) i32 {
+    switch problem {
+        case tmpl.Error.UnclosedTag: return 1;
+        case tmpl.Error.UnclosedBlock: return 2;
+        case tmpl.Error.MismatchedEndTag: return 3;
+        case tmpl.Error.UnexpectedEndTag: return 4;
+        case tmpl.Error.InvalidExpression: return 5;
+        case tmpl.Error.DepthLimit: return 6;
+        case tmpl.Error.OutputLimit: return 7;
+    }
+}
+
+func min_i64(left i64, right i64) i64 {
+    if left < right {
+        return left;
+    }
+    return right;
+}
+
+// shortest_edits is an independent O(N*M) dynamic-programming oracle for the
+// minimal number of inserts and deletes.
+func shortest_edits(old_lines Vec[string], new_lines Vec[string]) i64 {
+    let old_count = vec.len(old_lines);
+    let new_count = vec.len(new_lines);
+    let width = new_count + 1;
+    let previous = vec.make[i64](width, 0);
+    let current = vec.make[i64](width, 0);
+    for var column usize = 0; column <= new_count; column += 1 {
+        previous[column] = i64(column);
+    }
+    for var row usize = 1; row <= old_count; row += 1 {
+        current[0] = i64(row);
+        for var column usize = 1; column <= new_count; column += 1 {
+            if old_lines[row - 1] == new_lines[column - 1] {
+                current[column] = previous[column - 1];
+            } else {
+                current[column] = 1 + min_i64(previous[column],
+                    current[column - 1]);
+            }
+        }
+        for var column usize = 0; column <= new_count; column += 1 {
+            previous[column] = current[column];
+        }
+    }
+    return previous[new_count];
+}
+
+func next_random(seed inout u64, bound u64) u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407;
+    return (seed >> 33) % bound;
+}
+
+func single_entry(key string, value tmpl.Value) tmpl.Value {
+    let entries = vec.empty[tmpl.Entry]();
+    vec.push(entries, tmpl.entry(key, value));
+    return tmpl.obj(entries);
+}
+
+func text_value(value string) tmpl.Value {
+    return tmpl.Value.Text(value);
+}
+
+func list_value(items Vec[tmpl.Value]) tmpl.Value {
+    return tmpl.list(items);
+}
+
+func empty_list_value() tmpl.Value {
+    return tmpl.list(vec.empty[tmpl.Value]());
+}
+
+func empty_object_value() tmpl.Value {
+    return tmpl.obj(vec.empty[tmpl.Entry]());
+}
+
+func try_render(template tmpl.Template, context tmpl.Value) string {
+    try {
+        return tmpl.render(template, context);
+    } catch error tmpl.Error {
+        return "\u{01}";
+    }
+}
+
+func try_render_html(template tmpl.Template, context tmpl.Value) string {
+    try {
+        return tmpl.render_html(template, context);
+    } catch error tmpl.Error {
+        return "\u{01}";
+    }
+}
+
+func compile_error_number(source string) i32 {
+    try {
+        let compiled = tmpl.compile(source);
+        return 0;
+    } catch error tmpl.Error {
+        return template_error_number(error);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// std/diff: basic scripts
+
+func test_diff_basic() i32 {
+    let no_lines = vec.empty[string]();
+
+    let empty = diff.diff_text("", "");
+    if vec.len(empty) != 0 {
+        return 1;
+    }
+    if vec.len(diff.diff_lines(no_lines, no_lines)) != 0 {
+        return 2;
+    }
+
+    let inserted = diff.diff_text("", "a\nb\n");
+    if vec.len(inserted) != 2 {
+        return 3;
+    }
+    if !check_edit(inserted, 0, diff.EditKind.Insert, 0, 1, "a") {
+        return 4;
+    }
+    if !check_edit(inserted, 1, diff.EditKind.Insert, 0, 2, "b") {
+        return 5;
+    }
+
+    let deleted = diff.diff_text("a\nb\n", "");
+    if vec.len(deleted) != 2 {
+        return 6;
+    }
+    if !check_edit(deleted, 0, diff.EditKind.Delete, 1, 0, "a") {
+        return 7;
+    }
+    if !check_edit(deleted, 1, diff.EditKind.Delete, 2, 0, "b") {
+        return 8;
+    }
+
+    let identical = diff.diff_text("a\nb\n", "a\nb\n");
+    if vec.len(identical) != 2 {
+        return 9;
+    }
+    if !check_edit(identical, 0, diff.EditKind.Equal, 1, 1, "a") {
+        return 10;
+    }
+    if !check_edit(identical, 1, diff.EditKind.Equal, 2, 2, "b") {
+        return 11;
+    }
+
+    // A final line terminator is not an extra line.
+    let terminator_edits = diff.diff_text("a", "a\n");
+    if vec.len(terminator_edits) != 1 {
+        return 12;
+    }
+    if !check_edit(terminator_edits, 0, diff.EditKind.Equal, 1, 1, "a") {
+        return 25;
+    }
+
+    let middle_insert = diff.diff_lines(["a", "b"], ["a", "x", "b"]);
+    if vec.len(middle_insert) != 3 {
+        return 13;
+    }
+    if !check_edit(middle_insert, 0, diff.EditKind.Equal, 1, 1, "a") {
+        return 14;
+    }
+    if !check_edit(middle_insert, 1, diff.EditKind.Insert, 0, 2, "x") {
+        return 15;
+    }
+    if !check_edit(middle_insert, 2, diff.EditKind.Equal, 2, 3, "b") {
+        return 16;
+    }
+
+    let middle_delete = diff.diff_lines(["a", "x", "b"], ["a", "b"]);
+    if vec.len(middle_delete) != 3 {
+        return 17;
+    }
+    if !check_edit(middle_delete, 0, diff.EditKind.Equal, 1, 1, "a") {
+        return 18;
+    }
+    if !check_edit(middle_delete, 1, diff.EditKind.Delete, 2, 0, "x") {
+        return 19;
+    }
+    if !check_edit(middle_delete, 2, diff.EditKind.Equal, 3, 2, "b") {
+        return 20;
+    }
+
+    // Replacements put every Delete before every Insert.
+    let replaced = diff.diff_lines(["a", "b"], ["a", "c"]);
+    if vec.len(replaced) != 3 {
+        return 21;
+    }
+    if !check_edit(replaced, 0, diff.EditKind.Equal, 1, 1, "a") {
+        return 22;
+    }
+    if !check_edit(replaced, 1, diff.EditKind.Delete, 2, 0, "b") {
+        return 23;
+    }
+    if !check_edit(replaced, 2, diff.EditKind.Insert, 0, 2, "c") {
+        return 24;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// std/diff: Myers minimality
+
+func classic_myers_script() i32 {
+    let old_lines = ["A", "B", "C", "A", "B", "B", "A"];
+    let new_lines = ["C", "B", "A", "B", "A", "C"];
+    let edits = diff.diff_lines(old_lines, new_lines);
+    if edit_distance(edits) != 5 {
+        return 1;
+    }
+    if vec.len(edits) != 9 {
+        return 2;
+    }
+    if !check_edit(edits, 0, diff.EditKind.Delete, 1, 0, "A") {
+        return 3;
+    }
+    if !check_edit(edits, 1, diff.EditKind.Insert, 0, 1, "C") {
+        return 4;
+    }
+    if !check_edit(edits, 2, diff.EditKind.Equal, 2, 2, "B") {
+        return 5;
+    }
+    if !check_edit(edits, 3, diff.EditKind.Delete, 3, 0, "C") {
+        return 6;
+    }
+    if !check_edit(edits, 4, diff.EditKind.Equal, 4, 3, "A") {
+        return 7;
+    }
+    if !check_edit(edits, 5, diff.EditKind.Equal, 5, 4, "B") {
+        return 8;
+    }
+    if !check_edit(edits, 6, diff.EditKind.Delete, 6, 0, "B") {
+        return 9;
+    }
+    if !check_edit(edits, 7, diff.EditKind.Equal, 7, 5, "A") {
+        return 10;
+    }
+    if !check_edit(edits, 8, diff.EditKind.Insert, 0, 6, "C") {
+        return 11;
+    }
+    return 0;
+}
+
+func test_diff_myers() i32 {
+    let classic = classic_myers_script();
+    if classic != 0 {
+        return classic;
+    }
+    var seed u64 = 20261103;
+    for var trial usize = 0; trial < 400; trial += 1 {
+        let old_count = usize(next_random(inout seed, 10));
+        let new_count = usize(next_random(inout seed, 10));
+        let old_lines = vec.empty[string]();
+        let new_lines = vec.empty[string]();
+        for var index usize = 0; index < old_count; index += 1 {
+            vec.push(old_lines,
+                strconv.format_u64(next_random(inout seed, 5)));
+        }
+        for var index usize = 0; index < new_count; index += 1 {
+            vec.push(new_lines,
+                strconv.format_u64(next_random(inout seed, 5)));
+        }
+        let edits = diff.diff_lines(old_lines, new_lines);
+        let expected = shortest_edits(old_lines, new_lines);
+        if edit_distance(edits) != expected {
+            return 20 + i32(trial % 100);
+        }
+        try {
+            let rebuilt = diff.apply_edits(old_lines, edits);
+            if !same_strings(rebuilt, new_lines) {
+                return 30;
+            }
+        } catch error diff.Error {
+            return 31;
+        }
+    }
+
+    // Common prefixes and suffixes are trimmed and still produce a minimal
+    // edit script for the interior.
+    let prefix_old = vec.empty[string]();
+    let prefix_new = vec.empty[string]();
+    for var index usize = 0; index < 50; index += 1 {
+        vec.push(prefix_old, "same-" + strconv.format_u64(u64(index)));
+        vec.push(prefix_new, "same-" + strconv.format_u64(u64(index)));
+    }
+    vec.push(prefix_old, "tail-a");
+    vec.push(prefix_old, "tail-b");
+    vec.push(prefix_new, "tail-c");
+    let tail_edits = diff.diff_lines(prefix_old, prefix_new);
+    if edit_distance(tail_edits) != 3 {
+        return 40;
+    }
+    if vec.len(tail_edits) != 53 {
+        return 41;
+    }
+    try {
+        if !same_strings(diff.apply_edits(prefix_old, tail_edits), prefix_new) {
+            return 42;
+        }
+    } catch error diff.Error {
+        return 43;
+    }
+    return 0;
+}
+
+func test_diff_fallback() i32 {
+    // 4200 edits is beyond DEFAULT_MAX_DIFF_D, and no line matches, so the
+    // exact search must stop and the linear fallback must still build a valid
+    // script.
+    let old_lines = vec.empty[string]();
+    let new_lines = vec.empty[string]();
+    for var index usize = 0; index < 2100; index += 1 {
+        vec.push(old_lines, "left-" + strconv.format_u64(u64(index)));
+        vec.push(new_lines, "right-" + strconv.format_u64(u64(index)));
+    }
+    let edits = diff.diff_lines(old_lines, new_lines);
+    if edit_distance(edits) != 4200 {
+        return 1;
+    }
+    if vec.len(edits) != 4200 {
+        return 2;
+    }
+    for var index usize = 0; index < 2100; index += 1 {
+        if !check_edit(edits, index, diff.EditKind.Delete, index + 1, 0,
+            old_lines[index]) {
+            return 3;
+        }
+        if !check_edit(edits, 2100 + index, diff.EditKind.Insert, 0,
+            index + 1, new_lines[index]) {
+            return 4;
+        }
+    }
+    try {
+        if !same_strings(diff.apply_edits(old_lines, edits), new_lines) {
+            return 5;
+        }
+    } catch error diff.Error {
+        return 6;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// std/diff: apply_edits
+
+func test_diff_apply_edits() i32 {
+    let edits = diff.diff_text("a\nb\n", "a\nc\n");
+    try {
+        let rebuilt = diff.apply_edits(["a", "b"], edits);
+        if !same_strings(rebuilt, ["a", "c"]) {
+            return 1;
+        }
+    } catch error diff.Error {
+        return 2;
+    }
+
+    // A context line that does not match.
+    var mismatch i32 = 0;
+    try {
+        let rebuilt = diff.apply_edits(["a", "X"], edits);
+        if vec.len(rebuilt) != 0 {
+            return 3;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 2 {
+        return 4;
+    }
+
+    // Every old line must be consumed.
+    let partial = vec.empty[diff.Edit]();
+    vec.push(partial, diff.Edit(kind: diff.EditKind.Equal, old_line: 1,
+        new_line: 1, text: "a"));
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_edits(["a", "b"], partial);
+        if vec.len(rebuilt) != 0 {
+            return 5;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 2 {
+        return 6;
+    }
+
+    // A wrong recorded line number is rejected even when the text matches.
+    let wrong_number = vec.empty[diff.Edit]();
+    vec.push(wrong_number, diff.Edit(kind: diff.EditKind.Delete, old_line: 2,
+        new_line: 0, text: "a"));
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_edits(["a"], wrong_number);
+        if vec.len(rebuilt) != 0 {
+            return 7;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 8;
+    }
+
+    // Delete past the end of the old lines.
+    let past_end = vec.empty[diff.Edit]();
+    vec.push(past_end, diff.Edit(kind: diff.EditKind.Delete, old_line: 1,
+        new_line: 0, text: "a"));
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_edits(vec.empty[string](), past_end);
+        if vec.len(rebuilt) != 0 {
+            return 9;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 10;
+    }
+
+    // Insert with an inconsistent new line number.
+    let wrong_insert = vec.empty[diff.Edit]();
+    vec.push(wrong_insert, diff.Edit(kind: diff.EditKind.Insert, old_line: 0,
+        new_line: 3, text: "x"));
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_edits(vec.empty[string](), wrong_insert);
+        if vec.len(rebuilt) != 0 {
+            return 11;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 12;
+    }
+
+    // No edits cannot consume a non-empty old list.
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_edits(["a"], vec.empty[diff.Edit]());
+        if vec.len(rebuilt) != 0 {
+            return 13;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 2 {
+        return 14;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// std/diff: unified diff round trips and parsing
+
+func round_trip(old_text string, new_text string, context_lines usize) i32 {
+    let old_lines = text.split_lines(old_text);
+    let new_lines = text.split_lines(new_text);
+    let patch = diff.unified_diff("old", "new", old_text, new_text,
+        context_lines);
+    if vec.len(new_lines) == vec.len(old_lines) &&
+        same_strings(old_lines, new_lines) {
+        if text.byte_len(patch) != 0 {
+            return 1;
+        }
+    } else if text.byte_len(patch) == 0 {
+        return 2;
+    }
+    if text.byte_len(patch) == 0 {
+        return 0;
+    }
+    try {
+        let hunks = diff.parse_unified_diff(patch);
+        let rebuilt = diff.apply_hunks(old_lines, hunks);
+        if !same_strings(rebuilt, new_lines) {
+            return 3;
+        }
+    } catch error diff.Error {
+        return 4;
+    }
+    return 0;
+}
+
+func test_diff_unified_roundtrip() i32 {
+    // Single replacement with three context lines.
+    let replace = round_trip("1\n2\n3\n4\n5\n", "1\n2\nX\n4\n5\n", 3);
+    if replace != 0 {
+        return replace;
+    }
+    let patch = diff.unified_diff("a", "b", "1\n2\n3\n4\n5\n",
+        "1\n2\nX\n4\n5\n", 3);
+    let expected = "--- a\n+++ b\n@@ -1,5 +1,5 @@\n 1\n 2\n-3\n+X\n 4\n 5\n";
+    if patch != expected {
+        return 10;
+    }
+
+    // No changes produce no patch.
+    if text.byte_len(diff.unified_diff("a", "b", "1\n2\n", "1\n2\n", 3)) != 0 {
+        return 11;
+    }
+
+    // 0, 1 and 3 context lines, insertions and deletions at both ends.
+    let cases = [
+        round_trip("a\nb\nc\n", "a\nc\n", 0),
+        round_trip("a\nb\nc\n", "a\nc\n", 1),
+        round_trip("a\nb\nc\n", "a\nc\n", 3),
+        round_trip("b\nc\n", "a\nb\nc\n", 0),
+        round_trip("a\nb\n", "a\nb\nc\n", 0),
+        round_trip("", "a\nb\n", 3),
+        round_trip("a\nb\n", "", 3),
+        round_trip("", "", 0),
+        round_trip("a\nb\nc\nd\n", "a\nB\nc\nD\n", 0),
+        round_trip("a\nb\nc\nd\ne\nf\n", "a\nX\nc\nd\ne\nY\n", 1),
+        round_trip("a\nb\nc\nd\ne\nf\ng\nh\n", "A\nb\nc\nd\nE\nf\ng\nH\n", 2),
+        round_trip("keep\nkeep\nold\nkeep\n", "keep\nnew\nkeep\nnew\nkeep\n", 3),
+        round_trip("a\r\nb\r\nc\r\n", "a\r\nX\r\nc\r\n", 1),
+        round_trip("a\rb\rc\r", "a\rX\rc\r", 1),
+        round_trip("only\n", "changed\n", 3)
+    ];
+    for var index usize = 0; index < vec.len(cases); index += 1 {
+        if cases[index] != 0 {
+            return 20 + i32(index);
+        }
+    }
+
+    // A gap of 2 * context merges into one hunk; a larger gap starts another.
+    let merged = diff.build_hunks(diff.diff_text(
+        "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        "1\nX\n3\n4\nY\n6\n7\n8\n9\n10\n"), 3);
+    if vec.len(merged) != 1 {
+        return 40;
+    }
+    let separate = diff.build_hunks(diff.diff_text(
+        "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+        "1\nX\n3\n4\n5\n6\nY\n8\n9\n10\n"), 1);
+    if vec.len(separate) != 2 {
+        return 41;
+    }
+    if separate[0].old_start != 1 || separate[0].old_count != 3 {
+        return 42;
+    }
+    if separate[1].old_start != 6 || separate[1].old_count != 3 {
+        return 43;
+    }
+
+    // Zero-line hunk coordinates: insertion at the beginning and at the end.
+    let beginning = diff.unified_diff("a", "b", "b\nc\n", "a\nb\nc\n", 0);
+    let beginning_expected = "--- a\n+++ b\n@@ -0,0 +1,1 @@\n+a\n";
+    if beginning != beginning_expected {
+        return 44;
+    }
+    let ending = diff.unified_diff("a", "b", "a\nb\n", "a\nb\nc\n", 0);
+    let ending_expected = "--- a\n+++ b\n@@ -2,0 +3,1 @@\n+c\n";
+    if ending != ending_expected {
+        return 45;
+    }
+    let deletion = diff.unified_diff("a", "b", "a\nb\nc\n", "a\nc\n", 0);
+    let deletion_expected = "--- a\n+++ b\n@@ -2,1 +1,0 @@\n-b\n";
+    if deletion != deletion_expected {
+        return 46;
+    }
+
+    // parse accepts the abbreviated ",1" form.
+    try {
+        let hunks = diff.parse_unified_diff("--- a\n+++ b\n@@ -1 +1 @@\n a\n");
+        if vec.len(hunks) != 1 {
+            return 50;
+        }
+        if hunks[0].old_count != 1 || hunks[0].new_count != 1 {
+            return 51;
+        }
+        let rebuilt = diff.apply_hunks(["a"], hunks);
+        if !same_strings(rebuilt, ["a"]) {
+            return 52;
+        }
+    } catch error diff.Error {
+        return 53;
+    }
+    return 0;
+}
+
+func rejection(patch string, expected i32) i32 {
+    try {
+        let hunks = diff.parse_unified_diff(patch);
+        let ignored = vec.len(hunks);
+        return 0;
+    } catch error diff.Error {
+        if diff_error_number(error) == expected {
+            return expected;
+        }
+        return -1;
+    }
+}
+
+func test_diff_patch_rejections() i32 {
+    // Empty patches are valid and empty.
+    try {
+        if vec.len(diff.parse_unified_diff("")) != 0 {
+            return 1;
+        }
+        if vec.len(diff.parse_unified_diff("--- a\n+++ b\n")) != 0 {
+            return 2;
+        }
+    } catch error diff.Error {
+        return 3;
+    }
+
+    let malformed = [
+        "@@ -1,1 +1,1 @@\n a\n",
+        "--- a\n",
+        "--- a\n+++ b\n@@ bad @@\n",
+        "--- a\n+++ b\n@@ -1,1 +1,1 @@\n a\n b\n",
+        "--- a\n+++ b\n@@ -1,1 +1,1 @@\n a\n+b\n",
+        "--- a\n+++ b\n@@ -1,1 +1,1 @@\n?a\n",
+        "--- a\n+++ b\n@@ -1,1 +1,1\n a\n",
+        "--- a\n+++ b\n@@ -0,1 +1,1 @@\n a\n",
+        "--- a\n+++ b\n@@ -x,1 +1,1 @@\n a\n",
+        "--- a\n+++ b\n@@ -1,2 +1,1 @@\n a\n",
+        "--- a\n+++ b\n@@ -1,1 +1,1 @@\n- a\n"
+    ];
+    for var index usize = 0; index < vec.len(malformed); index += 1 {
+        let result = rejection(malformed[index], 1);
+        if result != 1 {
+            return 10 + i32(index);
+        }
+    }
+    let oversized = rejection(
+        "--- a\n+++ b\n@@ -99999999999,1 +1,1 @@\n a\n", 4);
+    if oversized != 4 {
+        return 30;
+    }
+
+    // Applying a valid patch to different context is a ContextMismatch.
+    var mismatch i32 = 0;
+    try {
+        let hunks = diff.parse_unified_diff(
+            "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n");
+        let rebuilt = diff.apply_hunks(["a", "X"], hunks);
+        if vec.len(rebuilt) != 0 {
+            return 31;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 2 {
+        return 32;
+    }
+
+    // Out-of-order hunks.
+    mismatch = 0;
+    try {
+        let hunks = diff.parse_unified_diff(
+            "--- a\n+++ b\n@@ -5,1 +5,1 @@\n e\n@@ -1,1 +1,1 @@\n a\n");
+        let rebuilt = diff.apply_hunks(["a", "b", "c", "d", "e"], hunks);
+        if vec.len(rebuilt) != 0 {
+            return 33;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 34;
+    }
+
+    // Overlapping hunks.
+    mismatch = 0;
+    try {
+        let hunks = diff.parse_unified_diff(
+            "--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n b\n c\n" +
+            "@@ -2,2 +2,2 @@\n b\n c\n");
+        let rebuilt = diff.apply_hunks(["a", "b", "c", "d"], hunks);
+        if vec.len(rebuilt) != 0 {
+            return 35;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 36;
+    }
+
+    // A hunk past the end of the old lines.
+    mismatch = 0;
+    try {
+        let hunks = diff.parse_unified_diff(
+            "--- a\n+++ b\n@@ -10,1 +10,1 @@\n z\n");
+        let rebuilt = diff.apply_hunks(["a", "b", "c"], hunks);
+        if vec.len(rebuilt) != 0 {
+            return 37;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 38;
+    }
+
+    // A zero-count insertion past the end of the old lines.
+    mismatch = 0;
+    try {
+        let hunks = diff.parse_unified_diff(
+            "--- a\n+++ b\n@@ -9,0 +10,1 @@\n+z\n");
+        let rebuilt = diff.apply_hunks(["a", "b", "c"], hunks);
+        if vec.len(rebuilt) != 0 {
+            return 39;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 40;
+    }
+
+    // Two insertions at the same position are out of order.
+    mismatch = 0;
+    try {
+        let hunks = diff.parse_unified_diff(
+            "--- a\n+++ b\n@@ -1,0 +2,1 @@\n+x\n" +
+            "@@ -1,0 +2,1 @@\n+y\n");
+        let rebuilt = diff.apply_hunks(["a"], hunks);
+        if vec.len(rebuilt) != 0 {
+            return 41;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 42;
+    }
+
+    // A directly constructed Hunk must agree with its own header. The edit
+    // matches the old line, but new_start 99 is impossible.
+    let bad_edits = vec.empty[diff.Edit]();
+    vec.push(bad_edits, diff.Edit(kind: diff.EditKind.Equal, old_line: 1,
+            new_line: 1, text: "a"));
+    let bad_hunks = vec.empty[diff.Hunk]();
+    vec.push(bad_hunks, diff.Hunk(old_start: 1, old_count: 1, new_start: 99,
+            new_count: 1, edits: bad_edits));
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_hunks(["a"], bad_hunks);
+        if vec.len(rebuilt) != 0 {
+            return 43;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 44;
+    }
+
+    // A bogus old_start is rejected as well.
+    let bad_old_edits = vec.empty[diff.Edit]();
+    vec.push(bad_old_edits, diff.Edit(kind: diff.EditKind.Equal, old_line: 1,
+            new_line: 1, text: "a"));
+    let bad_old_hunks = vec.empty[diff.Hunk]();
+    vec.push(bad_old_hunks, diff.Hunk(old_start: 99, old_count: 1,
+            new_start: 1, new_count: 1, edits: bad_old_edits));
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_hunks(["a"], bad_old_hunks);
+        if vec.len(rebuilt) != 0 {
+            return 45;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 3 {
+        return 46;
+    }
+
+    // Edit counts that disagree with the header are structurally invalid.
+    let short_edits = vec.empty[diff.Edit]();
+    vec.push(short_edits, diff.Edit(kind: diff.EditKind.Insert, old_line: 0,
+            new_line: 1, text: "a"));
+    let short_hunks = vec.empty[diff.Hunk]();
+    vec.push(short_hunks, diff.Hunk(old_start: 1, old_count: 1,
+            new_start: 1, new_count: 1, edits: short_edits));
+    mismatch = 0;
+    try {
+        let rebuilt = diff.apply_hunks(["a"], short_hunks);
+        if vec.len(rebuilt) != 0 {
+            return 47;
+        }
+    } catch error diff.Error {
+        mismatch = diff_error_number(error);
+    }
+    if mismatch != 1 {
+        return 48;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// std/template: literals and lookup
+
+func test_template_lookup() i32 {
+    try {
+        let literal = tmpl.compile("hello, world");
+        if tmpl.render(literal, tmpl.Value.Null) != "hello, world" {
+            return 1;
+        }
+
+        let name = tmpl.compile("Hi {{name}}!");
+        if try_render(name, single_entry("name", text_value("Ada"))) !=
+            "Hi Ada!" {
+            return 2;
+        }
+
+        // All scalar value forms render as specified.
+        let scalars = vec.empty[tmpl.Entry]();
+        vec.push(scalars, tmpl.entry("nothing", tmpl.Value.Null));
+        vec.push(scalars, tmpl.entry("yes", tmpl.Value.Bool(true)));
+        vec.push(scalars, tmpl.entry("no", tmpl.Value.Bool(false)));
+        vec.push(scalars, tmpl.entry("count", tmpl.Value.Int(-42)));
+        let context = tmpl.obj(scalars);
+        let all = tmpl.compile("{{nothing}}|{{yes}}|{{no}}|{{count}}");
+        if try_render(all, context) != "|true|false|-42" {
+            return 3;
+        }
+
+        // Dotted paths walk nested objects.
+        let profile_entries = vec.empty[tmpl.Entry]();
+        vec.push(profile_entries, tmpl.entry("name", text_value("Ada")));
+        let user_entries = vec.empty[tmpl.Entry]();
+        vec.push(user_entries, tmpl.entry("profile",
+            tmpl.obj(profile_entries)));
+        let root_entries = vec.empty[tmpl.Entry]();
+        vec.push(root_entries, tmpl.entry("user", tmpl.obj(user_entries)));
+        let dotted = tmpl.compile("{{user.profile.name}}");
+        if try_render(dotted, tmpl.obj(root_entries)) != "Ada" {
+            return 4;
+        }
+
+        // Missing paths and paths through non-objects render as empty.
+        let missing = tmpl.compile("[{{user.profile.age}}][{{user.nope.x}}]");
+        if try_render(missing, tmpl.obj(root_entries)) != "[][]" {
+            return 5;
+        }
+        if try_render(dotted, single_entry("user", text_value("flat"))) != "" {
+            return 6;
+        }
+
+        // "." is the current scope.
+        let current = tmpl.compile("{{.}}");
+        if try_render(current, text_value("root")) != "root" {
+            return 7;
+        }
+        if try_render(current, tmpl.Value.Int(7)) != "7" {
+            return 8;
+        }
+
+        // Comments and raw interpolation.
+        let comment = tmpl.compile("a{{! ignored }}b");
+        if try_render(comment, tmpl.Value.Null) != "ab" {
+            return 9;
+        }
+        let raw = tmpl.compile("{{{name}}}");
+        if try_render_html(raw, single_entry("name", text_value("<b>"))) !=
+            "<b>" {
+            return 10;
+        }
+        if try_render(raw, single_entry("name", text_value("<b>"))) != "<b>" {
+            return 11;
+        }
+
+        // List and Object values interpolate as the empty string.
+        let two = vec.empty[tmpl.Value]();
+        vec.push(two, tmpl.Value.Int(1));
+        vec.push(two, tmpl.Value.Int(2));
+        let aggregate = vec.empty[tmpl.Entry]();
+        vec.push(aggregate, tmpl.entry("items", list_value(two)));
+        vec.push(aggregate, tmpl.entry("object",
+            single_entry("k", tmpl.Value.Int(1))));
+        let aggregates = tmpl.compile("[{{items}}][{{object}}]");
+        if try_render(aggregates, tmpl.obj(aggregate)) != "[][]" {
+            return 12;
+        }
+
+        // Loop metadata outside a loop is a missing value.
+        let outside = tmpl.compile("[{{@index}}][{{@first}}][{{@last}}]");
+        if try_render(outside, tmpl.Value.Null) != "[][][]" {
+            return 13;
+        }
+
+        // Duplicate object keys keep the last value.
+        let duplicates = vec.empty[tmpl.Entry]();
+        vec.push(duplicates, tmpl.entry("k", text_value("first")));
+        vec.push(duplicates, tmpl.entry("k", text_value("last")));
+        let repeated_key = tmpl.compile("{{k}}");
+        if try_render(repeated_key, tmpl.obj(duplicates)) != "last" {
+            return 14;
+        }
+    } catch error tmpl.Error {
+        return 20;
+    }
+    return 0;
+}
+
+func test_template_trimming() i32 {
+    try {
+        let spaces = tmpl.compile("a  {{- name -}}  b");
+        if try_render(spaces, single_entry("name", text_value("X"))) != "aXb" {
+            return 1;
+        }
+        let lines = tmpl.compile("a \n\t{{- name -}}\n b");
+        if try_render(lines, single_entry("name", text_value("X"))) != "aXb" {
+            return 2;
+        }
+        let comment = tmpl.compile("a  {{-! comment -}}  b");
+        if try_render(comment, tmpl.Value.Null) != "ab" {
+            return 3;
+        }
+        let raw = tmpl.compile("a{{{- name -}}}b");
+        if try_render(raw, single_entry("name", text_value("<i>"))) !=
+            "a<i>b" {
+            return 5;
+        }
+        // Trimming inside blocks applies to the surrounding literals.
+        let block = tmpl.compile(
+            "start\n  {{- #if yes -}}  \nbody\n  {{- else -}}  \nother\n  {{- /if -}}  \nend");
+        let context = single_entry("yes", tmpl.Value.Bool(true));
+        if try_render(block, context) != "startbodyend" {
+            return 4;
+        }
+    } catch error tmpl.Error {
+        return 10;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// std/template: conditions and iteration
+
+func truthiness_context() tmpl.Value {
+    let empty_items = vec.empty[tmpl.Value]();
+    let items = vec.empty[tmpl.Value]();
+    vec.push(items, tmpl.Value.Int(1));
+    let empty_entries = vec.empty[tmpl.Entry]();
+    let entries = vec.empty[tmpl.Entry]();
+    vec.push(entries, tmpl.entry("k", tmpl.Value.Int(1)));
+    let context = vec.empty[tmpl.Entry]();
+    vec.push(context, tmpl.entry("null_value", tmpl.Value.Null));
+    vec.push(context, tmpl.entry("false_value", tmpl.Value.Bool(false)));
+    vec.push(context, tmpl.entry("true_value", tmpl.Value.Bool(true)));
+    vec.push(context, tmpl.entry("zero_value", tmpl.Value.Int(0)));
+    vec.push(context, tmpl.entry("one_value", tmpl.Value.Int(1)));
+    vec.push(context, tmpl.entry("negative_value", tmpl.Value.Int(-3)));
+    vec.push(context, tmpl.entry("empty_text", text_value("")));
+    vec.push(context, tmpl.entry("some_text", text_value("x")));
+    vec.push(context, tmpl.entry("empty_list", list_value(empty_items)));
+    vec.push(context, tmpl.entry("some_list", list_value(items)));
+    vec.push(context, tmpl.entry("empty_object", tmpl.obj(empty_entries)));
+    vec.push(context, tmpl.entry("some_object", tmpl.obj(entries)));
+    return tmpl.obj(context);
+}
+
+func test_template_conditions() i32 {
+    try {
+        let context = truthiness_context();
+        let falsy = [
+            "null_value",
+            "false_value",
+            "zero_value",
+            "empty_text",
+            "empty_list",
+            "empty_object"
+        ];
+        let truthy = [
+            "true_value",
+            "one_value",
+            "negative_value",
+            "some_text",
+            "some_list",
+            "some_object"
+        ];
+        for key in falsy {
+            let source = "{{#if " + key + "}}T{{else}}F{{/if}}";
+            let template = tmpl.compile(source);
+            if try_render(template, context) != "F" {
+                return 1;
+            }
+            let without_else = tmpl.compile(
+                "{{#if " + key + "}}T{{/if}}");
+            if try_render(without_else, context) != "" {
+                return 2;
+            }
+        }
+        for key in truthy {
+            let source = "{{#if " + key + "}}T{{else}}F{{/if}}";
+            let template = tmpl.compile(source);
+            if try_render(template, context) != "T" {
+                return 3;
+            }
+            let else_only = tmpl.compile(
+                "{{#if " + key + "}}{{else}}F{{/if}}");
+            if try_render(else_only, context) != "" {
+                return 4;
+            }
+        }
+
+        // Nested conditions keep the same scope.
+        let nested = tmpl.compile(
+            "{{#if true_value}}{{#if zero_value}}A{{else}}B{{/if}}{{/if}}");
+        if try_render(nested, context) != "B" {
+            return 5;
+        }
+        // A missing path is falsy.
+        let missing = tmpl.compile("{{#if absent}}T{{else}}F{{/if}}");
+        if try_render(missing, context) != "F" {
+            return 6;
+        }
+
+        // An else binds to the innermost open block that needs it.
+        let nested_else = tmpl.compile(
+            "{{#if flag}}{{#each items}}X{{else}}inner{{/each}}" +
+            "{{else}}outer{{/if}}");
+        let empty_items = vec.empty[tmpl.Value]();
+        let true_entries = vec.empty[tmpl.Entry]();
+        vec.push(true_entries, tmpl.entry("flag", tmpl.Value.Bool(true)));
+        vec.push(true_entries, tmpl.entry("items", list_value(empty_items)));
+        if try_render(nested_else, tmpl.obj(true_entries)) != "inner" {
+            return 7;
+        }
+        let false_entries = vec.empty[tmpl.Entry]();
+        vec.push(false_entries, tmpl.entry("flag", tmpl.Value.Bool(false)));
+        vec.push(false_entries, tmpl.entry("items", list_value(empty_items)));
+        if try_render(nested_else, tmpl.obj(false_entries)) != "outer" {
+            return 8;
+        }
+    } catch error tmpl.Error {
+        return 10;
+    }
+    return 0;
+}
+
+func nested_groups() tmpl.Value {
+    let first_items = vec.empty[tmpl.Value]();
+    vec.push(first_items, text_value("a"));
+    vec.push(first_items, text_value("b"));
+    let first_entries = vec.empty[tmpl.Entry]();
+    vec.push(first_entries, tmpl.entry("items", list_value(first_items)));
+    let second_items = vec.empty[tmpl.Value]();
+    vec.push(second_items, text_value("c"));
+    let second_entries = vec.empty[tmpl.Entry]();
+    vec.push(second_entries, tmpl.entry("items", list_value(second_items)));
+    let groups = vec.empty[tmpl.Value]();
+    vec.push(groups, tmpl.obj(first_entries));
+    vec.push(groups, tmpl.obj(second_entries));
+    return list_value(groups);
+}
+
+func test_template_each() i32 {
+    try {
+        let items = vec.empty[tmpl.Value]();
+        vec.push(items, text_value("a"));
+        vec.push(items, text_value("b"));
+        vec.push(items, text_value("c"));
+        let context = single_entry("items", list_value(items));
+
+        let simple = tmpl.compile("{{#each items}}{{.}};{{/each}}");
+        if try_render(simple, context) != "a;b;c;" {
+            return 1;
+        }
+
+        let metadata = tmpl.compile(
+            "{{#each items}}{{@index}}{{#if @first}}F{{/if}}" +
+            "{{#if @last}}L{{/if}};{{/each}}");
+        if try_render(metadata, context) != "0F;1;2L;" {
+            return 2;
+        }
+
+        // #each over object items uses the item as the current scope.
+        let members = vec.empty[tmpl.Value]();
+        let first = vec.empty[tmpl.Entry]();
+        vec.push(first, tmpl.entry("name", text_value("Ada")));
+        let second = vec.empty[tmpl.Entry]();
+        vec.push(second, tmpl.entry("name", text_value("Bob")));
+        vec.push(members, tmpl.obj(first));
+        vec.push(members, tmpl.obj(second));
+        let names = tmpl.compile("{{#each members}}{{name}};{{/each}}");
+        if try_render(names, single_entry("members", list_value(members))) !=
+            "Ada;Bob;" {
+            return 3;
+        }
+
+        // The else branch runs for an empty list or a non-list value.
+        let empty_else = tmpl.compile(
+            "{{#each items}}X{{else}}none{{/each}}");
+        if try_render(empty_else,
+            single_entry("items", empty_list_value())) != "none" {
+            return 4;
+        }
+        if try_render(empty_else, single_entry("items", text_value("no"))) !=
+            "none" {
+            return 5;
+        }
+        if try_render(empty_else, single_entry("other",
+            empty_list_value())) != "none" {
+            return 6;
+        }
+        if try_render(empty_else, context) != "XXX" {
+            return 11;
+        }
+
+        // Nested iteration and the current scope after the inner loop.
+        let nested = tmpl.compile(
+            "{{#each groups}}{{#each items}}{{.}}{{/each}}|{{/each}}");
+        if try_render(nested, single_entry("groups", nested_groups())) !=
+            "ab|c|" {
+            return 7;
+        }
+
+        // A nested list of objects, driven by @index.
+        let outer = vec.empty[tmpl.Value]();
+        let inner_one = vec.empty[tmpl.Value]();
+        vec.push(inner_one, text_value("x"));
+        let inner_two = vec.empty[tmpl.Value]();
+        vec.push(inner_two, text_value("y"));
+        vec.push(inner_two, text_value("z"));
+        let row_one = vec.empty[tmpl.Entry]();
+        vec.push(row_one, tmpl.entry("cells", list_value(inner_one)));
+        let row_two = vec.empty[tmpl.Entry]();
+        vec.push(row_two, tmpl.entry("cells", list_value(inner_two)));
+        vec.push(outer, tmpl.obj(row_one));
+        vec.push(outer, tmpl.obj(row_two));
+        let grid = tmpl.compile(
+            "{{#each rows}}{{@index}}:{{#each cells}}{{@index}}{{.}}{{/each}};" +
+            "{{/each}}");
+        if try_render(grid, single_entry("rows", list_value(outer))) !=
+            "0:0x;1:0y1z;" {
+            return 8;
+        }
+
+        // #if around #each and #each around #if.
+        let mixed = tmpl.compile(
+            "{{#if items}}{{#each items}}{{#if @last}}last={{.}}{{/if}}" +
+            "{{/each}}{{else}}empty{{/if}}");
+        if try_render(mixed, context) != "last=c" {
+            return 9;
+        }
+        if try_render(mixed, single_entry("items", empty_list_value())) !=
+            "empty" {
+            return 10;
+        }
+    } catch error tmpl.Error {
+        return 20;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// std/template: HTML escaping
+
+func test_template_html() i32 {
+    try {
+        let dangerous = "<script>\"&'</script>";
+        let escaped = "&lt;script&gt;&quot;&amp;&#39;&lt;/script&gt;";
+        if tmpl.html_escape(dangerous) != escaped {
+            return 1;
+        }
+        let plain = "a < b > c & d \" e ' f";
+        if tmpl.html_escape(plain) !=
+            "a &lt; b &gt; c &amp; d &quot; e &#39; f" {
+            return 2;
+        }
+
+        let template = tmpl.compile("value={{html}}");
+        let context = single_entry("html", text_value(dangerous));
+        if try_render_html(template, context) != "value=" + escaped {
+            return 3;
+        }
+        // render never escapes.
+        if try_render(template, context) != "value=" + dangerous {
+            return 4;
+        }
+
+        // Literal template text is not escaped, even in render_html.
+        let literal = tmpl.compile("literal <b> {{html}}");
+        if try_render_html(literal, context) !=
+            "literal <b> " + escaped {
+            return 5;
+        }
+
+        // Triple mustache bypasses escaping in render_html.
+        let raw = tmpl.compile("{{{html}}}|{{html}}");
+        if try_render_html(raw, context) != dangerous + "|" + escaped {
+            return 6;
+        }
+        return 0;
+    } catch error tmpl.Error {
+        return 10;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// std/template: compile and render errors
+
+func nested_if_source(depth usize) string {
+    var source = "";
+    for var index usize = 0; index < depth; index += 1 {
+        source = source + "{{#if true}}";
+    }
+    for var index usize = 0; index < depth; index += 1 {
+        source = source + "{{/if}}";
+    }
+    return source;
+}
+
+func test_template_errors() i32 {
+    let cases = [
+        "abc {{x",
+        "{{#if true}}abc",
+        "{{#if true}}{{/each}}",
+        "{{/if}}",
+        "{{ }}",
+        "{{a b}}",
+        "{{#if}}",
+        "{{a..b}}",
+        "{{else}}",
+        "{{#each}}",
+        "{{#bogus x}}{{/bogus}}",
+        "{{#if true}}{{else}}{{else}}{{/if}}",
+        "{{a.}}",
+        "{{.a}}",
+        "{{a@b}}",
+        "{{{a b}}}"
+    ];
+    let expected = [1, 2, 3, 4, 5, 5, 5, 5, 4, 5, 5, 5, 5, 5, 5, 5];
+    for var index usize = 0; index < vec.len(cases); index += 1 {
+        if i64(compile_error_number(cases[index])) != expected[index] {
+            return 1 + i32(index);
+        }
+    }
+
+    // Exactly DEFAULT_MAX_DEPTH nested blocks compile; one more is rejected.
+    if compile_error_number(nested_if_source(tmpl.DEFAULT_MAX_DEPTH)) != 0 {
+        return 20;
+    }
+    if compile_error_number(nested_if_source(tmpl.DEFAULT_MAX_DEPTH + 1)) != 6 {
+        return 21;
+    }
+
+    try {
+        // OutputLimit is enforced before the next byte is appended.
+        let template = tmpl.compile("hello");
+        var code i32 = 0;
+        try {
+            let output = tmpl.render_limited(template, tmpl.Value.Null, false,
+                tmpl.DEFAULT_MAX_DEPTH, 4);
+            let ignored = text.byte_len(output);
+        } catch error tmpl.Error {
+            code = template_error_number(error);
+        }
+        if code != 7 {
+            return 30;
+        }
+        let exact = tmpl.render_limited(template, tmpl.Value.Null, false,
+            tmpl.DEFAULT_MAX_DEPTH, 5);
+        if exact != "hello" {
+            return 31;
+        }
+
+        // Escaping counts toward the limit (each "<" becomes four bytes).
+        let escape_template = tmpl.compile("{{value}}");
+        let escape_context = single_entry("value", text_value("<"));
+        let fits = tmpl.render_limited(escape_template, escape_context, true,
+            tmpl.DEFAULT_MAX_DEPTH, 4);
+        if fits != "&lt;" {
+            return 32;
+        }
+        code = 0;
+        try {
+            let output = tmpl.render_limited(escape_template, escape_context,
+                true, tmpl.DEFAULT_MAX_DEPTH, 3);
+            let ignored = text.byte_len(output);
+        } catch error tmpl.Error {
+            code = template_error_number(error);
+        }
+        if code != 7 {
+            return 33;
+        }
+
+        // A zero render depth permits a loop-free template but rejects any
+        // #each that would need a scope.
+        if tmpl.render_limited(template, tmpl.Value.Null, false, 0,
+            tmpl.DEFAULT_MAX_OUTPUT_BYTES) != "hello" {
+            return 34;
+        }
+        let one_item = vec.empty[tmpl.Value]();
+        vec.push(one_item, text_value("x"));
+        let loop = tmpl.compile("{{#each items}}{{.}}{{/each}}");
+        let loop_context = single_entry("items", list_value(one_item));
+        code = 0;
+        try {
+            let output = tmpl.render_limited(loop, loop_context, false, 0,
+                tmpl.DEFAULT_MAX_OUTPUT_BYTES);
+            let ignored = text.byte_len(output);
+        } catch error tmpl.Error {
+            code = template_error_number(error);
+        }
+        if code != 6 {
+            return 37;
+        }
+
+        // The max_depth limit applies to runtime #each nesting.
+        let inner = vec.empty[tmpl.Value]();
+        vec.push(inner, text_value("i"));
+        let row = vec.empty[tmpl.Entry]();
+        vec.push(row, tmpl.entry("inner", list_value(inner)));
+        let outer = vec.empty[tmpl.Value]();
+        vec.push(outer, tmpl.obj(row));
+        let context = single_entry("outer", list_value(outer));
+        let nested = tmpl.compile(
+            "{{#each outer}}{{#each inner}}{{.}}{{/each}}{{/each}}");
+        code = 0;
+        try {
+            let output = tmpl.render_limited(nested, context, false, 1,
+                tmpl.DEFAULT_MAX_OUTPUT_BYTES);
+            let ignored = text.byte_len(output);
+        } catch error tmpl.Error {
+            code = template_error_number(error);
+        }
+        if code != 6 {
+            return 35;
+        }
+        let fits_depth = tmpl.render_limited(nested, context, false, 2,
+            tmpl.DEFAULT_MAX_OUTPUT_BYTES);
+        if fits_depth != "i" {
+            return 36;
+        }
+    } catch error tmpl.Error {
+        return 40;
+    }
+    return 0;
+}
+
+func main() i32 throws os.Error {
+    var failure = test_diff_basic();
+    if failure != 0 {
+        io.println("diff_basic failed: " + strconv.format_i64(i64(failure)));
+        return 1;
+    }
+    failure = test_diff_myers();
+    if failure != 0 {
+        io.println("diff_myers failed: " + strconv.format_i64(i64(failure)));
+        return 2;
+    }
+    failure = test_diff_fallback();
+    if failure != 0 {
+        io.println("diff_fallback failed: " + strconv.format_i64(i64(failure)));
+        return 3;
+    }
+    failure = test_diff_apply_edits();
+    if failure != 0 {
+        io.println("diff_apply_edits failed: " +
+            strconv.format_i64(i64(failure)));
+        return 4;
+    }
+    failure = test_diff_unified_roundtrip();
+    if failure != 0 {
+        io.println("diff_unified failed: " +
+            strconv.format_i64(i64(failure)));
+        return 5;
+    }
+    failure = test_diff_patch_rejections();
+    if failure != 0 {
+        io.println("diff_rejections failed: " +
+            strconv.format_i64(i64(failure)));
+        return 6;
+    }
+    failure = test_template_lookup();
+    if failure != 0 {
+        io.println("template_lookup failed: " +
+            strconv.format_i64(i64(failure)));
+        return 7;
+    }
+    failure = test_template_trimming();
+    if failure != 0 {
+        io.println("template_trimming failed: " +
+            strconv.format_i64(i64(failure)));
+        return 8;
+    }
+    failure = test_template_conditions();
+    if failure != 0 {
+        io.println("template_conditions failed: " +
+            strconv.format_i64(i64(failure)));
+        return 9;
+    }
+    failure = test_template_each();
+    if failure != 0 {
+        io.println("template_each failed: " +
+            strconv.format_i64(i64(failure)));
+        return 10;
+    }
+    failure = test_template_html();
+    if failure != 0 {
+        io.println("template_html failed: " +
+            strconv.format_i64(i64(failure)));
+        return 11;
+    }
+    failure = test_template_errors();
+    if failure != 0 {
+        io.println("template_errors failed: " +
+            strconv.format_i64(i64(failure)));
+        return 12;
+    }
+    io.println("stdlib_diff_template: ok");
+    return 0;
+}

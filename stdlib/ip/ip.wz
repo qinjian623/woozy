@@ -1,0 +1,624 @@
+// IPv4/IPv6 address and CIDR parsing, formatting, classification and subnet
+// math. The module is pure Wz: it only uses string/Vec/Option operations and
+// has no OS, C or FFI dependency.
+//
+// parse_v4 accepts the strict dotted-quad form. Every octet is one to three
+// ASCII digits, has no leading zero unless it is the single digit "0", and is
+// at most 255. Empty octets, extra dots, whitespace, signs and non-ASCII
+// digits are rejected.
+//
+// parse_v6 implements RFC 4291 text parsing: 1-4 hex digits per group, at most
+// one "::" compression marker, and an embedded dotted-quad IPv4 suffix in the
+// final group. The "::" must stand for at least one zero group, so the groups
+// on both sides together may not exceed seven. Multiple "::", ":::", a single
+// leading or trailing ':', too many or too few groups, groups longer than four
+// hex digits and malformed embedded IPv4 are rejected with
+// Error.InvalidAddress.
+//
+// format_v6 follows RFC 5952: lower-case hex, no leading zeroes inside a
+// group, and the longest run of two or more zero groups is compressed with
+// "::" (the first run wins a tie; a single zero group is never compressed).
+// In addition, the IPv4-mapped form ::ffff:0:0/96 is rendered as
+// "::ffff:a.b.c.d" using the dotted-quad form of the low 32 bits, as
+// recommended by RFC 5952 section 5. All other addresses, including the
+// deprecated IPv4-compatible ::a.b.c.d form, keep the general rule above.
+//
+// CIDR prefix lengths are always validated against the address family:
+// 0..=32 for IPv4 and 0..=128 for IPv6. Prefix text is strict decimal with no
+// leading zeroes. Subnet operations special-case prefix 0 or 32/128 instead of
+// shifting a value by its full width, so no operation has undefined or
+// wrapping behaviour.
+//
+// Cidr is a public value type, so a caller can construct one directly with an
+// out-of-range prefix. cidr_is_valid reports whether the prefix belongs to the
+// address family; cidr_new rejects invalid combinations with
+// Error.InvalidPrefix. The other public subnet functions are total even for
+// invalid values: cidr_contains returns false, cidr_broadcast_v4 returns None,
+// and cidr_network returns the original address unchanged. This last rule is
+// a deliberate clamp to the family maximum (32 or 128) and never indexes past
+// the eight IPv6 groups or shifts by the full integer width.
+package ip;
+
+import "std/option" as option;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub struct Ipv4 { pub a u8; pub b u8; pub c u8; pub d u8; }
+pub struct Ipv6 {
+    pub s0 u16;
+    pub s1 u16;
+    pub s2 u16;
+    pub s3 u16;
+    pub s4 u16;
+    pub s5 u16;
+    pub s6 u16;
+    pub s7 u16;
+}
+
+pub enum IpAddr { V4(addr Ipv4); V6(addr Ipv6); }
+
+pub struct Cidr { pub addr IpAddr; pub prefix u8; }
+
+pub enum Error { InvalidAddress; InvalidPrefix; }
+
+const MISSING usize = ~usize(0);
+const DIGITS string = "0123456789";
+const HEX_DIGITS string = "0123456789abcdef";
+
+// ---------------------------------------------------------------------------
+// Small formatting helpers
+// ---------------------------------------------------------------------------
+
+func format_decimal(value u32) string {
+    if value == 0 { return "0"; }
+    var out = "";
+    var divisor u32 = 1000000000;
+    var started = false;
+    for divisor > 0 {
+        let digit = (value / divisor) % 10;
+        if digit != 0 || started {
+            out += DIGITS[usize(digit):usize(digit) + 1];
+            started = true;
+        }
+        divisor = divisor / 10;
+    }
+    return out;
+}
+
+func format_hex_group(value u16) string {
+    if value == 0 { return "0"; }
+    var out = "";
+    var started = false;
+    var shift i32 = 12;
+    for shift >= 0 {
+        let nibble = (u32(value) >> u32(shift)) & 0xf;
+        if nibble != 0 || started {
+            out += HEX_DIGITS[usize(nibble):usize(nibble) + 1];
+            started = true;
+        }
+        shift -= 4;
+    }
+    return out;
+}
+
+func group_at(addr Ipv6, index usize) u16 {
+    if index == 0 { return addr.s0; }
+    if index == 1 { return addr.s1; }
+    if index == 2 { return addr.s2; }
+    if index == 3 { return addr.s3; }
+    if index == 4 { return addr.s4; }
+    if index == 5 { return addr.s5; }
+    if index == 6 { return addr.s6; }
+    return addr.s7;
+}
+
+func zero_v6() Ipv6 {
+    return Ipv6(s0:0,s1:0,s2:0,s3:0,s4:0,s5:0,s6:0,s7:0);
+}
+
+// ---------------------------------------------------------------------------
+// IPv4
+// ---------------------------------------------------------------------------
+
+pub func parse_v4(input string) Ipv4 throws Error {
+    let data = text.bytes(input);
+    let length = vec.len(data);
+    if length < 7 || length > 15 { throw Error.InvalidAddress; }
+    var octets = vec.make[u8](4,0);
+    var index usize = 0;
+    for var part usize = 0; part < 4; part += 1 {
+        if part != 0 {
+            if index >= length || data[index] != 46 { throw Error.InvalidAddress; }
+            index += 1;
+        }
+        let start = index;
+        var value u32 = 0;
+        for index < length && data[index] != 46 {
+            let byte = data[index];
+            if byte < 48 || byte > 57 { throw Error.InvalidAddress; }
+            value = value * 10 + u32(byte - 48);
+            if value > 255 { throw Error.InvalidAddress; }
+            index += 1;
+        }
+        let digits = index - start;
+        if digits == 0 || digits > 3 { throw Error.InvalidAddress; }
+        if digits > 1 && data[start] == 48 { throw Error.InvalidAddress; }
+        octets[part] = u8(value);
+    }
+    if index != length { throw Error.InvalidAddress; }
+    return Ipv4(a:octets[0],b:octets[1],c:octets[2],d:octets[3]);
+}
+
+pub func format_v4(addr Ipv4) string {
+    return format_decimal(u32(addr.a)) + "." + format_decimal(u32(addr.b)) +
+        "." + format_decimal(u32(addr.c)) + "." + format_decimal(u32(addr.d));
+}
+
+pub func v4_to_u32(addr Ipv4) u32 {
+    return (u32(addr.a) << 24) | (u32(addr.b) << 16) |
+        (u32(addr.c) << 8) | u32(addr.d);
+}
+
+pub func u32_to_v4(value u32) Ipv4 {
+    return Ipv4(a:u8((value >> 24) & 0xff),b:u8((value >> 16) & 0xff),
+        c:u8((value >> 8) & 0xff),d:u8(value & 0xff));
+}
+
+pub func v4_to_bytes(addr Ipv4) Vec[u8] {
+    let out = vec.empty[u8]();
+    vec.push(out,addr.a);
+    vec.push(out,addr.b);
+    vec.push(out,addr.c);
+    vec.push(out,addr.d);
+    return out;
+}
+
+pub func bytes_to_v4(data Vec[u8]) Ipv4 throws Error {
+    if vec.len(data) != 4 { throw Error.InvalidAddress; }
+    return Ipv4(a:data[0],b:data[1],c:data[2],d:data[3]);
+}
+
+// ---------------------------------------------------------------------------
+// IPv6 parsing
+// ---------------------------------------------------------------------------
+
+func hex_value(byte u8) u8 {
+    if byte >= 48 && byte <= 57 { return byte - 48; }
+    if byte >= 97 && byte <= 102 { return byte - 97 + 10; }
+    if byte >= 65 && byte <= 70 { return byte - 65 + 10; }
+    return 255;
+}
+
+func find_double_colon(data Vec[u8]) usize {
+    let length = vec.len(data);
+    var index usize = 0;
+    for index + 1 < length {
+        if data[index] == 58 && data[index + 1] == 58 { return index; }
+        index += 1;
+    }
+    return MISSING;
+}
+
+func parse_hex_group(data Vec[u8], start usize, end usize) u16 throws Error {
+    let length = end - start;
+    if length == 0 || length > 4 { throw Error.InvalidAddress; }
+    var value u32 = 0;
+    for var index usize = start; index < end; index += 1 {
+        let digit = hex_value(data[index]);
+        if digit == 255 { throw Error.InvalidAddress; }
+        value = (value << 4) | u32(digit);
+    }
+    return u16(value & 0xffff);
+}
+
+func parse_v6_side(source string, data Vec[u8], start usize, end usize,
+    allow_ipv4 bool, groups inout Vec[u16]) throws Error {
+    if start == end { return; }
+    var pos = start;
+    for true {
+        var colon = end;
+        var scan = pos;
+        for scan < end {
+            if data[scan] == 58 {
+                colon = scan;
+                break;
+            }
+            scan += 1;
+        }
+        let segment_len = colon - pos;
+        if segment_len == 0 { throw Error.InvalidAddress; }
+        let last = colon == end;
+        var has_dot = false;
+        for var index usize = pos; index < colon; index += 1 {
+            if data[index] == 46 { has_dot = true; }
+        }
+        if has_dot {
+            if !last || !allow_ipv4 { throw Error.InvalidAddress; }
+            let part = text.compact_byte_slice(source,pos,colon);
+            try {
+                let v4 = parse_v4(part);
+                vec.push(groups,u16((u32(v4.a) << 8) | u32(v4.b)));
+                vec.push(groups,u16((u32(v4.c) << 8) | u32(v4.d)));
+            } catch error Error {
+                throw Error.InvalidAddress;
+            }
+        } else {
+            vec.push(groups,parse_hex_group(data,pos,colon));
+        }
+        if last { break; }
+        pos = colon + 1;
+    }
+}
+
+pub func parse_v6(input string) Ipv6 throws Error {
+    let data = text.bytes(input);
+    let length = vec.len(data);
+    if length == 0 { throw Error.InvalidAddress; }
+    let double_at = find_double_colon(data);
+    if double_at != MISSING {
+        // ":::" is never a valid compression marker.
+        if double_at + 2 < length && data[double_at + 2] == 58 {
+            throw Error.InvalidAddress;
+        }
+        var scan = double_at + 2;
+        for scan + 1 < length {
+            if data[scan] == 58 && data[scan + 1] == 58 {
+                throw Error.InvalidAddress;
+            }
+            scan += 1;
+        }
+    }
+    var left_end = length;
+    var right_start = length;
+    if double_at != MISSING {
+        left_end = double_at;
+        right_start = double_at + 2;
+    }
+    var left_groups = vec.empty[u16]();
+    var right_groups = vec.empty[u16]();
+    let allow_ipv4 = double_at == MISSING;
+    parse_v6_side(input,data,0,left_end,allow_ipv4,inout left_groups);
+    parse_v6_side(input,data,right_start,length,true,inout right_groups);
+    let left_len = vec.len(left_groups);
+    let right_len = vec.len(right_groups);
+    if double_at == MISSING {
+        if left_len != 8 { throw Error.InvalidAddress; }
+    } else {
+        if left_len + right_len > 7 { throw Error.InvalidAddress; }
+    }
+    var groups = vec.make[u16](8,0);
+    if double_at == MISSING {
+        for var index usize = 0; index < 8; index += 1 {
+            groups[index] = left_groups[index];
+        }
+    } else {
+        let zeros = 8 - left_len - right_len;
+        for var index usize = 0; index < left_len; index += 1 {
+            groups[index] = left_groups[index];
+        }
+        for var index usize = 0; index < right_len; index += 1 {
+            groups[left_len + zeros + index] = right_groups[index];
+        }
+    }
+    return Ipv6(s0:groups[0],s1:groups[1],s2:groups[2],s3:groups[3],
+        s4:groups[4],s5:groups[5],s6:groups[6],s7:groups[7]);
+}
+
+// ---------------------------------------------------------------------------
+// IPv6 formatting
+// ---------------------------------------------------------------------------
+
+func format_groups(addr Ipv6, start usize, end usize) string {
+    var out = "";
+    for var index usize = start; index < end; index += 1 {
+        if index > start { out += ":"; }
+        out += format_hex_group(group_at(addr,index));
+    }
+    return out;
+}
+
+pub func format_v6(addr Ipv6) string {
+    // RFC 5952 section 5: the IPv4-mapped prefix is rendered with a
+    // dotted-quad low 32 bits.
+    if addr.s0 == 0 && addr.s1 == 0 && addr.s2 == 0 && addr.s3 == 0 &&
+        addr.s4 == 0 && addr.s5 == 0xffff {
+        let v4 = Ipv4(a:u8(addr.s6 >> 8),b:u8(addr.s6 & 0xff),
+            c:u8(addr.s7 >> 8),d:u8(addr.s7 & 0xff));
+        return "::ffff:" + format_v4(v4);
+    }
+    var best_start usize = 0;
+    var best_len usize = 0;
+    var index usize = 0;
+    for index < 8 {
+        if group_at(addr,index) == 0 {
+            let start = index;
+            for index < 8 && group_at(addr,index) == 0 { index += 1; }
+            let run = index - start;
+            if run >= 2 && run > best_len {
+                best_start = start;
+                best_len = run;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    if best_len == 0 { return format_groups(addr,0,8); }
+    let run_end = best_start + best_len;
+    if best_start == 0 && run_end == 8 { return "::"; }
+    let left = format_groups(addr,0,best_start);
+    let right = format_groups(addr,run_end,8);
+    if best_start == 0 { return "::" + right; }
+    if run_end == 8 { return left + "::"; }
+    return left + "::" + right;
+}
+
+pub func v6_to_bytes(addr Ipv6) Vec[u8] {
+    let out = vec.make[u8](16,0);
+    let groups = [addr.s0,addr.s1,addr.s2,addr.s3,addr.s4,addr.s5,addr.s6,addr.s7];
+    for var index usize = 0; index < 8; index += 1 {
+        out[index * 2] = u8(groups[index] >> 8);
+        out[index * 2 + 1] = u8(groups[index] & 0xff);
+    }
+    return out;
+}
+
+pub func bytes_to_v6(data Vec[u8]) Ipv6 throws Error {
+    if vec.len(data) != 16 { throw Error.InvalidAddress; }
+    var groups = vec.make[u16](8,0);
+    for var index usize = 0; index < 8; index += 1 {
+        groups[index] = u16((u32(data[index * 2]) << 8) | u32(data[index * 2 + 1]));
+    }
+    return Ipv6(s0:groups[0],s1:groups[1],s2:groups[2],s3:groups[3],
+        s4:groups[4],s5:groups[5],s6:groups[6],s7:groups[7]);
+}
+
+// ---------------------------------------------------------------------------
+// Any address and CIDR
+// ---------------------------------------------------------------------------
+
+pub func parse_addr(input string) IpAddr throws Error {
+    let data = text.bytes(input);
+    let length = vec.len(data);
+    if length == 0 { throw Error.InvalidAddress; }
+    var has_colon = false;
+    for var index usize = 0; index < length; index += 1 {
+        if data[index] == 58 { has_colon = true; }
+    }
+    if has_colon { return IpAddr.V6(parse_v6(input)); }
+    return IpAddr.V4(parse_v4(input));
+}
+
+pub func format_addr(addr IpAddr) string {
+    switch addr {
+        case IpAddr.V4(value): return format_v4(value);
+        case IpAddr.V6(value): return format_v6(value);
+    }
+}
+
+func parse_prefix(value string) u32 throws Error {
+    let data = text.bytes(value);
+    let length = vec.len(data);
+    if length == 0 || length > 3 { throw Error.InvalidPrefix; }
+    if length > 1 && data[0] == 48 { throw Error.InvalidPrefix; }
+    var result u32 = 0;
+    for var index usize = 0; index < length; index += 1 {
+        let byte = data[index];
+        if byte < 48 || byte > 57 { throw Error.InvalidPrefix; }
+        result = result * 10 + u32(byte - 48);
+    }
+    return result;
+}
+
+pub func parse_cidr(input string) Cidr throws Error {
+    let data = text.bytes(input);
+    let length = vec.len(data);
+    var slash = length;
+    for var index usize = 0; index < length; index += 1 {
+        if data[index] == 47 {
+            if slash != length { throw Error.InvalidPrefix; }
+            slash = index;
+        }
+    }
+    if slash == length || slash == 0 || slash + 1 == length {
+        throw Error.InvalidPrefix;
+    }
+    let addr_text = text.compact_byte_slice(input,0,slash);
+    let prefix_text = text.compact_byte_slice(input,slash + 1,length);
+    let addr = parse_addr(addr_text);
+    let prefix = parse_prefix(prefix_text);
+    var maximum u32 = 32;
+    switch addr {
+        case IpAddr.V4(_): {}
+        case IpAddr.V6(_): maximum = 128;
+    }
+    if prefix > maximum { throw Error.InvalidPrefix; }
+    return Cidr(addr:addr,prefix:u8(prefix));
+}
+
+pub func format_cidr(net Cidr) string {
+    return format_addr(net.addr) + "/" + format_decimal(u32(net.prefix));
+}
+
+pub func equals(left IpAddr, right IpAddr) bool {
+    switch left {
+        case IpAddr.V4(a): {
+            switch right {
+                case IpAddr.V4(b): {
+                    return a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d;
+                }
+                case IpAddr.V6(_): return false;
+            }
+        }
+        case IpAddr.V6(a): {
+            switch right {
+                case IpAddr.V4(_): return false;
+                case IpAddr.V6(b): {
+                    return a.s0 == b.s0 && a.s1 == b.s1 && a.s2 == b.s2 &&
+                        a.s3 == b.s3 && a.s4 == b.s4 && a.s5 == b.s5 &&
+                        a.s6 == b.s6 && a.s7 == b.s7;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subnet math
+// ---------------------------------------------------------------------------
+
+pub func cidr_is_valid(net Cidr) bool {
+    switch net.addr {
+        case IpAddr.V4(_): return net.prefix <= 32;
+        case IpAddr.V6(_): return net.prefix <= 128;
+    }
+}
+
+pub func cidr_new(addr IpAddr, prefix u8) Cidr throws Error {
+    let net = Cidr(addr:addr,prefix:prefix);
+    if !cidr_is_valid(net) { throw Error.InvalidPrefix; }
+    return net;
+}
+
+pub func cidr_contains(net Cidr, addr IpAddr) bool {
+    switch net.addr {
+        case IpAddr.V4(net_v4): {
+            if net.prefix > 32 { return false; }
+            switch addr {
+                case IpAddr.V4(addr_v4): {
+                    if net.prefix == 0 { return true; }
+                    let shift = 32 - u32(net.prefix);
+                    let mask = u32(0xffffffff) << shift;
+                    return (v4_to_u32(net_v4) & mask) == (v4_to_u32(addr_v4) & mask);
+                }
+                case IpAddr.V6(_): return false;
+            }
+        }
+        case IpAddr.V6(net_v6): {
+            if net.prefix > 128 { return false; }
+            switch addr {
+                case IpAddr.V4(_): return false;
+                case IpAddr.V6(addr_v6): {
+                    if net.prefix == 0 { return true; }
+                    let full = usize(net.prefix) / 16;
+                    let remainder = usize(net.prefix) % 16;
+                    for var index usize = 0; index < full; index += 1 {
+                        if group_at(net_v6,index) != group_at(addr_v6,index) {
+                            return false;
+                        }
+                    }
+                    if remainder == 0 { return true; }
+                    let shift = u32(16 - u32(remainder));
+                    let mask = u16((u32(0xffff) << shift) & 0xffff);
+                    return (group_at(net_v6,full) & mask) ==
+                        (group_at(addr_v6,full) & mask);
+                }
+            }
+        }
+    }
+}
+
+pub func cidr_network(net Cidr) IpAddr {
+    switch net.addr {
+        case IpAddr.V4(value): {
+            if net.prefix > 32 { return IpAddr.V4(value); }
+            if net.prefix == 0 { return IpAddr.V4(Ipv4(a:0,b:0,c:0,d:0)); }
+            let shift = 32 - u32(net.prefix);
+            let mask = u32(0xffffffff) << shift;
+            return IpAddr.V4(u32_to_v4(v4_to_u32(value) & mask));
+        }
+        case IpAddr.V6(value): {
+            if net.prefix > 128 { return IpAddr.V6(value); }
+            if net.prefix == 0 { return IpAddr.V6(zero_v6()); }
+            let full = usize(net.prefix) / 16;
+            let remainder = usize(net.prefix) % 16;
+            var groups = vec.make[u16](8,0);
+            for var index usize = 0; index < full; index += 1 {
+                groups[index] = group_at(value,index);
+            }
+            if remainder != 0 {
+                let shift = u32(16 - u32(remainder));
+                let mask = u16((u32(0xffff) << shift) & 0xffff);
+                groups[full] = group_at(value,full) & mask;
+            }
+            return IpAddr.V6(Ipv6(s0:groups[0],s1:groups[1],s2:groups[2],
+                s3:groups[3],s4:groups[4],s5:groups[5],s6:groups[6],
+                s7:groups[7]));
+        }
+    }
+}
+
+pub func cidr_broadcast_v4(net Cidr) option.Option[Ipv4] {
+    switch net.addr {
+        case IpAddr.V6(_): return option.Option[Ipv4].None;
+        case IpAddr.V4(_): {
+            if net.prefix > 32 { return option.Option[Ipv4].None; }
+            let network = cidr_network(net);
+            switch network {
+                case IpAddr.V4(base): {
+                    if net.prefix == 0 {
+                        return option.Option[Ipv4].Some(Ipv4(a:255,b:255,c:255,d:255));
+                    }
+                    let shift = u32(32 - u32(net.prefix));
+                    let host = (u32(1) << shift) - 1;
+                    return option.Option[Ipv4].Some(
+                        u32_to_v4(v4_to_u32(base) | host));
+                }
+                case IpAddr.V6(_): return option.Option[Ipv4].None;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+pub func is_loopback(addr IpAddr) bool {
+    switch addr {
+        case IpAddr.V4(value): return value.a == 127;
+        case IpAddr.V6(value): {
+            return value.s0 == 0 && value.s1 == 0 && value.s2 == 0 &&
+                value.s3 == 0 && value.s4 == 0 && value.s5 == 0 &&
+                value.s6 == 0 && value.s7 == 1;
+        }
+    }
+}
+
+pub func is_unspecified(addr IpAddr) bool {
+    switch addr {
+        case IpAddr.V4(value): {
+            return value.a == 0 && value.b == 0 && value.c == 0 && value.d == 0;
+        }
+        case IpAddr.V6(value): {
+            return value.s0 == 0 && value.s1 == 0 && value.s2 == 0 &&
+                value.s3 == 0 && value.s4 == 0 && value.s5 == 0 &&
+                value.s6 == 0 && value.s7 == 0;
+        }
+    }
+}
+
+pub func is_private(addr IpAddr) bool {
+    switch addr {
+        case IpAddr.V4(value): {
+            if value.a == 10 { return true; }
+            if value.a == 172 && value.b >= 16 && value.b <= 31 { return true; }
+            if value.a == 192 && value.b == 168 { return true; }
+            return false;
+        }
+        case IpAddr.V6(value): return (value.s0 & 0xfe00) == 0xfc00;
+    }
+}
+
+pub func is_link_local(addr IpAddr) bool {
+    switch addr {
+        case IpAddr.V4(value): return value.a == 169 && value.b == 254;
+        case IpAddr.V6(value): return (value.s0 & 0xffc0) == 0xfe80;
+    }
+}
+
+pub func is_multicast(addr IpAddr) bool {
+    switch addr {
+        case IpAddr.V4(value): return value.a >= 224 && value.a <= 239;
+        case IpAddr.V6(value): return (value.s0 & 0xff00) == 0xff00;
+    }
+}

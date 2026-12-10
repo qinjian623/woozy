@@ -1,0 +1,547 @@
+// RFC 1035 DNS message and RFC 3596 AAAA wire-format codec, plus typed RDATA
+// helpers built on std/ip. The module is pure Wz and has no OS, C or FFI
+// dependency.
+//
+// Name presentation convention: encode_name accepts "" and "." for the root,
+// accepts a single trailing dot on any other name, and emits the uncompressed
+// wire form with a terminating zero byte. decode_name returns the dotted
+// presentation form WITHOUT a trailing dot; the root decodes to "". This is
+// the same convention used by the existing std/net resolver helpers, and it
+// means encode_name(decode_name(packet,offset).name) recreates the wire name.
+//
+// Compression: decode_name implements RFC 1035 section 4.1.4 pointer
+// decompression with three independent safety checks:
+//   * every pointer target must lie inside the packet;
+//   * a seen-target set rejects direct and multi-pointer loops;
+//   * MAX_POINTER_JUMPS bounds the number of pointer indirections.
+// It also rejects reserved label bits (0x40 and 0x80), NUL bytes inside a
+// label, truncated labels and pointers, names whose expanded wire length
+// exceeds 255 bytes, and labels longer than 63 bytes. decode_message uses the
+// same routine for owner names and for the RDATA helpers; records keep the raw
+// RDATA bytes together with rdata_offset, the RDATA byte offset in the source
+// packet, so compressed names inside CNAME/NS/PTR/MX/SRV RDATA can be resolved
+// against the complete packet.
+//
+// encode_message ignores rdata_offset and writes each rdata byte string
+// verbatim. A message decoded from a compressed packet should have its
+// name-bearing RDATA rebuilt before it is encoded again, because compression
+// pointers are relative to the original packet and are not rewritten here.
+//
+// decode_message checks that the packet has a complete 12-byte header, that
+// the four section counts together do not exceed DEFAULT_MAX_RECORDS before
+// any record vector is allocated, and that every name, fixed field and RDATA
+// range is present. Truncated input reports UnexpectedEof, a complete prefix
+// followed by extra bytes reports TrailingBytes, and declared section counts
+// above the limit report LimitExceeded.
+package dns;
+
+import "std/ip" as ip;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// ---------------------------------------------------------------------------
+// Protocol constants
+// ---------------------------------------------------------------------------
+
+pub const TYPE_A u16 = 1;
+pub const TYPE_NS u16 = 2;
+pub const TYPE_CNAME u16 = 5;
+pub const TYPE_SOA u16 = 6;
+pub const TYPE_PTR u16 = 12;
+pub const TYPE_MX u16 = 15;
+pub const TYPE_TXT u16 = 16;
+pub const TYPE_AAAA u16 = 28;
+pub const TYPE_SRV u16 = 33;
+pub const TYPE_OPT u16 = 41;
+pub const TYPE_ANY u16 = 255;
+
+pub const CLASS_IN u16 = 1;
+
+pub const RCODE_NOERROR u8 = 0;
+pub const RCODE_FORMERR u8 = 1;
+pub const RCODE_SERVFAIL u8 = 2;
+pub const RCODE_NXDOMAIN u8 = 3;
+pub const RCODE_NOTIMP u8 = 4;
+pub const RCODE_REFUSED u8 = 5;
+
+pub const OPCODE_QUERY u8 = 0;
+
+pub const DEFAULT_MAX_RECORDS usize = 4096;
+pub const MAX_NAME_WIRE_LEN usize = 255;
+pub const MAX_LABEL_LEN usize = 63;
+pub const MAX_POINTER_JUMPS usize = 64;
+
+const MISSING usize = ~usize(0);
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+pub struct Header {
+    pub id u16;
+    pub qr bool;
+    pub opcode u8;
+    pub aa bool;
+    pub tc bool;
+    pub rd bool;
+    pub ra bool;
+    pub rcode u8;
+}
+
+pub struct Question {
+    pub name string;
+    pub qtype u16;
+    pub qclass u16;
+}
+
+pub struct Record {
+    pub name string;
+    pub rtype u16;
+    pub rclass u16;
+    pub ttl u32;
+    pub rdata Vec[u8];
+    // rdata_offset is the offset of rdata inside the packet that produced this
+    // record. It is 0 for records built by the caller and is ignored by
+    // encode_message.
+    pub rdata_offset usize;
+}
+
+pub struct Message {
+    pub header Header;
+    pub questions Vec[Question];
+    pub answers Vec[Record];
+    pub authorities Vec[Record];
+    pub additionals Vec[Record];
+}
+
+pub struct MxData {
+    pub preference u16;
+    pub exchange string;
+}
+
+pub struct SrvData {
+    pub priority u16;
+    pub weight u16;
+    pub port u16;
+    pub target string;
+}
+
+pub struct DecodedName {
+    pub name string;
+    pub next_offset usize;
+}
+
+pub enum Error {
+    UnexpectedEof;
+    TrailingBytes;
+    InvalidName;
+    LabelTooLong;
+    NameTooLong;
+    InvalidPointer;
+    PointerLoop;
+    InvalidRdata;
+    LimitExceeded;
+    InvalidUtf8;
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+func push_u16_be(out Vec[u8], value u16) {
+    vec.push(out,u8((u32(value) >> 8) & 0xff));
+    vec.push(out,u8(u32(value) & 0xff));
+}
+
+func push_u32_be(out Vec[u8], value u32) {
+    vec.push(out,u8((value >> 24) & 0xff));
+    vec.push(out,u8((value >> 16) & 0xff));
+    vec.push(out,u8((value >> 8) & 0xff));
+    vec.push(out,u8(value & 0xff));
+}
+
+func read_u16_be(packet Vec[u8], offset usize) u16 {
+    return u16((u32(packet[offset]) << 8) | u32(packet[offset + 1]));
+}
+
+func read_u32_be(packet Vec[u8], offset usize) u32 {
+    return (u32(packet[offset]) << 24) | (u32(packet[offset + 1]) << 16) |
+        (u32(packet[offset + 2]) << 8) | u32(packet[offset + 3]);
+}
+
+func append_bytes(out Vec[u8], data Vec[u8]) {
+    for var index usize = 0; index < vec.len(data); index += 1 {
+        vec.push(out,data[index]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+pub func encode_name(name string) Vec[u8] throws Error {
+    let data = text.bytes(name);
+    let length = vec.len(data);
+    let out = vec.empty[u8]();
+    if length == 0 {
+        vec.push(out,0);
+        return out;
+    }
+    if length == 1 && data[0] == 46 {
+        vec.push(out,0);
+        return out;
+    }
+    var end = length;
+    if data[end - 1] == 46 { end -= 1; }
+    var pos usize = 0;
+    for true {
+        var dot = end;
+        for var scan usize = pos; scan < end; scan += 1 {
+            if data[scan] == 46 {
+                dot = scan;
+                break;
+            }
+        }
+        let label_len = dot - pos;
+        if label_len == 0 { throw Error.InvalidName; }
+        if label_len > MAX_LABEL_LEN { throw Error.LabelTooLong; }
+        if vec.len(out) + 1 + label_len + 1 > MAX_NAME_WIRE_LEN {
+            throw Error.NameTooLong;
+        }
+        vec.push(out,u8(label_len));
+        for var index usize = pos; index < dot; index += 1 {
+            if data[index] == 0 { throw Error.InvalidName; }
+            vec.push(out,data[index]);
+        }
+        if dot == end { break; }
+        pos = dot + 1;
+    }
+    vec.push(out,0);
+    return out;
+}
+
+pub func decode_name(packet Vec[u8], offset usize) DecodedName throws Error {
+    let packet_len = vec.len(packet);
+    var position = offset;
+    var next = offset;
+    var followed_pointer = false;
+    var jumps usize = 0;
+    var visited = vec.empty[usize]();
+    var expanded = vec.empty[u8]();
+    var wire_len usize = 0;
+    for true {
+        if position >= packet_len { throw Error.UnexpectedEof; }
+        let first = packet[position];
+        if (first & 0xc0) == 0xc0 {
+            if position + 1 >= packet_len { throw Error.UnexpectedEof; }
+            let target = (usize(first & 0x3f) << 8) | usize(packet[position + 1]);
+            if target >= packet_len { throw Error.InvalidPointer; }
+            if !followed_pointer {
+                next = position + 2;
+                followed_pointer = true;
+            }
+            var seen = false;
+            for value in visited {
+                if value == target { seen = true; }
+            }
+            if seen { throw Error.PointerLoop; }
+            vec.push(visited,target);
+            jumps += 1;
+            if jumps > MAX_POINTER_JUMPS { throw Error.PointerLoop; }
+            position = target;
+            continue;
+        }
+        if (first & 0xc0) != 0 { throw Error.InvalidName; }
+        if first == 0 {
+            if !followed_pointer { next = position + 1; }
+            if wire_len + 1 > MAX_NAME_WIRE_LEN { throw Error.NameTooLong; }
+            try {
+                return DecodedName(name:text.from_bytes(expanded),next_offset:next);
+            } catch error text.Error {
+                throw Error.InvalidUtf8;
+            }
+        }
+        let label_len = usize(first);
+        if label_len > MAX_LABEL_LEN { throw Error.LabelTooLong; }
+        if label_len > packet_len - (position + 1) { throw Error.UnexpectedEof; }
+        let new_wire = wire_len + 1 + label_len;
+        if new_wire + 1 > MAX_NAME_WIRE_LEN { throw Error.NameTooLong; }
+        if wire_len != 0 { vec.push(expanded,46); }
+        for var index usize = 0; index < label_len; index += 1 {
+            let byte = packet[position + 1 + index];
+            if byte == 0 { throw Error.InvalidName; }
+            vec.push(expanded,byte);
+        }
+        wire_len = new_wire;
+        position += 1 + label_len;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message encoding
+// ---------------------------------------------------------------------------
+
+func encode_flags(header Header) u16 {
+    var flags u16 = 0;
+    if header.qr { flags = flags | u16(0x8000); }
+    flags = flags | (u16(header.opcode & 0x0f) << 11);
+    if header.aa { flags = flags | u16(0x0400); }
+    if header.tc { flags = flags | u16(0x0200); }
+    if header.rd { flags = flags | u16(0x0100); }
+    if header.ra { flags = flags | u16(0x0080); }
+    flags = flags | u16(header.rcode & 0x0f);
+    return flags;
+}
+
+func encode_records(out Vec[u8], records Vec[Record]) throws Error {
+    for record in records {
+        append_bytes(out,encode_name(record.name));
+        push_u16_be(out,record.rtype);
+        push_u16_be(out,record.rclass);
+        push_u32_be(out,record.ttl);
+        let length = vec.len(record.rdata);
+        if length > 65535 { throw Error.LimitExceeded; }
+        push_u16_be(out,u16(length));
+        append_bytes(out,record.rdata);
+    }
+}
+
+pub func encode_query(id u16, name string, qtype u16, rd bool) Vec[u8] throws Error {
+    let out = vec.empty[u8]();
+    push_u16_be(out,id);
+    var flags u16 = 0;
+    if rd { flags = flags | u16(0x0100); }
+    push_u16_be(out,flags);
+    push_u16_be(out,1);
+    push_u16_be(out,0);
+    push_u16_be(out,0);
+    push_u16_be(out,0);
+    append_bytes(out,encode_name(name));
+    push_u16_be(out,qtype);
+    push_u16_be(out,CLASS_IN);
+    return out;
+}
+
+pub func encode_message(msg Message) Vec[u8] throws Error {
+    let question_count = vec.len(msg.questions);
+    let answer_count = vec.len(msg.answers);
+    let authority_count = vec.len(msg.authorities);
+    let additional_count = vec.len(msg.additionals);
+    if question_count > 65535 || answer_count > 65535 ||
+        authority_count > 65535 || additional_count > 65535 {
+        throw Error.LimitExceeded;
+    }
+    let out = vec.empty[u8]();
+    push_u16_be(out,msg.header.id);
+    push_u16_be(out,encode_flags(msg.header));
+    push_u16_be(out,u16(question_count));
+    push_u16_be(out,u16(answer_count));
+    push_u16_be(out,u16(authority_count));
+    push_u16_be(out,u16(additional_count));
+    for question in msg.questions {
+        append_bytes(out,encode_name(question.name));
+        push_u16_be(out,question.qtype);
+        push_u16_be(out,question.qclass);
+    }
+    encode_records(out,msg.answers);
+    encode_records(out,msg.authorities);
+    encode_records(out,msg.additionals);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Message decoding
+// ---------------------------------------------------------------------------
+
+func decode_records(packet Vec[u8], offset inout usize, count usize) Vec[Record] throws Error {
+    let packet_len = vec.len(packet);
+    let records = vec.empty[Record]();
+    for var index usize = 0; index < count; index += 1 {
+        let decoded = decode_name(packet,offset);
+        offset = decoded.next_offset;
+        if offset + 10 > packet_len { throw Error.UnexpectedEof; }
+        let rtype = read_u16_be(packet,offset);
+        let rclass = read_u16_be(packet,offset + 2);
+        let ttl = read_u32_be(packet,offset + 4);
+        let rdata_len = usize(read_u16_be(packet,offset + 8));
+        let rdata_offset = offset + 10;
+        if rdata_len > packet_len - rdata_offset { throw Error.UnexpectedEof; }
+        let rdata = vec.make[u8](rdata_len,0);
+        for var data_index usize = 0; data_index < rdata_len; data_index += 1 {
+            rdata[data_index] = packet[rdata_offset + data_index];
+        }
+        offset = rdata_offset + rdata_len;
+        vec.push(records,Record(name:decoded.name,rtype:rtype,rclass:rclass,
+            ttl:ttl,rdata:rdata,rdata_offset:rdata_offset));
+    }
+    return records;
+}
+
+pub func decode_message(packet Vec[u8]) Message throws Error {
+    let packet_len = vec.len(packet);
+    if packet_len < 12 { throw Error.UnexpectedEof; }
+    let id = read_u16_be(packet,0);
+    let flags = read_u16_be(packet,2);
+    let question_count = usize(read_u16_be(packet,4));
+    let answer_count = usize(read_u16_be(packet,6));
+    let authority_count = usize(read_u16_be(packet,8));
+    let additional_count = usize(read_u16_be(packet,10));
+    let total = question_count + answer_count + authority_count + additional_count;
+    if total > DEFAULT_MAX_RECORDS { throw Error.LimitExceeded; }
+    let header = Header(id:id,qr:(flags & 0x8000) != 0,
+        opcode:u8((flags >> 11) & 0x0f),aa:(flags & 0x0400) != 0,
+        tc:(flags & 0x0200) != 0,rd:(flags & 0x0100) != 0,
+        ra:(flags & 0x0080) != 0,rcode:u8(flags & 0x000f));
+    var offset usize = 12;
+    let questions = vec.empty[Question]();
+    for var index usize = 0; index < question_count; index += 1 {
+        let decoded = decode_name(packet,offset);
+        offset = decoded.next_offset;
+        if offset + 4 > packet_len { throw Error.UnexpectedEof; }
+        let qtype = read_u16_be(packet,offset);
+        let qclass = read_u16_be(packet,offset + 2);
+        offset += 4;
+        vec.push(questions,Question(name:decoded.name,qtype:qtype,qclass:qclass));
+    }
+    let answers = decode_records(packet,inout offset,answer_count);
+    let authorities = decode_records(packet,inout offset,authority_count);
+    let additionals = decode_records(packet,inout offset,additional_count);
+    if offset != packet_len { throw Error.TrailingBytes; }
+    return Message(header:header,questions:questions,answers:answers,
+        authorities:authorities,additionals:additionals);
+}
+
+// ---------------------------------------------------------------------------
+// RDATA name resolution
+// ---------------------------------------------------------------------------
+
+func find_bytes(packet Vec[u8], needle Vec[u8]) usize {
+    let packet_len = vec.len(packet);
+    let needle_len = vec.len(needle);
+    if needle_len == 0 || needle_len > packet_len { return MISSING; }
+    var start usize = 0;
+    for start + needle_len <= packet_len {
+        var same = true;
+        for var index usize = 0; index < needle_len; index += 1 {
+            if packet[start + index] != needle[index] {
+                same = false;
+                break;
+            }
+        }
+        if same { return start; }
+        start += 1;
+    }
+    return MISSING;
+}
+
+// decode_record_name resolves a name-only RDATA byte string that did not come
+// with an rdata_offset. It first locates the exact RDATA byte string in the
+// packet, which is how a record decoded by decode_message is represented. If
+// the bytes are not present (for example, a caller built a standalone CNAME
+// RDATA vector), the RDATA itself is decoded as a self-contained packet.
+pub func decode_record_name(packet Vec[u8], rdata Vec[u8]) string throws Error {
+    let length = vec.len(rdata);
+    if length == 0 { throw Error.InvalidRdata; }
+    let start = find_bytes(packet,rdata);
+    if start != MISSING {
+        let decoded = decode_name(packet,start);
+        if decoded.next_offset != start + length { throw Error.InvalidRdata; }
+        return decoded.name;
+    }
+    let decoded = decode_name(rdata,0);
+    if decoded.next_offset != length { throw Error.InvalidRdata; }
+    return decoded.name;
+}
+
+// record_name decodes the name at relative_start inside record.rdata. When the
+// RDATA bytes are present at rdata_offset in packet, the complete packet is
+// used so compression pointers resolve exactly as on the wire. Otherwise the
+// RDATA is treated as a standalone packet, which makes hand-built uncompressed
+// records usable without a surrounding packet.
+func record_name(packet Vec[u8], record Record, relative_start usize) string throws Error {
+    let length = vec.len(record.rdata);
+    let packet_len = vec.len(packet);
+    if record.rdata_offset <= packet_len && length <= packet_len - record.rdata_offset {
+        var matches = true;
+        for var index usize = 0; index < length; index += 1 {
+            if packet[record.rdata_offset + index] != record.rdata[index] {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            let decoded = decode_name(packet,record.rdata_offset + relative_start);
+            if decoded.next_offset != record.rdata_offset + length {
+                throw Error.InvalidRdata;
+            }
+            return decoded.name;
+        }
+    }
+    let decoded = decode_name(record.rdata,relative_start);
+    if decoded.next_offset != length { throw Error.InvalidRdata; }
+    return decoded.name;
+}
+
+// ---------------------------------------------------------------------------
+// Typed RDATA helpers
+// ---------------------------------------------------------------------------
+
+pub func parse_rdata_a(rdata Vec[u8]) ip.Ipv4 throws Error {
+    if vec.len(rdata) != 4 { throw Error.InvalidRdata; }
+    return ip.Ipv4(a:rdata[0],b:rdata[1],c:rdata[2],d:rdata[3]);
+}
+
+pub func parse_rdata_aaaa(rdata Vec[u8]) ip.Ipv6 throws Error {
+    if vec.len(rdata) != 16 { throw Error.InvalidRdata; }
+    try {
+        return ip.bytes_to_v6(rdata);
+    } catch error ip.Error {
+        throw Error.InvalidRdata;
+    }
+}
+
+pub func parse_rdata_name(packet Vec[u8], rdata_offset usize, rdata_len usize) string throws Error {
+    let packet_len = vec.len(packet);
+    if rdata_offset > packet_len || rdata_len > packet_len - rdata_offset {
+        throw Error.UnexpectedEof;
+    }
+    let decoded = decode_name(packet,rdata_offset);
+    if decoded.next_offset != rdata_offset + rdata_len {
+        throw Error.InvalidRdata;
+    }
+    return decoded.name;
+}
+
+pub func parse_rdata_mx(packet Vec[u8], record Record) MxData throws Error {
+    if vec.len(record.rdata) < 3 { throw Error.InvalidRdata; }
+    let preference = u16((u32(record.rdata[0]) << 8) | u32(record.rdata[1]));
+    let exchange = record_name(packet,record,2);
+    return MxData(preference:preference,exchange:exchange);
+}
+
+pub func parse_rdata_txt(rdata Vec[u8]) Vec[Vec[u8]] throws Error {
+    let length = vec.len(rdata);
+    let out = vec.empty[Vec[u8]]();
+    var index usize = 0;
+    for index < length {
+        let string_len = usize(rdata[index]);
+        index += 1;
+        if string_len > length - index { throw Error.InvalidRdata; }
+        let item = vec.make[u8](string_len,0);
+        for var offset usize = 0; offset < string_len; offset += 1 {
+            item[offset] = rdata[index + offset];
+        }
+        vec.push(out,item);
+        index += string_len;
+    }
+    return out;
+}
+
+pub func parse_rdata_srv(packet Vec[u8], record Record) SrvData throws Error {
+    if vec.len(record.rdata) < 7 { throw Error.InvalidRdata; }
+    let priority = u16((u32(record.rdata[0]) << 8) | u32(record.rdata[1]));
+    let weight = u16((u32(record.rdata[2]) << 8) | u32(record.rdata[3]));
+    let port = u16((u32(record.rdata[4]) << 8) | u32(record.rdata[5]));
+    let target = record_name(packet,record,6);
+    return SrvData(priority:priority,weight:weight,port:port,target:target);
+}

@@ -1,6 +1,6 @@
 # Woozy 标准库
 
-标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/websocket`、`std/glob`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set`、`std/hex`、`std/base64`、`std/crypto`、`std/url`、`std/cli`、`std/log`、`std/compress`、`std/toml`、`std/uuid`、`std/semver`、`std/cbor`、`std/tar` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
+标准库模块用 `import "std/模块名" as 别名;` 导入。`std/io`、`std/os`、`std/fs`、`std/net`、`std/http`、`std/http_server`、`std/websocket`、`std/glob`、`std/async`、`std/thread`、`std/sync`、`std/rwlock`、`std/cancel`、`std/channel`、`std/task`、`std/process`、`std/signal`、`std/ipc`、`std/time`、`std/timezone` 和 `std/random` 用于 Linux x86_64 和 macOS arm64 的 Native 程序。`std/text`、`std/unicode`、`std/vec`、`std/sort`、`std/slice`、`std/box`、`std/weak`、`std/iter`、`std/option`、`std/result`、`std/strconv`、`std/math`、`std/path`、`std/hash`、`std/map`、`std/set`、`std/hex`、`std/base64`、`std/crypto`、`std/url`、`std/cli`、`std/log`、`std/compress`、`std/toml`、`std/uuid`、`std/semver`、`std/cbor`、`std/tar`、`std/diff`、`std/template`、`std/ip`、`std/dns` 和 `std/json` 可用于原生程序。`std/tls` 和 `std/https` 用于明确选择 hosted 运行库和 OpenSSL 附加库的 Native 程序，配置见下文。
 
 `std/algo`、`std/deque`、`std/heap`、`std/fmt`、`std/regex` 和 `std/csv` 有 Linux Native 用例。`std/csv_io` 和 `std/json_io` 提供 Linux Native 文件读写接口。`std/ffi` 提供托管原生 C FFI 辅助接口，说明见 [FFI 文档](FFI.md)。
 
@@ -1298,6 +1298,20 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 
 - `std/cbor`：RFC 8949 CBOR 二进制编解码（`Value`、`MapEntry`、`Error`、`encode`、`encode_canonical`、`decode`、`decode_limited`、`from_i64`、`as_i64`、`as_u64`、`map_get`）。完整覆盖 8 种主类型（含无损 `-1..-2^64` 负整数与 IEEE 754 half/single/double 浮点）、定长与不定长解码、RFC 8949 §4.2 规范确定性编码（最短整数/浮点与按编码字节序排序键并拒绝重复键），并在容器预分配前强制校验深度与条目上限（`DEFAULT_MAX_DEPTH`、`DEFAULT_MAX_ITEMS`）。
 - `std/tar`：POSIX ustar 归档编解码（`Entry`、`EntryType`、`Error`、`regular`、`directory`、`symlink`、`is_safe_relative_path`、`encode`、`decode`、`decode_limited`）。支持 512 字节 ustar 头校验和验证、长路径 `prefix` 拆分与重组、安全相对路径校验（防路径穿越）与条目/总字节上限控制，可与 `std/compress` 的 `gzip_compress`/`gzip_decompress` 组合读写 `.tar.gz`。
+
+## std/diff 和 std/template
+
+两者均为纯 Woozy 实现，零额外运行时与系统调用依赖：
+
+- `std/diff`：线性空间 Myers 最短编辑脚本行级差分与统一补丁（`EditKind`、`Edit`、`Hunk`、`Error`、`DEFAULT_MAX_DIFF_D`、`diff_lines`、`diff_text`、`build_hunks`、`unified_diff`、`apply_edits`、`parse_unified_diff`、`apply_hunks`）。超距离上限时自动降级为确定性线性策略，补丁应用严格校验旧/新坐标与上下文行并拒绝乱序或重叠 hunk。
+- `std/template`：一次编译、多次渲染的逻辑轻量文本/HTML 模板引擎（`Template`、`Value`/`Entry`/`obj`/`entry`/`list`、`Error`、`compile`、`render`、`render_html`、`render_limited`、`html_escape`）。支持 `{{ expr }}`、原始非转义 `{{{ expr }}}`、注释 `{{! ... }}`、`{{#if}}`/`{{else}}`/`{{/if}}`、`{{#each}}`（含 `.`、`@index`、`@first`、`@last`）与空白裁剪 `{{-`/`-}}`，内置深度（`DEFAULT_MAX_DEPTH`）与字节输出上限（`DEFAULT_MAX_OUTPUT_BYTES`）保护。
+
+## std/ip 和 std/dns
+
+两者均为纯 Woozy 实现，零额外运行时与系统调用依赖：
+
+- `std/ip`：严格 IPv4 / RFC 4291 & RFC 5952 IPv6 解析与规范格式化、CIDR 子网计算与地址分类（`Ipv4`、`Ipv6`、`IpAddr`、`Cidr`、`Error`、`parse_v4`/`format_v4`、`parse_v6`/`format_v6`、`parse_addr`/`format_addr`、`parse_cidr`/`format_cidr`、`cidr_is_valid`/`cidr_new`/`cidr_contains`/`cidr_network`/`cidr_broadcast_v4`、`v4_to_u32`/`u32_to_v4`/`v4_to_bytes`/`bytes_to_v4`/`v6_to_bytes`/`bytes_to_v6`、`equals`、`is_loopback`/`is_unspecified`/`is_private`/`is_link_local`/`is_multicast`）。
+- `std/dns`：RFC 1035 / RFC 3596 DNS 线缆格式编解码（`Header`、`Question`、`Record`、`Message`、`MxData`、`SrvData`、`DecodedName`、`Error`、`encode_name`/`decode_name`、`encode_query`、`encode_message`/`decode_message`、`parse_rdata_a`/`parse_rdata_aaaa`/`parse_rdata_name`/`decode_record_name`/`parse_rdata_mx`/`parse_rdata_txt`/`parse_rdata_srv`）。完整支持压缩指针解压及防指针环、跳转上限、标签 NUL 与记录数上限（`DEFAULT_MAX_RECORDS`）保护。
 
 ## 尚未提供
 

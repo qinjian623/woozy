@@ -1,0 +1,899 @@
+// Line diffing for Unicode text, with Myers shortest edit scripts, unified
+// diff rendering/parsing and strict patch application.
+//
+// This module is pure Woozy: it imports only std/strconv, std/text and
+// std/vec and never touches the filesystem, the process environment or FFI.
+//
+// Lines are the units of change. split_lines follows std/text.split_lines: LF,
+// CRLF and a lone CR terminate a line, a terminator does not create an extra
+// empty line at the end of the input, and the empty string has no lines. A
+// final line terminator is therefore not part of the line list, so "a" and
+// "a\n" both diff as a single line "a".
+//
+// diff_lines computes an exact Myers O((N+M) * D) shortest edit script while
+// the edit distance D stays within DEFAULT_MAX_DIFF_D. It uses the linear-space
+// middle-snake variant: each divide-and-conquer step scans forward and reverse
+// snakes in lockstep, so peak working memory is O(N+M) regardless of D and no
+// trace proportional to D^2 is ever allocated. When the optimal distance
+// exceeds DEFAULT_MAX_DIFF_D the exact search stops and diff_lines returns a
+// deterministic linear fallback that trims the common prefix and suffix and
+// replaces the remaining old lines with deletes followed by inserts. The cap
+// therefore bounds both the number of edit-distance levels and the per-step
+// snake work; adversarial inputs cannot turn the search into unbounded time or
+// memory.
+//
+// Within every maximal block of changes the edit list is normalised so all
+// Deletes precede all Inserts. Line numbers are 1-based; the absent side of an
+// Edit is 0 (a Delete has new_line 0, an Insert has old_line 0).
+//
+// build_hunks and unified_diff use the unified-diff coordinate convention: a
+// hunk with a non-zero count starts at its first 1-based line number, while a
+// hunk with a zero count starts at the number of lines before the insertion
+// point (0 at the beginning of the file). unified_diff always writes explicit
+// ",count" fields; parse_unified_diff accepts both the explicit and the
+// abbreviated ",1" forms.
+//
+// apply_edits and apply_hunks verify every context and delete line against the
+// supplied old lines and require every old line to be consumed. They reject
+// text mismatches with ContextMismatch, out-of-range or overlapping/out-of-order
+// coordinates with LineOutOfRange, and structurally inconsistent edit lists or
+// hunk headers with InvalidPatch. LimitExceeded reports a numeric coordinate
+// too large to be represented while parsing a patch.
+package diff;
+
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// DEFAULT_MAX_DIFF_D bounds the exact Myers search. Longer edit distances use
+// the linear fallback described above.
+pub const DEFAULT_MAX_DIFF_D usize = 4096;
+
+pub enum EditKind { Equal; Delete; Insert; }
+
+pub struct Edit {
+    pub kind EditKind;
+    // old_line and new_line are 1-based line numbers; the side that is not
+    // present is 0.
+    pub old_line usize;
+    pub new_line usize;
+    pub text string;
+}
+
+pub struct Hunk {
+    pub old_start usize;
+    pub old_count usize;
+    pub new_start usize;
+    pub new_count usize;
+    pub edits Vec[Edit];
+}
+
+pub enum Error {
+    InvalidPatch;
+    ContextMismatch;
+    LineOutOfRange;
+    LimitExceeded;
+}
+
+struct Split {
+    found bool;
+    old_index usize;
+    new_index usize;
+}
+
+// ---------------------------------------------------------------------------
+// Myers shortest edit script (linear-space middle snake)
+
+func push_edit(edits Vec[Edit], kind EditKind, old_line usize, new_line usize,
+    value string) {
+    vec.push(edits, Edit(kind: kind, old_line: old_line, new_line: new_line,
+        text: value));
+}
+
+func find_split(old_lines Vec[string], new_lines Vec[string], a0 usize,
+    a1 usize, b0 usize, b1 usize) Split {
+    let n = i64(a1 - a0);
+    let m = i64(b1 - b0);
+    let max_d = (n + m + 1) / 2;
+    var limit = max_d;
+    if i64(DEFAULT_MAX_DIFF_D) < limit {
+        limit = i64(DEFAULT_MAX_DIFF_D);
+    }
+    // The search never visits a diagonal outside [-limit, limit], so the
+    // working arrays are bounded by the cap even for very large inputs.
+    let offset = limit + 1;
+    let size = usize(2 * limit + 3);
+    let forward = vec.make[i64](size, -1);
+    let reverse = vec.make[i64](size, -1);
+    // A d-path on diagonal k stores its furthest x in forward[k + offset].
+    // The d == 0 trick writes the initial value at diagonal 1 so the usual
+    // recurrence can start without a special case.
+    forward[usize(offset + 1)] = 0;
+    reverse[usize(offset + 1)] = 0;
+    let delta = n - m;
+    let odd = (delta & 1) != 0;
+    var d i64 = 0;
+    for d <= limit {
+        // Forward d-paths, diagonals -d, -d+2, ..., d.
+        var k = -d;
+        for k <= d {
+            let index = k + offset;
+            var x i64 = 0;
+            if k == -d || (k != d &&
+                forward[usize(index - 1)] < forward[usize(index + 1)]) {
+                x = forward[usize(index + 1)];
+            } else {
+                x = forward[usize(index - 1)] + 1;
+            }
+            var y = x - k;
+            for x < n && y < m &&
+                old_lines[a0 + usize(x)] == new_lines[b0 + usize(y)] {
+                x += 1;
+                y += 1;
+            }
+            forward[usize(index)] = x;
+            if odd {
+                let reverse_k = delta - k;
+                // The reverse values used here come from the previous d, so
+                // the overlap of a d-path and a (d-1)-path proves an optimal
+                // distance of 2*d-1.
+                if reverse_k >= -(d - 1) && reverse_k <= d - 1 {
+                    let reached = reverse[usize(reverse_k + offset)];
+                    if x + reached >= n {
+                        // The meeting point is the furthest reverse point, an
+                        // absolute coordinate that also lies on the forward
+                        // path because x is at least as large.
+                        let old_index = n - reached;
+                        let new_index = m - (reached - reverse_k);
+                        return Split(found: true, old_index: a0 + usize(old_index),
+                            new_index: b0 + usize(new_index));
+                    }
+                }
+            }
+            k += 2;
+        }
+        // Reverse d-paths, measured from the end of both line lists.
+        k = -d;
+        for k <= d {
+            let index = k + offset;
+            var x i64 = 0;
+            if k == -d || (k != d &&
+                reverse[usize(index - 1)] < reverse[usize(index + 1)]) {
+                x = reverse[usize(index + 1)];
+            } else {
+                x = reverse[usize(index - 1)] + 1;
+            }
+            var y = x - k;
+            for x < n && y < m &&
+                old_lines[a1 - 1 - usize(x)] == new_lines[b1 - 1 - usize(y)] {
+                x += 1;
+                y += 1;
+            }
+            reverse[usize(index)] = x;
+            if !odd {
+                let forward_k = delta - k;
+                // A d-path from each side proves an optimal distance of 2*d.
+                if forward_k >= -d && forward_k <= d {
+                    let reached = forward[usize(forward_k + offset)];
+                    if reached + x >= n {
+                        let old_index = n - x;
+                        let new_index = m - (x - k);
+                        return Split(found: true, old_index: a0 + usize(old_index),
+                            new_index: b0 + usize(new_index));
+                    }
+                }
+            }
+            k += 2;
+        }
+        d += 1;
+    }
+    return Split(found: false, old_index: a0, new_index: b0);
+}
+
+// diff_range appends the edits for old_lines[a0:a1] against new_lines[b0:b1].
+// It returns false when any subproblem exceeded the exact-search budget; the
+// caller then discards the partial script and uses the linear fallback.
+func diff_range(old_lines Vec[string], new_lines Vec[string], a0 usize,
+    a1 usize, b0 usize, b1 usize, edits Vec[Edit]) bool {
+    var old_start = a0;
+    var new_start = b0;
+    for old_start < a1 && new_start < b1 &&
+        old_lines[old_start] == new_lines[new_start] {
+        push_edit(edits, EditKind.Equal, old_start + 1, new_start + 1,
+            old_lines[old_start]);
+        old_start += 1;
+        new_start += 1;
+    }
+    var old_end = a1;
+    var new_end = b1;
+    for old_start < old_end && new_start < new_end &&
+        old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    var exact = true;
+    if old_start == old_end {
+        for var index = new_start; index < new_end; index += 1 {
+            push_edit(edits, EditKind.Insert, 0, index + 1,
+                new_lines[index]);
+        }
+    } else if new_start == new_end {
+        for var index = old_start; index < old_end; index += 1 {
+            push_edit(edits, EditKind.Delete, index + 1, 0,
+                old_lines[index]);
+        }
+    } else {
+        let split = find_split(old_lines, new_lines, old_start, old_end,
+            new_start, new_end);
+        if !split.found || (split.old_index == old_start &&
+            split.new_index == new_start) || (split.old_index == old_end &&
+            split.new_index == new_end) {
+            for var index = old_start; index < old_end; index += 1 {
+                push_edit(edits, EditKind.Delete, index + 1, 0,
+                    old_lines[index]);
+            }
+            for var index = new_start; index < new_end; index += 1 {
+                push_edit(edits, EditKind.Insert, 0, index + 1,
+                    new_lines[index]);
+            }
+            exact = false;
+        } else {
+            if !diff_range(old_lines, new_lines, old_start, split.old_index,
+                new_start, split.new_index, edits) {
+                exact = false;
+            }
+            if !diff_range(old_lines, new_lines, split.old_index, old_end,
+                split.new_index, new_end, edits) {
+                exact = false;
+            }
+        }
+    }
+    // The trimmed suffix is emitted in source order after the interior.
+    for var index = old_end; index < a1; index += 1 {
+        push_edit(edits, EditKind.Equal, index + 1,
+            new_end + (index - old_end) + 1, old_lines[index]);
+    }
+    return exact;
+}
+
+// linear_fallback is the bounded, deterministic replacement used when the
+// optimal edit distance exceeds DEFAULT_MAX_DIFF_D. It is O(N+M).
+func linear_fallback(old_lines Vec[string], new_lines Vec[string]) Vec[Edit] {
+    let edits = vec.empty[Edit]();
+    let old_count = vec.len(old_lines);
+    let new_count = vec.len(new_lines);
+    var prefix usize = 0;
+    for prefix < old_count && prefix < new_count &&
+        old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    var suffix usize = 0;
+    for suffix < old_count - prefix && suffix < new_count - prefix &&
+        old_lines[old_count - 1 - suffix] == new_lines[new_count - 1 - suffix] {
+        suffix += 1;
+    }
+    for var index usize = 0; index < prefix; index += 1 {
+        push_edit(edits, EditKind.Equal, index + 1, index + 1,
+            old_lines[index]);
+    }
+    for var index = prefix; index < old_count - suffix; index += 1 {
+        push_edit(edits, EditKind.Delete, index + 1, 0, old_lines[index]);
+    }
+    for var index = prefix; index < new_count - suffix; index += 1 {
+        push_edit(edits, EditKind.Insert, 0, index + 1, new_lines[index]);
+    }
+    for var index = old_count - suffix; index < old_count; index += 1 {
+        let offset = index - (old_count - suffix);
+        push_edit(edits, EditKind.Equal, index + 1,
+            new_count - suffix + offset + 1, old_lines[index]);
+    }
+    return edits;
+}
+
+func kind_is_equal(kind EditKind) bool {
+    switch kind {
+        case EditKind.Equal: return true;
+        case EditKind.Delete: return false;
+        case EditKind.Insert: return false;
+    }
+}
+
+func kind_is_insert(kind EditKind) bool {
+    switch kind {
+        case EditKind.Equal: return false;
+        case EditKind.Delete: return false;
+        case EditKind.Insert: return true;
+    }
+}
+
+func kind_is_delete(kind EditKind) bool {
+    switch kind {
+        case EditKind.Equal: return false;
+        case EditKind.Delete: return true;
+        case EditKind.Insert: return false;
+    }
+}
+
+// normalise orders all Deletes before all Inserts inside each change block.
+func normalise(edits Vec[Edit]) Vec[Edit] {
+    let out = vec.empty[Edit]();
+    var index usize = 0;
+    let count = vec.len(edits);
+    for index < count {
+        if kind_is_equal(edits[index].kind) {
+            vec.push(out, edits[index]);
+            index += 1;
+            continue;
+        }
+        var end = index;
+        for end < count && !kind_is_equal(edits[end].kind) {
+            end += 1;
+        }
+        for var scan = index; scan < end; scan += 1 {
+            if kind_is_delete(edits[scan].kind) {
+                vec.push(out, edits[scan]);
+            }
+        }
+        for var scan = index; scan < end; scan += 1 {
+            if kind_is_insert(edits[scan].kind) {
+                vec.push(out, edits[scan]);
+            }
+        }
+        index = end;
+    }
+    return out;
+}
+
+func edit_distance(edits Vec[Edit]) usize {
+    var distance usize = 0;
+    for edit in edits {
+        if !kind_is_equal(edit.kind) {
+            distance += 1;
+        }
+    }
+    return distance;
+}
+
+// diff_lines returns the shortest edit script between two line lists.
+pub func diff_lines(old_lines Vec[string], new_lines Vec[string]) Vec[Edit] {
+    let edits = vec.empty[Edit]();
+    let exact = diff_range(old_lines, new_lines, 0, vec.len(old_lines), 0,
+        vec.len(new_lines), edits);
+    if !exact || edit_distance(edits) > DEFAULT_MAX_DIFF_D {
+        return linear_fallback(old_lines, new_lines);
+    }
+    return normalise(edits);
+}
+
+// diff_text splits both strings into lines and diffs them.
+pub func diff_text(old_text string, new_text string) Vec[Edit] {
+    return diff_lines(text.split_lines(old_text), text.split_lines(new_text));
+}
+
+// ---------------------------------------------------------------------------
+// Hunks and unified diff rendering
+
+func decimal(value usize) string {
+    return strconv.format_u64(u64(value));
+}
+
+func first_old_line(edits Vec[Edit], start usize, end usize) usize {
+    for var index = start; index < end; index += 1 {
+        if !kind_is_insert(edits[index].kind) {
+            return edits[index].old_line;
+        }
+    }
+    return 0;
+}
+
+func first_new_line(edits Vec[Edit], start usize, end usize) usize {
+    for var index = start; index < end; index += 1 {
+        if !kind_is_delete(edits[index].kind) {
+            return edits[index].new_line;
+        }
+    }
+    return 0;
+}
+
+// preceding_old_line returns the old line number just before start, or 0.
+func preceding_old_line(edits Vec[Edit], start usize) usize {
+    var index = start;
+    for index > 0 {
+        index -= 1;
+        if !kind_is_insert(edits[index].kind) {
+            return edits[index].old_line;
+        }
+    }
+    return 0;
+}
+
+func preceding_new_line(edits Vec[Edit], start usize) usize {
+    var index = start;
+    for index > 0 {
+        index -= 1;
+        if !kind_is_delete(edits[index].kind) {
+            return edits[index].new_line;
+        }
+    }
+    return 0;
+}
+
+func make_hunk(edits Vec[Edit], start usize, end usize) Hunk {
+    var old_count usize = 0;
+    var new_count usize = 0;
+    for var index = start; index < end; index += 1 {
+        switch edits[index].kind {
+            case EditKind.Equal: {
+                old_count += 1;
+                new_count += 1;
+            }
+            case EditKind.Delete: old_count += 1;
+            case EditKind.Insert: new_count += 1;
+        }
+    }
+    var old_start = first_old_line(edits, start, end);
+    if old_count == 0 {
+        old_start = preceding_old_line(edits, start);
+    }
+    var new_start = first_new_line(edits, start, end);
+    if new_count == 0 {
+        new_start = preceding_new_line(edits, start);
+    }
+    let hunk_edits = vec.empty[Edit]();
+    for var index = start; index < end; index += 1 {
+        vec.push(hunk_edits, edits[index]);
+    }
+    return Hunk(old_start: old_start, old_count: old_count,
+        new_start: new_start, new_count: new_count, edits: hunk_edits);
+}
+
+// build_hunks groups changes whose context windows overlap or touch.
+// Two changes separated by at most 2 * context_lines unchanged lines share a
+// hunk; the returned hunks are in source order and never contain a change-free
+// hunk.
+pub func build_hunks(edits Vec[Edit], context_lines usize) Vec[Hunk] {
+    let hunks = vec.empty[Hunk]();
+    let count = vec.len(edits);
+    var index usize = 0;
+    for index < count {
+        if kind_is_equal(edits[index].kind) {
+            index += 1;
+            continue;
+        }
+        let first = index;
+        var last = index;
+        var scan = index + 1;
+        for scan < count {
+            if kind_is_equal(edits[scan].kind) {
+                scan += 1;
+                continue;
+            }
+            let gap = scan - last - 1;
+            // gap <= 2 * context_lines without overflowing usize.
+            if gap <= context_lines ||
+                gap - context_lines <= context_lines {
+                last = scan;
+                scan += 1;
+            } else {
+                break;
+            }
+        }
+        var start usize = 0;
+        if context_lines < first {
+            start = first - context_lines;
+        }
+        var end = count;
+        if context_lines < count - last - 1 {
+            end = last + 1 + context_lines;
+        }
+        vec.push(hunks, make_hunk(edits, start, end));
+        index = last + 1;
+    }
+    return hunks;
+}
+
+func hunk_header(hunk Hunk) string {
+    return "@@ -" + decimal(hunk.old_start) + "," +
+        decimal(hunk.old_count) + " +" + decimal(hunk.new_start) + "," +
+        decimal(hunk.new_count) + " @@\n";
+}
+
+func hunk_body(hunk Hunk) string {
+    var out = "";
+    for edit in hunk.edits {
+        switch edit.kind {
+            case EditKind.Equal: out = out + " " + edit.text + "\n";
+            case EditKind.Delete: out = out + "-" + edit.text + "\n";
+            case EditKind.Insert: out = out + "+" + edit.text + "\n";
+        }
+    }
+    return out;
+}
+
+// unified_diff renders a unified diff. It returns "" when the line lists are
+// identical (no hunk), including texts that differ only in a final terminator.
+pub func unified_diff(old_name string, new_name string, old_text string,
+    new_text string, context_lines usize) string {
+    let edits = diff_text(old_text, new_text);
+    let hunks = build_hunks(edits, context_lines);
+    if vec.len(hunks) == 0 {
+        return "";
+    }
+    var out = "--- " + old_name + "\n+++ " + new_name + "\n";
+    for hunk in hunks {
+        out = out + hunk_header(hunk) + hunk_body(hunk);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Applying edits
+
+// apply_edits rebuilds the new line list from old_lines and edits. Every Equal
+// and Delete must match the next old line, every line of old_lines must be
+// consumed, and the recorded line numbers must agree with the traversal.
+pub func apply_edits(old_lines Vec[string], edits Vec[Edit]) Vec[string]
+    throws Error {
+    let out = vec.empty[string]();
+    let old_count = vec.len(old_lines);
+    var old_index usize = 0;
+    for edit in edits {
+        switch edit.kind {
+            case EditKind.Equal: {
+                if old_index >= old_count {
+                    throw Error.LineOutOfRange;
+                }
+                if edit.old_line != old_index + 1 ||
+                    edit.new_line != vec.len(out) + 1 {
+                    throw Error.LineOutOfRange;
+                }
+                if old_lines[old_index] != edit.text {
+                    throw Error.ContextMismatch;
+                }
+                vec.push(out, old_lines[old_index]);
+                old_index += 1;
+            }
+            case EditKind.Delete: {
+                if old_index >= old_count {
+                    throw Error.LineOutOfRange;
+                }
+                if edit.old_line != old_index + 1 || edit.new_line != 0 {
+                    throw Error.LineOutOfRange;
+                }
+                if old_lines[old_index] != edit.text {
+                    throw Error.ContextMismatch;
+                }
+                old_index += 1;
+            }
+            case EditKind.Insert: {
+                if edit.old_line != 0 ||
+                    edit.new_line != vec.len(out) + 1 {
+                    throw Error.LineOutOfRange;
+                }
+                vec.push(out, edit.text);
+            }
+        }
+    }
+    if old_index != old_count {
+        throw Error.ContextMismatch;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Unified diff parsing
+
+func starts_with_header(line string, prefix string) bool {
+    return text.starts_with(line, prefix);
+}
+
+func parse_number(line string, cursor inout usize, end usize) usize
+    throws Error {
+    if cursor >= end {
+        throw Error.InvalidPatch;
+    }
+    var value usize = 0;
+    var digits usize = 0;
+    for cursor < end {
+        let byte = text.byte_at(line, cursor);
+        if byte < 48 || byte > 57 {
+            break;
+        }
+        let digit = usize(byte - 48);
+        // Bound coordinates; larger patches are rejected before they can be
+        // used to size any structure.
+        if value > (usize(1) << 31) / 10 {
+            throw Error.LimitExceeded;
+        }
+        value = value * 10 + digit;
+        if value > (usize(1) << 31) {
+            throw Error.LimitExceeded;
+        }
+        digits += 1;
+        cursor += 1;
+    }
+    if digits == 0 {
+        throw Error.InvalidPatch;
+    }
+    return value;
+}
+
+func expect_space_plus(line string, cursor inout usize, end usize)
+    throws Error {
+    if cursor >= end || text.byte_at(line, cursor) != 32 {
+        throw Error.InvalidPatch;
+    }
+    cursor += 1;
+    if cursor >= end || text.byte_at(line, cursor) != 43 {
+        throw Error.InvalidPatch;
+    }
+    cursor += 1;
+}
+
+func expect_closing(line string, cursor usize, end usize) throws Error {
+    if end - cursor != 3 || text.byte_at(line, cursor) != 32 ||
+        text.byte_at(line, cursor + 1) != 64 ||
+        text.byte_at(line, cursor + 2) != 64 {
+        throw Error.InvalidPatch;
+    }
+}
+
+// parse_hunk_header parses "@@ -old[,count] +new[,count] @@". A missing count
+// means 1. The cursor starts after "@@ " and ends after the closing "@@".
+func parse_hunk_header(line string, old_start inout usize,
+    old_count inout usize, new_start inout usize, new_count inout usize)
+    throws Error {
+    let end = text.byte_len(line);
+    if end < 7 || text.byte_at(line, 0) != 64 || text.byte_at(line, 1) != 64 ||
+        text.byte_at(line, 2) != 32 || text.byte_at(line, 3) != 45 {
+        throw Error.InvalidPatch;
+    }
+    var cursor usize = 4;
+    old_start = parse_number(line, inout cursor, end);
+    old_count = 1;
+    if cursor < end && text.byte_at(line, cursor) == 44 {
+        cursor += 1;
+        old_count = parse_number(line, inout cursor, end);
+    }
+    expect_space_plus(line, inout cursor, end);
+    new_start = parse_number(line, inout cursor, end);
+    new_count = 1;
+    if cursor < end && text.byte_at(line, cursor) == 44 {
+        cursor += 1;
+        new_count = parse_number(line, inout cursor, end);
+    }
+    expect_closing(line, cursor, end);
+}
+
+func content_text(line string) string {
+    return text.compact_byte_slice(line, 1, text.byte_len(line));
+}
+
+func parse_hunk_lines(lines Vec[string], cursor inout usize, old_start usize,
+    old_count usize, new_start usize, new_count usize) Hunk throws Error {
+    let edits = vec.empty[Edit]();
+    var old_used usize = 0;
+    var new_used usize = 0;
+    var old_line = old_start;
+    var new_line = new_start;
+    let count = vec.len(lines);
+    for cursor < count && (old_used < old_count || new_used < new_count) {
+        let line = lines[cursor];
+        if starts_with_header(line, "@@") {
+            break;
+        }
+        let length = text.byte_len(line);
+        if length == 0 {
+            throw Error.InvalidPatch;
+        }
+        let marker = text.byte_at(line, 0);
+        if marker == 32 {
+            if old_used >= old_count || new_used >= new_count {
+                throw Error.InvalidPatch;
+            }
+            vec.push(edits, Edit(kind: EditKind.Equal, old_line: old_line,
+                new_line: new_line, text: content_text(line)));
+            old_used += 1;
+            new_used += 1;
+            old_line += 1;
+            new_line += 1;
+        } else if marker == 45 {
+            if old_used >= old_count {
+                throw Error.InvalidPatch;
+            }
+            vec.push(edits, Edit(kind: EditKind.Delete, old_line: old_line,
+                new_line: 0, text: content_text(line)));
+            old_used += 1;
+            old_line += 1;
+        } else if marker == 43 {
+            if new_used >= new_count {
+                throw Error.InvalidPatch;
+            }
+            vec.push(edits, Edit(kind: EditKind.Insert, old_line: 0,
+                new_line: new_line, text: content_text(line)));
+            new_used += 1;
+            new_line += 1;
+        } else {
+            throw Error.InvalidPatch;
+        }
+        cursor += 1;
+    }
+    if old_used != old_count || new_used != new_count {
+        throw Error.InvalidPatch;
+    }
+    if cursor < count && !starts_with_header(lines[cursor], "@@") {
+        // The line counts were satisfied but more body lines follow.
+        throw Error.InvalidPatch;
+    }
+    return Hunk(old_start: old_start, old_count: old_count,
+        new_start: new_start, new_count: new_count, edits: edits);
+}
+
+// parse_unified_diff parses the subset of unified diff written by
+// unified_diff: one "---" header, one "+++" header, then any number of hunks.
+// The empty string parses to no hunks, mirroring unified_diff. Malformed
+// headers, body markers, or a body whose line counts disagree with its header
+// throw InvalidPatch; oversized coordinates throw LimitExceeded.
+pub func parse_unified_diff(patch string) Vec[Hunk] throws Error {
+    let hunks = vec.empty[Hunk]();
+    let lines = text.split_lines(patch);
+    let count = vec.len(lines);
+    if count == 0 {
+        return hunks;
+    }
+    if count < 2 || !starts_with_header(lines[0], "--- ") ||
+        !starts_with_header(lines[1], "+++ ") {
+        throw Error.InvalidPatch;
+    }
+    var cursor usize = 2;
+    for cursor < count {
+        let line = lines[cursor];
+        if !starts_with_header(line, "@@") {
+            throw Error.InvalidPatch;
+        }
+        var old_start usize = 0;
+        var old_count usize = 0;
+        var new_start usize = 0;
+        var new_count usize = 0;
+        parse_hunk_header(line, inout old_start, inout old_count,
+            inout new_start, inout new_count);
+        if old_count != 0 && old_start == 0 {
+            throw Error.InvalidPatch;
+        }
+        if new_count != 0 && new_start == 0 {
+            throw Error.InvalidPatch;
+        }
+        cursor += 1;
+        vec.push(hunks, parse_hunk_lines(lines, inout cursor, old_start,
+            old_count, new_start, new_count));
+    }
+    return hunks;
+}
+
+// ---------------------------------------------------------------------------
+// Applying hunks
+
+func hunk_base(hunk Hunk, old_count usize) usize throws Error {
+    if hunk.old_count == 0 {
+        if hunk.old_start > old_count {
+            throw Error.LineOutOfRange;
+        }
+        return hunk.old_start;
+    }
+    if hunk.old_start == 0 || hunk.old_start - 1 >= old_count ||
+        hunk.old_count > old_count - (hunk.old_start - 1) {
+        throw Error.LineOutOfRange;
+    }
+    return hunk.old_start - 1;
+}
+
+// apply_hunks applies already parsed hunks to old_lines. Hunks must be in
+// source order and must not overlap; every Equal and Delete line is verified.
+pub func apply_hunks(old_lines Vec[string], hunks Vec[Hunk]) Vec[string]
+    throws Error {
+    let out = vec.empty[string]();
+    let old_count = vec.len(old_lines);
+    var old_index usize = 0;
+    var has_previous = false;
+    var previous_start usize = 0;
+    var previous_count usize = 0;
+    for hunk in hunks {
+        if has_previous {
+            // A non-empty hunk must start after the previous hunk's last old
+            // line. An insertion may also sit exactly at that boundary, while
+            // an insertion after an insertion must advance one position.
+            var required = previous_start + previous_count;
+            if previous_count == 0 {
+                required = previous_start + 1;
+            } else if hunk.old_count == 0 {
+                required = previous_start + previous_count - 1;
+            }
+            if hunk.old_start < required {
+                throw Error.LineOutOfRange;
+            }
+        }
+        let base = hunk_base(hunk, old_count);
+        if base < old_index {
+            throw Error.LineOutOfRange;
+        }
+        for old_index < base {
+            vec.push(out, old_lines[old_index]);
+            old_index += 1;
+        }
+        // The header's new-side coordinate must agree with the number of new
+        // lines produced before this hunk. A zero-count new side names the
+        // line before the insertion point; a non-zero side starts at the next
+        // line.
+        if hunk.new_count == 0 {
+            if hunk.new_start != vec.len(out) {
+                throw Error.LineOutOfRange;
+            }
+        } else if hunk.new_start != vec.len(out) + 1 {
+            throw Error.LineOutOfRange;
+        }
+        var used_old usize = 0;
+        var used_new usize = 0;
+        for edit in hunk.edits {
+            switch edit.kind {
+                case EditKind.Equal: {
+                    if used_old >= hunk.old_count ||
+                        used_new >= hunk.new_count {
+                        throw Error.InvalidPatch;
+                    }
+                    if old_index >= old_count {
+                        throw Error.LineOutOfRange;
+                    }
+                    if old_lines[old_index] != edit.text {
+                        throw Error.ContextMismatch;
+                    }
+                    if edit.old_line != old_index + 1 ||
+                        edit.new_line != vec.len(out) + 1 {
+                        throw Error.LineOutOfRange;
+                    }
+                    vec.push(out, old_lines[old_index]);
+                    old_index += 1;
+                    used_old += 1;
+                    used_new += 1;
+                }
+                case EditKind.Delete: {
+                    if used_old >= hunk.old_count {
+                        throw Error.InvalidPatch;
+                    }
+                    if old_index >= old_count {
+                        throw Error.LineOutOfRange;
+                    }
+                    if old_lines[old_index] != edit.text {
+                        throw Error.ContextMismatch;
+                    }
+                    if edit.old_line != old_index + 1 || edit.new_line != 0 {
+                        throw Error.LineOutOfRange;
+                    }
+                    old_index += 1;
+                    used_old += 1;
+                }
+                case EditKind.Insert: {
+                    if used_new >= hunk.new_count {
+                        throw Error.InvalidPatch;
+                    }
+                    if edit.old_line != 0 ||
+                        edit.new_line != vec.len(out) + 1 {
+                        throw Error.LineOutOfRange;
+                    }
+                    vec.push(out, edit.text);
+                    used_new += 1;
+                }
+            }
+        }
+        if used_old != hunk.old_count || used_new != hunk.new_count {
+            throw Error.InvalidPatch;
+        }
+        has_previous = true;
+        previous_start = hunk.old_start;
+        previous_count = hunk.old_count;
+    }
+    for old_index < old_count {
+        vec.push(out, old_lines[old_index]);
+        old_index += 1;
+    }
+    return out;
+}

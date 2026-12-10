@@ -1,0 +1,672 @@
+// A small logic-light text template engine with an algebraic context model.
+//
+// This module is pure Woozy: it imports only std/strconv, std/text and std/vec
+// and never touches the filesystem, the process environment or FFI.
+//
+// Syntax
+//   {{ expr }}          interpolate, HTML-escaped by render_html
+//   {{{ expr }}}        interpolate without escaping, even in render_html
+//   {{! comment }}      emit nothing
+//   {{#if expr}}...{{else}}...{{/if}}
+//   {{#each expr}}...{{else}}...{{/each}}
+//   {{- ... -}}         trim whitespace around the tag
+//   {{{- ... -}}}       raw interpolation with the same trim markers
+//
+// Expressions are dotted lookup paths: "user.profile.name", "." for the
+// current scope, and "@index", "@first", "@last" inside an #each body. A
+// missing path, or a path through a non-object, resolves to Null and therefore
+// renders as the empty string. Object lookup uses the last matching key, like
+// std/json. List items are the current scope for a nested lookup; parent scopes
+// are not searched. The value of a List or Object interpolated directly is the
+// empty string; use #each to visit its elements.
+//
+// Truthiness follows the usual container rule: Null, Bool(false), Int(0),
+// Text(""), an empty List and an empty Object are falsy; everything else is
+// truthy. #each iterates a List and runs its optional {{else}} branch when the
+// value is an empty List or is not a List at all.
+//
+// compile parses the source once and returns an immutable Template program;
+// render and render_html may then be called any number of times. Block nesting
+// (both #if and #each) is limited by DEFAULT_MAX_DEPTH at compile time.
+// Rendering is iterative and uses a scope stack: render_limited's max_depth is
+// the maximum number of active #each scopes (the root context is not counted),
+// and max_output_bytes bounds the UTF-8 output size. DepthLimit or OutputLimit
+// is thrown before a limit can be exceeded.
+package template;
+
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub const DEFAULT_MAX_DEPTH usize = 64;
+pub const DEFAULT_MAX_OUTPUT_BYTES usize = 4194304;
+
+pub enum Error {
+    UnclosedTag;
+    UnclosedBlock;
+    MismatchedEndTag;
+    UnexpectedEndTag;
+    InvalidExpression;
+    DepthLimit;
+    OutputLimit;
+}
+
+pub struct Entry {
+    pub key string;
+    pub value Value;
+}
+
+pub enum Value {
+    Null;
+    Bool(value bool);
+    Int(value i64);
+    Text(value string);
+    List(items Vec[Value]);
+    Object(entries Vec[Entry]);
+}
+
+// obj, entry and list are the small constructors used by callers that build a
+// context by hand.
+pub func obj(entries Vec[Entry]) Value {
+    return Value.Object(entries);
+}
+
+pub func entry(key string, value Value) Entry {
+    return Entry(key: key, value: value);
+}
+
+pub func list(items Vec[Value]) Value {
+    return Value.List(items);
+}
+
+enum ExprKind { Path; Current; Index; First; Last; }
+
+struct Expr {
+    kind ExprKind;
+    segments Vec[string];
+}
+
+// Node is one instruction of the compiled program. Block nesting is expressed
+// with jumps, so rendering never recurses.
+enum Node {
+    Text(value string);
+    Var(expr Expr, raw bool);
+    JumpIfFalse(expr Expr, target usize);
+    Jump(target usize);
+    EachInit(expr Expr, else_target usize);
+    EachNext(body_target usize, end_target usize);
+}
+
+struct Block {
+    kind u8;
+    open usize;
+    else_index usize;
+    has_else bool;
+    expr Expr;
+}
+
+const BLOCK_IF u8 = 0;
+const BLOCK_EACH u8 = 1;
+const NO_INDEX usize = ~usize(0);
+
+pub struct Template {
+    nodes Vec[Node];
+}
+
+struct Scope {
+    current Value;
+    items Vec[Value];
+    index usize;
+    count usize;
+    each bool;
+}
+
+func is_whitespace(byte u8) bool {
+    return byte == 32 || (byte >= 9 && byte <= 13);
+}
+
+func trim_end_whitespace(source string, start usize, end usize) usize {
+    var result = end;
+    for result > start && is_whitespace(text.byte_at(source, result - 1)) {
+        result -= 1;
+    }
+    return result;
+}
+
+func skip_whitespace(source string, start usize, end usize) usize {
+    var result = start;
+    for result < end && is_whitespace(text.byte_at(source, result)) {
+        result += 1;
+    }
+    return result;
+}
+
+// find_bytes returns the byte offset of needle in source at or after start, or
+// text.byte_len(source) when it is absent. The needles used here are ASCII.
+func find_bytes(source string, needle string, start usize) usize {
+    let end = text.byte_len(source);
+    let width = text.byte_len(needle);
+    if width == 0 {
+        return start;
+    }
+    var index = start;
+    for index + width <= end {
+        var matched = true;
+        for var offset usize = 0; offset < width; offset += 1 {
+            if text.byte_at(source, index + offset) !=
+                text.byte_at(needle, offset) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return index;
+        }
+        index += 1;
+    }
+    return end;
+}
+
+func valid_segment(segment string) bool {
+    let length = text.byte_len(segment);
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(segment, index);
+        if byte <= 32 || byte == 46 || byte == 123 || byte == 125 ||
+            byte == 35 || byte == 47 || byte == 33 || byte == 64 {
+            return false;
+        }
+    }
+    return true;
+}
+
+func parse_expr(raw string) Expr throws Error {
+    let value = text.trim(raw);
+    let length = text.byte_len(value);
+    if length == 0 {
+        throw Error.InvalidExpression;
+    }
+    if length == 1 && text.byte_at(value, 0) == 46 {
+        return Expr(kind: ExprKind.Current, segments: vec.empty[string]());
+    }
+    if value == "@index" {
+        return Expr(kind: ExprKind.Index, segments: vec.empty[string]());
+    }
+    if value == "@first" {
+        return Expr(kind: ExprKind.First, segments: vec.empty[string]());
+    }
+    if value == "@last" {
+        return Expr(kind: ExprKind.Last, segments: vec.empty[string]());
+    }
+    let parts = text.split(value, ".");
+    let segments = vec.empty[string]();
+    for part in parts {
+        if text.byte_len(part) == 0 || !valid_segment(part) {
+            throw Error.InvalidExpression;
+        }
+        vec.push(segments, part);
+    }
+    return Expr(kind: ExprKind.Path, segments: segments);
+}
+
+// keyword_rest returns the text after a block keyword, or "" when the tag does
+// not start with that keyword followed by whitespace or the end.
+func keyword_rest(trimmed string, keyword string) string {
+    let length = text.byte_len(trimmed);
+    let keyword_length = text.byte_len(keyword);
+    if length < keyword_length ||
+        !text.starts_with(trimmed, keyword) {
+        return "";
+    }
+    if length == keyword_length {
+        return "";
+    }
+    let next = text.byte_at(trimmed, keyword_length);
+    if !is_whitespace(next) {
+        return "";
+    }
+    return text.compact_byte_slice(trimmed, keyword_length, length);
+}
+
+func push_literal(nodes Vec[Node], source string, start usize, end usize) {
+    if end > start {
+        vec.push(nodes, Node.Text(value: text.compact_byte_slice(source,
+            start, end)));
+    }
+}
+
+// compile parses source into a reusable Template.
+pub func compile(source string) Template throws Error {
+    return compile_with_depth(source, DEFAULT_MAX_DEPTH);
+}
+
+func compile_with_depth(source string, max_depth usize) Template throws Error {
+    let nodes = vec.empty[Node]();
+    let blocks = vec.empty[Block]();
+    let end = text.byte_len(source);
+    var pos usize = 0;
+    var text_start usize = 0;
+    for pos < end {
+        if text.byte_at(source, pos) != 123 || pos + 1 >= end ||
+            text.byte_at(source, pos + 1) != 123 {
+            pos += 1;
+            continue;
+        }
+        var cursor = pos + 2;
+        var trim_left = false;
+        if cursor < end && text.byte_at(source, cursor) == 45 {
+            trim_left = true;
+            cursor += 1;
+        }
+        var raw = false;
+        if cursor < end && text.byte_at(source, cursor) == 123 {
+            raw = true;
+            cursor += 1;
+        }
+        if raw && cursor < end && text.byte_at(source, cursor) == 45 {
+            trim_left = true;
+            cursor += 1;
+        }
+        var literal_end = pos;
+        if trim_left {
+            literal_end = trim_end_whitespace(source, text_start, pos);
+        }
+        push_literal(nodes, source, text_start, literal_end);
+        var needle = "}}";
+        var close_width usize = 2;
+        if raw {
+            needle = "}}}";
+            close_width = 3;
+        }
+        let close = find_bytes(source, needle, cursor);
+        if close == end {
+            throw Error.UnclosedTag;
+        }
+        var content_end = close;
+        var trim_right = false;
+        if close > cursor && text.byte_at(source, close - 1) == 45 {
+            trim_right = true;
+            content_end = close - 1;
+        }
+        let tag = text.trim(text.compact_byte_slice(source, cursor, content_end));
+        var after = close + close_width;
+        if trim_right {
+            after = skip_whitespace(source, after, end);
+        }
+        text_start = after;
+        pos = after;
+
+        if text.starts_with(tag, "!") && !raw {
+            // A comment produces no instruction.
+        } else if text.starts_with(tag, "#") && !raw {
+            let if_expr = keyword_rest(tag, "#if");
+            let each_expr = keyword_rest(tag, "#each");
+            var kind u8 = BLOCK_IF;
+            var expression = Expr(kind: ExprKind.Path, segments: vec.empty[string]());
+            if text.starts_with(tag, "#if") {
+                expression = parse_expr(if_expr);
+            } else if text.starts_with(tag, "#each") {
+                kind = BLOCK_EACH;
+                expression = parse_expr(each_expr);
+            } else {
+                throw Error.InvalidExpression;
+            }
+            if vec.len(blocks) >= max_depth {
+                throw Error.DepthLimit;
+            }
+            let open = vec.len(nodes);
+            if kind == BLOCK_IF {
+                vec.push(nodes, Node.JumpIfFalse(expr: expression, target: 0));
+            } else {
+                vec.push(nodes, Node.EachInit(expr: expression, else_target: 0));
+            }
+            vec.push(blocks, Block(kind: kind, open: open,
+                else_index: NO_INDEX, has_else: false, expr: expression));
+        } else if text.starts_with(tag, "/") && !raw {
+            if vec.len(blocks) == 0 {
+                throw Error.UnexpectedEndTag;
+            }
+            let top = vec.len(blocks) - 1;
+            let block = blocks[top];
+            let name = text.trim(text.compact_byte_slice(tag, 1,
+                text.byte_len(tag)));
+            if name == "if" {
+                if block.kind != BLOCK_IF {
+                    throw Error.MismatchedEndTag;
+                }
+                if block.has_else {
+                    nodes[block.else_index] = Node.Jump(target: vec.len(nodes));
+                    nodes[block.open] = Node.JumpIfFalse(expr: block.expr,
+                        target: block.else_index + 1);
+                } else {
+                    nodes[block.open] = Node.JumpIfFalse(expr: block.expr,
+                        target: vec.len(nodes));
+                }
+            } else if name == "each" {
+                if block.kind != BLOCK_EACH {
+                    throw Error.MismatchedEndTag;
+                }
+                var next_index = block.else_index;
+                if !block.has_else {
+                    next_index = vec.len(nodes);
+                    vec.push(nodes, Node.EachNext(body_target: block.open + 1,
+                        end_target: 0));
+                }
+                let after = vec.len(nodes);
+                nodes[next_index] = Node.EachNext(
+                    body_target: block.open + 1, end_target: after);
+                var else_target = after;
+                if block.has_else {
+                    else_target = block.else_index + 1;
+                }
+                nodes[block.open] = Node.EachInit(expr: block.expr,
+                    else_target: else_target);
+            } else {
+                throw Error.InvalidExpression;
+            }
+            let removed = vec.pop(blocks);
+        } else if tag == "else" && !raw {
+            if vec.len(blocks) == 0 {
+                throw Error.UnexpectedEndTag;
+            }
+            let top = vec.len(blocks) - 1;
+            let block = blocks[top];
+            if block.has_else {
+                throw Error.InvalidExpression;
+            }
+            if block.kind == BLOCK_IF {
+                let jump_index = vec.len(nodes);
+                vec.push(nodes, Node.Jump(target: 0));
+                blocks[top] = Block(kind: BLOCK_IF, open: block.open,
+                    else_index: jump_index, has_else: true,
+                    expr: block.expr);
+            } else {
+                let next_index = vec.len(nodes);
+                vec.push(nodes, Node.EachNext(body_target: block.open + 1,
+                    end_target: 0));
+                blocks[top] = Block(kind: BLOCK_EACH, open: block.open,
+                    else_index: next_index, has_else: true,
+                    expr: block.expr);
+            }
+        } else {
+            if text.starts_with(tag, "#") || text.starts_with(tag, "/") ||
+                text.starts_with(tag, "!") || tag == "else" {
+                throw Error.InvalidExpression;
+            }
+            let expression = parse_expr(tag);
+            vec.push(nodes, Node.Var(expr: expression, raw: raw));
+        }
+    }
+    if vec.len(blocks) != 0 {
+        throw Error.UnclosedBlock;
+    }
+    push_literal(nodes, source, text_start, end);
+    return Template(nodes: nodes);
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+func is_null(value Value) bool {
+    switch value {
+        case Value.Null: return true;
+        case Value.Bool(flag): return false;
+        case Value.Int(number): return false;
+        case Value.Text(content): return false;
+        case Value.List(items): return false;
+        case Value.Object(entries): return false;
+    }
+}
+
+func truthy(value Value) bool {
+    switch value {
+        case Value.Null: return false;
+        case Value.Bool(flag): return flag;
+        case Value.Int(number): return number != 0;
+        case Value.Text(content): return text.byte_len(content) != 0;
+        case Value.List(items): return vec.len(items) != 0;
+        case Value.Object(entries): return vec.len(entries) != 0;
+    }
+}
+
+func value_text(value Value) string {
+    switch value {
+        case Value.Null: return "";
+        case Value.Bool(flag): {
+            if flag {
+                return "true";
+            }
+            return "false";
+        }
+        case Value.Int(number): return strconv.format_i64(number);
+        case Value.Text(content): return content;
+        case Value.List(items): return "";
+        case Value.Object(entries): return "";
+    }
+}
+
+func object_lookup(entries Vec[Entry], key string) Value {
+    var found = false;
+    var result = Value.Null;
+    for member in entries {
+        if member.key == key {
+            result = member.value;
+            found = true;
+        }
+    }
+    if !found {
+        return Value.Null;
+    }
+    return result;
+}
+
+func resolve(scopes Vec[Scope], expr Expr) Value {
+    let top = vec.len(scopes) - 1;
+    let frame = scopes[top];
+    switch expr.kind {
+        case ExprKind.Current: return frame.current;
+        case ExprKind.Index: {
+            if !frame.each {
+                return Value.Null;
+            }
+            return Value.Int(i64(frame.index));
+        }
+        case ExprKind.First: {
+            if !frame.each {
+                return Value.Null;
+            }
+            return Value.Bool(frame.index == 0);
+        }
+        case ExprKind.Last: {
+            if !frame.each {
+                return Value.Null;
+            }
+            return Value.Bool(frame.index + 1 == frame.count);
+        }
+        case ExprKind.Path: {
+            var current = frame.current;
+            for segment in expr.segments {
+                var is_object = false;
+                var entries = vec.empty[Entry]();
+                switch current {
+                    case Value.Object(members): {
+                        entries = members;
+                        is_object = true;
+                    }
+                    default: {}
+                }
+                if !is_object {
+                    return Value.Null;
+                }
+                current = object_lookup(entries, segment);
+                if is_null(current) {
+                    return Value.Null;
+                }
+            }
+            return current;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+
+func buffer_text(bytes Vec[u8]) string {
+    try {
+        return text.from_bytes(bytes);
+    } catch error text.Error {
+        // Every producer in this module appends complete UTF-8 scalars or
+        // ASCII escapes, so invalid output would be an internal invariant
+        // violation. Force the ordinary bounds Panic instead of publishing
+        // corrupt text.
+        let empty = vec.empty[u8]();
+        let rejected = empty[vec.len(empty)];
+        return "";
+    }
+}
+
+func append_limited(out Vec[u8], value string, max_bytes usize) throws Error {
+    let extra = text.byte_len(value);
+    if extra > max_bytes - vec.len(out) {
+        throw Error.OutputLimit;
+    }
+    text.append_byte_range(out, value, 0, extra);
+}
+
+func append_html_limited(out Vec[u8], value string, max_bytes usize)
+    throws Error {
+    let length = text.byte_len(value);
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == 38 {
+            append_limited(out, "&amp;", max_bytes);
+        } else if byte == 60 {
+            append_limited(out, "&lt;", max_bytes);
+        } else if byte == 62 {
+            append_limited(out, "&gt;", max_bytes);
+        } else if byte == 34 {
+            append_limited(out, "&quot;", max_bytes);
+        } else if byte == 39 {
+            append_limited(out, "&#39;", max_bytes);
+        } else {
+            if max_bytes - vec.len(out) < 1 {
+                throw Error.OutputLimit;
+            }
+            vec.push(out, byte);
+        }
+    }
+}
+
+func append_html(out Vec[u8], value string) {
+    let length = text.byte_len(value);
+    for var index usize = 0; index < length; index += 1 {
+        let byte = text.byte_at(value, index);
+        if byte == 38 {
+            text.append_byte_range(out, "&amp;", 0, 5);
+        } else if byte == 60 {
+            text.append_byte_range(out, "&lt;", 0, 4);
+        } else if byte == 62 {
+            text.append_byte_range(out, "&gt;", 0, 4);
+        } else if byte == 34 {
+            text.append_byte_range(out, "&quot;", 0, 6);
+        } else if byte == 39 {
+            text.append_byte_range(out, "&#39;", 0, 5);
+        } else {
+            vec.push(out, byte);
+        }
+    }
+}
+
+// html_escape escapes &, <, >, " and ' for use in HTML text and attributes.
+pub func html_escape(input string) string {
+    let out = vec.empty[u8]();
+    append_html(out, input);
+    return buffer_text(out);
+}
+
+// render renders one template without HTML escaping.
+pub func render(tpl Template, ctx Value) string throws Error {
+    return render_limited(tpl, ctx, false, DEFAULT_MAX_DEPTH,
+        DEFAULT_MAX_OUTPUT_BYTES);
+}
+
+// render_html escapes every {{ expr }} interpolation. Literal template text and
+// {{{ expr }}} interpolations are written unchanged.
+pub func render_html(tpl Template, ctx Value) string throws Error {
+    return render_limited(tpl, ctx, true, DEFAULT_MAX_DEPTH,
+        DEFAULT_MAX_OUTPUT_BYTES);
+}
+
+// render_limited is the explicit form of render. max_depth bounds the number
+// of nested #each scopes (the root context is not counted, so 0 permits a
+// loop-free template); max_output_bytes bounds the UTF-8 size of the result.
+pub func render_limited(tpl Template, ctx Value, escape_html bool,
+    max_depth usize, max_output_bytes usize) string throws Error {
+    let out = vec.empty[u8]();
+    let scopes = vec.empty[Scope]();
+    vec.push(scopes, Scope(current: ctx, items: vec.empty[Value](),
+        index: 0, count: 0, each: false));
+    var pc usize = 0;
+    let count = vec.len(tpl.nodes);
+    for pc < count {
+        switch tpl.nodes[pc] {
+            case Node.Text(value): {
+                append_limited(out, value, max_output_bytes);
+                pc += 1;
+            }
+            case Node.Var(expr, raw): {
+                let rendered = value_text(resolve(scopes, expr));
+                if escape_html && !raw {
+                    append_html_limited(out, rendered, max_output_bytes);
+                } else {
+                    append_limited(out, rendered, max_output_bytes);
+                }
+                pc += 1;
+            }
+            case Node.JumpIfFalse(expr, target): {
+                if truthy(resolve(scopes, expr)) {
+                    pc += 1;
+                } else {
+                    pc = target;
+                }
+            }
+            case Node.Jump(target): pc = target;
+            case Node.EachInit(expr, else_target): {
+                let value = resolve(scopes, expr);
+                var items = vec.empty[Value]();
+                var is_list = false;
+                switch value {
+                    case Value.List(members): {
+                        items = members;
+                        is_list = true;
+                    }
+                    default: {}
+                }
+                if !is_list || vec.len(items) == 0 {
+                    pc = else_target;
+                } else {
+                    if vec.len(scopes) - 1 >= max_depth {
+                        throw Error.DepthLimit;
+                    }
+                    vec.push(scopes, Scope(current: items[0], items: items,
+                        index: 0, count: vec.len(items), each: true));
+                    pc += 1;
+                }
+            }
+            case Node.EachNext(body_target, end_target): {
+                let top = vec.len(scopes) - 1;
+                let frame = scopes[top];
+                let next = frame.index + 1;
+                if next < frame.count {
+                    scopes[top] = Scope(current: frame.items[next],
+                        items: frame.items, index: next, count: frame.count,
+                        each: true);
+                    pc = body_target;
+                } else {
+                    let removed = vec.pop(scopes);
+                    pc = end_target;
+                }
+            }
+        }
+    }
+    return buffer_text(out);
+}
