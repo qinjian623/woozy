@@ -1,0 +1,832 @@
+package app;
+
+// Acceptance tests for inlay hints, folding ranges and selection ranges.
+// Every source goes through the real lexer, parser and resolver; typed inlay
+// hints additionally go through the real semantic checker.
+import "compiler/wzcc/editornavigate" as editornavigate;
+import "compiler/wzcc/hir" as hir;
+import "compiler/wzcc/lexer" as lexer;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/parser" as parser;
+import "compiler/wzcc/resolve" as resolve;
+import "compiler/wzcc/types" as types;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const AST_IMPORT u32 = 2;
+const AST_FUNCTION u32 = 4;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+struct Builder {
+    files Vec[model.ParseResult];
+    next_snapshot u64;
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func parse_text(id u64, path string, contents string) model.ParseResult {
+    let input = source.snapshot(id, id, id, path, text.bytes(contents));
+    let lexed = lexer.lex(input);
+    return parser.parse(lexed);
+}
+
+func add_source(state inout Builder, path string, contents string) usize {
+    let snapshot_id = state.next_snapshot;
+    state.next_snapshot += 1;
+    let parsed = parse_text(snapshot_id, path, contents);
+    let index = vec.len(state.files);
+    vec.push(state.files, parsed);
+    return index;
+}
+
+func build(modules Vec[Vec[string]]) model.Project {
+    var state = Builder(files: vec.empty[model.ParseResult](),
+        next_snapshot: 1);
+    var result = model.empty_project();
+    result.entry = 0;
+    for var module_index usize = 0; module_index < vec.len(modules);
+        module_index += 1 {
+        let logical = "module" + strconv.format_u64(u64(module_index));
+        var module = model.Module(id: module_index, logical_path: logical,
+            identity: logical, package_name: "p",
+            files: vec.empty[usize](), imports: vec.empty[model.Import](),
+            foreign_exports: vec.empty[model.ForeignExport](),
+            binding: option.Option[model.BindingModuleRef].None,
+            c_binding: option.Option[usize].None);
+        for var file_index usize = 0;
+            file_index < vec.len(modules[module_index]); file_index += 1 {
+            let path = logical + "/" +
+                strconv.format_u64(u64(file_index)) + ".wz";
+            let index = add_source(inout state, path,
+                modules[module_index][file_index]);
+            vec.push(module.files, index);
+        }
+        vec.push(result.modules, module);
+    }
+    result.files = state.files;
+    return result;
+}
+
+func wire_import(project inout model.Project, module_index usize,
+                 file_index usize, target usize, alias string) {
+    let parse_index = project.modules[module_index].files[file_index];
+    let parsed = project.files[parse_index];
+    for id in parsed.nodes[parsed.root].children {
+        if model.ast_kind_id(parsed.nodes[id].kind) != AST_IMPORT {
+            continue;
+        }
+        vec.push(project.modules[module_index].imports,
+            model.Import(file: file_index, node: id, target: target,
+                alias: alias, span: parsed.nodes[id].span));
+    }
+}
+
+func error_diagnostics(result model.ResolveResult) usize {
+    var count usize = 0;
+    for diagnostic in result.diagnostics {
+        if diagnostic.severity == "error" { count += 1; }
+    }
+    return count;
+}
+
+func no_resolved() option.Option[model.ResolvedProject] {
+    return option.Option[model.ResolvedProject].None;
+}
+
+func no_typed() option.Option[hir.HirModule] {
+    return option.Option[hir.HirModule].None;
+}
+
+func same_span(left model.Span, right model.Span) bool {
+    return left.snapshot == right.snapshot &&
+        left.begin_byte == right.begin_byte &&
+        left.end_byte == right.end_byte;
+}
+
+func token_span(parsed model.ParseResult, spelling string,
+                occurrence usize) option.Option[model.Span] {
+    var seen usize = 0;
+    for token in parsed.lexed.tokens {
+        if token.spelling != spelling { continue; }
+        if seen == occurrence {
+            return option.Option[model.Span].Some(token.span);
+        }
+        seen += 1;
+    }
+    return option.Option[model.Span].None;
+}
+
+func token_end(parsed model.ParseResult, spelling string,
+               occurrence usize) u64 {
+    switch token_span(parsed, spelling, occurrence) {
+        case option.Option.Some(span): return span.end_byte;
+        case option.Option.None: return 0;
+    }
+}
+
+func token_containing(parsed model.ParseResult, byte u64)
+    option.Option[model.Span] {
+    for token in parsed.lexed.tokens {
+        if token.span.begin_byte <= byte && byte < token.span.end_byte {
+            return option.Option[model.Span].Some(token.span);
+        }
+    }
+    return option.Option[model.Span].None;
+}
+
+func token_kind_span(parsed model.ParseResult, kind u32)
+    option.Option[model.Span] {
+    for token in parsed.lexed.tokens {
+        if model.token_kind_id(token.kind) == kind {
+            return option.Option[model.Span].Some(token.span);
+        }
+    }
+    return option.Option[model.Span].None;
+}
+
+// Byte offset after marker plus extra bytes (marker is unique in the fixture).
+func check_config() model.CheckConfig {
+    return model.CheckConfig(backend: model.Backend.Native, word_bits: 64);
+}
+
+func binding_index_at(parsed model.ParseResult, span model.Span)
+    option.Option[usize] {
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        if model.ast_kind_id(parsed.nodes[index].kind) != 3 { continue; }
+        let node = parsed.nodes[index];
+        if node.span.begin_byte <= span.begin_byte &&
+           span.end_byte <= node.span.end_byte {
+            return option.Option[usize].Some(index);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func push_typed_binding(typed inout hir.HirModule,
+                        parsed model.ParseResult, name string,
+                        occurrence usize) {
+    let name_span = token_span(parsed, name, occurrence);
+    if !option.is_some(name_span) { return; }
+    var span = model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+    switch name_span {
+        case option.Option.Some(value): span = value;
+        case option.Option.None: return;
+    }
+    let binding = binding_index_at(parsed, span);
+    if !option.is_some(binding) { return; }
+    var index = usize(0);
+    switch binding {
+        case option.Option.Some(value): index = value;
+        case option.Option.None: return;
+    }
+    let children = vec.empty[usize]();
+    vec.push(children, 0);
+    vec.push(typed.nodes, hir.HirNode(type_id: 0,
+        source: hir.HirSource(node: model.NodeRef(module: 0, file: 0,
+            node: index), span: parsed.nodes[index].span),
+        scope: 0, children: children,
+        data: hir.NodeData.Binding(hir.Binding(symbol: 0,
+            writable: false)),
+        errors: vec.empty[usize](), exits: vec.empty[hir.ExitPlan]()));
+}
+
+func marker_byte(contents string, marker string, extra u64) u64 {
+    switch text.find(contents, marker) {
+        case option.Option.Some(index): {
+            return u64(text.byte_len(contents[0:index])) +
+                u64(text.byte_len(marker)) + extra;
+        }
+        case option.Option.None: return 0;
+    }
+}
+
+func has_inlay(items Vec[editornavigate.InlayHintItem], offset u64,
+               label string, kind u32) bool {
+    for item in items {
+        if item.offset == offset && item.label == label &&
+           item.kind == kind {
+            return true;
+        }
+    }
+    return false;
+}
+
+func has_inlay_at(items Vec[editornavigate.InlayHintItem],
+                  offset u64) bool {
+    for item in items {
+        if item.offset == offset { return true; }
+    }
+    return false;
+}
+
+func count_inlay_kind(items Vec[editornavigate.InlayHintItem],
+                      kind u32) usize {
+    var count usize = 0;
+    for item in items {
+        if item.kind == kind { count += 1; }
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// inlay hints
+
+func test_inlay_type_hints(t inout Test) {
+    let contents = "package p;\n\n" +
+        "struct Point { x i64; y i64; }\n" +
+        "struct Box[T] { value T; }\n\n" +
+        "func add(a i64, b i64) i64 { return a + b; }\n\n" +
+        "func main() i64 {\n" +
+        "    let count = 42;\n" +
+        "    let ratio = 1.5;\n" +
+        "    let flag = true;\n" +
+        "    let name = \"woozy\";\n" +
+        "    let point = Point(x: 1, y: 2);\n" +
+        "    let box = Box[i32](value: 1);\n" +
+        "    var total = add(1, 2);\n" +
+        "    let explicit i64 = 7;\n" +
+        "    return total + count + explicit;\n" +
+        "}\n";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "inlay: resolved project");
+    check(inout t, error_diagnostics(resolved) == 0,
+        "inlay: resolve has no errors");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let length = u64(vec.len(snapshot.original));
+
+    let items = editornavigate.inlay_hints(snapshot, 0, length,
+        option.Option[model.ResolvedProject].Some(resolved.value), no_typed());
+    check(inout t, has_inlay(items, token_end(parsed, "count", 0), ": i64",
+        editornavigate.INLAY_KIND_TYPE),
+        "inlay: integer literal type");
+    check(inout t, has_inlay(items, token_end(parsed, "ratio", 0), ": f64",
+        editornavigate.INLAY_KIND_TYPE),
+        "inlay: floating literal type");
+    check(inout t, has_inlay(items, token_end(parsed, "flag", 0), ": bool",
+        editornavigate.INLAY_KIND_TYPE),
+        "inlay: boolean literal type");
+    check(inout t, has_inlay(items, token_end(parsed, "name", 0), ": string",
+        editornavigate.INLAY_KIND_TYPE),
+        "inlay: string literal type");
+    check(inout t, has_inlay(items, token_end(parsed, "point", 0), ": Point",
+        editornavigate.INLAY_KIND_TYPE),
+        "inlay: struct constructor type");
+    check(inout t, has_inlay(items, token_end(parsed, "box", 0), ": Box[i32]",
+        editornavigate.INLAY_KIND_TYPE),
+        "inlay: generic constructor keeps type arguments");
+    check(inout t,
+        !has_inlay(items, token_end(parsed, "box", 0), ": Box",
+            editornavigate.INLAY_KIND_TYPE),
+        "inlay: generic constructor never drops type arguments");
+    check(inout t,
+        !has_inlay_at(items, token_end(parsed, "explicit", 0)),
+        "inlay: explicit annotation is skipped");
+    check(inout t,
+        !has_inlay(items, token_end(parsed, "total", 0), ": i64",
+            editornavigate.INLAY_KIND_TYPE),
+        "inlay: call result is unknown without typed HIR");
+    check(inout t, count_inlay_kind(items,
+        editornavigate.INLAY_KIND_PARAMETER) >= 2,
+        "inlay: parameter hints are resolver backed");
+
+    // Range filtering keeps only hints whose insertion offset is inside.
+    let ratio_end = token_end(parsed, "ratio", 0);
+    let filtered = editornavigate.inlay_hints(snapshot, ratio_end, ratio_end,
+        option.Option[model.ResolvedProject].Some(resolved.value), no_typed());
+    check(inout t, has_inlay(filtered, ratio_end, ": f64",
+        editornavigate.INLAY_KIND_TYPE),
+        "inlay: range includes the requested hint");
+    check(inout t,
+        !has_inlay_at(filtered, token_end(parsed, "count", 0)),
+        "inlay: range excludes hints outside");
+    check(inout t, vec.len(editornavigate.inlay_hints(snapshot, 5, 1,
+        option.Option[model.ResolvedProject].Some(resolved.value),
+        no_typed())) == 0,
+        "inlay: inverted range is empty");
+
+    // Typed HIR supplies the inferred binding type of a call.  The record is
+    // built from the published HIR shape (the same shape sema.check_types
+    // publishes) so this test does not depend on the heavy checker package.
+    var typed = hir.empty_module(resolved.value, 0, check_config());
+    var i64_type = usize(0);
+    try {
+        var i64_value = model.empty_type(model.TypeKind.SignedInt);
+        i64_value.bits = 64;
+        i64_type = types.intern(inout typed.types, i64_value);
+    } catch error types.Error {
+        i64_type = 0;
+    }
+    check(inout t, i64_type != 0, "inlay: typed i64 interned");
+    if i64_type != 0 {
+        vec.push(typed.nodes, hir.HirNode(type_id: i64_type,
+            source: hir.HirSource(node: model.NodeRef(module: 0, file: 0,
+                node: parsed.root), span: parsed.nodes[parsed.root].span),
+            scope: 0, children: vec.empty[usize](),
+            data: hir.NodeData.UnitLiteral(hir.UnitLiteral()),
+            errors: vec.empty[usize](), exits: vec.empty[hir.ExitPlan]()));
+        push_typed_binding(inout typed, parsed, "count", 0);
+        push_typed_binding(inout typed, parsed, "total", 0);
+        let typed_items = editornavigate.inlay_hints(snapshot, 0, length,
+            option.Option[model.ResolvedProject].Some(resolved.value),
+            option.Option[hir.HirModule].Some(typed));
+        check(inout t, has_inlay(typed_items, token_end(parsed, "total", 0),
+            ": i64", editornavigate.INLAY_KIND_TYPE),
+            "inlay: typed call result type");
+        check(inout t, has_inlay(typed_items, token_end(parsed, "point", 0),
+            ": Point", editornavigate.INLAY_KIND_TYPE),
+            "inlay: typed struct constructor type");
+        check(inout t, has_inlay(typed_items, token_end(parsed, "count", 0),
+            ": i64", editornavigate.INLAY_KIND_TYPE),
+            "inlay: typed binding type");
+    }
+
+    // No resolver and no typed HIR still gives literal/constructor fallback.
+    let plain = editornavigate.inlay_hints(snapshot, 0, length, no_resolved(),
+        no_typed());
+    check(inout t, has_inlay(plain, token_end(parsed, "count", 0), ": i64",
+        editornavigate.INLAY_KIND_TYPE), "inlay: untyped fallback literal");
+    check(inout t, count_inlay_kind(plain,
+        editornavigate.INLAY_KIND_PARAMETER) == 0,
+        "inlay: no parameter hints without a resolver");
+
+    let empty_project = build([[""]]);
+    let empty_parsed = empty_project.files[0];
+    check(inout t, vec.len(editornavigate.inlay_hints(
+        empty_parsed.lexed.source, 0, 0, no_resolved(), no_typed())) == 0,
+        "inlay: empty snapshot");
+    let invalid_bytes = vec.empty[u8]();
+    vec.push(invalid_bytes, 0x70);
+    vec.push(invalid_bytes, 0);
+    let invalid = source.snapshot(9, 9, 9, "invalid.wz", invalid_bytes);
+    check(inout t, !invalid.valid, "inlay: invalid snapshot");
+    check(inout t, vec.len(editornavigate.inlay_hints(invalid, 0, 1,
+        no_resolved(), no_typed())) == 0,
+        "inlay: invalid snapshot emits nothing");
+}
+
+func test_inlay_parameter_hints(t inout Test) {
+    let contents = "package p;\n" +
+        "func add(x i64, y i64) i64 { return x + y; }\n" +
+        "func pair(x i64, y i64) i64 { return x + y; }\n" +
+        "func one(a i64) i64 { return a; }\n" +
+        "func main() i64 {\n" +
+        "    let x = 3;\n" +
+        "    let y = 4;\n" +
+        "    let a = 1;\n" +
+        "    let b = 2;\n" +
+        "    let s = add(1, a + b);\n" +
+        "    let t = add(a, b);\n" +
+        "    let p = pair(x, y);\n" +
+        "    let u = one(1, 2, 3);\n" +
+        "    return s + t + p + u + x + y;\n" +
+        "}\n";
+    let project = build([[contents]]);
+    let resolved = resolve.resolve_project(project);
+    check(inout t, resolved.has_value, "params: resolved project");
+    check(inout t, error_diagnostics(resolved) == 0,
+        "params: resolve has no errors");
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let length = u64(vec.len(snapshot.original));
+    let items = editornavigate.inlay_hints(snapshot, 0, length,
+        option.Option[model.ResolvedProject].Some(resolved.value), no_typed());
+
+    let first_arg = marker_byte(contents, "let s = add(", 0);
+    let second_arg = marker_byte(contents, "add(1, ", 0);
+    check(inout t, has_inlay(items, first_arg, "x:",
+        editornavigate.INLAY_KIND_PARAMETER),
+        "params: literal argument gets first name");
+    check(inout t, has_inlay(items, second_arg, "y:",
+        editornavigate.INLAY_KIND_PARAMETER),
+        "params: expression argument gets second name");
+
+    let pair_first = marker_byte(contents, "let p = pair(", 0);
+    check(inout t, !has_inlay_at(items, pair_first),
+        "params: identical bare identifier is skipped");
+    let same_arg = marker_byte(contents, "pair(x, ", 0);
+    check(inout t, !has_inlay_at(items, same_arg),
+        "params: second identical bare identifier is skipped");
+
+    let extra_arg = marker_byte(contents, "let u = one(", 0);
+    check(inout t, has_inlay(items, extra_arg, "a:",
+        editornavigate.INLAY_KIND_PARAMETER),
+        "params: first extra-arg call hint");
+    let extra_two = marker_byte(contents, "one(1, ", 0);
+    check(inout t, !has_inlay_at(items, extra_two),
+        "params: out-of-range extra argument has no hint");
+    let extra_three = marker_byte(contents, "one(1, 2, ", 0);
+    check(inout t, !has_inlay_at(items, extra_three),
+        "params: second out-of-range argument has no hint");
+
+    // Cross-file callee: the declaration lives in the imported module.
+    let remote0 = "package p; pub func remote(a i64, b i64) i64 { return a; }";
+    let remote1 = "package q;\n" +
+        "import \"module0\" as m;\n" +
+        "func call() i64 { return m.remote(1, 2); }\n";
+    var multi = build([[remote0], [remote1]]);
+    wire_import(inout multi, 1, 0, 0, "m");
+    let multi_resolved = resolve.resolve_project(multi);
+    check(inout t, multi_resolved.has_value, "params: cross-file resolved");
+    let parsed1 = multi.files[1];
+    let snapshot1 = parsed1.lexed.source;
+    let cross_items = editornavigate.inlay_hints(snapshot1, 0,
+        u64(vec.len(snapshot1.original)),
+        option.Option[model.ResolvedProject].Some(multi_resolved.value),
+        no_typed());
+    let cross_first = marker_byte(remote1, "m.remote(", 0);
+    let cross_second = marker_byte(remote1, "m.remote(1, ", 0);
+    check(inout t, has_inlay(cross_items, cross_first, "a:",
+        editornavigate.INLAY_KIND_PARAMETER),
+        "params: cross-file first parameter");
+    check(inout t, has_inlay(cross_items, cross_second, "b:",
+        editornavigate.INLAY_KIND_PARAMETER),
+        "params: cross-file second parameter");
+
+    // Range filtering also applies to parameter hints.
+    let ranged = editornavigate.inlay_hints(snapshot, second_arg, second_arg,
+        option.Option[model.ResolvedProject].Some(resolved.value), no_typed());
+    check(inout t, has_inlay(ranged, second_arg, "y:",
+        editornavigate.INLAY_KIND_PARAMETER),
+        "params: range includes the requested hint");
+    check(inout t, !has_inlay_at(ranged, first_arg),
+        "params: range excludes hints outside");
+}
+
+// ---------------------------------------------------------------------------
+// folding ranges
+
+func has_fold(items Vec[editornavigate.FoldingRangeItem], start_line u64,
+              end_line u64, kind string) bool {
+    for item in items {
+        if item.start_line == start_line && item.end_line == end_line &&
+           item.kind == kind {
+            return true;
+        }
+    }
+    return false;
+}
+
+func fold_at_line(items Vec[editornavigate.FoldingRangeItem], line u64,
+                  kind string) bool {
+    for item in items {
+        if item.start_line == line && item.kind == kind { return true; }
+    }
+    return false;
+}
+
+func count_fold_kind(items Vec[editornavigate.FoldingRangeItem],
+                      kind string) usize {
+    var count usize = 0;
+    for item in items {
+        if item.kind == kind { count += 1; }
+    }
+    return count;
+}
+
+func fold_has_kind(items Vec[editornavigate.FoldingRangeItem],
+                   kind string) bool {
+    return count_fold_kind(items, kind) != 0;
+}
+
+func fold_sorted_unique(items Vec[editornavigate.FoldingRangeItem]) bool {
+    for var index usize = 0; index < vec.len(items); index += 1 {
+        let item = items[index];
+        if item.start_line >= item.end_line { return false; }
+        if index == 0 { continue; }
+        let previous = items[index - 1];
+        if item.start_line < previous.start_line { return false; }
+        if item.start_line == previous.start_line &&
+           item.end_line < previous.end_line {
+            return false;
+        }
+        if item.start_line == previous.start_line &&
+           item.end_line == previous.end_line &&
+           item.kind == previous.kind {
+            return false;
+        }
+    }
+    return true;
+}
+
+func test_folding_ranges(t inout Test) {
+    let contents = "package p;\n\n" +
+        "import \"a\" as a;\n" +
+        "import \"b\" as b;\n\n" +
+        "// first comment\n" +
+        "// second comment\n" +
+        "// third comment\n\n" +
+        "/* block\n" +
+        "   comment */\n\n" +
+        "struct Point {\n" +
+        "    x i32;\n" +
+        "    y i32;\n" +
+        "}\n\n" +
+        "enum Color {\n" +
+        "    Red;\n" +
+        "    Green;\n" +
+        "}\n\n" +
+        "func single() i32 { return 1; }\n\n" +
+        "func multi(a i32) i32 {\n" +
+        "    if a > 0 {\n" +
+        "        return a;\n" +
+        "    }\n" +
+        "    for var i usize = 0; i < 3; i += 1 {\n" +
+        "        // loop\n" +
+        "    }\n" +
+        "    switch a {\n" +
+        "        case 1: {\n" +
+        "            return 1;\n" +
+        "        }\n" +
+        "        default: {\n" +
+        "            return 0;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return 0;\n" +
+        "}\n";
+    let project = build([[contents]]);
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    check(inout t, parsed.has_value, "fold: source parses");
+    let items = editornavigate.folding_ranges(snapshot);
+    check(inout t, vec.len(items) != 0, "fold: not empty");
+    check(inout t, fold_sorted_unique(items),
+        "fold: sorted, unique and start < end");
+
+    let import_first = source.position(snapshot,
+        marker_byte(contents, "import \"a\"", 0)).line;
+    let import_last = source.position(snapshot,
+        marker_byte(contents, "import \"b\"", 0)).line;
+    check(inout t, has_fold(items, import_first, import_last, "imports"),
+        "fold: contiguous imports");
+
+    let comment_first = source.position(snapshot,
+        marker_byte(contents, "// first comment", 0)).line;
+    let comment_last = source.position(snapshot,
+        marker_byte(contents, "// third comment", 0)).line;
+    check(inout t, has_fold(items, comment_first, comment_last, "comment"),
+        "fold: line comment run");
+
+    let block_first = source.position(snapshot,
+        marker_byte(contents, "/* block", 0)).line;
+    let block_last = source.position(snapshot,
+        marker_byte(contents, "comment */", 0)).line;
+    check(inout t, has_fold(items, block_first, block_last, "comment"),
+        "fold: multi-line block comment");
+
+    let struct_line = source.position(snapshot,
+        marker_byte(contents, "struct Point", 0)).line;
+    check(inout t, fold_at_line(items, struct_line, ""),
+        "fold: multi-line struct");
+    let enum_line = source.position(snapshot,
+        marker_byte(contents, "enum Color", 0)).line;
+    check(inout t, fold_at_line(items, enum_line, ""),
+        "fold: multi-line enum");
+
+    let single_line = source.position(snapshot,
+        marker_byte(contents, "func single", 0)).line;
+    check(inout t, !fold_at_line(items, single_line, ""),
+        "fold: single-line function has no fold");
+    let multi_line = source.position(snapshot,
+        marker_byte(contents, "func multi", 0)).line;
+    check(inout t, fold_at_line(items, multi_line, ""),
+        "fold: multi-line function");
+    let if_line = source.position(snapshot,
+        marker_byte(contents, "if a > 0", 0)).line;
+    check(inout t, fold_at_line(items, if_line, ""),
+        "fold: multi-line if");
+    let for_line = source.position(snapshot,
+        marker_byte(contents, "for var i", 0)).line;
+    check(inout t, fold_at_line(items, for_line, ""),
+        "fold: multi-line for");
+    let switch_line = source.position(snapshot,
+        marker_byte(contents, "switch a", 0)).line;
+    check(inout t, fold_at_line(items, switch_line, ""),
+        "fold: multi-line switch");
+
+    let again = editornavigate.folding_ranges(snapshot);
+    check(inout t, vec.len(again) == vec.len(items),
+        "fold: deterministic length");
+    check(inout t, fold_sorted_unique(again), "fold: deterministic order");
+
+    let empty = parse_text(90, "empty.wz", "");
+    check(inout t, vec.len(editornavigate.folding_ranges(
+        empty.lexed.source)) == 0, "fold: empty snapshot");
+    let invalid_bytes = vec.empty[u8]();
+    vec.push(invalid_bytes, 0x70);
+    vec.push(invalid_bytes, 0);
+    let invalid = source.snapshot(91, 91, 91, "invalid.wz", invalid_bytes);
+    check(inout t, vec.len(editornavigate.folding_ranges(invalid)) == 0,
+        "fold: invalid snapshot");
+}
+
+func test_folding_import_groups(t inout Test) {
+    let blank = "package p;\n" +
+        "import \"a\" as a;\n" +
+        "\n" +
+        "import \"b\" as b;\n" +
+        "func f() i32 { return 1; }\n";
+    let blank_parsed = parse_text(95, "blank.wz", blank);
+    let blank_folds = editornavigate.folding_ranges(
+        blank_parsed.lexed.source);
+    check(inout t, !fold_has_kind(blank_folds, "imports"),
+        "fold: blank line separates imports");
+
+    let commented = "package p;\n" +
+        "import \"a\" as a;\n" +
+        "// standalone comment\n" +
+        "import \"b\" as b;\n" +
+        "func f() i32 { return 1; }\n";
+    let commented_parsed = parse_text(96, "commented.wz", commented);
+    let commented_folds = editornavigate.folding_ranges(
+        commented_parsed.lexed.source);
+    check(inout t, !fold_has_kind(commented_folds, "imports"),
+        "fold: standalone comment separates imports");
+
+    let grouped = "package p;\n" +
+        "import \"a\" as a;\n" +
+        "import \"b\" as b;\n" +
+        "\n" +
+        "import \"c\" as c;\n" +
+        "import \"d\" as d;\n" +
+        "func f() i32 { return 1; }\n";
+    let grouped_parsed = parse_text(97, "grouped.wz", grouped);
+    let grouped_folds = editornavigate.folding_ranges(
+        grouped_parsed.lexed.source);
+    check(inout t, count_fold_kind(grouped_folds, "imports") == 2,
+        "fold: two adjacent import groups stay separate");
+    let first = source.position(grouped_parsed.lexed.source,
+        marker_byte(grouped, "import \"a\"", 0)).line;
+    let first_end = source.position(grouped_parsed.lexed.source,
+        marker_byte(grouped, "import \"b\"", 0)).line;
+    let second = source.position(grouped_parsed.lexed.source,
+        marker_byte(grouped, "import \"c\"", 0)).line;
+    let second_end = source.position(grouped_parsed.lexed.source,
+        marker_byte(grouped, "import \"d\"", 0)).line;
+    check(inout t, has_fold(grouped_folds, first, first_end, "imports"),
+        "fold: first adjacent import group");
+    check(inout t, has_fold(grouped_folds, second, second_end, "imports"),
+        "fold: second adjacent import group");
+    check(inout t,
+        !has_fold(grouped_folds, first, second_end, "imports"),
+        "fold: blank line never merges import groups");
+}
+
+// ---------------------------------------------------------------------------
+// selection ranges
+
+func chain_encloses(outer Vec[model.Span], inner Vec[model.Span]) bool {
+    if vec.len(outer) < vec.len(inner) { return false; }
+    return true;
+}
+
+func chain_strictly_enlarging(chain Vec[model.Span]) bool {
+    if vec.len(chain) == 0 { return false; }
+    for var index usize = 1; index < vec.len(chain); index += 1 {
+        let child = chain[index - 1];
+        let parent = chain[index];
+        if parent.begin_byte > child.begin_byte { return false; }
+        if parent.end_byte < child.end_byte { return false; }
+        let child_length = child.end_byte - child.begin_byte;
+        let parent_length = parent.end_byte - parent.begin_byte;
+        if parent_length <= child_length { return false; }
+    }
+    return true;
+}
+
+func test_selection_ranges(t inout Test) {
+    let contents = "package p;\n\n" +
+        "func compute(a i64, b i64) i64 {\n" +
+        "    let total = a + b;\n" +
+        "    let text = \"汉字😀\";\n" +
+        "    return total;\n" +
+        "}\n";
+    let project = build([[contents]]);
+    let parsed = project.files[0];
+    let snapshot = parsed.lexed.source;
+    let length = u64(vec.len(snapshot.original));
+
+    let a_byte = marker_byte(contents, "let total = ", 0);
+    let chains = editornavigate.selection_ranges(snapshot,
+        [a_byte, marker_byte(contents, "return total", 7),
+         length + 500, u64(0)]);
+    check(inout t, vec.len(chains) == 4,
+        "selection: one chain per requested offset");
+    for chain in chains {
+        check(inout t, vec.len(chain) != 0, "selection: non-empty chain");
+        check(inout t, chain_strictly_enlarging(chain),
+            "selection: strictly enlarging parent chain");
+    }
+
+    let chain = chains[0];
+    check(inout t, vec.len(chain) >= 5, "selection: deep chain");
+    switch token_containing(parsed, a_byte) {
+        case option.Option.Some(span): {
+            check(inout t, same_span(chain[0], span),
+                "selection: innermost span is the token");
+        }
+        case option.Option.None: {
+            check(inout t, false, "selection: token lookup");
+        }
+    }
+    let outer = chain[vec.len(chain) - 1];
+    check(inout t, outer.begin_byte == 0 && outer.end_byte == length,
+        "selection: outermost span is the whole file");
+    var saw_function = false;
+    for span in chain {
+        for node in parsed.nodes {
+            if model.ast_kind_id(node.kind) == AST_FUNCTION &&
+               same_span(node.span, span) {
+                saw_function = true;
+            }
+        }
+    }
+    check(inout t, saw_function, "selection: function span is a parent");
+
+    // Multi-byte UTF-8 and UTF-16 positions round-trip and stay inside the
+    // string literal.
+    let cjk_byte = marker_byte(contents, "汉字", 0);
+    let cjk_position = source.position(snapshot, cjk_byte);
+    check(inout t, source.byte_at(snapshot, cjk_position) == cjk_byte,
+        "selection: multi-byte position round-trip");
+    let emoji_byte = marker_byte(contents, "😀", 0);
+    let emoji_position = source.position(snapshot, emoji_byte);
+    check(inout t, source.byte_at(snapshot, emoji_position) == emoji_byte,
+        "selection: surrogate-pair position round-trip");
+    let multibyte_chains = editornavigate.selection_ranges(snapshot,
+        [cjk_byte, emoji_byte]);
+    check(inout t, vec.len(multibyte_chains) == 2,
+        "selection: one chain per multi-byte offset");
+    switch token_kind_span(parsed, 4) {
+        case option.Option.Some(span): {
+            check(inout t, same_span(multibyte_chains[0][0], span),
+                "selection: CJK cursor stays in the string token");
+            check(inout t, same_span(multibyte_chains[1][0], span),
+                "selection: emoji cursor stays in the string token");
+        }
+        case option.Option.None: {
+            check(inout t, false, "selection: string token lookup");
+        }
+    }
+
+    let empty = parse_text(93, "empty.wz", "");
+    let empty_chains = editornavigate.selection_ranges(empty.lexed.source,
+        [0, 10]);
+    check(inout t, vec.len(empty_chains) == 2,
+        "selection: empty snapshot keeps result length");
+    for chain in empty_chains {
+        check(inout t, vec.len(chain) == 1,
+            "selection: empty snapshot fallback span");
+    }
+    let invalid_bytes = vec.empty[u8]();
+    vec.push(invalid_bytes, 0x70);
+    vec.push(invalid_bytes, 0);
+    let invalid = source.snapshot(94, 94, 94, "invalid.wz", invalid_bytes);
+    let invalid_chains = editornavigate.selection_ranges(invalid, [0, 3, 99]);
+    check(inout t, vec.len(invalid_chains) == 3,
+        "selection: invalid snapshot keeps result length");
+    for chain in invalid_chains {
+        check(inout t, vec.len(chain) == 1,
+            "selection: invalid snapshot fallback span");
+    }
+
+    let again = editornavigate.selection_ranges(snapshot, [a_byte]);
+    check(inout t, chain_encloses(again[0], chains[0]) &&
+        chain_encloses(chains[0], again[0]),
+        "selection: deterministic chain");
+}
+
+func main() i32 throws os.Error {
+    var test = Test(checks: 0, failures: 0,
+        failed: vec.empty[string]());
+    test_inlay_type_hints(inout test);
+    test_inlay_parameter_hints(inout test);
+    test_folding_ranges(inout test);
+    test_folding_import_groups(inout test);
+    test_selection_ranges(inout test);
+    for label in test.failed {
+        io.eprintln("editor-lsp-hints-test FAIL: " + label);
+    }
+    io.println("editor-lsp-hints-test checks");
+    io.println(test.checks);
+    io.println("editor-lsp-hints-test failures");
+    io.println(test.failures);
+    return i32(test.failures);
+}

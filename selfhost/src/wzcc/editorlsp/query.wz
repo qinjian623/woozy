@@ -829,3 +829,212 @@ func code_action_query(service Service, id json.Value,
     }
     return respond(service.output, id, "result", json_array(items));
 }
+
+// ---------------------------------------------------------------------------
+// inlay hints / folding ranges / selection ranges
+
+func inlay_hint_json(snapshot model.Source,
+                     item editornavigate.InlayHintItem) json.Value {
+    return json_object([
+        member("position",
+            position_json(buffer_position(snapshot, item.offset))),
+        member("label", json_string(item.label)),
+        member("kind",
+            json_number(strconv.format_u64(u64(item.kind)))),
+        member("paddingLeft", json_bool(item.padding_left)),
+        member("paddingRight", json_bool(item.padding_right))]);
+}
+
+func inlay_hints_query(service Service, id json.Value,
+                       params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let items = vec.empty[json.Value]();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let document = service.documents[index];
+            let snapshot = source_for_document(document);
+            let length = u64(vec.len(snapshot.original));
+            var range_begin = u64(0);
+            var range_end = length;
+            if option.is_some(json.field(params, "range")) {
+                let selection = field_or_null(params, "range");
+                let start = field_or_null(selection, "start");
+                let end = field_or_null(selection, "end");
+                let start_line =
+                    option.unwrap_or(field_integer(start, "line"), -1);
+                let start_character =
+                    option.unwrap_or(field_integer(start, "character"), -1);
+                let end_line =
+                    option.unwrap_or(field_integer(end, "line"), -1);
+                let end_character =
+                    option.unwrap_or(field_integer(end, "character"), -1);
+                if start_line < 0 || start_character < 0 || end_line < 0 ||
+                   end_character < 0 {
+                    return respond_error(service.output, id, -32602,
+                        "Expected a valid range");
+                }
+                switch position_byte(snapshot, u64(start_line),
+                                     u64(start_character)) {
+                    case option.Option.Some(value): range_begin = value;
+                    case option.Option.None: range_begin = u64(0);
+                }
+                switch position_byte(snapshot, u64(end_line),
+                                     u64(end_character)) {
+                    case option.Option.Some(value): range_end = value;
+                    case option.Option.None: range_end = length;
+                }
+            }
+            var resolved = option.Option[model.ResolvedProject].None;
+            var typed = option.Option[hir.HirModule].None;
+            let slot = slot_index(service, work_key(document));
+            if slot < vec.len(service.slots) {
+                let view = wait_for_view(service, slot);
+                if service.failed[0] {
+                    let ignored = respond_error(service.output, id, -32603,
+                        "Language server checks failed");
+                    return false;
+                }
+                switch view {
+                    case option.Option.Some(value): {
+                        resolved = value.analysis.resolved;
+                        typed = value.analysis.typed;
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            for item in editornavigate.inlay_hints(snapshot, range_begin,
+                range_end, resolved, typed) {
+                vec.push(items, inlay_hint_json(snapshot, item));
+            }
+        }
+    }
+    return respond(service.output, id, "result", json_array(items));
+}
+
+func folding_range_json(item editornavigate.FoldingRangeItem) json.Value {
+    let out = vec.empty[json.Member]();
+    vec.push(out, member("startLine",
+        json_number(strconv.format_u64(item.start_line))));
+    vec.push(out, member("endLine",
+        json_number(strconv.format_u64(item.end_line))));
+    if item.kind != "" {
+        vec.push(out, member("kind", json_string(item.kind)));
+    }
+    return json_object(out);
+}
+
+func folding_range_query(service Service, id json.Value,
+                         params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let items = vec.empty[json.Value]();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let snapshot = source_for_document(service.documents[index]);
+            for item in editornavigate.folding_ranges(snapshot) {
+                vec.push(items, folding_range_json(item));
+            }
+        }
+    }
+    return respond(service.output, id, "result", json_array(items));
+}
+
+func requested_positions(params json.Value) Vec[model.Position] {
+    let out = vec.empty[model.Position]();
+    let positions = field_or_null(params, "positions");
+    switch array_items(positions) {
+        case option.Option.None: {}
+        case option.Option.Some(items): {
+            for item in items {
+                var line = option.unwrap_or(field_integer(item, "line"), 0);
+                var character =
+                    option.unwrap_or(field_integer(item, "character"), 0);
+                if line < 0 { line = 0; }
+                if character < 0 { character = 0; }
+                vec.push(out, model.Position(line: u64(line),
+                    character: u64(character)));
+            }
+        }
+    }
+    return out;
+}
+
+func selection_span_range(snapshot model.Source, span model.Span)
+    json.Value {
+    let length = u64(vec.len(snapshot.original));
+    var begin_byte = span.begin_byte;
+    var end_byte = span.end_byte;
+    if begin_byte > length { begin_byte = length; }
+    if end_byte > length { end_byte = length; }
+    if end_byte < begin_byte { end_byte = begin_byte; }
+    return range_json(buffer_position(snapshot, begin_byte),
+        buffer_position(snapshot, end_byte));
+}
+
+func selection_chain_json(snapshot model.Source,
+                          chain Vec[model.Span]) json.Value {
+    var value = json_null();
+    var has_parent = false;
+    var index = vec.len(chain);
+    for index > 0 {
+        index -= 1;
+        let members = vec.empty[json.Member]();
+        vec.push(members, member("range",
+            selection_span_range(snapshot, chain[index])));
+        if has_parent {
+            vec.push(members, member("parent", value));
+        }
+        value = json_object(members);
+        has_parent = true;
+    }
+    if !has_parent {
+        value = json_object([member("range", range_json(
+            model.Position(line: 0, character: 0),
+            model.Position(line: 0, character: 0)))]);
+    }
+    return value;
+}
+
+func selection_range_query(service Service, id json.Value,
+                           params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let positions = requested_positions(params);
+    var snapshot = source.snapshot(1, 1, 1, uri, vec.empty[u8]());
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            snapshot = source_for_document(service.documents[index]);
+        }
+    }
+    let offsets = vec.empty[u64]();
+    for position in positions {
+        switch position_byte(snapshot, position.line, position.character) {
+            case option.Option.Some(value): vec.push(offsets, value);
+            case option.Option.None: vec.push(offsets, u64(0));
+        }
+    }
+    let values = vec.empty[json.Value]();
+    for chain in editornavigate.selection_ranges(snapshot, offsets) {
+        vec.push(values, selection_chain_json(snapshot, chain));
+    }
+    return respond(service.output, id, "result", json_array(values));
+}

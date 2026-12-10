@@ -1,0 +1,743 @@
+// Fast unit tests for the pure selfhost static linter.
+//
+// Every case builds a real model.Project from parsed sources, runs the real
+// resolver, and then lint.lint_resolved.  The final line is a JSON envelope so
+// run.py can validate both the test result and the lint JSON report with
+// Python's json module.
+package app;
+
+import "compiler/wzcc/lexer" as lexer;
+import "compiler/wzcc/lint" as lint;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/parser" as parser;
+import "compiler/wzcc/resolve" as resolve;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/json" as json;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const AST_IMPORT u32 = 2;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+    lint_json json.Value;
+}
+
+struct Builder {
+    files Vec[model.ParseResult];
+    next_snapshot u64;
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func parse_text(id u64, path string, contents string) model.ParseResult {
+    let input = source.snapshot(id, id, id, path, text.bytes(contents));
+    let lexed = lexer.lex(input);
+    return parser.parse(lexed);
+}
+
+func add_source(state inout Builder, path string,
+                contents string) usize {
+    let snapshot_id = state.next_snapshot;
+    state.next_snapshot += 1;
+    let parsed = parse_text(snapshot_id, path, contents);
+    let index = vec.len(state.files);
+    vec.push(state.files, parsed);
+    return index;
+}
+
+func build(modules Vec[Vec[string]]) model.Project {
+    var state = Builder(files: vec.empty[model.ParseResult](),
+        next_snapshot: 1);
+    var result = model.empty_project();
+    result.entry = 0;
+    for var module_index usize = 0; module_index < vec.len(modules);
+        module_index += 1 {
+        let logical = "module" + strconv.format_u64(u64(module_index));
+        var module = model.Module(id: module_index, logical_path: logical,
+            identity: logical, package_name: "q",
+            files: vec.empty[usize](), imports: vec.empty[model.Import](),
+            foreign_exports: vec.empty[model.ForeignExport](),
+            binding: option.Option[model.BindingModuleRef].None,
+            c_binding: option.Option[usize].None);
+        for var file_index usize = 0;
+            file_index < vec.len(modules[module_index]); file_index += 1 {
+            let path = logical + "/" +
+                strconv.format_u64(u64(file_index)) + ".wz";
+            let index = add_source(inout state, path,
+                modules[module_index][file_index]);
+            vec.push(module.files, index);
+        }
+        vec.push(result.modules, module);
+    }
+    result.files = state.files;
+    return result;
+}
+
+func wire_import(project inout model.Project, module_index usize,
+                 file_index usize, target usize, alias string) {
+    let parse_index = project.modules[module_index].files[file_index];
+    let parsed = project.files[parse_index];
+    for id in parsed.nodes[parsed.root].children {
+        if model.ast_kind_id(parsed.nodes[id].kind) != AST_IMPORT {
+            continue;
+        }
+        vec.push(project.modules[module_index].imports,
+            model.Import(file: file_index, node: id, target: target,
+                alias: alias, span: parsed.nodes[id].span));
+    }
+}
+
+func all_roots(project model.Project) Vec[bool] {
+    let out = vec.empty[bool]();
+    for var index usize = 0; index < vec.len(project.modules); index += 1 {
+        vec.push(out, true);
+    }
+    return out;
+}
+
+func lint_project(project model.Project, options lint.LintOptions)
+    lint.LintReport {
+    return lint_project_mask(project, all_roots(project), options);
+}
+
+func lint_project_mask(project model.Project, mask Vec[bool],
+                       options lint.LintOptions) lint.LintReport {
+    let resolved = resolve.resolve_project(project);
+    return lint.lint_resolved(project, resolved.value, mask, options);
+}
+
+func count_rule(report lint.LintReport, rule string) usize {
+    var count usize = 0;
+    for finding in report.findings {
+        if finding.rule == rule { count += 1; }
+    }
+    return count;
+}
+
+func count_at(report lint.LintReport, rule string, line u64,
+              column u64) usize {
+    var count usize = 0;
+    for finding in report.findings {
+        if finding.rule == rule && finding.line == line &&
+           finding.column == column {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+func count_path(report lint.LintReport, rule string, path string) usize {
+    var count usize = 0;
+    for finding in report.findings {
+        if finding.rule == rule && finding.path == path { count += 1; }
+    }
+    return count;
+}
+
+func report_has_message(report lint.LintReport, message string) bool {
+    for finding in report.findings {
+        if finding.message == message { return true; }
+    }
+    return false;
+}
+
+func json_string(value json.Value) string {
+    switch value {
+        case json.Value.String(item): return item;
+        default: return "";
+    }
+}
+
+func json_number(value json.Value) string {
+    switch value {
+        case json.Value.Number(item): return item;
+        default: return "";
+    }
+}
+
+func json_boolean(value json.Value) bool {
+    switch value {
+        case json.Value.Bool(item): return item;
+        default: return false;
+    }
+}
+
+func json_items(value json.Value) Vec[json.Value] {
+    switch value {
+        case json.Value.Array(items): return items;
+        default: return vec.empty[json.Value]();
+    }
+}
+
+func field_value(document json.Value,
+                 name string) option.Option[json.Value] {
+    return json.field(document, name);
+}
+
+func field_string(document json.Value, name string) string {
+    let found = field_value(document, name);
+    if !option.is_some(found) { return ""; }
+    var value = json.Value.Null;
+    switch found {
+        case option.Option.Some(item): value = item;
+        case option.Option.None: {}
+    }
+    return json_string(value);
+}
+
+func field_number(document json.Value, name string) string {
+    let found = field_value(document, name);
+    if !option.is_some(found) { return ""; }
+    var value = json.Value.Null;
+    switch found {
+        case option.Option.Some(item): value = item;
+        case option.Option.None: {}
+    }
+    return json_number(value);
+}
+
+func field_bool(document json.Value, name string) bool {
+    let found = field_value(document, name);
+    if !option.is_some(found) { return false; }
+    var value = json.Value.Null;
+    switch found {
+        case option.Option.Some(item): value = item;
+        case option.Option.None: {}
+    }
+    return json_boolean(value);
+}
+
+func field_items(document json.Value, name string) Vec[json.Value] {
+    let found = field_value(document, name);
+    if !option.is_some(found) { return vec.empty[json.Value](); }
+    var value = json.Value.Null;
+    switch found {
+        case option.Option.Some(item): value = item;
+        case option.Option.None: {}
+    }
+    return json_items(value);
+}
+
+func test_unused_import(t inout Test) {
+    let dep = "package q;\npub func f() i32 { return 1; }\n";
+    let unused = "package q;\nimport \"module0\" as m;\n" +
+        "func g() i32 { return 1; }\n";
+    var project = build([[dep], [unused]]);
+    wire_import(inout project, 1, 0, 0, "m");
+    let unused_report = lint_project(project, lint.default_options());
+    check(inout t, count_rule(unused_report, lint.RULE_UNUSED_IMPORT) == 1,
+        "unused-import: unused alias is flagged");
+    check(inout t, count_at(unused_report, lint.RULE_UNUSED_IMPORT, 2, 1) == 1,
+        "unused-import: reported at the import statement");
+    check(inout t, report_has_message(unused_report, "unused import: m"),
+        "unused-import: message names the alias");
+
+    let used = "package q;\nimport \"module0\" as m;\n" +
+        "func g() i32 { return m.f(); }\n";
+    var used_project = build([[dep], [used]]);
+    wire_import(inout used_project, 1, 0, 0, "m");
+    let used_report = lint_project(used_project, lint.default_options());
+    check(inout t, count_rule(used_report, lint.RULE_UNUSED_IMPORT) == 0,
+        "unused-import: a qualified use keeps the alias");
+
+    // Identical import offsets in two files must not share identities.
+    let unused_file = "package q;\nimport \"module0\" as m;\n" +
+        "func f() i32 { return 1; }\n";
+    let used_file = "package q;\nimport \"module0\" as m;\n" +
+        "func g() i32 { return m.f(); }\n";
+    var offset_project = build([[dep], [unused_file], [used_file]]);
+    wire_import(inout offset_project, 1, 0, 0, "m");
+    wire_import(inout offset_project, 2, 0, 0, "m");
+    let offset_report = lint_project(offset_project, lint.default_options());
+    check(inout t, count_rule(offset_report, lint.RULE_UNUSED_IMPORT) == 1,
+        "unused-import: cross-file identical offset is distinct");
+    check(inout t, count_path(offset_report, lint.RULE_UNUSED_IMPORT,
+        "module1/0.wz") == 1,
+        "unused-import: unused file is the reported one");
+    check(inout t, count_path(offset_report, lint.RULE_UNUSED_IMPORT,
+        "module2/0.wz") == 0,
+        "unused-import: used file is not misattributed");
+
+    let ignored = "package q;\nimport \"module0\" as _;\n" +
+        "func g() i32 { return 1; }\n";
+    var ignored_project = build([[dep], [ignored]]);
+    wire_import(inout ignored_project, 1, 0, 0, "_");
+    let ignored_report = lint_project(ignored_project,
+        lint.default_options());
+    check(inout t, count_rule(ignored_report, lint.RULE_UNUSED_IMPORT) == 0,
+        "unused-import: _ alias is intentionally ignored");
+}
+
+func test_unused_local(t inout Test) {
+    let contents = "package q;\n" +
+        "func f() i32 {\n" +
+        "    let unused i32 = 1;\n" +
+        "    let _ignored i32 = 2;\n" +
+        "    let used i32 = 3;\n" +
+        "    return used;\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_UNUSED_LOCAL) == 1,
+        "unused-local: only the unused local is flagged");
+    check(inout t, count_at(report, lint.RULE_UNUSED_LOCAL, 3, 9) == 1,
+        "unused-local: reported at the binding name");
+    check(inout t, report_has_message(report, "unused local: unused"),
+        "unused-local: message names the local");
+}
+
+func test_unused_param(t inout Test) {
+    let contents = "package q;\n" +
+        "func f(a i32, b i32, _c i32) i32 { return a; }\n" +
+        "func g(x i32) { }\n" +
+        "trait T { func h(y i32) i32; }\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_UNUSED_PARAM) == 2,
+        "unused-param: unused body parameters are flagged");
+    check(inout t, report_has_message(report, "unused parameter: b"),
+        "unused-param: b is flagged");
+    check(inout t, report_has_message(report, "unused parameter: x"),
+        "unused-param: x is flagged");
+    check(inout t, !report_has_message(report, "unused parameter: _c"),
+        "unused-param: _c is ignored");
+    check(inout t, !report_has_message(report, "unused parameter: y"),
+        "unused-param: bodyless trait method is skipped");
+
+    let literal = "package q;\n" +
+        "func outer() i32 {\n" +
+        "    let f = func(x i32) i32 { return 1; };\n" +
+        "    return f(1);\n" +
+        "}\n";
+    let literal_report = lint_project(build([[literal]]),
+        lint.default_options());
+    check(inout t, count_rule(literal_report, lint.RULE_UNUSED_PARAM) == 1,
+        "unused-param: function literal parameter is flagged");
+    check(inout t, count_rule(literal_report, lint.RULE_UNUSED_LOCAL) == 0,
+        "unused-param: used function literal binding is not unused");
+}
+
+func test_shadowed_binding(t inout Test) {
+    let contents = "package q;\n" +
+        "func f(a i32) i32 {\n" +
+        "    let outer i32 = 1;\n" +
+        "    {\n" +
+        "        let a i32 = 2;\n" +
+        "        let outer i32 = 3;\n" +
+        "    }\n" +
+        "    {\n" +
+        "        let inner i32 = 4;\n" +
+        "    }\n" +
+        "    {\n" +
+        "        let inner i32 = 5;\n" +
+        "    }\n" +
+        "    return a + outer;\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_SHADOWED_BINDING) == 2,
+        "shadowed-binding: inner block shadows parameter and local");
+    check(inout t, report_has_message(report, "shadowed binding: a"),
+        "shadowed-binding: parameter shadow is reported");
+    check(inout t, report_has_message(report, "shadowed binding: outer"),
+        "shadowed-binding: outer local shadow is reported");
+    check(inout t, !report_has_message(report, "shadowed binding: inner"),
+        "shadowed-binding: sibling blocks are disjoint");
+}
+
+func test_shadowed_same_block(t inout Test) {
+    // Both bindings share the same innermost block.  This is a resolver
+    // duplicate-declaration error, not a shadow of an outer scope.
+    let contents = "package q;\n" +
+        "func f() {\n" +
+        "    let x i32 = 1;\n" +
+        "    let x i32 = 2;\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_SHADOWED_BINDING) == 0,
+        "shadowed-binding: same-block duplicate is not shadowing");
+}
+
+func test_redundant_bool(t inout Test) {
+    let contents = "package q;\n" +
+        "func f(x bool, y bool) bool {\n" +
+        "    let a = x == true;\n" +
+        "    let b = false != x;\n" +
+        "    let c = !true;\n" +
+        "    let d = true == x;\n" +
+        "    let e = x == y;\n" +
+        "    return a && b && c && d && e;\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_REDUNDANT_BOOL) == 4,
+        "redundant-bool: four boolean-literal forms are flagged");
+    check(inout t, count_at(report, lint.RULE_REDUNDANT_BOOL, 7, 13) == 0,
+        "redundant-bool: ordinary comparison is not flagged");
+}
+
+func test_unreachable_code(t inout Test) {
+    let contents = "package q;\n" +
+        "func f() i32 {\n" +
+        "    return 1;\n" +
+        "    let x i32 = 2;\n" +
+        "    return x;\n" +
+        "}\n" +
+        "func g(x i32) i32 {\n" +
+        "    if x > 0 { return 1; }\n" +
+        "    return 2;\n" +
+        "}\n" +
+        "func h() i32 {\n" +
+        "    throw 1;\n" +
+        "    let y i32 = 3;\n" +
+        "}\n" +
+        "func k() {\n" +
+        "    for {\n" +
+        "        continue;\n" +
+        "        let z i32 = 4;\n" +
+        "    }\n" +
+        "}\n" +
+        "func m() {\n" +
+        "    for {\n" +
+        "        break;\n" +
+        "        let w i32 = 5;\n" +
+        "    }\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_UNREACHABLE_CODE) == 4,
+        "unreachable-code: one tail report per block");
+    check(inout t, count_at(report, lint.RULE_UNREACHABLE_CODE, 4, 5) == 1,
+        "unreachable-code: after return");
+    check(inout t, count_at(report, lint.RULE_UNREACHABLE_CODE, 13, 5) == 1,
+        "unreachable-code: after throw");
+    check(inout t, count_at(report, lint.RULE_UNREACHABLE_CODE, 18, 9) == 1,
+        "unreachable-code: after continue");
+    check(inout t, count_at(report, lint.RULE_UNREACHABLE_CODE, 24, 9) == 1,
+        "unreachable-code: after break");
+    check(inout t, count_at(report, lint.RULE_UNREACHABLE_CODE, 9, 5) == 0,
+        "unreachable-code: normal control flow is not flagged");
+}
+
+func test_self_assign(t inout Test) {
+    let contents = "package q;\n" +
+        "struct S { x i32; }\n" +
+        "func f(x i32) i32 {\n" +
+        "    var a i32 = 1;\n" +
+        "    a = a;\n" +
+        "    var b i32 = 2;\n" +
+        "    b = x;\n" +
+        "    var s = S(x: 1);\n" +
+        "    s.x = x;\n" +
+        "    return b;\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_SELF_ASSIGN) == 1,
+        "self-assign: only x = x is flagged");
+    check(inout t, count_at(report, lint.RULE_SELF_ASSIGN, 5, 5) == 1,
+        "self-assign: reported at the assignment");
+    check(inout t, !report_has_message(report, "self-assignment: b"),
+        "self-assign: x = y is not flagged");
+    check(inout t, !report_has_message(report, "self-assignment: x"),
+        "self-assign: s.x = x is not flagged");
+}
+
+func test_compound_assignment(t inout Test) {
+    let contents = "package q;\n" +
+        "func f() i32 {\n" +
+        "    var x i32 = 1;\n" +
+        "    x += x;\n" +
+        "    return x;\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_SELF_ASSIGN) == 0,
+        "self-assign: compound assignment is not self-assignment");
+}
+
+func test_import_type_reference(t inout Test) {
+    let dep = "package q;\npub struct P { x i32; }\n";
+    let consumer = "package q;\nimport \"module0\" as m;\n" +
+        "func g(v m.P) i32 { return v.x; }\n";
+    var project = build([[dep], [consumer]]);
+    wire_import(inout project, 1, 0, 0, "m");
+    let report = lint_project(project, lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_UNUSED_IMPORT) == 0,
+        "unused-import: module type reference counts as a use");
+}
+
+func test_non_false_positives(t inout Test) {
+    // inout arguments and plain assignment targets are references even when
+    // the local is never read.
+    let contents = "package q;\n" +
+        "func bump(inout v i32) {\n" +
+        "    v = v + 1;\n" +
+        "}\n" +
+        "func f() i32 {\n" +
+        "    var x i32 = 1;\n" +
+        "    bump(inout x);\n" +
+        "    var y i32 = 0;\n" +
+        "    y = 5;\n" +
+        "    return 0;\n" +
+        "}\n";
+    let report = lint_project(build([[contents]]), lint.default_options());
+    check(inout t, count_rule(report, lint.RULE_UNUSED_LOCAL) == 0,
+        "non-false-positive: inout and assignment target use a local");
+    check(inout t, count_rule(report, lint.RULE_UNUSED_PARAM) == 0,
+        "non-false-positive: inout parameter is used");
+
+    let loops = "package q;\n" +
+        "func f() {\n" +
+        "    for v in [1, 2, 3] {\n" +
+        "        let z i32 = v;\n" +
+        "    }\n" +
+        "}\n";
+    let loop_report = lint_project(build([[loops]]),
+        lint.default_options());
+    check(inout t, !report_has_message(loop_report, "unused local: v"),
+        "non-false-positive: loop variable is not an unused local");
+
+    // A dependency module excluded by the root mask contributes no findings.
+    let dep = "package q;\nimport \"module2\" as n;\n" +
+        "func d(a i32) i32 { return 1; }\n";
+    let consumer = "package q;\nfunc main2() i32 { return 1; }\n";
+    let third = "package q;\npub func h() i32 { return 2; }\n";
+    var project = build([[dep], [consumer], [third]]);
+    wire_import(inout project, 0, 0, 2, "n");
+    let mask = vec.empty[bool]();
+    vec.push(mask, false);
+    vec.push(mask, true);
+    vec.push(mask, true);
+    let masked = lint_project_mask(project, mask, lint.default_options());
+    check(inout t, vec.len(masked.findings) == 0,
+        "non-false-positive: dependency module is excluded by the mask");
+}
+
+func filter_source() string {
+    return "package q;\n" +
+        "func f(p i32) i32 {\n" +
+        "    let a i32 = 1;\n" +
+        "    var b i32 = 2;\n" +
+        "    b = b;\n" +
+        "    return p;\n" +
+        "}\n";
+}
+
+func test_filtering(t inout Test) {
+    let project = build([[filter_source()]]);
+    let defaults = lint_project(project, lint.default_options());
+    check(inout t, count_rule(defaults, lint.RULE_UNUSED_LOCAL) == 1 &&
+        count_rule(defaults, lint.RULE_SELF_ASSIGN) == 1,
+        "filtering: default run enables every rule");
+
+    let only = vec.empty[string]();
+    vec.push(only, lint.RULE_SELF_ASSIGN);
+    let only_report = lint_project(project, lint.LintOptions(project: "",
+        deny_warnings: false, only_rules: only,
+        ignore_rules: vec.empty[string](), json: false));
+    check(inout t, vec.len(only_report.findings) == 1 &&
+        only_report.findings[0].rule == lint.RULE_SELF_ASSIGN,
+        "filtering: --rule enables only the listed rule");
+
+    let ignored = vec.empty[string]();
+    vec.push(ignored, lint.RULE_SELF_ASSIGN);
+    let ignored_report = lint_project(project, lint.LintOptions(project: "",
+        deny_warnings: false, only_rules: vec.empty[string](),
+        ignore_rules: ignored, json: false));
+    check(inout t, vec.len(ignored_report.findings) == 1 &&
+        ignored_report.findings[0].rule == lint.RULE_UNUSED_LOCAL,
+        "filtering: --ignore suppresses the listed rule");
+}
+
+func one_warning_source() string {
+    return "package q;\n" +
+        "func f() i32 {\n" +
+        "    let a i32 = 1;\n" +
+        "    return 2;\n" +
+        "}\n";
+}
+
+func test_severity_and_summary(t inout Test) {
+    let project = build([[one_warning_source()]]);
+    let report = lint_project(project, lint.default_options());
+    check(inout t, report.ok && report.exit_code == 0,
+        "severity: warnings alone exit 0");
+    check(inout t, report.warning_count == 1 && report.error_count == 0,
+        "severity: counts split warnings and errors");
+    check(inout t, vec.len(report.findings) == 1 &&
+        report.findings[0].severity == "warning",
+        "severity: default finding is a warning");
+
+    let denied = lint_project(project, lint.LintOptions(project: "",
+        deny_warnings: true, only_rules: vec.empty[string](),
+        ignore_rules: vec.empty[string](), json: false));
+    check(inout t, !denied.ok && denied.exit_code == 1,
+        "severity: --deny-warnings exits 1");
+    check(inout t, denied.warning_count == 0 && denied.error_count == 1,
+        "severity: --deny-warnings moves the count to errors");
+    check(inout t, vec.len(denied.findings) == 1 &&
+        denied.findings[0].severity == "error",
+        "severity: --deny-warnings elevates severity");
+}
+
+func test_human_format(t inout Test) {
+    let report = lint_project(build([[one_warning_source()]]),
+        lint.default_options());
+    let expected = "module0/0.wz:3:9: warning[unused-local]: " +
+        "unused local: a\nlint: 1 warning(s), 0 error(s)\n";
+    check(inout t, report.stdout == expected,
+        "human: exact finding line and summary");
+
+    let clean = lint_project(
+        build([["package q;\nfunc f(a i32) i32 { return a; }\n"]]),
+        lint.default_options());
+    check(inout t, clean.stdout == "lint ok: 0 findings\n",
+        "human: clean summary");
+}
+
+func test_json_format(t inout Test) {
+    let report = lint_project(build([[one_warning_source()]]),
+        lint.LintOptions(project: "", deny_warnings: false,
+            only_rules: vec.empty[string](), ignore_rules: vec.empty[string](),
+            json: true));
+    var parsed = false;
+    var document = json.Value.Null;
+    try {
+        document = json.parse(report.stdout);
+        parsed = true;
+    } catch problem json.Error {
+        parsed = false;
+    }
+    check(inout t, parsed, "json: report parses");
+    if !parsed { return; }
+    check(inout t, field_number(document, "schema_version") == "1",
+        "json: schema_version");
+    check(inout t, field_bool(document, "ok"),
+        "json: warnings keep ok true");
+    check(inout t, field_number(document, "warning_count") == "1" &&
+        field_number(document, "error_count") == "0",
+        "json: counts");
+    let findings = field_items(document, "findings");
+    check(inout t, vec.len(findings) == 1, "json: one finding");
+    if vec.len(findings) == 1 {
+        let finding = findings[0];
+        check(inout t, field_string(finding, "rule") == "unused-local",
+            "json: finding rule");
+        check(inout t, field_string(finding, "severity") == "warning",
+            "json: finding severity");
+        check(inout t, field_string(finding, "path") == "module0/0.wz",
+            "json: finding path");
+        check(inout t, field_number(finding, "line") == "3" &&
+            field_number(finding, "column") == "9",
+            "json: finding position");
+    }
+    t.lint_json = document;
+}
+
+func test_cli_parser(t inout Test) {
+    let parsed = lint.parse_arguments(["woozyc", "lint", "--project",
+        "lang.toml", "--deny-warnings", "--rule", "unused-import",
+        "--ignore", "self-assign", "--format", "json"]);
+    check(inout t, parsed.valid, "cli: valid combination");
+    check(inout t, parsed.options.project == "lang.toml" &&
+        parsed.options.deny_warnings && parsed.options.json,
+        "cli: scalar options forwarded");
+    check(inout t, vec.len(parsed.options.only_rules) == 1 &&
+        parsed.options.only_rules[0] == "unused-import",
+        "cli: --rule collected");
+    check(inout t, vec.len(parsed.options.ignore_rules) == 1 &&
+        parsed.options.ignore_rules[0] == "self-assign",
+        "cli: --ignore collected");
+
+    let missing = lint.parse_arguments(["woozyc", "lint"]);
+    check(inout t, !missing.valid &&
+        text.starts_with(missing.error, "E_DRIVER_ARGUMENT"),
+        "cli: missing --project is rejected");
+
+    let unknown_rule = lint.parse_arguments(["woozyc", "lint", "--project",
+        "x", "--rule", "bogus"]);
+    check(inout t, !unknown_rule.valid &&
+        text.starts_with(unknown_rule.error, "E_DRIVER_ARGUMENT"),
+        "cli: unknown --rule is rejected");
+
+    let unknown_ignore = lint.parse_arguments(["woozyc", "lint", "--project",
+        "x", "--ignore", "bogus"]);
+    check(inout t, !unknown_ignore.valid &&
+        text.starts_with(unknown_ignore.error, "E_DRIVER_ARGUMENT"),
+        "cli: unknown --ignore is rejected");
+
+    let duplicate_project = lint.parse_arguments(["woozyc", "lint",
+        "--project", "a", "--project", "b"]);
+    check(inout t, !duplicate_project.valid &&
+        text.starts_with(duplicate_project.error, "E_DRIVER_ARGUMENT"),
+        "cli: duplicate --project is rejected");
+
+    let duplicate_deny = lint.parse_arguments(["woozyc", "lint", "--project",
+        "x", "--deny-warnings", "--deny-warnings"]);
+    check(inout t, !duplicate_deny.valid &&
+        text.starts_with(duplicate_deny.error, "E_DRIVER_ARGUMENT"),
+        "cli: duplicate --deny-warnings is rejected");
+
+    let duplicate_format = lint.parse_arguments(["woozyc", "lint",
+        "--project", "x", "--format", "json", "--format", "json"]);
+    check(inout t, !duplicate_format.valid &&
+        text.starts_with(duplicate_format.error, "E_DRIVER_ARGUMENT"),
+        "cli: duplicate --format is rejected");
+
+    let unknown_flag = lint.parse_arguments(["woozyc", "lint", "--project",
+        "x", "--bogus"]);
+    check(inout t, !unknown_flag.valid &&
+        text.starts_with(unknown_flag.error, "E_DRIVER_ARGUMENT"),
+        "cli: unknown flag is rejected");
+}
+
+func envelope(test Test) string {
+    let members = vec.empty[json.Member]();
+    vec.push(members, json.Member(name: "checks",
+        value: json.Value.Number(strconv.format_u64(u64(test.checks)))));
+    vec.push(members, json.Member(name: "failures",
+        value: json.Value.Number(strconv.format_u64(u64(test.failures)))));
+    let labels = vec.empty[json.Value]();
+    for label in test.failed {
+        vec.push(labels, json.Value.String(label));
+    }
+    vec.push(members, json.Member(name: "failed",
+        value: json.Value.Array(labels)));
+    vec.push(members, json.Member(name: "lint_json",
+        value: test.lint_json));
+    try {
+        return json.serialize(json.Value.Object(members));
+    } catch problem json.Error {
+        return "{}";
+    }
+}
+
+func main() i32 throws os.Error {
+    var test = Test(checks: 0, failures: 0, failed: vec.empty[string](),
+        lint_json: json.Value.Null);
+    test_unused_import(inout test);
+    test_unused_local(inout test);
+    test_unused_param(inout test);
+    test_shadowed_binding(inout test);
+    test_shadowed_same_block(inout test);
+    test_redundant_bool(inout test);
+    test_unreachable_code(inout test);
+    test_self_assign(inout test);
+    test_compound_assignment(inout test);
+    test_import_type_reference(inout test);
+    test_non_false_positives(inout test);
+    test_filtering(inout test);
+    test_severity_and_summary(inout test);
+    test_human_format(inout test);
+    test_json_format(inout test);
+    test_cli_parser(inout test);
+    io.println(envelope(test));
+    return i32(test.failures);
+}

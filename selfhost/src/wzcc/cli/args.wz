@@ -1,4 +1,5 @@
 package cli;
+import "app/wzcc/lint" as lint;
 import "app/wzcc/projectbench" as projectbench;
 import "app/wzcc/projectdeps" as projectdeps;
 import "std/strconv" as strconv;
@@ -38,6 +39,9 @@ pub struct Options {
     pub depth_seen bool;
     pub duplicates bool;
     pub stdlib bool;
+    pub deny_warnings bool;
+    pub rules Vec[string];
+    pub ignore_rules Vec[string];
 }
 
 func not_flag(value string) bool { return text.len(value) > 0 && value[0] != 45; }
@@ -64,13 +68,15 @@ func decimal(value string) bool {
 
 pub func arguments(args Vec[string]) Options {
     var options = Options(valid: false,
-        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, bench, deps, lock, fmt, doc, init, lsp or capabilities",
+        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, bench, deps, lock, fmt, doc, init, lint, lsp or capabilities",
         command: "", syntax: false, format_check: false, format_write: false, lock_check: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
         cache_directory: "", json: false,
         path: "", paths: vec.empty[string](), project: "", output: "", opt: "", debug_info: false, target: "", backend: "",
         filter: "", list_only: false, samples: 0, warmup_ms: 0, measure_ms: 0,
         init_name: "", init_lib: false,
-        depth: 0, depth_seen: false, duplicates: false, stdlib: false);
+        depth: 0, depth_seen: false, duplicates: false, stdlib: false,
+        deny_warnings: false, rules: vec.empty[string](),
+        ignore_rules: vec.empty[string]());
     if vec.len(args) < 2 { return options; }
     options.command = args[1];
     if options.command == "--help" || options.command == "--version" {
@@ -93,6 +99,21 @@ pub func arguments(args Vec[string]) Options {
             options.json = true;
             options.valid = true;
         }
+        return options;
+    }
+    if options.command == "lint" {
+        // The lint argument parser lives in app/wzcc/lint so the exact
+        // duplicate/unknown-rule rejections are testable without linking the
+        // whole driver.
+        let parsed = lint.parse_arguments(args);
+        options.error = parsed.error;
+        if !parsed.valid { return options; }
+        options.project = parsed.options.project;
+        options.deny_warnings = parsed.options.deny_warnings;
+        options.rules = parsed.options.only_rules;
+        options.ignore_rules = parsed.options.ignore_rules;
+        options.json = parsed.options.json;
+        options.valid = true;
         return options;
     }
     if options.command == "deps" {

@@ -89,6 +89,10 @@ func initialize_result() json.Value {
     vec.push(capabilities, member("signatureHelpProvider",
         json_object([member("triggerCharacters",
             json_array([json_string("("), json_string(",")]))])));
+    vec.push(capabilities, member("inlayHintProvider", json_bool(true)));
+    vec.push(capabilities, member("foldingRangeProvider", json_bool(true)));
+    vec.push(capabilities,
+        member("selectionRangeProvider", json_bool(true)));
     vec.push(capabilities, member("codeActionProvider",
         json_object([member("codeActionKinds",
             json_array([json_string("quickfix"),
@@ -528,6 +532,22 @@ func handle_message(service Service,
                         return terminate(state, 1);
                     }
                     if service.failed[0] { return terminate(state, 1); }
+                } else if method == "textDocument/inlayHint" {
+                    if !inlay_hints_query(service, id,
+                                          field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "textDocument/foldingRange" {
+                    if !folding_range_query(service, id,
+                                            field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                } else if method == "textDocument/selectionRange" {
+                    if !selection_range_query(service, id,
+                                              field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
                 } else if !respond_error(output, id, -32601,
                                          "Method not found") {
                     return terminate(state, 1);

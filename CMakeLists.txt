@@ -205,6 +205,8 @@ if(BUILD_TESTING)
   lang_add_stdlib_fixture(aead_glob stdlib_aead_glob)
   lang_add_stdlib_fixture(ed25519_x25519 stdlib_ed25519_x25519)
   lang_add_stdlib_fixture(cbor_tar stdlib_cbor_tar)
+  lang_add_stdlib_fixture(diff_template stdlib_diff_template)
+  lang_add_stdlib_fixture(dns_ip stdlib_dns_ip)
   if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
     foreach(mode IN ITEMS native-o0 native-o2)
       add_test(NAME selfhost.render_human.${mode} COMMAND "${LANG_TEST_PYTHON}" -B
@@ -230,6 +232,16 @@ if(BUILD_TESTING)
         --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
         --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(selfhost.editor_lsp_ide.native-o${opt} PROPERTIES TIMEOUT 240)
+      add_test(NAME selfhost.editor_lsp_hints.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_hints/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.editor_lsp_hints.native-o${opt} PROPERTIES TIMEOUT 240)
+      add_test(NAME selfhost.project_lint.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_lint/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.project_lint.native-o${opt} PROPERTIES TIMEOUT 240)
     endforeach()
     add_test(NAME selfhost.project_test_runner.native COMMAND "${LANG_TEST_PYTHON}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_test_runner/run.py"

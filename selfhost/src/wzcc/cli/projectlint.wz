@@ -1,0 +1,70 @@
+// CLI wrapper for the static project linter.
+//
+// Loading, resolution and the lint rules themselves live in the lightweight
+// app/wzcc/{project,resolve,lint} modules; this package only bridges the
+// project snapshot and the root-module mask into lint.lint_resolved and prints
+// the already rendered report, so the driver keeps the wiring and nothing else.
+package cli;
+
+import "app/wzcc/frontcache" as frontcache;
+import "app/wzcc/lint" as lint;
+import "app/wzcc/model" as model;
+import "app/wzcc/project" as project;
+import "app/wzcc/render" as render;
+import "app/wzcc/resolve" as resolve;
+import "app/wzcc/resources" as resources;
+import "app/wzcc/source" as source;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/vec" as vec;
+
+func project_lint_command(options Options,
+                          manager inout source.Manager) i32 throws os.Error {
+    let project_options = model.ProjectOptions(manifest: options.project,
+        std_source_root: option.Option[string].Some(
+            resources.standard_library()),
+        std_binding_bundle: option.Option[string].None);
+    let snapshot = project.load_snapshot(project_options, inout manager,
+        frontcache.context("", ""));
+    let loaded = snapshot.result;
+    if !render.succeeded(loaded.state, loaded.has_value, loaded.diagnostics) {
+        if vec.len(loaded.diagnostics) != 0 {
+            io.eprintln(render.format_diagnostics(manager.snapshots,
+                loaded.diagnostics));
+        } else {
+            io.eprintln("lint error: cannot load project: " + options.project);
+        }
+        return 1;
+    }
+    let resolved = resolve.resolve_project(loaded.value);
+    if !render.succeeded(resolved.state, resolved.has_value,
+        resolved.diagnostics) {
+        if vec.len(resolved.diagnostics) != 0 {
+            io.eprintln(render.format_diagnostics(manager.snapshots,
+                resolved.diagnostics));
+        } else {
+            io.eprintln("lint error: cannot resolve project: " +
+                options.project);
+        }
+        return 1;
+    }
+    // Third-party and std dependency modules are not the user's source, so
+    // their declarations are never reported.
+    let roots = vec.empty[bool]();
+    for module in loaded.value.modules {
+        var root = true;
+        if module.id < vec.len(snapshot.dependency_modules) {
+            root = !snapshot.dependency_modules[module.id];
+        }
+        vec.push(roots, root);
+    }
+    let report = lint.lint_resolved(loaded.value, resolved.value, roots,
+        lint.LintOptions(project: options.project,
+            deny_warnings: options.deny_warnings,
+            only_rules: options.rules, ignore_rules: options.ignore_rules,
+            json: options.json));
+    if report.stdout != "" { io.print(report.stdout); }
+    if report.stderr != "" { io.eprintln(report.stderr); }
+    return report.exit_code;
+}

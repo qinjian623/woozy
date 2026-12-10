@@ -1,0 +1,748 @@
+// High-signal static lint rules over the resolved project front end.
+//
+// The linter never searches source text for a spelling.  Every declaration
+// finding starts from the resolver symbol whose definition node and exact
+// declaration span (snapshot included) match the AST node under inspection,
+// and a declaration counts as used only when `resolved.occurrences` contains a
+// reference to that symbol.  Files that place two different declarations at
+// identical byte offsets therefore stay distinct.
+//
+// The rules are deliberately conservative: only unused declarations, a local
+// shadowing an enclosing parameter/local in the same function, boolean
+// comparisons against a literal, statements after an unconditional terminator,
+// and `x = x` are reported.  Unreachable code is reported once per block tail,
+// not once per dead statement, and `_`-prefixed names are treated as
+// intentionally ignored.
+//
+// The package is pure: it holds no filesystem, manifest or CLI state, so the
+// CLI wrapper (cli/projectlint.wz) and the fast unit tests share one
+// implementation.
+package lint;
+
+import "app/wzcc/model" as model;
+import "app/wzcc/source" as source;
+import "std/json" as json;
+import "std/option" as option;
+import "std/sort" as sort;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// Frozen AstKind ordinals from app/wzcc/model.
+const AST_FILE u32 = 0;
+const AST_PACKAGE u32 = 1;
+const AST_IMPORT u32 = 2;
+const AST_BINDING u32 = 3;
+const AST_FUNCTION u32 = 4;
+const AST_STRUCT u32 = 5;
+const AST_ENUM u32 = 6;
+const AST_TRAIT u32 = 7;
+const AST_IMPL u32 = 8;
+const AST_PARAMETER u32 = 12;
+const AST_BLOCK u32 = 18;
+const AST_ASSIGN u32 = 20;
+const AST_FOR u32 = 22;
+const AST_FORIN u32 = 23;
+const AST_CASE u32 = 25;
+const AST_CATCH u32 = 27;
+const AST_RETURN u32 = 30;
+const AST_THROW u32 = 31;
+const AST_BREAK u32 = 32;
+const AST_CONTINUE u32 = 33;
+const AST_NAME u32 = 34;
+const AST_LITERAL u32 = 35;
+const AST_UNARY u32 = 36;
+const AST_BINARY u32 = 37;
+const AST_FUNCTION_LITERAL u32 = 45;
+
+pub const RULE_UNUSED_IMPORT string = "unused-import";
+pub const RULE_UNUSED_LOCAL string = "unused-local";
+pub const RULE_UNUSED_PARAM string = "unused-param";
+pub const RULE_SHADOWED_BINDING string = "shadowed-binding";
+pub const RULE_REDUNDANT_BOOL string = "redundant-bool";
+pub const RULE_UNREACHABLE_CODE string = "unreachable-code";
+pub const RULE_SELF_ASSIGN string = "self-assign";
+
+pub const LINT_USAGE string =
+    "E_DRIVER_ARGUMENT: use lint --project MANIFEST [--deny-warnings] [--rule RULE]... [--ignore RULE]... [--format json]";
+
+pub struct LintOptions {
+    pub project string;
+    pub deny_warnings bool;
+    pub only_rules Vec[string];
+    pub ignore_rules Vec[string];
+    pub json bool;
+}
+
+pub struct Finding {
+    pub rule string;
+    pub severity string;
+    pub path string;
+    pub line u64;
+    pub column u64;
+    pub message string;
+}
+
+pub struct LintReport {
+    pub ok bool;
+    pub exit_code i32;
+    pub findings Vec[Finding];
+    pub warning_count usize;
+    pub error_count usize;
+    pub stdout string;
+    pub stderr string;
+}
+
+// Parsed form of `woozyc lint ...`.  cli/args.wz forwards the options so the
+// CLI and the tests share one argument parser.
+pub struct ParsedLintArgs {
+    pub valid bool;
+    pub error string;
+    pub options LintOptions;
+}
+
+pub func known_rules() Vec[string] {
+    let out = vec.empty[string]();
+    vec.push(out, RULE_UNUSED_IMPORT);
+    vec.push(out, RULE_UNUSED_LOCAL);
+    vec.push(out, RULE_UNUSED_PARAM);
+    vec.push(out, RULE_SHADOWED_BINDING);
+    vec.push(out, RULE_REDUNDANT_BOOL);
+    vec.push(out, RULE_UNREACHABLE_CODE);
+    vec.push(out, RULE_SELF_ASSIGN);
+    return out;
+}
+
+pub func default_options() LintOptions {
+    return LintOptions(project: "", deny_warnings: false,
+        only_rules: vec.empty[string](), ignore_rules: vec.empty[string](),
+        json: false);
+}
+
+func not_flag(value string) bool {
+    return text.len(value) > 0 && value[0] != 45;
+}
+
+func rule_known(rule string) bool {
+    for known in known_rules() {
+        if known == rule { return true; }
+    }
+    return false;
+}
+
+// args is the raw argv including the program name and the "lint" command.
+// Duplicate flags, unknown rules, unknown flags and a missing --project all
+// leave valid false with an E_DRIVER_ARGUMENT message.
+pub func parse_arguments(args Vec[string]) ParsedLintArgs {
+    var result = ParsedLintArgs(valid: false, error: LINT_USAGE,
+        options: default_options());
+    if vec.len(args) <= 2 { return result; }
+    var format_seen = false;
+    var index usize = 2;
+    for index < vec.len(args) {
+        let argument = args[index];
+        var next = "";
+        if index + 1 < vec.len(args) { next = args[index + 1]; }
+        if argument == "--project" && result.options.project == "" &&
+           not_flag(next) {
+            result.options.project = next;
+            index += 1;
+        } else if argument == "--deny-warnings" &&
+                  !result.options.deny_warnings {
+            result.options.deny_warnings = true;
+        } else if argument == "--rule" && rule_known(next) {
+            vec.push(result.options.only_rules, next);
+            index += 1;
+        } else if argument == "--ignore" && rule_known(next) {
+            vec.push(result.options.ignore_rules, next);
+            index += 1;
+        } else if argument == "--format" && next == "json" && !format_seen {
+            result.options.json = true;
+            format_seen = true;
+            index += 1;
+        } else if argument == "--rule" || argument == "--ignore" {
+            result.error = "E_DRIVER_ARGUMENT: unknown lint rule: " + next;
+            return result;
+        } else {
+            return result;
+        }
+        index += 1;
+    }
+    if result.options.project == "" { return result; }
+    result.valid = true;
+    result.error = "";
+    return result;
+}
+
+func rule_enabled(options LintOptions, rule string) bool {
+    var allowed = true;
+    if vec.len(options.only_rules) != 0 {
+        allowed = false;
+        for name in options.only_rules {
+            if name == rule { allowed = true; }
+        }
+    }
+    if !allowed { return false; }
+    for name in options.ignore_rules {
+        if name == rule { return false; }
+    }
+    return true;
+}
+
+func empty_span() model.Span {
+    return model.Span(snapshot: 0, begin_byte: 0, end_byte: 0);
+}
+
+func option_has(value option.Option[usize]) bool {
+    switch value {
+        case option.Option.Some(item): return true;
+        case option.Option.None: return false;
+    }
+}
+
+func option_get(value option.Option[usize]) usize {
+    switch value {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return 0;
+    }
+}
+
+func underscore(name string) bool {
+    return text.len(name) > 0 && name[0] == 95;
+}
+
+func symbol_is_module(kind model.SymbolKind) bool {
+    switch kind {
+        case model.SymbolKind.Module: return true;
+        default: return false;
+    }
+}
+
+// One file of one project module plus the shared resolved project.  The counts
+// table makes every "is this declaration referenced" question O(1) instead of
+// rescanning all occurrences per declaration.
+struct Walk {
+    project model.Project;
+    resolved model.ResolvedProject;
+    counts Vec[usize];
+    options LintOptions;
+    module usize;
+    module_file usize;
+    parse_index usize;
+    input model.Source;
+    findings Vec[Finding];
+}
+
+func ast_node(state inout Walk, id usize) model.AstNode {
+    let nodes = state.project.files[state.parse_index].nodes;
+    if id < vec.len(nodes) { return nodes[id]; }
+    return model.AstNode(kind: model.AstKind.Error, span: empty_span(),
+        token_begin: 0, token_end: 0, children: vec.empty[usize](),
+        recovered: false);
+}
+
+func token_spelling(state inout Walk, index usize) string {
+    let tokens = state.project.files[state.parse_index].lexed.tokens;
+    if index < vec.len(tokens) { return tokens[index].spelling; }
+    return "";
+}
+
+func token_span(state inout Walk, index usize) model.Span {
+    let tokens = state.project.files[state.parse_index].lexed.tokens;
+    if index < vec.len(tokens) { return tokens[index].span; }
+    return empty_span();
+}
+
+func add_finding(state inout Walk, rule string, span model.Span,
+                 message string) {
+    if !rule_enabled(state.options, rule) { return; }
+    if !state.input.valid { return; }
+    let position = source.position(state.input, span.begin_byte);
+    vec.push(state.findings, Finding(rule: rule, severity: "warning",
+        path: state.input.path, line: position.line + 1,
+        column: position.character + 1, message: message));
+}
+
+// The resolved symbol declared at this exact AST node and identifier span.
+// Both the snapshot and the byte range are part of the identity so that a
+// different file's identical offset can never satisfy the match.
+func symbol_by_definition(state inout Walk, node_id usize,
+                          span model.Span) option.Option[usize] {
+    for symbol in state.resolved.symbols {
+        if symbol.module != state.module { continue; }
+        var matches = false;
+        switch symbol.definition {
+            case option.Option.Some(reference): {
+                matches = reference.module == state.module &&
+                    reference.file == state.module_file &&
+                    reference.node == node_id;
+            }
+            case option.Option.None: {}
+        }
+        if !matches { continue; }
+        switch symbol.declaration {
+            case option.Option.Some(declaration): {
+                if declaration.snapshot == span.snapshot &&
+                   declaration.begin_byte == span.begin_byte &&
+                   declaration.end_byte == span.end_byte {
+                    return option.Option[usize].Some(symbol.id);
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func reference_count(state inout Walk, symbol usize) usize {
+    if symbol < vec.len(state.counts) { return state.counts[symbol]; }
+    return 0;
+}
+
+func import_symbol(state inout Walk, item model.Import)
+    option.Option[usize] {
+    for symbol in state.resolved.symbols {
+        if symbol.module != state.module { continue; }
+        if !symbol_is_module(symbol.kind) { continue; }
+        if symbol.name != item.alias { continue; }
+        var matches = false;
+        switch symbol.definition {
+            case option.Option.Some(reference): {
+                matches = reference.module == state.module &&
+                    reference.file == item.file && reference.node == item.node;
+            }
+            case option.Option.None: {}
+        }
+        if !matches { continue; }
+        switch symbol.declaration {
+            case option.Option.Some(declaration): {
+                if declaration.snapshot == item.span.snapshot &&
+                   declaration.begin_byte == item.span.begin_byte &&
+                   declaration.end_byte == item.span.end_byte {
+                    return option.Option[usize].Some(symbol.id);
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func lint_import(state inout Walk, item model.Import) {
+    if item.alias == "" || item.alias == "_" { return; }
+    if item.file != state.module_file { return; }
+    let symbol = import_symbol(inout state, item);
+    if !option_has(symbol) { return; }
+    if reference_count(inout state, option_get(symbol)) != 0 { return; }
+    add_finding(inout state, RULE_UNUSED_IMPORT, item.span,
+        "unused import: " + item.alias);
+}
+
+// ---- lexical scopes --------------------------------------------------------
+
+func scope_push(scopes Vec[Vec[string]]) {
+    vec.push(scopes, vec.empty[string]());
+}
+
+func scope_pop(scopes Vec[Vec[string]]) {
+    vec.pop(scopes);
+}
+
+func scope_add(scopes Vec[Vec[string]], name string) {
+    if vec.len(scopes) == 0 { return; }
+    vec.push(scopes[vec.len(scopes) - 1], name);
+}
+
+// Shadowing compares against strictly outer scopes: the innermost block is
+// the declaration's own scope, so two declarations in the same block are a
+// duplicate-declaration error (reported by the resolver) rather than shadowing.
+func scope_has_outer_name(scopes Vec[Vec[string]], name string) bool {
+    if vec.len(scopes) < 2 { return false; }
+    for var index usize = 0; index + 1 < vec.len(scopes); index += 1 {
+        for item in scopes[index] {
+            if item == name { return true; }
+        }
+    }
+    return false;
+}
+
+// ---- expression and statement walking -------------------------------------
+
+func scan_node(state inout Walk, node_id usize, scopes Vec[Vec[string]]) {
+    if node_id >= vec.len(state.project.files[state.parse_index].nodes) {
+        return;
+    }
+    let n = ast_node(inout state, node_id);
+    let kind = model.ast_kind_id(n.kind);
+    if kind == AST_BINDING {
+        lint_binding(inout state, node_id, scopes);
+        return;
+    }
+    if kind == AST_BLOCK {
+        walk_block(inout state, node_id, scopes);
+        return;
+    }
+    if kind == AST_FUNCTION_LITERAL {
+        lint_function(inout state, node_id);
+        return;
+    }
+    if kind == AST_FOR {
+        scope_push(scopes);
+        for child in n.children { scan_node(inout state, child, scopes); }
+        scope_pop(scopes);
+        return;
+    }
+    if kind == AST_FORIN {
+        if vec.len(n.children) > 0 {
+            scan_node(inout state, n.children[0], scopes);
+        }
+        scope_push(scopes);
+        let loop_name = token_spelling(inout state, n.token_begin + 1);
+        if !underscore(loop_name) { scope_add(scopes, loop_name); }
+        if vec.len(n.children) > 0 {
+            scan_node(inout state, n.children[vec.len(n.children) - 1],
+                scopes);
+        }
+        scope_pop(scopes);
+        return;
+    }
+    if kind == AST_CATCH {
+        if vec.len(n.children) > 0 {
+            scan_node(inout state, n.children[0], scopes);
+        }
+        scope_push(scopes);
+        let error_name = token_spelling(inout state, n.token_begin + 1);
+        if !underscore(error_name) { scope_add(scopes, error_name); }
+        if vec.len(n.children) > 0 {
+            scan_node(inout state, n.children[vec.len(n.children) - 1],
+                scopes);
+        }
+        scope_pop(scopes);
+        return;
+    }
+    if kind == AST_CASE {
+        scope_push(scopes);
+        for child in n.children { scan_node(inout state, child, scopes); }
+        scope_pop(scopes);
+        return;
+    }
+    if kind == AST_BINARY {
+        check_redundant_comparison(inout state, node_id);
+    } else if kind == AST_UNARY {
+        check_redundant_negation(inout state, node_id);
+    } else if kind == AST_ASSIGN {
+        check_self_assign(inout state, node_id);
+    }
+    for child in n.children { scan_node(inout state, child, scopes); }
+}
+
+func walk_block(state inout Walk, block_id usize,
+                scopes Vec[Vec[string]]) {
+    scope_push(scopes);
+    let n = ast_node(inout state, block_id);
+    var terminated = false;
+    for child in n.children {
+        if terminated {
+            // One report per dead tail: the first statement after the
+            // unconditional terminator, not every following statement.
+            let dead_span = ast_node(inout state, child).span;
+            add_finding(inout state, RULE_UNREACHABLE_CODE, dead_span,
+                "unreachable statement");
+            break;
+        }
+        scan_node(inout state, child, scopes);
+        if statement_terminates(inout state, child) { terminated = true; }
+    }
+    scope_pop(scopes);
+}
+
+func statement_terminates(state inout Walk, node_id usize) bool {
+    let kind = model.ast_kind_id(ast_node(inout state, node_id).kind);
+    return kind == AST_RETURN || kind == AST_THROW || kind == AST_BREAK ||
+        kind == AST_CONTINUE;
+}
+
+func lint_binding(state inout Walk, node_id usize,
+                  scopes Vec[Vec[string]]) {
+    let n = ast_node(inout state, node_id);
+    let keyword = token_spelling(inout state, n.token_begin);
+    let local = keyword == "let" || keyword == "var";
+    var name_index = n.token_begin;
+    if token_spelling(inout state, name_index) == "pub" { name_index += 1; }
+    name_index += 1;
+    let name = token_spelling(inout state, name_index);
+    if local && name != "" && !underscore(name) {
+        let span = token_span(inout state, name_index);
+        let symbol = symbol_by_definition(inout state, node_id, span);
+        if option_has(symbol) && reference_count(inout state,
+            option_get(symbol)) == 0 {
+            add_finding(inout state, RULE_UNUSED_LOCAL, span,
+                "unused local: " + name);
+        }
+        if scope_has_outer_name(scopes, name) {
+            add_finding(inout state, RULE_SHADOWED_BINDING, span,
+                "shadowed binding: " + name);
+        }
+    }
+    for child in n.children { scan_node(inout state, child, scopes); }
+    if local && name != "" && !underscore(name) { scope_add(scopes, name); }
+}
+
+func lint_parameter(state inout Walk, parameter_id usize, has_body bool) {
+    if !has_body { return; }
+    let n = ast_node(inout state, parameter_id);
+    let name = token_spelling(inout state, n.token_begin);
+    if name == "" || underscore(name) { return; }
+    let span = token_span(inout state, n.token_begin);
+    let symbol = symbol_by_definition(inout state, parameter_id, span);
+    if !option_has(symbol) { return; }
+    if reference_count(inout state, option_get(symbol)) != 0 { return; }
+    add_finding(inout state, RULE_UNUSED_PARAM, span,
+        "unused parameter: " + name);
+}
+
+func lint_function(state inout Walk, node_id usize) {
+    let n = ast_node(inout state, node_id);
+    var body usize = 0;
+    var has_body = false;
+    for child in n.children {
+        if model.ast_kind_id(ast_node(inout state, child).kind) == AST_BLOCK {
+            body = child;
+            has_body = true;
+        }
+    }
+    let params = vec.empty[string]();
+    for child in n.children {
+        let parameter = ast_node(inout state, child);
+        if model.ast_kind_id(parameter.kind) != AST_PARAMETER {
+            continue;
+        }
+        let name = token_spelling(inout state, parameter.token_begin);
+        if name != "" && !underscore(name) { vec.push(params, name); }
+        lint_parameter(inout state, child, has_body);
+    }
+    if !has_body { return; }
+    let scopes = vec.empty[Vec[string]]();
+    vec.push(scopes, params);
+    walk_block(inout state, body, scopes);
+}
+
+// ---- individual rules ------------------------------------------------------
+
+func literal_bool(state inout Walk, node_id usize) bool {
+    let n = ast_node(inout state, node_id);
+    if model.ast_kind_id(n.kind) != AST_LITERAL { return false; }
+    let spelling = token_spelling(inout state, n.token_begin);
+    return spelling == "true" || spelling == "false";
+}
+
+func check_redundant_comparison(state inout Walk, node_id usize) {
+    let n = ast_node(inout state, node_id);
+    if vec.len(n.children) != 2 { return; }
+    let right = ast_node(inout state, n.children[1]);
+    if right.token_begin == 0 { return; }
+    let op = token_spelling(inout state, right.token_begin - 1);
+    if op != "==" && op != "!=" { return; }
+    if !literal_bool(inout state, n.children[0]) &&
+       !literal_bool(inout state, n.children[1]) {
+        return;
+    }
+    add_finding(inout state, RULE_REDUNDANT_BOOL, n.span,
+        "redundant boolean comparison");
+}
+
+func check_redundant_negation(state inout Walk, node_id usize) {
+    let n = ast_node(inout state, node_id);
+    if token_spelling(inout state, n.token_begin) != "!" { return; }
+    if vec.len(n.children) == 0 { return; }
+    if !literal_bool(inout state, n.children[0]) { return; }
+    add_finding(inout state, RULE_REDUNDANT_BOOL, n.span,
+        "redundant boolean negation");
+}
+
+func check_self_assign(state inout Walk, node_id usize) {
+    let n = ast_node(inout state, node_id);
+    if vec.len(n.children) != 2 { return; }
+    let left = ast_node(inout state, n.children[0]);
+    let right = ast_node(inout state, n.children[1]);
+    if model.ast_kind_id(left.kind) != AST_NAME ||
+       model.ast_kind_id(right.kind) != AST_NAME {
+        return;
+    }
+    if right.token_begin == 0 { return; }
+    let op = token_spelling(inout state, right.token_begin - 1);
+    if op != "=" { return; }
+    let name = token_spelling(inout state, left.token_begin);
+    if name == "" { return; }
+    if name != token_spelling(inout state, right.token_begin) { return; }
+    add_finding(inout state, RULE_SELF_ASSIGN, n.span,
+        "self-assignment: " + name);
+}
+
+// ---- report rendering ------------------------------------------------------
+
+func finding_before(left Finding, right Finding) bool {
+    if left.path != right.path { return left.path < right.path; }
+    if left.line != right.line { return left.line < right.line; }
+    if left.column != right.column { return left.column < right.column; }
+    if left.rule != right.rule { return left.rule < right.rule; }
+    return left.message < right.message;
+}
+
+func finding_member(name string, value json.Value) json.Member {
+    return json.Member(name: name, value: value);
+}
+
+func findings_json(findings Vec[Finding]) json.Value {
+    let out = vec.empty[json.Value]();
+    for finding in findings {
+        let members = vec.empty[json.Member]();
+        vec.push(members, finding_member("rule",
+            json.Value.String(finding.rule)));
+        vec.push(members, finding_member("severity",
+            json.Value.String(finding.severity)));
+        vec.push(members, finding_member("path",
+            json.Value.String(finding.path)));
+        vec.push(members, finding_member("line",
+            json.Value.Number(strconv.format_u64(finding.line))));
+        vec.push(members, finding_member("column",
+            json.Value.Number(strconv.format_u64(finding.column))));
+        vec.push(members, finding_member("message",
+            json.Value.String(finding.message)));
+        vec.push(out, json.Value.Object(members));
+    }
+    return json.Value.Array(out);
+}
+
+func json_report(findings Vec[Finding], ok bool, warnings usize,
+                 errors usize) string {
+    let members = vec.empty[json.Member]();
+    vec.push(members, finding_member("schema_version",
+        json.Value.Number("1")));
+    vec.push(members, finding_member("ok", json.Value.Bool(ok)));
+    vec.push(members, finding_member("warning_count",
+        json.Value.Number(strconv.format_u64(u64(warnings)))));
+    vec.push(members, finding_member("error_count",
+        json.Value.Number(strconv.format_u64(u64(errors)))));
+    vec.push(members, finding_member("findings",
+        findings_json(findings)));
+    try {
+        return json.serialize(json.Value.Object(members)) + "\n";
+    } catch problem json.Error {
+        return "{\"schema_version\":1,\"ok\":false,\"warning_count\":0,\"error_count\":1,\"findings\":[]}\n";
+    }
+}
+
+func human_report(findings Vec[Finding], warnings usize,
+                  errors usize) string {
+    var out = "";
+    for finding in findings {
+        out += finding.path + ":" + strconv.format_u64(finding.line) + ":" +
+            strconv.format_u64(finding.column) + ": " + finding.severity +
+            "[" + finding.rule + "]: " + finding.message + "\n";
+    }
+    if vec.len(findings) == 0 {
+        out += "lint ok: 0 findings\n";
+    } else {
+        out += "lint: " + strconv.format_u64(u64(warnings)) +
+            " warning(s), " + strconv.format_u64(u64(errors)) +
+            " error(s)\n";
+    }
+    return out;
+}
+
+// ---- entry point -----------------------------------------------------------
+
+// Lints only the modules marked true in only_root_modules, so a project is not
+// flooded with warnings from its dependencies' own source.
+pub func lint_resolved(project model.Project,
+                       resolved model.ResolvedProject,
+                       only_root_modules Vec[bool],
+                       options LintOptions) LintReport {
+    var counts = vec.make[usize](vec.len(resolved.symbols), 0);
+    for occurrence in resolved.occurrences {
+        if occurrence.symbol < vec.len(counts) {
+            counts[occurrence.symbol] = counts[occurrence.symbol] + 1;
+        }
+    }
+    var state = Walk(project: project, resolved: resolved, counts: counts,
+        options: options, module: 0, module_file: 0, parse_index: 0,
+        input: model.Source(file_id: 0, revision_id: 0, id: 0, path: "",
+            original: vec.empty[u8](), normalized: vec.empty[u8](),
+            offsets: vec.empty[u64](), boundaries: vec.empty[model.Boundary](),
+            valid: false, error_byte: 0, error_length: 0, error_message: ""),
+        findings: vec.empty[Finding]());
+    for module in project.modules {
+        var is_root = true;
+        if module.id < vec.len(only_root_modules) {
+            is_root = only_root_modules[module.id];
+        }
+        if !is_root { continue; }
+        state.module = module.id;
+        for var file_index usize = 0; file_index < vec.len(module.files);
+            file_index += 1 {
+            let parse_index = module.files[file_index];
+            if parse_index >= vec.len(project.files) { continue; }
+            state.module_file = file_index;
+            state.parse_index = parse_index;
+            state.input = project.files[parse_index].lexed.source;
+            for item in module.imports {
+                lint_import(inout state, item);
+            }
+            let root = project.files[parse_index].root;
+            let nodes = project.files[parse_index].nodes;
+            if root >= vec.len(nodes) { continue; }
+            for child in nodes[root].children {
+                lint_top(inout state, child);
+            }
+        }
+    }
+    sort.sort_by(state.findings,
+        func(left Finding, right Finding) bool {
+            return finding_before(left, right);
+        });
+    if options.deny_warnings {
+        for var index usize = 0; index < vec.len(state.findings);
+            index += 1 {
+            state.findings[index].severity = "error";
+        }
+    }
+    var warnings usize = 0;
+    var errors usize = 0;
+    for finding in state.findings {
+        if finding.severity == "error" { errors += 1; }
+        else { warnings += 1; }
+    }
+    let ok = errors == 0;
+    var exit_code i32 = 0;
+    if !ok { exit_code = 1; }
+    var output = "";
+    if options.json {
+        output = json_report(state.findings, ok, warnings, errors);
+    } else {
+        output = human_report(state.findings, warnings, errors);
+    }
+    return LintReport(ok: ok, exit_code: exit_code,
+        findings: state.findings, warning_count: warnings,
+        error_count: errors, stdout: output, stderr: "");
+}
+
+func lint_top(state inout Walk, node_id usize) {
+    let n = ast_node(inout state, node_id);
+    let kind = model.ast_kind_id(n.kind);
+    if kind == AST_FUNCTION { lint_function(inout state, node_id); return; }
+    if kind == AST_BINDING {
+        // Top-level const initializers can contain function literals and
+        // boolean expressions; there is no local binding scope here.
+        let scopes = vec.empty[Vec[string]]();
+        for child in n.children {
+            scan_node(inout state, child, scopes);
+        }
+        return;
+    }
+    if kind == AST_STRUCT || kind == AST_ENUM || kind == AST_TRAIT ||
+       kind == AST_IMPL || kind == AST_FILE || kind == AST_PACKAGE ||
+       kind == AST_IMPORT {
+        for child in n.children { lint_top(inout state, child); }
+    }
+}

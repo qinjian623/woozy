@@ -1,0 +1,863 @@
+// Inlay hints, folding ranges and selection ranges over the real editor
+// frontend.
+//
+// Every entry point is a pure function of its inputs: the lexer/parser always
+// runs on the supplied snapshot, and the resolver is only consulted through its
+// occurrence/declaration identities.  Nothing searches the buffer text by
+// spelling to guess a symbol and no request can observe a different snapshot.
+package editornavigate;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/model" as model;
+import "app/wzcc/source" as source;
+import "std/option" as option;
+import "std/vec" as vec;
+
+// LSP InlayHintKind ordinals.
+pub const INLAY_KIND_TYPE u32 = 1;
+pub const INLAY_KIND_PARAMETER u32 = 2;
+
+// Frozen AstKind ordinals used by this file (see app/wzcc/model).
+const HINT_AST_IMPORT u32 = 2;
+const HINT_AST_BINDING u32 = 3;
+const HINT_AST_FUNCTION u32 = 4;
+const HINT_AST_STRUCT u32 = 5;
+const HINT_AST_ENUM u32 = 6;
+const HINT_AST_TRAIT u32 = 7;
+const HINT_AST_IMPL u32 = 8;
+const HINT_AST_PARAMETER u32 = 12;
+const HINT_AST_NAMED_TYPE u32 = 15;
+const HINT_AST_FUNCTION_TYPE u32 = 16;
+const HINT_AST_PARENTHESIZED_TYPE u32 = 17;
+const HINT_AST_BLOCK u32 = 18;
+const HINT_AST_IF u32 = 21;
+const HINT_AST_FOR u32 = 22;
+const HINT_AST_FORIN u32 = 23;
+const HINT_AST_SWITCH u32 = 24;
+const HINT_AST_NAME u32 = 34;
+const HINT_AST_LITERAL u32 = 35;
+const HINT_AST_UNARY u32 = 36;
+const HINT_AST_BINARY u32 = 37;
+const HINT_AST_CALL u32 = 38;
+const HINT_AST_ARGUMENT u32 = 39;
+const HINT_AST_MEMBER u32 = 40;
+const HINT_AST_NEUTRAL_BRACKET u32 = 41;
+const HINT_AST_PARENTHESIZED u32 = 46;
+const HINT_AST_TRAIT_OBJECT_TYPE u32 = 51;
+
+const HINT_TK_INTEGER u32 = 2;
+const HINT_TK_FLOATING u32 = 3;
+const HINT_TK_STRING_LITERAL u32 = 4;
+
+const HINT_TRIVIA_LINE_COMMENT u32 = 1;
+const HINT_TRIVIA_BLOCK_COMMENT u32 = 2;
+
+const HINT_SYMBOL_FUNCTION u32 = 2;
+const HINT_SYMBOL_TYPE u32 = 3;
+
+pub struct InlayHintItem {
+    pub offset u64;
+    pub label string;
+    pub kind u32;
+    pub padding_left bool;
+    pub padding_right bool;
+}
+
+pub struct FoldingRangeItem {
+    pub start_line u64;
+    pub end_line u64;
+    pub kind string;
+}
+
+// ---------------------------------------------------------------------------
+// shared helpers
+
+func hints_token_text(parsed model.ParseResult, index usize) string {
+    if index >= vec.len(parsed.lexed.tokens) { return ""; }
+    return parsed.lexed.tokens[index].spelling;
+}
+
+func hints_token_kind(parsed model.ParseResult, index usize) u32 {
+    if index >= vec.len(parsed.lexed.tokens) { return 0; }
+    return model.token_kind_id(parsed.lexed.tokens[index].kind);
+}
+
+// The callee name token after stripping parentheses, indexing suffixes and
+// member access.  `a.b`, `a.b()` and `Box[i32](...)` all resolve to their last
+// name token.
+func hints_callee_name_token(parsed model.ParseResult, node_index usize)
+    option.Option[usize] {
+    var current = node_index;
+    for true {
+        if current >= vec.len(parsed.nodes) {
+            return option.Option[usize].None;
+        }
+        let node = parsed.nodes[current];
+        let kind = model.ast_kind_id(node.kind);
+        if (kind == HINT_AST_PARENTHESIZED ||
+            kind == HINT_AST_NEUTRAL_BRACKET) &&
+           vec.len(node.children) != 0 {
+            current = node.children[0];
+            continue;
+        }
+        if kind == HINT_AST_MEMBER {
+            if node.token_end > node.token_begin {
+                return option.Option[usize].Some(node.token_end - 1);
+            }
+            return option.Option[usize].None;
+        }
+        if kind == HINT_AST_NAME {
+            if node.token_begin < node.token_end {
+                return option.Option[usize].Some(node.token_begin);
+            }
+            return option.Option[usize].None;
+        }
+        if node.token_end > node.token_begin {
+            return option.Option[usize].Some(node.token_end - 1);
+        }
+        return option.Option[usize].None;
+    }
+}
+
+func hints_type_usable(spelling string) bool {
+    if spelling == "" { return false; }
+    // Unknown/error placeholders are rendered between angle brackets; never
+    // publish them as an inferred annotation.
+    return spelling[0] != 60;
+}
+
+func hints_hir_binding_type(typed hir.HirModule, location Location,
+                            node_index usize) option.Option[usize] {
+    for node in typed.nodes {
+        if node.source.node.module != location.module ||
+           node.source.node.file != location.file ||
+           node.source.node.node != node_index {
+            continue;
+        }
+        switch node.data {
+            case hir.NodeData.Binding(_): {
+                // A Binding node is Unit-valued; its initializer child carries
+                // the inferred binding type.
+                if vec.len(node.children) != 0 &&
+                   node.children[0] < vec.len(typed.nodes) {
+                    return option.Option[usize].Some(
+                        typed.nodes[node.children[0]].type_id);
+                }
+                return option.Option[usize].Some(node.type_id);
+            }
+            default: {}
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func hints_literal_type(parsed model.ParseResult,
+                        node model.AstNode) string {
+    let index = node.token_begin;
+    let kind = hints_token_kind(parsed, index);
+    if kind == HINT_TK_INTEGER { return "i64"; }
+    if kind == HINT_TK_FLOATING { return "f64"; }
+    if kind == HINT_TK_STRING_LITERAL { return "string"; }
+    let spelling = hints_token_text(parsed, index);
+    if spelling == "true" || spelling == "false" { return "bool"; }
+    return "";
+}
+
+func hints_binary_operator(parsed model.ParseResult,
+                           node model.AstNode) string {
+    if vec.len(node.children) < 2 {
+        return "";
+    }
+    let left = parsed.nodes[node.children[0]];
+    let right = parsed.nodes[node.children[1]];
+    var index = node.token_begin;
+    for index < node.token_end && index < vec.len(parsed.lexed.tokens) {
+        let token = parsed.lexed.tokens[index];
+        if left.span.end_byte <= token.span.begin_byte &&
+           token.span.end_byte <= right.span.begin_byte {
+            return token.spelling;
+        }
+        index += 1;
+    }
+    return "";
+}
+
+func hints_is_comparison(op string) bool {
+    return op == "==" || op == "!=" || op == "<" || op == ">" ||
+        op == "<=" || op == ">=" || op == "&&" || op == "||";
+}
+
+func hints_constructor_type(parsed model.ParseResult, node_index usize,
+                            resolved_value option.Option[model.ResolvedProject],
+                            location Location, has_location bool) string {
+    if !has_location { return ""; }
+    switch resolved_value {
+        case option.Option.None: return "";
+        case option.Option.Some(resolved): {
+            let node = parsed.nodes[node_index];
+            if vec.len(node.children) == 0 { return ""; }
+            let name_option = hints_callee_name_token(parsed, node.children[0]);
+            if !option.is_some(name_option) { return ""; }
+            let name_index = option_usize(name_option);
+            let token = parsed.lexed.tokens[name_index];
+            let hit_option = resolved_hit(resolved, location, parsed,
+                name_index, token.span);
+            if !option.is_some(hit_option) { return ""; }
+            var hit = Hit(has_symbol: false, symbol: 0, has_type: false,
+                type_id: 0);
+            switch hit_option {
+                case option.Option.Some(value): hit = value;
+                case option.Option.None: return "";
+            }
+            if !hit.has_symbol || hit.symbol >= vec.len(resolved.symbols) {
+                return "";
+            }
+            if model.symbol_kind_id(resolved.symbols[hit.symbol].kind) !=
+               HINT_SYMBOL_TYPE {
+                return "";
+            }
+            let name = resolved.symbols[hit.symbol].name;
+            if name == "" { return ""; }
+            // A generic constructor must keep its type arguments.  Rebuild the
+            // callee text from its own tokens so `Box[i32](...)` is not
+            // shortened to the misleading `Box`; if the application is too
+            // large to reconstruct completely, emit no hint at all.
+            var callee_index = node.children[0];
+            for true {
+                if callee_index >= vec.len(parsed.nodes) { return name; }
+                let callee = parsed.nodes[callee_index];
+                if model.ast_kind_id(callee.kind) == HINT_AST_PARENTHESIZED &&
+                   vec.len(callee.children) != 0 {
+                    callee_index = callee.children[0];
+                    continue;
+                }
+                if model.ast_kind_id(callee.kind) ==
+                   HINT_AST_NEUTRAL_BRACKET {
+                    if callee.token_end <= callee.token_begin ||
+                       callee.token_end - callee.token_begin > 96 {
+                        return "";
+                    }
+                    let text = header_text(parsed, callee_index);
+                    if text == "" { return ""; }
+                    return text;
+                }
+                return name;
+            }
+        }
+    }
+}
+
+func hints_fallback_type(parsed model.ParseResult, node_index usize,
+                         resolved_value option.Option[model.ResolvedProject],
+                         location Location, has_location bool,
+                         depth usize) string {
+    if depth > 16 || node_index >= vec.len(parsed.nodes) { return ""; }
+    let node = parsed.nodes[node_index];
+    let kind = model.ast_kind_id(node.kind);
+    if kind == HINT_AST_LITERAL {
+        return hints_literal_type(parsed, node);
+    }
+    if kind == HINT_AST_PARENTHESIZED {
+        if vec.len(node.children) == 0 { return ""; }
+        return hints_fallback_type(parsed, node.children[0], resolved_value,
+            location, has_location, depth + 1);
+    }
+    if kind == HINT_AST_UNARY {
+        let op = hints_token_text(parsed, node.token_begin);
+        if op == "!" { return "bool"; }
+        if vec.len(node.children) == 0 { return ""; }
+        return hints_fallback_type(parsed, node.children[0], resolved_value,
+            location, has_location, depth + 1);
+    }
+    if kind == HINT_AST_BINARY {
+        if vec.len(node.children) < 2 { return ""; }
+        let left = hints_fallback_type(parsed, node.children[0],
+            resolved_value, location, has_location, depth + 1);
+        let right = hints_fallback_type(parsed, node.children[1],
+            resolved_value, location, has_location, depth + 1);
+        let op = hints_binary_operator(parsed, node);
+        if hints_is_comparison(op) {
+            if left == "" || right == "" { return ""; }
+            return "bool";
+        }
+        if op == "<<" || op == ">>" { return left; }
+        if left != "" && left == right { return left; }
+        return "";
+    }
+    if kind == HINT_AST_CALL {
+        return hints_constructor_type(parsed, node_index, resolved_value,
+            location, has_location);
+    }
+    return "";
+}
+
+func hints_binding_keyword_index(parsed model.ParseResult, node_index usize)
+    option.Option[usize] {
+    let node = parsed.nodes[node_index];
+    var index = node.token_begin;
+    if hints_token_text(parsed, index) == "pub" { index += 1; }
+    let keyword = hints_token_text(parsed, index);
+    if keyword == "let" || keyword == "var" {
+        if index < node.token_end {
+            return option.Option[usize].Some(index);
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func hints_binding_explicit(parsed model.ParseResult,
+                            node model.AstNode) bool {
+    if vec.len(node.children) < 2 { return false; }
+    let first = parsed.nodes[node.children[0]];
+    let kind = model.ast_kind_id(first.kind);
+    return kind == HINT_AST_NAMED_TYPE || kind == HINT_AST_FUNCTION_TYPE ||
+        kind == HINT_AST_PARENTHESIZED_TYPE ||
+        kind == HINT_AST_TRAIT_OBJECT_TYPE;
+}
+
+func hints_binding_type(parsed model.ParseResult, node_index usize,
+                        resolved_value option.Option[model.ResolvedProject],
+                        typed_value option.Option[hir.HirModule],
+                        location Location, has_location bool) string {
+    let node = parsed.nodes[node_index];
+    if vec.len(node.children) == 0 { return ""; }
+    switch typed_value {
+        case option.Option.Some(typed): {
+            switch resolved_value {
+                case option.Option.Some(resolved): {
+                    if has_location && typed_matches(resolved, typed) {
+                        let found = hints_hir_binding_type(typed, location,
+                            node_index);
+                        if option.is_some(found) {
+                            let spelling = type_spelling(typed,
+                                option_usize(found));
+                            if hints_type_usable(spelling) { return spelling; }
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    let initializer = node.children[vec.len(node.children) - 1];
+    return hints_fallback_type(parsed, initializer, resolved_value, location,
+        has_location, 0);
+}
+
+func hints_argument_named(parsed model.ParseResult,
+                          arg_node model.AstNode) bool {
+    if arg_node.token_begin + 1 >= arg_node.token_end { return false; }
+    return hints_token_text(parsed, arg_node.token_begin + 1) == ":";
+}
+
+func hints_argument_bare_name(parsed model.ParseResult,
+                              arg_node model.AstNode) option.Option[string] {
+    if vec.len(arg_node.children) == 0 {
+        return option.Option[string].None;
+    }
+    let expression = parsed.nodes[arg_node.children[0]];
+    if model.ast_kind_id(expression.kind) != HINT_AST_NAME ||
+       expression.token_end != expression.token_begin + 1 {
+        return option.Option[string].None;
+    }
+    return option.Option[string].Some(
+        hints_token_text(parsed, expression.token_begin));
+}
+
+func hints_function_parameters(resolved model.ResolvedProject,
+                               symbol usize) Vec[string] {
+    let out = vec.empty[string]();
+    if symbol >= vec.len(resolved.symbols) { return out; }
+    switch resolved.symbols[symbol].definition {
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.Some(parsed): {
+                    if reference.node >= vec.len(parsed.nodes) { return out; }
+                    let node = parsed.nodes[reference.node];
+                    if model.ast_kind_id(node.kind) != HINT_AST_FUNCTION {
+                        return out;
+                    }
+                    for child in node.children {
+                        if model.ast_kind_id(parsed.nodes[child].kind) !=
+                           HINT_AST_PARAMETER {
+                            continue;
+                        }
+                        let parameter = parsed.nodes[child];
+                        vec.push(out, hints_token_text(parsed,
+                            parameter.token_begin));
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    return out;
+}
+
+func hints_parameter_hints(out Vec[InlayHintItem],
+                           parsed model.ParseResult, call_index usize,
+                           resolved model.ResolvedProject, location Location,
+                           range_begin u64, range_end u64) {
+    let call = parsed.nodes[call_index];
+    if vec.len(call.children) == 0 { return; }
+    let name_option = hints_callee_name_token(parsed, call.children[0]);
+    if !option.is_some(name_option) { return; }
+    let name_index = option_usize(name_option);
+    let token = parsed.lexed.tokens[name_index];
+    let hit_option = resolved_hit(resolved, location, parsed, name_index,
+        token.span);
+    if !option.is_some(hit_option) { return; }
+    var hit = Hit(has_symbol: false, symbol: 0, has_type: false, type_id: 0);
+    switch hit_option {
+        case option.Option.Some(value): hit = value;
+        case option.Option.None: return;
+    }
+    if !hit.has_symbol || hit.symbol >= vec.len(resolved.symbols) { return; }
+    if model.symbol_kind_id(resolved.symbols[hit.symbol].kind) !=
+       HINT_SYMBOL_FUNCTION {
+        return;
+    }
+    let names = hints_function_parameters(resolved, hit.symbol);
+    if vec.len(names) == 0 { return; }
+    var argument_position usize = 0;
+    var child_index usize = 1;
+    for child_index < vec.len(call.children) {
+        let argument_node_index = call.children[child_index];
+        child_index += 1;
+        if argument_node_index >= vec.len(parsed.nodes) { continue; }
+        let argument = parsed.nodes[argument_node_index];
+        if model.ast_kind_id(argument.kind) != HINT_AST_ARGUMENT {
+            continue;
+        }
+        if hints_argument_named(parsed, argument) {
+            argument_position += 1;
+            continue;
+        }
+        if argument_position >= vec.len(names) { break; }
+        let parameter_name = names[argument_position];
+        argument_position += 1;
+        if parameter_name == "" { continue; }
+        switch hints_argument_bare_name(parsed, argument) {
+            case option.Option.Some(spelling): {
+                if spelling == parameter_name { continue; }
+            }
+            case option.Option.None: {}
+        }
+        let offset = argument.span.begin_byte;
+        if offset < range_begin || range_end < offset { continue; }
+        vec.push(out, InlayHintItem(offset: offset,
+            label: parameter_name + ":", kind: INLAY_KIND_PARAMETER,
+            padding_left: false, padding_right: true));
+    }
+}
+
+func hints_inlay_before(left InlayHintItem, right InlayHintItem) bool {
+    if left.offset != right.offset { return left.offset < right.offset; }
+    if left.kind != right.kind { return left.kind < right.kind; }
+    return left.label < right.label;
+}
+
+func hints_inlay_same(left InlayHintItem, right InlayHintItem) bool {
+    return left.offset == right.offset && left.kind == right.kind &&
+        left.label == right.label;
+}
+
+func hints_sort_and_dedup(values Vec[InlayHintItem]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && hints_inlay_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+    var write usize = 0;
+    for var read usize = 0; read < vec.len(values); read += 1 {
+        if write == 0 || !hints_inlay_same(values[write - 1], values[read]) {
+            values[write] = values[read];
+            write += 1;
+        }
+    }
+    for vec.len(values) > write {
+        let ignored = vec.pop(values);
+    }
+}
+
+// Inlay hints for a snapshot.  Type hints are emitted only for `let`/`var`
+// bindings without an explicit annotation and only when the type is known;
+// parameter hints require a resolver-backed function declaration.
+pub func inlay_hints(snapshot model.Source, range_begin u64, range_end u64,
+                     resolved_value option.Option[model.ResolvedProject],
+                     typed_value option.Option[hir.HirModule])
+    Vec[InlayHintItem] {
+    let out = vec.empty[InlayHintItem]();
+    if !snapshot.valid || vec.len(snapshot.original) == 0 ||
+       range_begin > range_end {
+        return out;
+    }
+    var parsed = ide_parse(snapshot);
+    var has_location = false;
+    var location = Location(module: 0, file: 0, parse: 0);
+    switch resolved_value {
+        case option.Option.Some(resolved): {
+            switch ide_find_location(resolved, snapshot) {
+                case option.Option.Some(found): {
+                    if found.parse < vec.len(resolved.project.files) {
+                        location = found;
+                        has_location = true;
+                        parsed = resolved.project.files[found.parse];
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    if !parsed.has_value { return out; }
+
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        if model.ast_kind_id(parsed.nodes[index].kind) != HINT_AST_BINDING {
+            continue;
+        }
+        let keyword = hints_binding_keyword_index(parsed, index);
+        if !option.is_some(keyword) { continue; }
+        if hints_binding_explicit(parsed, parsed.nodes[index]) { continue; }
+        let name_index = option_usize(keyword) + 1;
+        if name_index >= vec.len(parsed.lexed.tokens) ||
+           name_index >= parsed.nodes[index].token_end {
+            continue;
+        }
+        let offset = parsed.lexed.tokens[name_index].span.end_byte;
+        if offset < range_begin || range_end < offset { continue; }
+        let spelling = hints_binding_type(parsed, index, resolved_value,
+            typed_value, location, has_location);
+        if !hints_type_usable(spelling) { continue; }
+        vec.push(out, InlayHintItem(offset: offset, label: ": " + spelling,
+            kind: INLAY_KIND_TYPE, padding_left: false, padding_right: false));
+    }
+
+    switch resolved_value {
+        case option.Option.Some(resolved): {
+            if has_location {
+                for var index usize = 0; index < vec.len(parsed.nodes);
+                    index += 1 {
+                    if model.ast_kind_id(parsed.nodes[index].kind) !=
+                       HINT_AST_CALL {
+                        continue;
+                    }
+                    hints_parameter_hints(out, parsed, index, resolved,
+                        location, range_begin, range_end);
+                }
+            }
+        }
+        case option.Option.None: {}
+    }
+    hints_sort_and_dedup(out);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// folding ranges
+
+func fold_push_line(out Vec[FoldingRangeItem], start_line u64,
+                    end_line u64, kind string) {
+    if start_line >= end_line { return; }
+    for existing in out {
+        if existing.start_line == start_line && existing.end_line == end_line &&
+           existing.kind == kind {
+            return;
+        }
+    }
+    vec.push(out, FoldingRangeItem(start_line: start_line,
+        end_line: end_line, kind: kind));
+}
+
+func fold_push_span(out Vec[FoldingRangeItem], snapshot model.Source,
+                    span model.Span, kind string) {
+    if span.end_byte < span.begin_byte ||
+       span.end_byte > u64(vec.len(snapshot.original)) {
+        return;
+    }
+    if !source.has_boundary(snapshot, span.begin_byte) ||
+       !source.has_boundary(snapshot, span.end_byte) {
+        return;
+    }
+    let start = source.position(snapshot, span.begin_byte).line;
+    let end = source.position(snapshot, span.end_byte).line;
+    fold_push_line(out, start, end, kind);
+}
+
+func fold_container_kind(kind u32) bool {
+    return kind == HINT_AST_FUNCTION || kind == HINT_AST_STRUCT ||
+        kind == HINT_AST_ENUM || kind == HINT_AST_TRAIT ||
+        kind == HINT_AST_IMPL || kind == HINT_AST_SWITCH ||
+        kind == HINT_AST_FOR || kind == HINT_AST_FORIN ||
+        kind == HINT_AST_IF || kind == HINT_AST_BLOCK;
+}
+
+func fold_flush_import_group(out Vec[FoldingRangeItem], count usize,
+                             start_line u64, end_line u64) {
+    if count >= 2 && end_line > start_line {
+        fold_push_line(out, start_line, end_line, "imports");
+    }
+}
+
+func fold_import_groups(out Vec[FoldingRangeItem], snapshot model.Source,
+                        parsed model.ParseResult) {
+    if parsed.root >= vec.len(parsed.nodes) { return; }
+    let children = parsed.nodes[parsed.root].children;
+    var group_count usize = 0;
+    var group_start_line u64 = 0;
+    var group_end_line u64 = 0;
+    for child in children {
+        let node = parsed.nodes[child];
+        if model.ast_kind_id(node.kind) != HINT_AST_IMPORT {
+            fold_flush_import_group(out, group_count, group_start_line,
+                group_end_line);
+            group_count = 0;
+            continue;
+        }
+        let start_line = source.position(snapshot, node.span.begin_byte).line;
+        let end_line = source.position(snapshot, node.span.end_byte).line;
+        if group_count != 0 && start_line != group_end_line + 1 {
+            fold_flush_import_group(out, group_count, group_start_line,
+                group_end_line);
+            group_count = 0;
+        }
+        if group_count == 0 {
+            group_start_line = start_line;
+            group_end_line = end_line;
+            group_count = 1;
+        } else {
+            group_count += 1;
+            group_end_line = end_line;
+        }
+    }
+    fold_flush_import_group(out, group_count, group_start_line, group_end_line);
+}
+
+struct FoldComment {
+    kind u32;
+    span model.Span;
+    line u64;
+    end_line u64;
+}
+
+func fold_comment_before(snapshot model.Source, byte u64) bool {
+    if !snapshot.valid || byte > u64(vec.len(snapshot.original)) {
+        return false;
+    }
+    var start = usize(byte);
+    for start > 0 && snapshot.original[start - 1] != 10 {
+        start -= 1;
+    }
+    if start == 0 && vec.len(snapshot.original) >= 3 &&
+       snapshot.original[0] == 0xEF && snapshot.original[1] == 0xBB &&
+       snapshot.original[2] == 0xBF {
+        start = 3;
+    }
+    var index = start;
+    for index < usize(byte) {
+        let byte_value = snapshot.original[index];
+        if byte_value != 32 && byte_value != 9 && byte_value != 13 {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+func fold_comments(out Vec[FoldingRangeItem], snapshot model.Source,
+                   parsed model.ParseResult) {
+    let comments = vec.empty[FoldComment]();
+    for token in parsed.lexed.tokens {
+        for trivia in token.leading_trivia {
+            let kind = model.trivia_kind_id(trivia.kind);
+            if kind != HINT_TRIVIA_LINE_COMMENT &&
+               kind != HINT_TRIVIA_BLOCK_COMMENT {
+                continue;
+            }
+            let line = source.position(snapshot,
+                trivia.span.begin_byte).line;
+            let end_line = source.position(snapshot,
+                trivia.span.end_byte).line;
+            vec.push(comments, FoldComment(kind: kind, span: trivia.span,
+                line: line, end_line: end_line));
+        }
+    }
+    var run_count usize = 0;
+    var run_start u64 = 0;
+    var run_end u64 = 0;
+    for comment in comments {
+        if comment.kind == HINT_TRIVIA_LINE_COMMENT {
+            if !fold_comment_before(snapshot, comment.span.begin_byte) {
+                if run_count >= 2 {
+                    fold_push_line(out, run_start, run_end, "comment");
+                }
+                run_count = 0;
+                continue;
+            }
+            if run_count != 0 && comment.line == run_end + 1 {
+                run_count += 1;
+                run_end = comment.line;
+                continue;
+            }
+            if run_count >= 2 {
+                fold_push_line(out, run_start, run_end, "comment");
+            }
+            run_count = 1;
+            run_start = comment.line;
+            run_end = comment.line;
+            continue;
+        }
+        if run_count >= 2 {
+            fold_push_line(out, run_start, run_end, "comment");
+        }
+        run_count = 0;
+        if comment.end_line > comment.line {
+            fold_push_line(out, comment.line, comment.end_line, "comment");
+        }
+    }
+    if run_count >= 2 {
+        fold_push_line(out, run_start, run_end, "comment");
+    }
+}
+
+func fold_before(left FoldingRangeItem, right FoldingRangeItem) bool {
+    if left.start_line != right.start_line {
+        return left.start_line < right.start_line;
+    }
+    if left.end_line != right.end_line {
+        return left.end_line < right.end_line;
+    }
+    return left.kind < right.kind;
+}
+
+func fold_sort(values Vec[FoldingRangeItem]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && fold_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+}
+
+// Folding ranges for multi-line containers, contiguous import groups and
+// multi-line comment runs.  Line numbers are 0-based and always start < end.
+pub func folding_ranges(snapshot model.Source) Vec[FoldingRangeItem] {
+    let out = vec.empty[FoldingRangeItem]();
+    if !snapshot.valid || vec.len(snapshot.original) == 0 { return out; }
+    let parsed = ide_parse(snapshot);
+    if !parsed.has_value { return out; }
+    for node in parsed.nodes {
+        let kind = model.ast_kind_id(node.kind);
+        if fold_container_kind(kind) {
+            fold_push_span(out, snapshot, node.span, "");
+        }
+    }
+    fold_import_groups(out, snapshot, parsed);
+    fold_comments(out, snapshot, parsed);
+    fold_sort(out);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// selection ranges
+
+func select_contains(span model.Span, offset u64) bool {
+    return span.begin_byte <= offset && offset <= span.end_byte;
+}
+
+func select_push_unique(values Vec[model.Span], span model.Span) {
+    if span.end_byte < span.begin_byte { return; }
+    for existing in values {
+        if same_span(existing, span) { return; }
+    }
+    vec.push(values, span);
+}
+
+func select_before(left model.Span, right model.Span) bool {
+    let left_length = span_length(left);
+    let right_length = span_length(right);
+    if left_length != right_length { return left_length < right_length; }
+    if left.begin_byte != right.begin_byte {
+        return left.begin_byte < right.begin_byte;
+    }
+    return left.end_byte < right.end_byte;
+}
+
+func select_sort(values Vec[model.Span]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && select_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+}
+
+func select_chain(snapshot model.Source, offset u64) Vec[model.Span] {
+    let chain = vec.empty[model.Span]();
+    if snapshot.valid && vec.len(snapshot.original) != 0 {
+        let parsed = ide_parse(snapshot);
+        if parsed.has_value {
+            let candidates = vec.empty[model.Span]();
+            // The whole buffer is always the outermost parent, even when the
+            // parser root stops at the last token.
+            select_push_unique(candidates, model.Span(snapshot: snapshot.id,
+                begin_byte: 0, end_byte: u64(vec.len(snapshot.original))));
+            for node in parsed.nodes {
+                if select_contains(node.span, offset) {
+                    select_push_unique(candidates, node.span);
+                }
+            }
+            for token in parsed.lexed.tokens {
+                let span = token.span;
+                if span.begin_byte <= offset && offset < span.end_byte {
+                    select_push_unique(candidates, span);
+                }
+            }
+            select_sort(candidates);
+            for span in candidates {
+                if vec.len(chain) == 0 {
+                    vec.push(chain, span);
+                    continue;
+                }
+                let previous = chain[vec.len(chain) - 1];
+                if span_length(span) > span_length(previous) &&
+                   span.begin_byte <= previous.begin_byte &&
+                   previous.end_byte <= span.end_byte {
+                    vec.push(chain, span);
+                }
+            }
+        }
+    }
+    if vec.len(chain) == 0 {
+        vec.push(chain, model.Span(snapshot: snapshot.id, begin_byte: offset,
+            end_byte: offset));
+    }
+    return chain;
+}
+
+// One innermost-to-outermost selection chain per requested byte offset.  The
+// result length always equals `vec.len(offsets)`; invalid or empty snapshots
+// still produce one zero-width fallback span per offset.
+pub func selection_ranges(snapshot model.Source, offsets Vec[u64])
+    Vec[Vec[model.Span]] {
+    let out = vec.empty[Vec[model.Span]]();
+    let length = u64(vec.len(snapshot.original));
+    for requested in offsets {
+        var offset = requested;
+        if offset > length { offset = length; }
+        vec.push(out, select_chain(snapshot, offset));
+    }
+    return out;
+}
