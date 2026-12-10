@@ -66,6 +66,8 @@ func help_text() string {
         "       woozyc bench --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--samples N] [--warmup-ms N] [--measure-ms N] [--format json]\n" +
         "       woozyc deps --project MANIFEST [--depth N] [--duplicates] [--stdlib] [--check-lock] [--format json]\n" +
         "       woozyc lint --project MANIFEST [--deny-warnings] [--rule RULE]... [--ignore RULE]... [--format json]\n" +
+        "       woozyc pack --project MANIFEST --output FILE.tar.gz [--manifest-out FILE.json] [--include-hidden] [--format json]\n" +
+        "       woozyc verify --archive FILE.tar.gz [--sha256 HEX] [--manifest FILE.json] [--format json]\n" +
         "       woozyc lock --project MANIFEST [--check] [--format json]\n" +
         "       woozyc check --project MANIFEST [--backend native] [--format json]\n" +
         "       woozyc build --project MANIFEST --out-dir DIR [--backend native] [--format json]\n" +
@@ -143,6 +145,8 @@ pub func run(args Vec[string]) i32 throws os.Error {
         io.println(projectfmt.capabilities_json(version_text()));
         return 0;
     }
+    if options.command == "pack" { return project_pack_command(options); }
+    if options.command == "verify" { return project_verify_command(options); }
     if options.command == "doc" { return doc_command(options); }
     if options.command == "init" { return init_command(options); }
     if options.command == "fmt" { return format_command(options); }

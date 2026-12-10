@@ -1,0 +1,939 @@
+// Reproducible project archives and independent verification.
+//
+// The package is intentionally pure: it imports only std/tar, std/compress,
+// std/crypto and small std helpers.  Filesystem traversal, manifest loading
+// and command-line I/O live in cli/projectpack.wz, so the fast test project
+// can build this engine without the project loader or the CLI package.
+//
+// pack_files sorts every caller-supplied file by path, builds a deterministic
+// PACK_MANIFEST.json, writes ustar headers with mtime 0 and fixed modes, and
+// gzips the result.  The same input in any order therefore produces
+// byte-for-byte identical archive bytes, archive SHA-256 and manifest JSON.
+//
+// verify_archive never throws.  It treats the archive, manifest and expected
+// hash/manifest as untrusted input, reports every problem it can, and returns
+// a VerifyReport whose ok is true only when the manifest and the archive are a
+// complete one-to-one match.
+package projectpack;
+
+import "std/compress" as compress;
+import "std/crypto" as crypto;
+import "std/json" as json;
+import "std/option" as option;
+import "std/sort" as sort;
+import "std/strconv" as strconv;
+import "std/tar" as tar;
+import "std/text" as text;
+import "std/vec" as vec;
+
+pub const MAX_ARCHIVE_BYTES usize = 67108864;
+pub const MAX_FILES usize = 8192;
+
+pub struct PackFile {
+    pub path string;
+    pub data Vec[u8];
+    pub executable bool;
+}
+
+pub struct PackMetadata {
+    pub name string;
+    pub version string;
+}
+
+pub struct ManifestEntry {
+    pub path string;
+    pub size u64;
+    pub sha256 string;
+}
+
+pub struct PackResult {
+    pub archive_bytes Vec[u8];
+    pub archive_sha256 string;
+    pub manifest_json string;
+    pub root_prefix string;
+    pub file_count usize;
+    pub total_bytes u64;
+}
+
+pub struct VerifyReport {
+    pub ok bool;
+    pub package_name string;
+    pub version string;
+    pub root_prefix string;
+    pub archive_sha256 string;
+    pub file_count usize;
+    pub total_bytes u64;
+    pub errors Vec[string];
+}
+
+pub enum PackError {
+    InvalidMetadata;
+    EmptyFiles;
+    InvalidPath(path string);
+    DuplicatePath(path string);
+    ReservedPath(path string);
+    ArchiveError(detail string);
+}
+
+pub const PACK_USAGE string =
+    "E_DRIVER_ARGUMENT: use pack --project MANIFEST --output FILE.tar.gz [--manifest-out FILE.json] [--include-hidden] [--format json]";
+pub const VERIFY_USAGE string =
+    "E_DRIVER_ARGUMENT: use verify --archive FILE.tar.gz [--sha256 HEX] [--manifest FILE.json] [--format json]";
+
+pub struct ParsedPackArgs {
+    pub valid bool;
+    pub error string;
+    pub project string;
+    pub output string;
+    pub manifest_out string;
+    pub include_hidden bool;
+    pub json bool;
+}
+
+pub struct ParsedVerifyArgs {
+    pub valid bool;
+    pub error string;
+    pub archive string;
+    pub sha256 string;
+    pub manifest string;
+    pub json bool;
+}
+
+// A parsed and structurally validated PACK_MANIFEST.json.
+struct ParsedManifest {
+    document json.Value;
+    package_name string;
+    version string;
+    root_prefix string;
+    file_count u64;
+    total_bytes u64;
+    files Vec[ManifestEntry];
+}
+
+func json_member(name string, value json.Value) json.Member {
+    return json.Member(name: name, value: value);
+}
+
+func json_string(value json.Value) string {
+    switch value {
+        case json.Value.String(item): return item;
+        default: return "";
+    }
+}
+
+func field_value(document json.Value, name string) option.Option[json.Value] {
+    return json.field(document, name);
+}
+
+func field_string(document json.Value, name string) option.Option[string] {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.String(item):
+                    return option.Option[string].Some(item);
+                default:
+                    return option.Option[string].None;
+            }
+        }
+        case option.Option.None: return option.Option[string].None;
+    }
+}
+
+func field_u64(document json.Value, name string) option.Option[u64] {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): {
+            try {
+                return option.Option[u64].Some(json.as_u64(value));
+            } catch error json.Error {
+                return option.Option[u64].None;
+            }
+        }
+        case option.Option.None: return option.Option[u64].None;
+    }
+}
+
+func field_array(document json.Value, name string)
+    option.Option[Vec[json.Value]] {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Array(items):
+                    return option.Option[Vec[json.Value]].Some(items);
+                default:
+                    return option.Option[Vec[json.Value]].None;
+            }
+        }
+        case option.Option.None:
+            return option.Option[Vec[json.Value]].None;
+    }
+}
+
+func option_string(value option.Option[string]) string {
+    switch value {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return "";
+    }
+}
+
+func option_u64_is(value option.Option[u64], expected u64) bool {
+    switch value {
+        case option.Option.Some(item): return item == expected;
+        case option.Option.None: return false;
+    }
+}
+
+func option_u64(value option.Option[u64]) u64 {
+    switch value {
+        case option.Option.Some(item): return item;
+        case option.Option.None: return 0;
+    }
+}
+
+// ASCII path-component rule for package names, versions and archive roots:
+// letters, digits, '.', '_', '+' and '-', and never exactly "." or "..".
+func valid_component(value string) bool {
+    let length = text.byte_len(value);
+    if length == 0 { return false; }
+    if value == "." || value == ".." { return false; }
+    for byte in text.bytes(value) {
+        let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+        let digit = byte >= 48 && byte <= 57;
+        let punctuation = byte == 46 || byte == 95 || byte == 43 || byte == 45;
+        if !letter && !digit && !punctuation { return false; }
+    }
+    return true;
+}
+
+func is_hex_digit(byte u8) bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) ||
+        (byte >= 97 && byte <= 102);
+}
+
+func is_lower_hex(byte u8) bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102);
+}
+
+func hex64(value string) bool {
+    if text.byte_len(value) != 64 { return false; }
+    for byte in text.bytes(value) {
+        if !is_hex_digit(byte) { return false; }
+    }
+    return true;
+}
+
+func lower_hex64(value string) bool {
+    if text.byte_len(value) != 64 { return false; }
+    for byte in text.bytes(value) {
+        if !is_lower_hex(byte) { return false; }
+    }
+    return true;
+}
+
+func valid_file_path(path string) bool {
+    if !tar.is_safe_relative_path(path) { return false; }
+    if path == "PACK_MANIFEST.json" { return false; }
+    return true;
+}
+
+func add_error(report inout VerifyReport, message string) {
+    vec.push(report.errors, message);
+}
+
+// ---------------------------------------------------------------------------
+// Packing
+// ---------------------------------------------------------------------------
+
+func manifest_value(meta PackMetadata, files Vec[ManifestEntry],
+                    total u64) json.Value {
+    let file_values = vec.empty[json.Value]();
+    for file in files {
+        let members = vec.empty[json.Member]();
+        vec.push(members, json_member("path", json.Value.String(file.path)));
+        vec.push(members, json_member("size",
+            json.Value.Number(strconv.format_u64(file.size))));
+        vec.push(members, json_member("sha256",
+            json.Value.String(file.sha256)));
+        vec.push(file_values, json.Value.Object(members));
+    }
+    let members = vec.empty[json.Member]();
+    vec.push(members, json_member("schema_version", json.Value.Number("1")));
+    vec.push(members, json_member("package", json.Value.String(meta.name)));
+    vec.push(members, json_member("version",
+        json.Value.String(meta.version)));
+    vec.push(members, json_member("root_prefix",
+        json.Value.String(meta.name + "-" + meta.version)));
+    vec.push(members, json_member("file_count",
+        json.Value.Number(strconv.format_u64(u64(vec.len(files))))));
+    vec.push(members, json_member("total_bytes",
+        json.Value.Number(strconv.format_u64(total))));
+    vec.push(members, json_member("files", json.Value.Array(file_values)));
+    return json.Value.Object(members);
+}
+
+pub func pack_files(meta PackMetadata, files Vec[PackFile]) PackResult
+    throws PackError {
+    if !valid_component(meta.name) || !valid_component(meta.version) {
+        throw PackError.InvalidMetadata;
+    }
+    if vec.len(files) == 0 { throw PackError.EmptyFiles; }
+    for file in files {
+        if !valid_file_path(file.path) {
+            if file.path == "PACK_MANIFEST.json" {
+                throw PackError.ReservedPath(file.path);
+            }
+            throw PackError.InvalidPath(file.path);
+        }
+    }
+    for var index usize = 0; index < vec.len(files); index += 1 {
+        for var later usize = index + 1; later < vec.len(files); later += 1 {
+            if files[index].path == files[later].path {
+                throw PackError.DuplicatePath(files[index].path);
+            }
+        }
+    }
+
+    let sorted = files;
+    sort.sort_by(sorted, func(left PackFile, right PackFile) bool {
+        return left.path < right.path;
+    });
+
+    let files_manifest = vec.empty[ManifestEntry]();
+    var total u64 = 0;
+    for file in sorted {
+        let size = u64(vec.len(file.data));
+        vec.push(files_manifest, ManifestEntry(path: file.path, size: size,
+            sha256: crypto.sha256_hex(file.data)));
+        total += size;
+    }
+
+    var manifest_json = "";
+    try {
+        manifest_json = json.serialize(
+            manifest_value(meta, files_manifest, total));
+    } catch error json.Error {
+        throw PackError.ArchiveError("cannot serialize PACK_MANIFEST.json");
+    }
+
+    let root = meta.name + "-" + meta.version;
+    if vec.len(sorted) + 1 > MAX_FILES {
+        throw PackError.ArchiveError("archive exceeds maximum file count");
+    }
+    if total > u64(MAX_ARCHIVE_BYTES) {
+        throw PackError.ArchiveError("archive exceeds maximum byte size");
+    }
+    let entries = vec.empty[tar.Entry]();
+    vec.push(entries, tar.regular(root + "/PACK_MANIFEST.json",
+        text.bytes(manifest_json), 420));
+    for file in sorted {
+        var mode u32 = 420;
+        if file.executable { mode = 493; }
+        vec.push(entries, tar.regular(root + "/" + file.path, file.data,
+            mode));
+    }
+
+    var tar_bytes = vec.empty[u8]();
+    try {
+        tar_bytes = tar.encode(entries);
+    } catch error tar.Error {
+        throw PackError.ArchiveError("cannot encode ustar archive");
+    }
+    if vec.len(tar_bytes) > MAX_ARCHIVE_BYTES {
+        throw PackError.ArchiveError("archive exceeds maximum byte size");
+    }
+    let archive_bytes = compress.gzip_compress(tar_bytes);
+    return PackResult(archive_bytes: archive_bytes,
+        archive_sha256: crypto.sha256_hex(archive_bytes),
+        manifest_json: manifest_json, root_prefix: root,
+        file_count: vec.len(sorted), total_bytes: total);
+}
+
+pub func pack_error_text(problem PackError) string {
+    switch problem {
+        case PackError.InvalidMetadata:
+            return "package name and version must be non-empty safe path components";
+        case PackError.EmptyFiles:
+            return "package contains no files";
+        case PackError.InvalidPath(path):
+            return "invalid package path: " + path;
+        case PackError.DuplicatePath(path):
+            return "duplicate package path: " + path;
+        case PackError.ReservedPath(path):
+            return "reserved package path: " + path;
+        case PackError.ArchiveError(detail):
+            return "archive error: " + detail;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+func suffix_after_root(name string, root_prefix string) string {
+    let prefix = root_prefix + "/";
+    if !text.starts_with(name, prefix) { return ""; }
+    return text.compact_byte_slice(name, text.byte_len(prefix),
+        text.byte_len(name));
+}
+
+func parse_manifest(data Vec[u8], report inout VerifyReport)
+    option.Option[ParsedManifest] {
+    var manifest_text = "";
+    try {
+        manifest_text = text.from_bytes(data);
+    } catch error text.Error {
+        add_error(inout report, "PACK_MANIFEST.json is not valid UTF-8");
+        return option.Option[ParsedManifest].None;
+    }
+    var document = json.Value.Null;
+    try {
+        document = json.parse(manifest_text);
+    } catch error json.Error {
+        add_error(inout report, "PACK_MANIFEST.json is not valid JSON");
+        return option.Option[ParsedManifest].None;
+    }
+    if !option_u64_is(field_u64(document, "schema_version"), 1) {
+        add_error(inout report, "PACK_MANIFEST.json schema_version is not 1");
+        return option.Option[ParsedManifest].None;
+    }
+    let package_name = option_string(field_string(document, "package"));
+    let version = option_string(field_string(document, "version"));
+    let root_prefix = option_string(field_string(document, "root_prefix"));
+    if !valid_component(package_name) || !valid_component(version) ||
+       !valid_component(root_prefix) {
+        add_error(inout report,
+            "PACK_MANIFEST.json has invalid package metadata");
+        return option.Option[ParsedManifest].None;
+    }
+    let file_count_option = field_u64(document, "file_count");
+    let total_option = field_u64(document, "total_bytes");
+    if option.is_none(file_count_option) || option.is_none(total_option) {
+        add_error(inout report,
+            "PACK_MANIFEST.json is missing file_count or total_bytes");
+        return option.Option[ParsedManifest].None;
+    }
+    let file_count = option_u64(file_count_option);
+    let total_bytes = option_u64(total_option);
+    let archive_limit = u64(MAX_ARCHIVE_BYTES);
+    if total_bytes > archive_limit {
+        add_error(inout report,
+            "PACK_MANIFEST.json total_bytes exceeds the archive limit");
+        return option.Option[ParsedManifest].None;
+    }
+    let items_option = field_array(document, "files");
+    if option.is_none(items_option) {
+        add_error(inout report, "PACK_MANIFEST.json files is not an array");
+        return option.Option[ParsedManifest].None;
+    }
+    var items = vec.empty[json.Value]();
+    switch items_option {
+        case option.Option.Some(value): items = value;
+        case option.Option.None: {}
+    }
+    let files = vec.empty[ManifestEntry]();
+    var sum u64 = 0;
+    for item in items {
+        let path = option_string(field_string(item, "path"));
+        if !valid_file_path(path) {
+            add_error(inout report,
+                "PACK_MANIFEST.json has invalid file path: " + path);
+            return option.Option[ParsedManifest].None;
+        }
+        for existing in files {
+            if existing.path == path {
+                add_error(inout report,
+                    "PACK_MANIFEST.json has duplicate file path: " + path);
+                return option.Option[ParsedManifest].None;
+            }
+        }
+        let size_option = field_u64(item, "size");
+        if option.is_none(size_option) {
+            add_error(inout report,
+                "PACK_MANIFEST.json file has no size: " + path);
+            return option.Option[ParsedManifest].None;
+        }
+        let size = option_u64(size_option);
+        if size > archive_limit || sum > archive_limit - size {
+            add_error(inout report,
+                "PACK_MANIFEST.json file sizes exceed the archive limit");
+            return option.Option[ParsedManifest].None;
+        }
+        let sha256 = option_string(field_string(item, "sha256"));
+        if !lower_hex64(sha256) {
+            add_error(inout report,
+                "PACK_MANIFEST.json file has invalid sha256: " + path);
+            return option.Option[ParsedManifest].None;
+        }
+        vec.push(files, ManifestEntry(path: path, size: size,
+            sha256: sha256));
+        sum += size;
+    }
+    if file_count != u64(vec.len(files)) {
+        add_error(inout report,
+            "PACK_MANIFEST.json file_count does not match files");
+        return option.Option[ParsedManifest].None;
+    }
+    if total_bytes != sum {
+        add_error(inout report,
+            "PACK_MANIFEST.json total_bytes does not match files");
+        return option.Option[ParsedManifest].None;
+    }
+    return option.Option[ParsedManifest].Some(ParsedManifest(
+        document: document, package_name: package_name, version: version,
+        root_prefix: root_prefix, file_count: file_count,
+        total_bytes: total_bytes, files: files));
+}
+
+func canonicalize_json(value json.Value) json.Value {
+    switch value {
+        case json.Value.Object(members): {
+            let sorted = vec.empty[json.Member]();
+            for member in members {
+                vec.push(sorted, json.Member(name: member.name,
+                    value: canonicalize_json(member.value)));
+            }
+            sort.sort_by(sorted, func(left json.Member, right json.Member) bool {
+                return left.name < right.name;
+            });
+            return json.Value.Object(sorted);
+        }
+        case json.Value.Array(items): {
+            let out = vec.empty[json.Value]();
+            for item in items {
+                vec.push(out, canonicalize_json(item));
+            }
+            return json.Value.Array(out);
+        }
+        default: return value;
+    }
+}
+
+func canonical_json(value string) option.Option[string] {
+    var document = json.Value.Null;
+    try {
+        document = json.parse(value);
+    } catch error json.Error {
+        return option.Option[string].None;
+    }
+    try {
+        return option.Option[string].Some(
+            json.serialize(canonicalize_json(document)));
+    } catch error json.Error {
+        return option.Option[string].None;
+    }
+}
+
+pub func verify_archive(archive_bytes Vec[u8],
+                        expected_sha256 option.Option[string],
+                        expected_manifest_json option.Option[string])
+    VerifyReport {
+    var report = VerifyReport(ok: false, package_name: "", version: "",
+        root_prefix: "", archive_sha256: crypto.sha256_hex(archive_bytes),
+        file_count: 0, total_bytes: 0, errors: vec.empty[string]());
+
+    switch expected_sha256 {
+        case option.Option.Some(expected): {
+            if !hex64(expected) {
+                add_error(inout report,
+                    "expected sha256 is not 64 hexadecimal characters");
+            } else {
+                let normalized = text.ascii_lower(expected);
+                if !crypto.constant_time_equal(text.bytes(report.archive_sha256),
+                    text.bytes(normalized)) {
+                    add_error(inout report,
+                        "archive sha256 does not match the expected value");
+                }
+            }
+        }
+        case option.Option.None: {}
+    }
+
+    var tar_bytes = vec.empty[u8]();
+    try {
+        tar_bytes = compress.gzip_decompress_limited(archive_bytes,
+            MAX_ARCHIVE_BYTES);
+    } catch error compress.Error {
+        add_error(inout report, "archive is not a valid gzip stream");
+        return report;
+    }
+    var entries = vec.empty[tar.Entry]();
+    try {
+        entries = tar.decode_limited(tar_bytes, MAX_FILES, MAX_ARCHIVE_BYTES);
+    } catch error tar.Error {
+        add_error(inout report, "archive is not a valid ustar stream");
+        return report;
+    }
+    if vec.len(entries) == 0 {
+        add_error(inout report, "archive contains no entries");
+        return report;
+    }
+
+    let first_name = entries[0].name;
+    let slash = text.find(first_name, "/");
+    var root_prefix = "";
+    switch slash {
+        case option.Option.Some(index): {
+            root_prefix = text.compact_byte_slice(first_name, 0, index);
+        }
+        case option.Option.None: {
+            add_error(inout report, "archive entries have no root prefix");
+            return report;
+        }
+    }
+    if !valid_component(root_prefix) {
+        add_error(inout report, "archive root prefix is not a safe component");
+        return report;
+    }
+    report.root_prefix = root_prefix;
+    let manifest_name = root_prefix + "/PACK_MANIFEST.json";
+    let names = vec.empty[string]();
+    let payload = vec.empty[tar.Entry]();
+    var manifest_count usize = 0;
+    var manifest_data = vec.empty[u8]();
+
+    for entry in entries {
+        var regular = false;
+        switch entry.entry_type {
+            case tar.EntryType.Regular: regular = true;
+            case tar.EntryType.Directory: {
+                add_error(inout report,
+                    "directory entry is not allowed: " + entry.name);
+            }
+            case tar.EntryType.Symlink: {
+                add_error(inout report,
+                    "symlink entry is not allowed: " + entry.name);
+            }
+        }
+        if !regular { continue; }
+        if !tar.is_safe_relative_path(entry.name) {
+            add_error(inout report,
+                "unsafe archive entry path: " + entry.name);
+            continue;
+        }
+        if !text.starts_with(entry.name, root_prefix + "/") {
+            add_error(inout report,
+                "archive entry is outside the root prefix: " + entry.name);
+            continue;
+        }
+        let suffix = suffix_after_root(entry.name, root_prefix);
+        if suffix == "" {
+            add_error(inout report,
+                "archive entry has an empty package path: " + entry.name);
+            continue;
+        }
+        var duplicate = false;
+        for existing in names {
+            if existing == entry.name { duplicate = true; }
+        }
+        if duplicate {
+            add_error(inout report,
+                "duplicate archive entry: " + entry.name);
+            continue;
+        }
+        vec.push(names, entry.name);
+        if entry.name == manifest_name {
+            manifest_count += 1;
+            manifest_data = entry.data;
+        } else {
+            vec.push(payload, entry);
+        }
+    }
+
+    if manifest_count != 1 {
+        add_error(inout report,
+            "archive must contain exactly one PACK_MANIFEST.json");
+        return report;
+    }
+    let parsed_option = parse_manifest(manifest_data, inout report);
+    if option.is_none(parsed_option) { return report; }
+    var manifest = ParsedManifest(document: json.Value.Null,
+        package_name: "", version: "", root_prefix: "",
+        file_count: 0, total_bytes: 0, files: vec.empty[ManifestEntry]());
+    switch parsed_option {
+        case option.Option.Some(value): manifest = value;
+        case option.Option.None: {}
+    }
+    report.package_name = manifest.package_name;
+    report.version = manifest.version;
+    if manifest.root_prefix != root_prefix {
+        add_error(inout report,
+            "PACK_MANIFEST.json root_prefix does not match the archive");
+    }
+
+    var actual_total u64 = 0;
+    for entry in payload {
+        actual_total += u64(vec.len(entry.data));
+    }
+
+    for file in manifest.files {
+        var found = false;
+        for entry in payload {
+            let suffix = suffix_after_root(entry.name, root_prefix);
+            if suffix == file.path {
+                found = true;
+                let size = u64(vec.len(entry.data));
+                if size != file.size {
+                    add_error(inout report,
+                        "size mismatch for file: " + file.path);
+                }
+                if crypto.sha256_hex(entry.data) != file.sha256 {
+                    add_error(inout report,
+                        "sha256 mismatch for file: " + file.path);
+                }
+                break;
+            }
+        }
+        if !found {
+            add_error(inout report,
+                "missing manifested file: " + file.path);
+        }
+    }
+    for entry in payload {
+        let suffix = suffix_after_root(entry.name, root_prefix);
+        var listed = false;
+        for file in manifest.files {
+            if file.path == suffix { listed = true; }
+        }
+        if !listed {
+            add_error(inout report,
+                "unmanifested archive file: " + suffix);
+        }
+    }
+    if manifest.file_count != u64(vec.len(payload)) {
+        add_error(inout report,
+            "PACK_MANIFEST.json file_count does not match the archive");
+    }
+    if manifest.total_bytes != actual_total {
+        add_error(inout report,
+            "PACK_MANIFEST.json total_bytes does not match the archive");
+    }
+    report.file_count = vec.len(payload);
+    report.total_bytes = actual_total;
+
+    var manifest_text = "";
+    try {
+        manifest_text = text.from_bytes(manifest_data);
+    } catch error text.Error {
+        add_error(inout report, "PACK_MANIFEST.json is not valid UTF-8");
+    }
+    switch expected_manifest_json {
+        case option.Option.Some(expected): {
+            if expected != manifest_text {
+                let expected_canonical = canonical_json(expected);
+                let actual_canonical = canonical_json(manifest_text);
+                var matches = false;
+                switch expected_canonical {
+                    case option.Option.Some(left): {
+                        switch actual_canonical {
+                            case option.Option.Some(right): {
+                                matches = left == right;
+                            }
+                            case option.Option.None: {}
+                        }
+                    }
+                    case option.Option.None: {}
+                }
+                if !matches {
+                    add_error(inout report,
+                        "expected manifest does not match the archive manifest");
+                }
+            }
+        }
+        case option.Option.None: {}
+    }
+
+    report.ok = vec.len(report.errors) == 0;
+    return report;
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+pub func render_pack_result(result PackResult, output_path string,
+                            json_mode bool) string {
+    if !json_mode {
+        return "pack ok: " + output_path + "\n" +
+            "  archive sha256: " + result.archive_sha256 + "\n" +
+            "  root prefix: " + result.root_prefix + "\n" +
+            "  files: " + strconv.format_u64(u64(result.file_count)) +
+            ", bytes: " + strconv.format_u64(result.total_bytes) + "\n";
+    }
+    let members = vec.empty[json.Member]();
+    vec.push(members, json_member("schema_version", json.Value.Number("1")));
+    vec.push(members, json_member("ok", json.Value.Bool(true)));
+    vec.push(members, json_member("archive",
+        json.Value.String(output_path)));
+    vec.push(members, json_member("archive_sha256",
+        json.Value.String(result.archive_sha256)));
+    vec.push(members, json_member("root_prefix",
+        json.Value.String(result.root_prefix)));
+    vec.push(members, json_member("file_count",
+        json.Value.Number(strconv.format_u64(u64(result.file_count)))));
+    vec.push(members, json_member("total_bytes",
+        json.Value.Number(strconv.format_u64(result.total_bytes))));
+    vec.push(members, json_member("manifest_json",
+        json.Value.String(result.manifest_json)));
+    try {
+        return json.serialize(json.Value.Object(members)) + "\n";
+    } catch error json.Error {
+        return "{\"schema_version\":1,\"ok\":false}\n";
+    }
+}
+
+pub func render_verify_report(report VerifyReport, archive_path string,
+                              json_mode bool) string {
+    if !json_mode {
+        var out = "";
+        if report.ok {
+            out = "verify ok: " + archive_path + "\n";
+        } else {
+            out = "verify failed: " + archive_path + "\n";
+        }
+        out += "  archive sha256: " + report.archive_sha256 + "\n";
+        if report.package_name != "" {
+            out += "  package: " + report.package_name + " " +
+                report.version + "\n";
+        }
+        if report.root_prefix != "" {
+            out += "  root prefix: " + report.root_prefix + "\n";
+        }
+        out += "  files: " + strconv.format_u64(u64(report.file_count)) +
+            ", bytes: " + strconv.format_u64(report.total_bytes) + "\n";
+        for message in report.errors {
+            out += "  error: " + message + "\n";
+        }
+        return out;
+    }
+    let errors = vec.empty[json.Value]();
+    for message in report.errors {
+        vec.push(errors, json.Value.String(message));
+    }
+    let members = vec.empty[json.Member]();
+    vec.push(members, json_member("schema_version", json.Value.Number("1")));
+    vec.push(members, json_member("ok", json.Value.Bool(report.ok)));
+    vec.push(members, json_member("archive",
+        json.Value.String(archive_path)));
+    vec.push(members, json_member("archive_sha256",
+        json.Value.String(report.archive_sha256)));
+    vec.push(members, json_member("package",
+        json.Value.String(report.package_name)));
+    vec.push(members, json_member("version",
+        json.Value.String(report.version)));
+    vec.push(members, json_member("root_prefix",
+        json.Value.String(report.root_prefix)));
+    vec.push(members, json_member("file_count",
+        json.Value.Number(strconv.format_u64(u64(report.file_count)))));
+    vec.push(members, json_member("total_bytes",
+        json.Value.Number(strconv.format_u64(report.total_bytes))));
+    vec.push(members, json_member("errors", json.Value.Array(errors)));
+    try {
+        return json.serialize(json.Value.Object(members)) + "\n";
+    } catch error json.Error {
+        return "{\"schema_version\":1,\"ok\":false,\"errors\":[\"cannot serialize report\"]}\n";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parsers
+// ---------------------------------------------------------------------------
+
+func not_flag(value string) bool {
+    return text.len(value) > 0 && value[0] != 45;
+}
+
+pub func parse_pack_arguments(args Vec[string]) ParsedPackArgs {
+    var result = ParsedPackArgs(valid: false, error: PACK_USAGE, project: "",
+        output: "", manifest_out: "", include_hidden: false, json: false);
+    if vec.len(args) <= 2 { return result; }
+    var format_seen = false;
+    var index usize = 2;
+    for index < vec.len(args) {
+        let argument = args[index];
+        var next = "";
+        if index + 1 < vec.len(args) { next = args[index + 1]; }
+        if argument == "--project" && result.project == "" && not_flag(next) {
+            result.project = next;
+            index += 1;
+        } else if argument == "--output" && result.output == "" &&
+                  not_flag(next) {
+            result.output = next;
+            index += 1;
+        } else if argument == "--manifest-out" && result.manifest_out == "" &&
+                  not_flag(next) {
+            result.manifest_out = next;
+            index += 1;
+        } else if argument == "--include-hidden" && !result.include_hidden {
+            result.include_hidden = true;
+        } else if argument == "--format" && !format_seen && next == "json" {
+            result.json = true;
+            format_seen = true;
+            index += 1;
+        } else {
+            return result;
+        }
+        index += 1;
+    }
+    if result.project == "" || result.output == "" { return result; }
+    result.valid = true;
+    result.error = "";
+    return result;
+}
+
+pub func parse_verify_arguments(args Vec[string]) ParsedVerifyArgs {
+    var result = ParsedVerifyArgs(valid: false, error: VERIFY_USAGE,
+        archive: "", sha256: "", manifest: "", json: false);
+    if vec.len(args) <= 2 { return result; }
+    var format_seen = false;
+    var index usize = 2;
+    for index < vec.len(args) {
+        let argument = args[index];
+        var next = "";
+        if index + 1 < vec.len(args) { next = args[index + 1]; }
+        if argument == "--archive" && result.archive == "" && not_flag(next) {
+            result.archive = next;
+            index += 1;
+        } else if argument == "--sha256" && result.sha256 == "" &&
+                  hex64(next) {
+            result.sha256 = next;
+            index += 1;
+        } else if argument == "--manifest" && result.manifest == "" &&
+                  not_flag(next) {
+            result.manifest = next;
+            index += 1;
+        } else if argument == "--format" && !format_seen && next == "json" {
+            result.json = true;
+            format_seen = true;
+            index += 1;
+        } else {
+            return result;
+        }
+        index += 1;
+    }
+    if result.archive == "" { return result; }
+    result.valid = true;
+    result.error = "";
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Pure walk filter shared with the CLI bridge
+// ---------------------------------------------------------------------------
+
+pub func should_exclude_path(rel_path string, include_hidden bool) bool {
+    for component in text.split(rel_path, "/") {
+        if component == "" || component == "." { continue; }
+        if component == ".git" || component == "target" ||
+           component == "build" || component == "out" ||
+           component == ".woozy-cache" {
+            return true;
+        }
+        if !include_hidden && text.len(component) > 0 &&
+           component[0] == 46 {
+            return true;
+        }
+    }
+    return false;
+}

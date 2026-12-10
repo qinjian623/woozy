@@ -1,0 +1,1344 @@
+package app;
+
+// Acceptance tests for document highlights, code lenses and workspace call
+// hierarchy.  Like the other editor_lsp suites, this builds real in-memory
+// multi-module projects with the shared lexer/parser/resolver and exercises the
+// published editornavigate entry points; no file-system workspace is needed.
+import "compiler/wzcc/editornavigate" as editornavigate;
+import "compiler/wzcc/hir" as hir;
+import "compiler/wzcc/lexer" as lexer;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/parser" as parser;
+import "compiler/wzcc/resolve" as resolve;
+import "compiler/wzcc/types" as types;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const AST_IMPORT u32 = 2;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+struct Builder {
+    files Vec[model.ParseResult];
+    next_snapshot u64;
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func check_text(t inout Test, actual string, expected string, label string) {
+    if actual == expected {
+        check(inout t, true, label);
+        return;
+    }
+    check(inout t, false, label + " (expected \"" + expected +
+        "\", got \"" + actual + "\")");
+}
+
+func check_count(t inout Test, actual usize, expected usize, label string) {
+    check(inout t, actual == expected, label + " (expected " +
+        strconv.format_u64(u64(expected)) + ", got " +
+        strconv.format_u64(u64(actual)) + ")");
+}
+
+func parse_text(id u64, path string, contents string) model.ParseResult {
+    let input = source.snapshot(id, id, id, path, text.bytes(contents));
+    let lexed = lexer.lex(input);
+    return parser.parse(lexed);
+}
+
+func add_source(state inout Builder, path string, contents string) usize {
+    let snapshot_id = state.next_snapshot;
+    state.next_snapshot += 1;
+    let parsed = parse_text(snapshot_id, path, contents);
+    let index = vec.len(state.files);
+    vec.push(state.files, parsed);
+    return index;
+}
+
+func build(modules Vec[Vec[string]]) model.Project {
+    var state = Builder(files: vec.empty[model.ParseResult](),
+        next_snapshot: 1);
+    var result = model.empty_project();
+    result.entry = 0;
+    for var module_index usize = 0; module_index < vec.len(modules);
+        module_index += 1 {
+        let logical = "module" + strconv.format_u64(u64(module_index));
+        var module = model.Module(id: module_index, logical_path: logical,
+            identity: logical, package_name: "p",
+            files: vec.empty[usize](), imports: vec.empty[model.Import](),
+            foreign_exports: vec.empty[model.ForeignExport](),
+            binding: option.Option[model.BindingModuleRef].None,
+            c_binding: option.Option[usize].None);
+        for var file_index usize = 0;
+            file_index < vec.len(modules[module_index]); file_index += 1 {
+            let path = logical + "/" +
+                strconv.format_u64(u64(file_index)) + ".wz";
+            let index = add_source(inout state, path,
+                modules[module_index][file_index]);
+            vec.push(module.files, index);
+        }
+        vec.push(result.modules, module);
+    }
+    result.files = state.files;
+    return result;
+}
+
+func wire_import(project inout model.Project, module_index usize,
+                 file_index usize, target usize, alias string) {
+    let parse_index = project.modules[module_index].files[file_index];
+    let parsed = project.files[parse_index];
+    for id in parsed.nodes[parsed.root].children {
+        if model.ast_kind_id(parsed.nodes[id].kind) != AST_IMPORT {
+            continue;
+        }
+        vec.push(project.modules[module_index].imports,
+            model.Import(file: file_index, node: id, target: target,
+                alias: alias, span: parsed.nodes[id].span));
+    }
+}
+
+func source_of(project model.Project, module_index usize,
+               file_index usize) model.Source {
+    let parse_index = project.modules[module_index].files[file_index];
+    return project.files[parse_index].lexed.source;
+}
+
+func parsed_of(project model.Project, module_index usize,
+               file_index usize) model.ParseResult {
+    let parse_index = project.modules[module_index].files[file_index];
+    return project.files[parse_index];
+}
+
+func check_config() model.CheckConfig {
+    return model.CheckConfig(backend: model.Backend.Native, word_bits: 64);
+}
+
+func source_text(snapshot model.Source) string {
+    try { return text.from_bytes(snapshot.original); }
+    catch problem text.Error { return ""; }
+}
+
+func span_text(snapshot model.Source, span model.Span) string {
+    if span.snapshot != snapshot.id || span.end_byte < span.begin_byte ||
+       span.end_byte > u64(vec.len(snapshot.original)) {
+        return "";
+    }
+    let bytes = vec.empty[u8]();
+    for var index usize = usize(span.begin_byte);
+        index < usize(span.end_byte); index += 1 {
+        vec.push(bytes, snapshot.original[index]);
+    }
+    try { return text.from_bytes(bytes); }
+    catch problem text.Error { return ""; }
+}
+
+func offset_of(contents string, needle string, extra usize) u64 {
+    switch text.find(contents, needle) {
+        case option.Option.Some(index): return u64(index + extra);
+        case option.Option.None: return 0;
+    }
+}
+
+func has_failure_diagnostics(resolved model.ResolveResult) bool {
+    for diagnostic in resolved.diagnostics {
+        if diagnostic.severity == "error" { return true; }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// in-memory workspace fixture
+
+func main_source() string {
+    let parts = [
+        "package app;\n",
+        "\n",
+        "import \"app/geo\" as geo;\n",
+        "\n",
+        "pub struct Point {\n",
+        "    pub x i32;\n",
+        "    pub y i32;\n",
+        "}\n",
+        "\n",
+        "pub struct Holder {\n",
+        "    pub value i32;\n",
+        "}\n",
+        "\n",
+        "pub enum Mode {\n",
+        "    Fast;\n",
+        "    Slow;\n",
+        "}\n",
+        "\n",
+        "enum GuardError {\n",
+        "    Failed;\n",
+        "}\n",
+        "\n",
+        "pub func main() i32 {\n",
+        "    let total i32 = geo.area(2, 3) + local_double(4);\n",
+        "    return total;\n",
+        "}\n",
+        "\n",
+        "pub func local_double(value i32) i32 {\n",
+        "    return value * 2;\n",
+        "}\n",
+        "\n",
+        "pub func local_double_again(value i32) i32 {\n",
+        "    return local_double(value) + local_double(value);\n",
+        "}\n",
+        "\n",
+        "func shadow_caller() i32 {\n",
+        "    let area = func(left i32, right i32) i32 {\n",
+        "        return left - right;\n",
+        "    };\n",
+        "    return area(5, 2);\n",
+        "}\n",
+        "\n",
+        "pub func nested(values Vec[i32]) i32 {\n",
+        "    var total i32 = 0;\n",
+        "    for item in values {\n",
+        "        if item > 0 {\n",
+        "            total = total + local_double(item);\n",
+        "        }\n",
+        "    }\n",
+        "    let closure = func(inner i32) i32 {\n",
+        "        return local_double(inner) + local_double(1);\n",
+        "    };\n",
+        "    return total + closure(values[0]);\n",
+        "}\n",
+        "\n",
+        "pub func controlled(values Vec[i32], flag bool) i32 {\n",
+        "    var total i32 = 0;\n",
+        "    if flag {\n",
+        "        total = total + local_double(values[0]);\n",
+        "    } else {\n",
+        "        total = total + local_double(values[1]);\n",
+        "    }\n",
+        "    switch values[0] {\n",
+        "        case 1: total = total + local_double(values[2]);\n",
+        "        default: total = total + local_double(values[3]);\n",
+        "    }\n",
+        "    let boxed = [local_double(1), local_double(2)];\n",
+        "    let point = Point(x: local_double(3), y: local_double(4));\n",
+        "    return total + boxed[0] + point.x;\n",
+        "}\n",
+        "\n",
+        "pub func apply(value i32) i32 {\n",
+        "    return local_double(local_double(value));\n",
+        "}\n",
+        "\n",
+        "func risky(value i32) i32 throws GuardError {\n",
+        "    if value < 0 {\n",
+        "        throw GuardError.Failed;\n",
+        "    }\n",
+        "    return local_double(value);\n",
+        "}\n",
+        "\n",
+        "pub func guarded(value i32) i32 {\n",
+        "    try {\n",
+        "        return risky(value) + local_double(1);\n",
+        "    } catch error GuardError {\n",
+        "        return local_double(2);\n",
+        "    }\n",
+        "}\n",
+        "\n",
+        "pub func recursive(value i32) i32 {\n",
+        "    if value <= 0 {\n",
+        "        return 0;\n",
+        "    }\n",
+        "    return recursive(value - 1);\n",
+        "}\n",
+        "\n",
+        "pub func point_x(point Point) i32 {\n",
+        "    return point.x;\n",
+        "}\n",
+        "\n",
+        "pub func point_identity(point Point) Point {\n",
+        "    return point;\n",
+        "}\n",
+        "\n",
+        "pub func shape_area(shape geo.Shape) i32 {\n",
+        "    return geo.area(shape.width, shape.height);\n",
+        "}\n",
+        "\n",
+        "pub func axis_value(axis geo.Axis) i32 {\n",
+        "    return 0;\n",
+        "}\n",
+        "\n",
+        "pub func holder_get(holder Holder) i32 {\n",
+        "    return holder.value;\n",
+        "}\n",
+        "\n",
+        "pub func holder_set(holder inout Holder) {\n",
+        "    holder.value = 5;\n",
+        "}\n",
+        "\n",
+        "pub func value_local(value i32) i32 {\n",
+        "    return value + 1;\n",
+        "}\n",
+        "\n",
+        "pub func value(value i32) i32 {\n",
+        "    return value;\n",
+        "}\n",
+        "\n",
+        "pub func value_caller(input i32) i32 {\n",
+        "    return value(value_local(input));\n",
+        "}\n",
+        "\n",
+        "pub func test_local() {\n",
+        "    let x i32 = 1;\n",
+        "    x = 2;\n",
+        "    x += 3;\n",
+        "    bump(inout x);\n",
+        "    let y i32 = x;\n",
+        "    let z i32 = x + y;\n",
+        "}\n",
+        "\n",
+        "pub func test_shadow() i32 {\n",
+        "    let outer i32 = 1;\n",
+        "    let inner i32 = outer;\n",
+        "    {\n",
+        "        let outer i32 = 2;\n",
+        "        let inner_two i32 = outer;\n",
+        "    }\n",
+        "    return outer + inner;\n",
+        "}\n",
+        "\n",
+        "func bump(value inout i32) {\n",
+        "    value = value + 1;\n",
+        "}\n"
+    ];
+    var out = "";
+    for part in parts { out += part; }
+    return out;
+}
+
+func app_shapes_source() string {
+    let parts = [
+        "package app;\n",
+        "\n",
+        "import \"app/other\" as other;\n",
+        "\n",
+        "pub func cross() i32 {\n",
+        "    return other.area(5, 6) + other.helper(2);\n",
+        "}\n",
+        "\n",
+        "pub func shape_double(value i32) i32 {\n",
+        "    return local_double(value);\n",
+        "}\n"
+    ];
+    var out = "";
+    for part in parts { out += part; }
+    return out;
+}
+
+func geo_source() string {
+    let parts = [
+        "package geo;\n",
+        "\n",
+        "import \"app/other\" as other;\n",
+        "\n",
+        "pub struct Shape {\n",
+        "    pub width i32;\n",
+        "    pub height i32;\n",
+        "}\n",
+        "\n",
+        "pub enum Axis {\n",
+        "    Horizontal;\n",
+        "    Vertical;\n",
+        "}\n",
+        "\n",
+        "pub func area(width i32, height i32) i32 {\n",
+        "    return width * height;\n",
+        "}\n",
+        "\n",
+        "pub func describe(shape Shape) i32 {\n",
+        "    return area(shape.width, shape.height) + other.helper(1);\n",
+        "}\n",
+        "\n",
+        "pub func axis_default() Axis {\n",
+        "    return Axis.Horizontal;\n",
+        "}\n",
+        "\n",
+        "pub func unused_geo() i32 {\n",
+        "    return 0;\n",
+        "}\n",
+        "\n",
+        "pub func test_geo() {\n",
+        "    let first i32 = area(1, 2);\n",
+        "    let second i32 = area(3, 4);\n",
+        "    let total i32 = first + second;\n",
+        "    let ignored i32 = total;\n",
+        "}\n"
+    ];
+    var out = "";
+    for part in parts { out += part; }
+    return out;
+}
+
+func other_source() string {
+    let parts = [
+        "package util;\n",
+        "\n",
+        "pub func helper(value i32) i32 {\n",
+        "    return value + 1;\n",
+        "}\n",
+        "\n",
+        "pub func area(width i32, height i32) i32 {\n",
+        "    return width + height;\n",
+        "}\n"
+    ];
+    var out = "";
+    for part in parts { out += part; }
+    return out;
+}
+
+struct Workspace {
+    project model.Project;
+    resolved model.ResolveResult;
+    typed option.Option[hir.HirModule];
+}
+
+func workspace_with(main_text string, app_shapes_text string,
+                    geo_text string, other_text string) Workspace {
+    var project = build([[main_text, app_shapes_text], [geo_text],
+        [other_text]]);
+    wire_import(inout project, 0, 0, 1, "geo");
+    wire_import(inout project, 0, 1, 2, "other");
+    wire_import(inout project, 1, 0, 2, "other");
+    let resolved = resolve.resolve_project(project);
+    var typed = option.Option[hir.HirModule].None;
+    if resolved.has_value {
+        typed = typed_module(resolved.value, project);
+    }
+    return Workspace(project: project, resolved: resolved, typed: typed);
+}
+
+func workspace(main_text string) Workspace {
+    return workspace_with(main_text, app_shapes_source(), geo_source(),
+        other_source());
+}
+
+func member_indexes(parsed model.ParseResult, name string) Vec[usize] {
+    let out = vec.empty[usize]();
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        let node = parsed.nodes[index];
+        if model.ast_kind_id(node.kind) != 40 ||
+           node.token_end <= node.token_begin {
+            continue;
+        }
+        if parsed.lexed.tokens[node.token_end - 1].spelling == name {
+            vec.push(out, index);
+        }
+    }
+    return out;
+}
+
+func field_symbol(resolved model.ResolvedProject, name string) usize {
+    for symbol in resolved.symbols {
+        if symbol.name == name && model.symbol_kind_id(symbol.kind) == 7 {
+            return symbol.id;
+        }
+    }
+    return 0;
+}
+
+// Build a real HIR module with real interned types and typed field payloads.
+// The field payloads exercise the same typed branch document highlights,
+// code lenses and call hierarchy use for member reads and writes.
+func typed_module(resolved model.ResolvedProject, project model.Project)
+    option.Option[hir.HirModule] {
+    var typed = hir.empty_module(resolved, 0, check_config());
+    var i32_type = usize(0);
+    try {
+        var value = model.empty_type(model.TypeKind.SignedInt);
+        value.bits = 64;
+        i32_type = types.intern(inout typed.types, value);
+    } catch problem types.Error {
+        i32_type = 0;
+    }
+    let field = field_symbol(resolved, "value");
+    if field == 0 { return option.Option[hir.HirModule].None; }
+    let parse_index = project.modules[0].files[0];
+    let parsed = project.files[parse_index];
+    let members = member_indexes(parsed, "value");
+    if vec.len(members) < 2 { return option.Option[hir.HirModule].None; }
+    for var index usize = 0; index < 2; index += 1 {
+        let member = parsed.nodes[members[index]];
+        let span = parsed.lexed.tokens[member.token_end - 1].span;
+        var data = hir.NodeData.FieldRead(hir.FieldRead(field: field));
+        if index == 1 {
+            data = hir.NodeData.FieldPlace(hir.FieldPlace(field: field));
+        }
+        vec.push(typed.nodes, hir.HirNode(type_id: i32_type,
+            source: hir.HirSource(node: model.NodeRef(module: 0, file: 0,
+                node: members[index]), span: span),
+            scope: 0, children: vec.empty[usize](), data: data,
+            errors: vec.empty[usize](), exits: vec.empty[hir.ExitPlan]()));
+    }
+    return option.Option[hir.HirModule].Some(typed);
+}
+
+func geo_without_unused() string {
+    return text.replace(geo_source(),
+        "pub func unused_geo() i32 {\n    return 0;\n}\n\n", "");
+}
+
+func workspace_source(state Workspace, module_index usize,
+                      file_index usize) model.Source {
+    return source_of(state.project, module_index, file_index);
+}
+
+func workspace_text(state Workspace, module_index usize,
+                    file_index usize) string {
+    return source_text(workspace_source(state, module_index, file_index));
+}
+
+func resolved_value(state Workspace) model.ResolvedProject {
+    return state.resolved.value;
+}
+
+// ---------------------------------------------------------------------------
+// assertions
+
+func highlight_kinds(items Vec[editornavigate.DocumentHighlightItem])
+    Vec[i64] {
+    let out = vec.empty[i64]();
+    for item in items { vec.push(out, i64(item.kind)); }
+    return out;
+}
+
+func count_kind(items Vec[editornavigate.DocumentHighlightItem],
+                kind u32) usize {
+    var count usize = 0;
+    for item in items {
+        if item.kind == kind { count += 1; }
+    }
+    return count;
+}
+
+func highlights_sorted(items Vec[editornavigate.DocumentHighlightItem])
+    bool {
+    var index usize = 1;
+    for index < vec.len(items) {
+        if items[index].span.begin_byte < items[index - 1].span.begin_byte {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+func has_highlight_at(items Vec[editornavigate.DocumentHighlightItem],
+                      offset u64) bool {
+    for item in items {
+        if item.span.begin_byte == offset { return true; }
+    }
+    return false;
+}
+
+func lens_at(items Vec[editornavigate.CodeLensItem], offset u64,
+             command string) option.Option[editornavigate.CodeLensItem] {
+    for item in items {
+        if item.span.begin_byte == offset && item.command == command {
+            return option.Option[editornavigate.CodeLensItem].Some(item);
+        }
+    }
+    return option.Option[editornavigate.CodeLensItem].None;
+}
+
+func lens_title(items Vec[editornavigate.CodeLensItem], offset u64)
+    string {
+    switch lens_at(items, offset, "woozy.showReferences") {
+        case option.Option.Some(item): return item.title;
+        case option.Option.None: return "";
+    }
+}
+
+func lens_count(items Vec[editornavigate.CodeLensItem], offset u64,
+                command string) usize {
+    var count usize = 0;
+    for item in items {
+        if item.span.begin_byte == offset && item.command == command {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+func lens_order_ok(items Vec[editornavigate.CodeLensItem]) bool {
+    var index usize = 1;
+    for index < vec.len(items) {
+        let left = items[index - 1];
+        let right = items[index];
+        if right.span.begin_byte < left.span.begin_byte { return false; }
+        if right.span.begin_byte == left.span.begin_byte {
+            if right.command < left.command { return false; }
+            if right.command == left.command &&
+               right.title < left.title {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    return true;
+}
+
+func call_names(values Vec[editornavigate.IncomingCall]) Vec[string] {
+    let out = vec.empty[string]();
+    for value in values { vec.push(out, value.caller.name); }
+    return out;
+}
+
+func outgoing_names(values Vec[editornavigate.OutgoingCall]) Vec[string] {
+    let out = vec.empty[string]();
+    for value in values { vec.push(out, value.callee.name); }
+    return out;
+}
+
+func has_name(values Vec[string], name string) bool {
+    for value in values {
+        if value == name { return true; }
+    }
+    return false;
+}
+
+func incoming_by_name(values Vec[editornavigate.IncomingCall], name string)
+    option.Option[editornavigate.IncomingCall] {
+    for value in values {
+        if value.caller.name == name {
+            return option.Option[editornavigate.IncomingCall].Some(value);
+        }
+    }
+    return option.Option[editornavigate.IncomingCall].None;
+}
+
+func outgoing_by_name(values Vec[editornavigate.OutgoingCall], name string)
+    option.Option[editornavigate.OutgoingCall] {
+    for value in values {
+        if value.callee.name == name {
+            return option.Option[editornavigate.OutgoingCall].Some(value);
+        }
+    }
+    return option.Option[editornavigate.OutgoingCall].None;
+}
+
+func spans_sorted(values Vec[model.Span]) bool {
+    var index usize = 1;
+    for index < vec.len(values) {
+        if values[index].begin_byte < values[index - 1].begin_byte {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+func incoming_sorted(values Vec[editornavigate.IncomingCall]) bool {
+    var index usize = 1;
+    for index < vec.len(values) {
+        let left = values[index - 1].caller;
+        let right = values[index].caller;
+        if right.path < left.path { return false; }
+        if right.path == left.path && right.line < left.line { return false; }
+        if right.path == left.path && right.line == left.line &&
+           right.character < left.character {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+func outgoing_sorted(values Vec[editornavigate.OutgoingCall]) bool {
+    var index usize = 1;
+    for index < vec.len(values) {
+        let left = values[index - 1].callee;
+        let right = values[index].callee;
+        if right.path < left.path { return false; }
+        if right.path == left.path && right.line < left.line { return false; }
+        if right.path == left.path && right.line == left.line &&
+           right.character < left.character {
+            return false;
+        }
+        index += 1;
+    }
+    return true;
+}
+
+func prepare_at(t inout Test, state Workspace, module_index usize,
+                file_index usize, offset u64, label string)
+    option.Option[editornavigate.CallHierarchyNode] {
+    let snapshot = workspace_source(state, module_index, file_index);
+    let node = editornavigate.prepare_call_hierarchy(snapshot, offset,
+        resolved_value(state), state.typed);
+    check(inout t, option.is_some(node), label + ": resolves to a function");
+    return node;
+}
+
+func node_get(value option.Option[editornavigate.CallHierarchyNode])
+    editornavigate.CallHierarchyNode {
+    switch value {
+        case option.Option.Some(item): return item;
+        case option.Option.None: {
+            return editornavigate.CallHierarchyNode(symbol: 0,
+                decl_snapshot: 0, path: "", module: "", name: "", detail: "",
+                range: model.Span(snapshot: 0, begin_byte: 0, end_byte: 0),
+                selection: model.Span(snapshot: 0, begin_byte: 0,
+                    end_byte: 0), line: 0, character: 0);
+        }
+    }
+}
+
+func highlight_of(state Workspace, module_index usize, file_index usize,
+                  offset u64)
+    option.Option[Vec[editornavigate.DocumentHighlightItem]] {
+    let snapshot = workspace_source(state, module_index, file_index);
+    return editornavigate.document_highlights(snapshot, offset,
+        option.Option[model.ResolvedProject].Some(resolved_value(state)),
+        state.typed);
+}
+
+// ---------------------------------------------------------------------------
+// tests
+
+func test_highlights(t inout Test, state Workspace, main_text string,
+                     main_module usize, main_file usize) {
+    let snapshot = workspace_source(state, main_module, main_file);
+    let x_decl = offset_of(main_text, "let x i32", 4);
+    var items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, x_decl) {
+        case option.Option.None: check(inout t, false, "highlight x: resolved");
+        case option.Option.Some(value): items = value;
+    }
+    check_count(inout t, vec.len(items), 6, "highlight x: occurrences");
+    check_count(inout t, count_kind(items, 3), 4,
+        "highlight x: decl/assign/inout writes");
+    check_count(inout t, count_kind(items, 2), 2,
+        "highlight x: expression reads");
+    check(inout t, highlights_sorted(items), "highlight x: sorted");
+    check(inout t, has_highlight_at(items, x_decl),
+        "highlight x: declaration included");
+
+    let x_read = offset_of(main_text, "let y i32 = x", 12);
+    var read_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, x_read) {
+        case option.Option.Some(value): read_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(read_items), 6,
+        "highlight x from read: same occurrence set");
+
+    let outer_decl = offset_of(main_text, "let outer i32 = 1", 4);
+    let inner_decl = offset_of(main_text, "let outer i32 = 2", 4);
+    var outer_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, outer_decl) {
+        case option.Option.Some(value): outer_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(outer_items), 3,
+        "highlight outer: shadowed local isolated");
+    check_count(inout t, count_kind(outer_items, 3), 1,
+        "highlight outer: one write");
+    check(inout t, !has_highlight_at(outer_items, inner_decl),
+        "highlight outer: inner declaration excluded");
+
+    var inner_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, inner_decl) {
+        case option.Option.Some(value): inner_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(inner_items), 2,
+        "highlight inner shadow: isolated occurrences");
+    check(inout t, !has_highlight_at(inner_items, outer_decl),
+        "highlight inner shadow: outer declaration excluded");
+
+    let local_double = offset_of(main_text, "pub func local_double(", 9);
+    var function_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, local_double) {
+        case option.Option.Some(value): function_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(function_items), 20,
+        "highlight function: declaration plus nineteen local call sites");
+    check_count(inout t, count_kind(function_items, 3), 1,
+        "highlight function: declaration is write");
+    check_count(inout t, count_kind(function_items, 2), 19,
+        "highlight function: call sites are read");
+
+    let point = offset_of(main_text, "pub struct Point", 11);
+    var point_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, point) {
+        case option.Option.Some(value): point_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(point_items), 5,
+        "highlight struct: declaration plus four type references");
+    check_count(inout t, count_kind(point_items, 3), 1,
+        "highlight struct: declaration is write");
+    check_count(inout t, count_kind(point_items, 2), 4,
+        "highlight struct: type references are reads");
+
+    let field_value = offset_of(main_text, "pub value i32", 4);
+    var field_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, field_value) {
+        case option.Option.Some(value): field_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(field_items), 3,
+        "highlight field value: declaration plus typed read and write");
+    check_count(inout t, count_kind(field_items, 3), 2,
+        "highlight field value: declaration and typed place are writes");
+    check_count(inout t, count_kind(field_items, 2), 1,
+        "highlight field value: typed member read is read");
+
+    let param_value = offset_of(main_text, "pub func value_local(", 21);
+    var param_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, param_value) {
+        case option.Option.Some(value): param_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(param_items), 2,
+        "highlight param value: declaration plus body read");
+    check(inout t, !has_highlight_at(param_items, field_value),
+        "highlight param value: field declaration isolated");
+    check(inout t, !has_highlight_at(param_items,
+        offset_of(main_text, "pub func value(", 9)),
+        "highlight param value: top-level function isolated");
+
+    let value_function = offset_of(main_text, "pub func value(", 9);
+    var value_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, main_module, main_file, value_function) {
+        case option.Option.Some(value): value_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(value_items), 2,
+        "highlight function value: declaration plus call");
+    check(inout t, !has_highlight_at(value_items, field_value),
+        "highlight function value: field declaration isolated");
+    check(inout t, !has_highlight_at(value_items, param_value),
+        "highlight function value: param declaration isolated");
+
+    let literal = offset_of(main_text, "let x i32 = 1", 12);
+    check(inout t, !option.is_some(highlight_of(state, main_module,
+        main_file, literal)), "highlight literal: null");
+
+    let whitespace = offset_of(main_text, "package app;", 12);
+    check(inout t, !option.is_some(highlight_of(state, main_module,
+        main_file, whitespace)), "highlight whitespace: null");
+
+    let geo_text = workspace_text(state, 1, 0);
+    let geo_area = offset_of(geo_text, "pub func area(", 9);
+    var geo_items = vec.empty[editornavigate.DocumentHighlightItem]();
+    switch highlight_of(state, 1, 0, geo_area) {
+        case option.Option.Some(value): geo_items = value;
+        case option.Option.None: {}
+    }
+    check_count(inout t, vec.len(geo_items), 4,
+        "highlight geo.area: own document only");
+    check_count(inout t, count_kind(geo_items, 3), 1,
+        "highlight geo.area: declaration is write");
+    let ignored = snapshot;
+}
+
+func test_code_lens(t inout Test, state Workspace, main_text string,
+                    geo_text string) {
+    let main_snapshot = workspace_source(state, 0, 0);
+    let main_lenses = editornavigate.code_lenses(main_snapshot,
+        option.Option[model.ResolvedProject].Some(resolved_value(state)),
+        state.typed);
+    check(inout t, vec.len(main_lenses) > 0, "codeLens main: non-empty");
+    check(inout t, lens_order_ok(main_lenses),
+        "codeLens main: deterministic order");
+
+    let main_name = offset_of(main_text, "pub func main(", 9);
+    check_count(inout t, lens_count(main_lenses, main_name, "woozy.run"), 1,
+        "codeLens main: Run main lens");
+    switch lens_at(main_lenses, main_name, "woozy.run") {
+        case option.Option.Some(item): check_text(inout t, item.title,
+            "Run main", "codeLens main: Run main title");
+        case option.Option.None: {}
+    }
+    check_text(inout t, lens_title(main_lenses, main_name), "0 references",
+        "codeLens main: main reference count");
+
+    let test_local = offset_of(main_text, "pub func test_local(", 9);
+    check_count(inout t, lens_count(main_lenses, test_local, "woozy.runTest"),
+        1, "codeLens main: Run test on test_local");
+    switch lens_at(main_lenses, test_local, "woozy.runTest") {
+        case option.Option.Some(item): check_text(inout t, item.title,
+            "Run test", "codeLens main: Run test title");
+        case option.Option.None: {}
+    }
+    let test_shadow = offset_of(main_text, "pub func test_shadow(", 9);
+    check_count(inout t, lens_count(main_lenses, test_shadow,
+        "woozy.runTest"), 0,
+        "codeLens main: non-Unit test_shadow has no Run test lens");
+
+    let local_double = offset_of(main_text, "pub func local_double(", 9);
+    check_text(inout t, lens_title(main_lenses, local_double),
+        "20 references", "codeLens main: multi-file reference count");
+    let recursive = offset_of(main_text, "pub func recursive(", 9);
+    check_text(inout t, lens_title(main_lenses, recursive), "1 reference",
+        "codeLens main: recursive self-call counted once");
+    let point = offset_of(main_text, "pub struct Point", 11);
+    check_text(inout t, lens_title(main_lenses, point), "4 references",
+        "codeLens main: struct reference count");
+    let holder = offset_of(main_text, "pub struct Holder", 11);
+    check_text(inout t, lens_title(main_lenses, holder), "2 references",
+        "codeLens main: cross-function struct reference count");
+    let mode = offset_of(main_text, "pub enum Mode", 9);
+    check_text(inout t, lens_title(main_lenses, mode), "0 references",
+        "codeLens main: enum reference count");
+
+    let geo_snapshot = workspace_source(state, 1, 0);
+    let geo_lenses = editornavigate.code_lenses(geo_snapshot,
+        option.Option[model.ResolvedProject].Some(resolved_value(state)),
+        state.typed);
+    check(inout t, lens_order_ok(geo_lenses),
+        "codeLens geo: deterministic order");
+    let area = offset_of(geo_text, "pub func area(", 9);
+    check_text(inout t, lens_title(geo_lenses, area), "5 references",
+        "codeLens geo: cross-module reference count");
+    let shape = offset_of(geo_text, "pub struct Shape", 11);
+    check_text(inout t, lens_title(geo_lenses, shape), "2 references",
+        "codeLens geo: cross-module struct reference count");
+    let axis = offset_of(geo_text, "pub enum Axis", 9);
+    check_text(inout t, lens_title(geo_lenses, axis), "3 references",
+        "codeLens geo: cross-module enum reference count");
+    let unused_geo = offset_of(geo_text, "pub func unused_geo(", 9);
+    check_text(inout t, lens_title(geo_lenses, unused_geo), "0 references",
+        "codeLens geo: zero reference count");
+    let test_geo = offset_of(geo_text, "pub func test_geo(", 9);
+    check_count(inout t, lens_count(geo_lenses, test_geo, "woozy.runTest"), 1,
+        "codeLens geo: Run test lens");
+
+    let empty_snapshot = source.snapshot(99, 99, 99, "empty.wz",
+        text.bytes(""));
+    check_count(inout t, vec.len(editornavigate.code_lenses(empty_snapshot,
+        option.Option[model.ResolvedProject].Some(resolved_value(state)),
+        state.typed)), 0, "codeLens empty document: empty array");
+}
+
+func test_prepare(t inout Test, state Workspace, main_text string) {
+    let qualified = offset_of(main_text, "geo.area(2, 3)", 4);
+    let qualified_node = prepare_at(inout t, state, 0, 0, qualified,
+        "prepare qualified call");
+    check_text(inout t, node_get(qualified_node).name, "area",
+        "prepare qualified call: name");
+    check_text(inout t, node_get(qualified_node).module, "module1",
+        "prepare qualified call: module");
+
+    let geo_text = workspace_text(state, 1, 0);
+    let decl = offset_of(geo_text, "pub func area(", 9);
+    let decl_node = prepare_at(inout t, state, 1, 0, decl,
+        "prepare declaration");
+    check_text(inout t, node_get(decl_node).name, "area",
+        "prepare declaration: name");
+    check_text(inout t, node_get(decl_node).module,
+        node_get(qualified_node).module,
+        "prepare declaration: same identity");
+
+    let direct = offset_of(main_text, "local_double(4)", 0);
+    let direct_node = prepare_at(inout t, state, 0, 0, direct,
+        "prepare direct call");
+    check_text(inout t, node_get(direct_node).name, "local_double",
+        "prepare direct call: name");
+    check_text(inout t, span_text(workspace_source(state, 0, 0),
+        node_get(direct_node).selection), "local_double",
+        "prepare direct call: selection span");
+
+    let app_shapes_text = workspace_text(state, 0, 1);
+    let other_call = offset_of(app_shapes_text, "other.area(5, 6)", 6);
+    let other_node = prepare_at(inout t, state, 0, 1, other_call,
+        "prepare other module call");
+    check_text(inout t, node_get(other_node).name, "area",
+        "prepare other module: name");
+    check_text(inout t, node_get(other_node).module, "module2",
+        "prepare other module: distinct module");
+    check(inout t, node_get(other_node).module !=
+        node_get(qualified_node).module,
+        "prepare other module: identity differs from geo.area");
+
+    let non_function = offset_of(main_text, "let total i32", 4);
+    check(inout t, !option.is_some(editornavigate.prepare_call_hierarchy(
+        workspace_source(state, 0, 0), non_function, resolved_value(state),
+        state.typed)), "prepare non-function: null");
+}
+
+func test_incoming(t inout Test, state Workspace, main_text string,
+                   geo_text string) {
+    let decl = offset_of(geo_text, "pub func area(", 9);
+    let node = node_get(prepare_at(inout t, state, 1, 0, decl,
+        "incoming target prepare"));
+    let calls = editornavigate.incoming_calls(resolved_value(state),
+        state.typed, node);
+    check_count(inout t, vec.len(calls), 4,
+        "incoming geo.area: caller functions grouped");
+    let names = call_names(calls);
+    check(inout t, has_name(names, "main"),
+        "incoming geo.area: main caller");
+    check(inout t, has_name(names, "shape_area"),
+        "incoming geo.area: shape_area caller");
+    check(inout t, has_name(names, "describe"),
+        "incoming geo.area: describe caller");
+    check(inout t, has_name(names, "test_geo"),
+        "incoming geo.area: test_geo caller");
+    check(inout t, !has_name(names, "shadow_caller"),
+        "incoming geo.area: shadowed local call not counted");
+    check(inout t, !has_name(names, "cross"),
+        "incoming geo.area: other.area not counted");
+    switch incoming_by_name(calls, "shape_area") {
+        case option.Option.Some(call): check_count(inout t,
+            vec.len(call.from_ranges), 1,
+            "incoming geo.area: shape_area one range");
+        case option.Option.None: {}
+    }
+    switch incoming_by_name(calls, "describe") {
+        case option.Option.Some(call): {
+            check_count(inout t, vec.len(call.from_ranges), 1,
+                "incoming geo.area: describe one range");
+            check(inout t, spans_sorted(call.from_ranges),
+                "incoming geo.area: describe ranges sorted");
+        }
+        case option.Option.None: check(inout t, false,
+            "incoming geo.area: describe present");
+    }
+    switch incoming_by_name(calls, "test_geo") {
+        case option.Option.Some(call): {
+            check_count(inout t, vec.len(call.from_ranges), 2,
+                "incoming geo.area: test_geo ranges aggregated");
+            check(inout t, spans_sorted(call.from_ranges),
+                "incoming geo.area: test_geo ranges sorted");
+        }
+        case option.Option.None: check(inout t, false,
+            "incoming geo.area: test_geo present");
+    }
+    switch incoming_by_name(calls, "main") {
+        case option.Option.Some(call): check_count(inout t,
+            vec.len(call.from_ranges), 1,
+            "incoming geo.area: main only qualified call");
+        case option.Option.None: {}
+    }
+    check(inout t, incoming_sorted(calls),
+        "incoming geo.area: deterministic caller order");
+
+    let recursive = offset_of(main_text, "pub func recursive(", 9);
+    let recursive_node = node_get(prepare_at(inout t, state, 0, 0, recursive,
+        "incoming recursive prepare"));
+    let recursive_calls = editornavigate.incoming_calls(resolved_value(state),
+        state.typed, recursive_node);
+    check_count(inout t, vec.len(recursive_calls), 1,
+        "incoming recursive: one caller");
+    switch incoming_by_name(recursive_calls, "recursive") {
+        case option.Option.Some(call): {
+            check_count(inout t, vec.len(call.from_ranges), 1,
+                "incoming recursive: one self-call range");
+        }
+        case option.Option.None: check(inout t, false,
+            "incoming recursive: self caller present");
+    }
+
+    let missing = editornavigate.lookup_call_hierarchy_node(
+        resolved_value(state), "missing", node.module, node.path,
+        i64(node.line), i64(node.character));
+    check(inout t, !option.is_some(missing),
+        "incoming stale item: lookup returns none");
+    check_count(inout t, vec.len(editornavigate.incoming_calls(
+        resolved_value(state), state.typed, node_get(missing))), 0,
+        "incoming invalid target: empty result");
+}
+
+func test_outgoing(t inout Test, state Workspace, main_text string,
+                   geo_text string) {
+    let nested = offset_of(main_text, "pub func nested(", 9);
+    let nested_node = node_get(prepare_at(inout t, state, 0, 0, nested,
+        "outgoing nested prepare"));
+    let calls = editornavigate.outgoing_calls(resolved_value(state),
+        state.typed, nested_node);
+    check_count(inout t, vec.len(calls), 1,
+        "outgoing nested: one callee group");
+    switch outgoing_by_name(calls, "local_double") {
+        case option.Option.Some(call): {
+            check_count(inout t, vec.len(call.from_ranges), 3,
+                "outgoing nested: if plus closure sites aggregated");
+            check(inout t, spans_sorted(call.from_ranges),
+                "outgoing nested: fromRanges sorted");
+        }
+        case option.Option.None: check(inout t, false,
+            "outgoing nested: local_double present");
+    }
+    check(inout t, outgoing_sorted(calls),
+        "outgoing nested: deterministic callee order");
+
+    let again = offset_of(main_text, "pub func local_double_again(", 9);
+    let again_node = node_get(prepare_at(inout t, state, 0, 0, again,
+        "outgoing local_double_again prepare"));
+    let again_calls = editornavigate.outgoing_calls(resolved_value(state),
+        state.typed, again_node);
+    check_count(inout t, vec.len(again_calls), 1,
+        "outgoing local_double_again: one callee group");
+    switch outgoing_by_name(again_calls, "local_double") {
+        case option.Option.Some(call): check_count(inout t,
+            vec.len(call.from_ranges), 2,
+            "outgoing local_double_again: two call sites");
+        case option.Option.None: {}
+    }
+
+    let describe = offset_of(geo_text, "pub func describe(", 9);
+    let describe_node = node_get(prepare_at(inout t, state, 1, 0, describe,
+        "outgoing describe prepare"));
+    let describe_calls = editornavigate.outgoing_calls(resolved_value(state),
+        state.typed, describe_node);
+    check_count(inout t, vec.len(describe_calls), 2,
+        "outgoing describe: cross-module callees");
+    let describe_names = outgoing_names(describe_calls);
+    check(inout t, has_name(describe_names, "area"),
+        "outgoing describe: area callee");
+    check(inout t, has_name(describe_names, "helper"),
+        "outgoing describe: helper callee");
+
+    let recursive = offset_of(main_text, "pub func recursive(", 9);
+    let recursive_node = node_get(prepare_at(inout t, state, 0, 0, recursive,
+        "outgoing recursive prepare"));
+    let recursive_calls = editornavigate.outgoing_calls(
+        resolved_value(state), state.typed, recursive_node);
+    check_count(inout t, vec.len(recursive_calls), 1,
+        "outgoing recursive: one self callee");
+    switch outgoing_by_name(recursive_calls, "recursive") {
+        case option.Option.Some(call): check_count(inout t,
+            vec.len(call.from_ranges), 1,
+            "outgoing recursive: one self-call range");
+        case option.Option.None: {}
+    }
+
+    let stale = editornavigate.lookup_call_hierarchy_node(
+        resolved_value(state), "missing", describe_node.module,
+        describe_node.path, i64(describe_node.line),
+        i64(describe_node.character));
+    check(inout t, !option.is_some(stale),
+        "outgoing stale item: lookup returns none");
+    check_count(inout t, vec.len(editornavigate.outgoing_calls(
+        resolved_value(state), state.typed, node_get(stale))), 0,
+        "outgoing invalid target: empty result");
+}
+
+func check_key_rejected(t inout Test, state Workspace, name string,
+                        module string, path string, line i64, character i64,
+                        label string) {
+    let target = editornavigate.lookup_call_hierarchy_node(
+        resolved_value(state), name, module, path, line, character);
+    check(inout t, !option.is_some(target), label + ": rejected");
+    let node = node_get(target);
+    check_count(inout t, vec.len(editornavigate.incoming_calls(
+        resolved_value(state), state.typed, node)), 0,
+        label + ": zero incoming");
+    check_count(inout t, vec.len(editornavigate.outgoing_calls(
+        resolved_value(state), state.typed, node)), 0,
+        label + ": zero outgoing");
+}
+
+func test_bad_keys(t inout Test, state Workspace, geo_text string) {
+    let decl = offset_of(geo_text, "pub func area(", 9);
+    let node = node_get(prepare_at(inout t, state, 1, 0, decl,
+        "bad key prepare"));
+    check_key_rejected(inout t, state, "", node.module, node.path,
+        i64(node.line), i64(node.character), "bad key empty name");
+    check_key_rejected(inout t, state, node.name, "", node.path,
+        i64(node.line), i64(node.character), "bad key empty module");
+    check_key_rejected(inout t, state, node.name, node.module, "",
+        i64(node.line), i64(node.character), "bad key empty path");
+    check_key_rejected(inout t, state, node.name, "module2", node.path,
+        i64(node.line), i64(node.character), "bad key wrong module");
+    check_key_rejected(inout t, state, node.name, node.module,
+        "module2/0.wz", i64(node.line), i64(node.character),
+        "bad key wrong path");
+    check_key_rejected(inout t, state, node.name, node.module, node.path,
+        -1, i64(node.character), "bad key negative line");
+    check_key_rejected(inout t, state, node.name, node.module, node.path,
+        i64(node.line), -1, "bad key negative character");
+    check_key_rejected(inout t, state, "missing", node.module, node.path,
+        i64(node.line), i64(node.character), "bad key unknown name");
+}
+
+func test_deleted_key(t inout Test, state Workspace, geo_text string) {
+    let decl = offset_of(geo_text, "pub func unused_geo(", 9);
+    let old = node_get(prepare_at(inout t, state, 1, 0, decl,
+        "deleted key prepare"));
+    let next = workspace_with(workspace_text(state, 0, 0),
+        workspace_text(state, 0, 1), geo_without_unused(),
+        workspace_text(state, 2, 0));
+    check(inout t, next.resolved.has_value,
+        "deleted key: edited workspace resolves");
+    check_key_rejected(inout t, next, old.name, old.module, old.path,
+        i64(old.line), i64(old.character), "deleted function");
+}
+
+func test_control_flow(t inout Test, state Workspace, main_text string) {
+    let controlled = offset_of(main_text, "pub func controlled(", 9);
+    let controlled_node = node_get(prepare_at(inout t, state, 0, 0,
+        controlled, "outgoing controlled prepare"));
+    let controlled_calls = editornavigate.outgoing_calls(
+        resolved_value(state), state.typed, controlled_node);
+    check_count(inout t, vec.len(controlled_calls), 1,
+        "outgoing controlled: one callee group");
+    switch outgoing_by_name(controlled_calls, "local_double") {
+        case option.Option.Some(call): {
+            check_count(inout t, vec.len(call.from_ranges), 8,
+                "outgoing controlled: if/else/switch/array/struct sites");
+            check(inout t, spans_sorted(call.from_ranges),
+                "outgoing controlled: ranges sorted");
+        }
+        case option.Option.None: check(inout t, false,
+            "outgoing controlled: local_double present");
+    }
+
+    let apply = offset_of(main_text, "pub func apply(", 9);
+    let apply_node = node_get(prepare_at(inout t, state, 0, 0, apply,
+        "outgoing apply prepare"));
+    let apply_calls = editornavigate.outgoing_calls(resolved_value(state),
+        state.typed, apply_node);
+    switch outgoing_by_name(apply_calls, "local_double") {
+        case option.Option.Some(call): check_count(inout t,
+            vec.len(call.from_ranges), 2,
+            "outgoing apply: nested call argument sites");
+        case option.Option.None: check(inout t, false,
+            "outgoing apply: local_double present");
+    }
+
+    let guarded = offset_of(main_text, "pub func guarded(", 9);
+    let guarded_node = node_get(prepare_at(inout t, state, 0, 0, guarded,
+        "outgoing guarded prepare"));
+    let guarded_calls = editornavigate.outgoing_calls(resolved_value(state),
+        state.typed, guarded_node);
+    check_count(inout t, vec.len(guarded_calls), 2,
+        "outgoing guarded: try/catch callee groups");
+    let guarded_names = outgoing_names(guarded_calls);
+    check(inout t, has_name(guarded_names, "risky"),
+        "outgoing guarded: try-body call");
+    switch outgoing_by_name(guarded_calls, "local_double") {
+        case option.Option.Some(call): check_count(inout t,
+            vec.len(call.from_ranges), 2,
+            "outgoing guarded: try and catch call sites");
+        case option.Option.None: {}
+    }
+
+    let value_caller = offset_of(main_text, "pub func value_caller(", 9);
+    let value_caller_node = node_get(prepare_at(inout t, state, 0, 0,
+        value_caller, "outgoing value_caller prepare"));
+    let value_calls = editornavigate.outgoing_calls(resolved_value(state),
+        state.typed, value_caller_node);
+    check_count(inout t, vec.len(value_calls), 2,
+        "outgoing value_caller: nested value/value_local groups");
+    check(inout t, has_name(outgoing_names(value_calls), "value"),
+        "outgoing value_caller: top-level value callee");
+    check(inout t, has_name(outgoing_names(value_calls), "value_local"),
+        "outgoing value_caller: value_local callee");
+}
+
+func test_live_buffer(t inout Test, state Workspace, main_text string,
+                      geo_text string) {
+    let decl = offset_of(geo_text, "pub func area(", 9);
+    let old_node = node_get(prepare_at(inout t, state, 1, 0, decl,
+        "didChange prepare"));
+    let main_decl = offset_of(main_text, "pub func main(", 9);
+    let old_main = node_get(prepare_at(inout t, state, 0, 0, main_decl,
+        "didChange prepare main"));
+    let updated = "// shifted header line 1\n// shifted header line 2\n" +
+        main_text + "\n" +
+        "pub func late() i32 {\n" +
+        "    return geo.area(7, 8);\n" +
+        "}\n";
+    let next = workspace(updated);
+    check(inout t, next.resolved.has_value,
+        "didChange: updated workspace resolves");
+    let shifted_main = editornavigate.lookup_call_hierarchy_node(
+        resolved_value(next), old_main.name, old_main.module, old_main.path,
+        i64(old_main.line), i64(old_main.character));
+    check(inout t, option.is_some(shifted_main),
+        "didChange: old key still resolves after target function shifts down 2 lines");
+    if option.is_some(shifted_main) {
+        check_count(inout t, usize(node_get(shifted_main).line),
+            usize(old_main.line + 2),
+            "didChange: resolved target reflects shifted line number");
+    }
+    let found = editornavigate.lookup_call_hierarchy_node(
+        resolved_value(next), old_node.name, old_node.module, old_node.path,
+        i64(old_node.line), i64(old_node.character));
+    check(inout t, option.is_some(found),
+        "didChange: stale item identity re-resolves");
+    let calls = editornavigate.incoming_calls(resolved_value(next),
+        next.typed, node_get(found));
+    let names = call_names(calls);
+    check(inout t, has_name(names, "late"),
+        "didChange: new caller visible after edit");
+    switch incoming_by_name(calls, "late") {
+        case option.Option.Some(call): check_count(inout t,
+            vec.len(call.from_ranges), 1,
+            "didChange: new caller has one range");
+        case option.Option.None: {}
+    }
+    let lens_snapshot = workspace_source(next, 0, 0);
+    let lenses = editornavigate.code_lenses(lens_snapshot,
+        option.Option[model.ResolvedProject].Some(resolved_value(next)),
+        next.typed);
+    let late_position = offset_of(updated, "pub func late(", 9);
+    check(inout t, lens_title(lenses, late_position) != "",
+        "didChange: codeLens sees updated buffer");
+}
+
+func run_tests(t inout Test, state Workspace) {
+    let main_text = workspace_text(state, 0, 0);
+    let geo_text = workspace_text(state, 1, 0);
+    check(inout t, state.resolved.has_value, "workspace: resolves");
+    check(inout t, !has_failure_diagnostics(state.resolved),
+        "workspace: no resolver diagnostics");
+    check(inout t, option.is_some(state.typed),
+        "workspace: real typed HIR available");
+    test_highlights(inout t, state, main_text, 0, 0);
+    test_code_lens(inout t, state, main_text, geo_text);
+    test_prepare(inout t, state, main_text);
+    test_incoming(inout t, state, main_text, geo_text);
+    test_outgoing(inout t, state, main_text, geo_text);
+    test_control_flow(inout t, state, main_text);
+    test_bad_keys(inout t, state, geo_text);
+    test_deleted_key(inout t, state, geo_text);
+    test_live_buffer(inout t, state, main_text, geo_text);
+}
+
+func report(t Test) {
+    try {
+        let ignored = os.write_all_text(os.stdout(),
+            "editor-lsp-hierarchy-test checks\n" +
+            strconv.format_u64(u64(t.checks)) + "\n" +
+            "editor-lsp-hierarchy-test failures\n" +
+            strconv.format_u64(u64(t.failures)) + "\n");
+        for failure in t.failed {
+            let ignored_failure = os.write_all_text(os.stdout(),
+                "FAIL\t" + failure + "\n");
+        }
+    } catch problem os.Error {}
+}
+
+pub func main() i32 throws os.Error {
+    var t = Test(checks: 0, failures: 0, failed: vec.empty[string]());
+    let state = workspace(main_source());
+    run_tests(inout t, state);
+    report(t);
+    if t.failures != 0 { return 1; }
+    return 0;
+}

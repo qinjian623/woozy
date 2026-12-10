@@ -1,0 +1,14 @@
+schema_version = 1
+
+[package]
+name = "editor_lsp_hierarchy_tests"
+source_root = "src"
+entry = "app"
+
+[build]
+backend = "native"
+word_bits = 64
+
+[dependencies.compiler]
+kind = "source"
+path = "../.."

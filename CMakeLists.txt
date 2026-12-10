@@ -246,6 +246,16 @@ if(BUILD_TESTING)
         --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
         --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(selfhost.project_lint.native-o${opt} PROPERTIES TIMEOUT 240)
+      add_test(NAME selfhost.editor_lsp_hierarchy.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_hierarchy/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.editor_lsp_hierarchy.native-o${opt} PROPERTIES TIMEOUT 240)
+      add_test(NAME selfhost.project_pack.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_pack/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.project_pack.native-o${opt} PROPERTIES TIMEOUT 240)
     endforeach()
     add_test(NAME selfhost.project_test_runner.native COMMAND "${LANG_TEST_PYTHON}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_test_runner/run.py"

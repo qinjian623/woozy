@@ -2,6 +2,7 @@ package cli;
 import "app/wzcc/lint" as lint;
 import "app/wzcc/projectbench" as projectbench;
 import "app/wzcc/projectdeps" as projectdeps;
+import "app/wzcc/projectpack" as projectpack;
 import "std/strconv" as strconv;
 import "std/text" as text;
 import "std/vec" as vec;
@@ -14,6 +15,7 @@ pub struct Options {
     pub format_check bool;
     pub format_write bool;
     pub lock_check bool;
+    pub check_lock bool;
     pub package_objects bool;
     pub source_make bool;
     pub jobs usize;
@@ -42,6 +44,11 @@ pub struct Options {
     pub deny_warnings bool;
     pub rules Vec[string];
     pub ignore_rules Vec[string];
+    pub archive string;
+    pub manifest_out string;
+    pub include_hidden bool;
+    pub sha256 string;
+    pub verify_manifest string;
 }
 
 func not_flag(value string) bool { return text.len(value) > 0 && value[0] != 45; }
@@ -68,15 +75,16 @@ func decimal(value string) bool {
 
 pub func arguments(args Vec[string]) Options {
     var options = Options(valid: false,
-        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, bench, deps, lock, fmt, doc, init, lint, lsp or capabilities",
-        command: "", syntax: false, format_check: false, format_write: false, lock_check: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
+        error: "E_DRIVER_ARGUMENT: expected --help, --version, check, build, test, bench, deps, lock, fmt, doc, init, lint, lsp, pack, verify or capabilities",
+        command: "", syntax: false, format_check: false, format_write: false, lock_check: false, check_lock: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
         cache_directory: "", json: false,
         path: "", paths: vec.empty[string](), project: "", output: "", opt: "", debug_info: false, target: "", backend: "",
         filter: "", list_only: false, samples: 0, warmup_ms: 0, measure_ms: 0,
         init_name: "", init_lib: false,
         depth: 0, depth_seen: false, duplicates: false, stdlib: false,
         deny_warnings: false, rules: vec.empty[string](),
-        ignore_rules: vec.empty[string]());
+        ignore_rules: vec.empty[string](), archive: "", manifest_out: "",
+        include_hidden: false, sha256: "", verify_manifest: "");
     if vec.len(args) < 2 { return options; }
     options.command = args[1];
     if options.command == "--help" || options.command == "--version" {
@@ -116,6 +124,32 @@ pub func arguments(args Vec[string]) Options {
         options.valid = true;
         return options;
     }
+    if options.command == "pack" {
+        // The archive argument parser lives in app/wzcc/projectpack so the
+        // exact duplicate/unknown-flag rejections are testable without the
+        // whole driver.
+        let parsed = projectpack.parse_pack_arguments(args);
+        options.error = parsed.error;
+        if !parsed.valid { return options; }
+        options.project = parsed.project;
+        options.output = parsed.output;
+        options.manifest_out = parsed.manifest_out;
+        options.include_hidden = parsed.include_hidden;
+        options.json = parsed.json;
+        options.valid = true;
+        return options;
+    }
+    if options.command == "verify" {
+        let parsed = projectpack.parse_verify_arguments(args);
+        options.error = parsed.error;
+        if !parsed.valid { return options; }
+        options.archive = parsed.archive;
+        options.sha256 = parsed.sha256;
+        options.verify_manifest = parsed.manifest;
+        options.json = parsed.json;
+        options.valid = true;
+        return options;
+    }
     if options.command == "deps" {
         // The dependency inspector parser lives in app/wzcc/projectdeps so the
         // exact duplicate/range/unknown-flag rejections are testable without
@@ -128,6 +162,7 @@ pub func arguments(args Vec[string]) Options {
         options.depth_seen = parsed.has_max_depth;
         options.duplicates = parsed.duplicates;
         options.stdlib = parsed.stdlib;
+        options.lock_check = parsed.check_lock;
         options.check_lock = parsed.check_lock;
         options.json = parsed.json;
         options.valid = true;

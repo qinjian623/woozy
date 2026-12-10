@@ -1038,3 +1038,637 @@ func selection_range_query(service Service, id json.Value,
     }
     return respond(service.output, id, "result", json_array(values));
 }
+
+// ---------------------------------------------------------------------------
+// document highlight / code lens / call hierarchy
+
+struct HierarchyView {
+    has bool;
+    snapshot model.Source;
+    sources Vec[model.Source];
+    resolved option.Option[model.ResolvedProject];
+    typed option.Option[hir.HirModule];
+}
+
+func hierarchy_empty_view() HierarchyView {
+    return HierarchyView(has: false,
+        snapshot: source.snapshot(1, 1, 1, "", vec.empty[u8]()),
+        sources: vec.empty[model.Source](),
+        resolved: option.Option[model.ResolvedProject].None,
+        typed: option.Option[hir.HirModule].None);
+}
+
+func hierarchy_view(service Service, document Document)
+    HierarchyView throws os.Error {
+    var result = hierarchy_empty_view();
+    let slot = slot_index(service, work_key(document));
+    if slot >= vec.len(service.slots) { return result; }
+    let view_option = wait_for_view(service, slot);
+    if service.failed[0] { return result; }
+    switch view_option {
+        case option.Option.None: {}
+        case option.Option.Some(view): {
+            if view.generation != service.slots[slot].work.generation {
+                return result;
+            }
+            result.has = true;
+            result.sources = view.analysis.sources;
+            result.resolved = view.analysis.resolved;
+            result.typed = view.analysis.typed;
+            result.snapshot = source_for_document(document);
+            switch snapshot_for_path(view.analysis.sources,
+                                     document.filename) {
+                case option.Option.Some(snapshot): {
+                    result.snapshot = snapshot;
+                }
+                case option.Option.None: {}
+            }
+        }
+    }
+    return result;
+}
+
+// Incoming/outgoing requests identify their target by a CallHierarchyItem that
+// may come from an earlier analysis.  Prefer the project that owns the item's
+// URI; otherwise use the newest installed project.
+func hierarchy_view_for_uri(service Service, uri string)
+    HierarchyView throws os.Error {
+    switch find_document(service.documents, uri) {
+        case option.Option.Some(index): {
+            return hierarchy_view(service, service.documents[index]);
+        }
+        case option.Option.None: {}
+    }
+    for var index usize = 0; index < vec.len(service.slots); index += 1 {
+        if !service.slots[index].pending { continue; }
+        switch wait_for_view(service, index) {
+            case option.Option.Some(view): {
+                if view.generation == service.slots[index].work.generation {
+                    return hierarchy_installed(view);
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    for slot in service.slots {
+        switch slot.view {
+            case option.Option.Some(view): {
+                if view.generation == slot.work.generation {
+                    return hierarchy_installed(view);
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return hierarchy_empty_view();
+}
+
+func hierarchy_installed(view View) HierarchyView {
+    var snapshot = source.snapshot(1, 1, 1, "", vec.empty[u8]());
+    if vec.len(view.analysis.sources) != 0 {
+        snapshot = view.analysis.sources[0];
+    }
+    return HierarchyView(has: true, snapshot: snapshot,
+        sources: view.analysis.sources, resolved: view.analysis.resolved,
+        typed: view.analysis.typed);
+}
+
+func hierarchy_source(service Service, sources Vec[model.Source],
+                      fallback model.Source, id u64)
+    option.Option[model.Source] {
+    let ignored = service;
+    for snapshot in sources {
+        if snapshot.id == id {
+            return option.Option[model.Source].Some(snapshot);
+        }
+    }
+    if fallback.id == id && fallback.valid {
+        return option.Option[model.Source].Some(fallback);
+    }
+    return option.Option[model.Source].None;
+}
+
+func hierarchy_span_range(service Service, sources Vec[model.Source],
+                          fallback model.Source, span model.Span)
+    json.Value {
+    switch hierarchy_source(service, sources, fallback, span.snapshot) {
+        case option.Option.None: return json_null();
+        case option.Option.Some(snapshot): return span_range(snapshot, span);
+    }
+}
+
+func hierarchy_node_json(service Service, view HierarchyView,
+                         node editornavigate.CallHierarchyNode)
+    json.Value {
+    switch hierarchy_source(service, view.sources, view.snapshot,
+                            node.decl_snapshot) {
+        case option.Option.None: return json_null();
+        case option.Option.Some(snapshot): {
+            let uri = snapshot_uri(service, snapshot);
+            if uri == "" { return json_null(); }
+            let range = span_range(snapshot, node.range);
+            let selection = span_range(snapshot, node.selection);
+            switch range {
+                case json.Value.Null: return json_null();
+                case _: {}
+            }
+            switch selection {
+                case json.Value.Null: return json_null();
+                case _: {}
+            }
+            let data = vec.empty[json.Member]();
+            vec.push(data, member("uri", json_string(uri)));
+            vec.push(data, member("name", json_string(node.name)));
+            vec.push(data, member("module", json_string(node.module)));
+            vec.push(data, member("decl_index",
+                json_number(strconv.format_u64(u64(node.symbol)))));
+            vec.push(data, member("line",
+                json_number(strconv.format_u64(node.line))));
+            vec.push(data, member("character",
+                json_number(strconv.format_u64(node.character))));
+            let out = vec.empty[json.Member]();
+            vec.push(out, member("name", json_string(node.name)));
+            vec.push(out, member("kind",
+                json_number(strconv.format_i64(
+                    i64(editornavigate.HIERARCHY_FUNCTION_KIND)))));
+            vec.push(out, member("detail", json_string(node.detail)));
+            vec.push(out, member("uri", json_string(uri)));
+            vec.push(out, member("range", range));
+            vec.push(out, member("selectionRange", selection));
+            vec.push(out, member("data", json_object(data)));
+            return json_object(out);
+        }
+    }
+}
+
+func document_highlight_query(service Service, id json.Value,
+                              params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let position = field_or_null(params, "position");
+    let line = option.unwrap_or(field_integer(position, "line"), -1);
+    let character = option.unwrap_or(field_integer(position, "character"), -1);
+    if line < 0 || character < 0 {
+        return respond_error(service.output, id, -32602,
+            "Expected a valid position");
+    }
+    var result = json_null();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let view = hierarchy_view(service, service.documents[index]);
+            if service.failed[0] {
+                return respond_error(service.output, id, -32603,
+                    "Language server checks failed");
+            }
+            switch view.resolved {
+                case option.Option.Some(resolved): {
+                    switch position_byte(view.snapshot, u64(line),
+                                         u64(character)) {
+                        case option.Option.None: {}
+                        case option.Option.Some(byte): {
+                            switch editornavigate.document_highlights(
+                                view.snapshot, byte,
+                                option.Option[model.ResolvedProject].Some(
+                                    resolved), view.typed) {
+                                case option.Option.None: {}
+                                case option.Option.Some(items): {
+                                    let values = vec.empty[json.Value]();
+                                    for item in items {
+                                        let range = span_range(view.snapshot,
+                                            item.span);
+                                        switch range {
+                                            case json.Value.Null: {}
+                                            case _: {
+                                                vec.push(values, json_object([
+                                                    member("range", range),
+                                                    member("kind",
+                                                        json_number(
+                                                            strconv.format_u64(
+                                                                u64(item.kind))))]));
+                                            }
+                                        }
+                                    }
+                                    result = json_array(values);
+                                }
+                            }
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+    }
+    return respond(service.output, id, "result", result);
+}
+
+func code_lens_json(service Service, view HierarchyView, uri string,
+                    item editornavigate.CodeLensItem) json.Value {
+    let range = span_range(view.snapshot, item.span);
+    switch range {
+        case json.Value.Null: return json_null();
+        case _: {}
+    }
+    let command = vec.empty[json.Member]();
+    vec.push(command, member("title", json_string(item.title)));
+    vec.push(command, member("command", json_string(item.command)));
+    if item.has_arguments {
+        let arguments = vec.empty[json.Value]();
+        vec.push(arguments, json_string(uri));
+        vec.push(arguments, position_json(buffer_position(view.snapshot,
+            item.span.begin_byte)));
+        vec.push(command, member("arguments", json_array(arguments)));
+    }
+    let out = vec.empty[json.Member]();
+    vec.push(out, member("range", range));
+    vec.push(out, member("command", json_object(command)));
+    return json_object(out);
+}
+
+func code_lens_query(service Service, id json.Value, params json.Value)
+    bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let items = vec.empty[json.Value]();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let view = hierarchy_view(service, service.documents[index]);
+            if service.failed[0] {
+                return respond_error(service.output, id, -32603,
+                    "Language server checks failed");
+            }
+            for item in editornavigate.code_lenses(view.snapshot,
+                view.resolved, view.typed) {
+                let value = code_lens_json(service, view, uri, item);
+                switch value {
+                    case json.Value.Null: {}
+                    case _: vec.push(items, value);
+                }
+            }
+        }
+    }
+    return respond(service.output, id, "result", json_array(items));
+}
+
+func prepare_call_hierarchy_query(service Service, id json.Value,
+                                  params json.Value) bool throws os.Error {
+    var uri = "";
+    switch document_uri(params) {
+        case option.Option.Some(value): uri = value;
+        case option.Option.None:
+            return respond_error(service.output, id, -32602,
+                "Expected a text document URI");
+    }
+    let position = field_or_null(params, "position");
+    let line = option.unwrap_or(field_integer(position, "line"), -1);
+    let character = option.unwrap_or(field_integer(position, "character"), -1);
+    if line < 0 || character < 0 {
+        return respond_error(service.output, id, -32602,
+            "Expected a valid position");
+    }
+    var result = json_null();
+    switch find_document(service.documents, uri) {
+        case option.Option.None: {}
+        case option.Option.Some(index): {
+            let view = hierarchy_view(service, service.documents[index]);
+            if service.failed[0] {
+                return respond_error(service.output, id, -32603,
+                    "Language server checks failed");
+            }
+            switch view.resolved {
+                case option.Option.Some(resolved): {
+                    switch position_byte(view.snapshot, u64(line),
+                                         u64(character)) {
+                        case option.Option.None: {}
+                        case option.Option.Some(byte): {
+                            switch editornavigate.prepare_call_hierarchy(
+                                view.snapshot, byte, resolved, view.typed) {
+                                case option.Option.None: {}
+                                case option.Option.Some(node): {
+                                    let item = hierarchy_node_json(service,
+                                        view, node);
+                                    switch item {
+                                        case json.Value.Null: {}
+                                        case _: {
+                                            result = json_array([item]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+    }
+    return respond(service.output, id, "result", result);
+}
+
+struct HierarchyKey {
+    uri string;
+    path string;
+    name string;
+    module string;
+    line i64;
+    character i64;
+}
+
+struct HierarchyPos {
+    line i64;
+    character i64;
+}
+
+struct HierarchyRange {
+    start HierarchyPos;
+    end HierarchyPos;
+}
+
+func hierarchy_is_object(value json.Value) bool {
+    switch value {
+        case json.Value.Object(_): return true;
+        case _: return false;
+    }
+}
+
+func hierarchy_pos_le(left HierarchyPos, right HierarchyPos) bool {
+    if left.line != right.line { return left.line < right.line; }
+    return left.character <= right.character;
+}
+
+func hierarchy_parse_pos(value json.Value) option.Option[HierarchyPos] {
+    if !hierarchy_is_object(value) {
+        return option.Option[HierarchyPos].None;
+    }
+    var line = i64(-1);
+    switch field_integer(value, "line") {
+        case option.Option.Some(v): {
+            if v < 0 { return option.Option[HierarchyPos].None; }
+            line = v;
+        }
+        case option.Option.None: return option.Option[HierarchyPos].None;
+    }
+    var character = i64(-1);
+    switch field_integer(value, "character") {
+        case option.Option.Some(v): {
+            if v < 0 { return option.Option[HierarchyPos].None; }
+            character = v;
+        }
+        case option.Option.None: return option.Option[HierarchyPos].None;
+    }
+    return option.Option[HierarchyPos].Some(
+        HierarchyPos(line: line, character: character));
+}
+
+func hierarchy_parse_range(value json.Value) option.Option[HierarchyRange] {
+    if !hierarchy_is_object(value) {
+        return option.Option[HierarchyRange].None;
+    }
+    var start = HierarchyPos(line: -1, character: -1);
+    switch hierarchy_parse_pos(field_or_null(value, "start")) {
+        case option.Option.Some(v): start = v;
+        case option.Option.None: return option.Option[HierarchyRange].None;
+    }
+    var end = HierarchyPos(line: -1, character: -1);
+    switch hierarchy_parse_pos(field_or_null(value, "end")) {
+        case option.Option.Some(v): end = v;
+        case option.Option.None: return option.Option[HierarchyRange].None;
+    }
+    if !hierarchy_pos_le(start, end) {
+        return option.Option[HierarchyRange].None;
+    }
+    return option.Option[HierarchyRange].Some(
+        HierarchyRange(start: start, end: end));
+}
+
+// Incoming/outgoing requests identify their target by a CallHierarchyItem.
+// Every identity field must be present, correctly typed, non-empty and
+// internally consistent; an item that only carries a name is rejected instead
+// of being guessed against the workspace.
+func hierarchy_key(params json.Value)
+    option.Option[HierarchyKey] {
+    let item = field_or_null(params, "item");
+    if !hierarchy_is_object(item) {
+        return option.Option[HierarchyKey].None;
+    }
+    var full_range = HierarchyRange(
+        start: HierarchyPos(line: -1, character: -1),
+        end: HierarchyPos(line: -1, character: -1));
+    switch hierarchy_parse_range(field_or_null(item, "range")) {
+        case option.Option.Some(v): full_range = v;
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    var sel_range = HierarchyRange(
+        start: HierarchyPos(line: -1, character: -1),
+        end: HierarchyPos(line: -1, character: -1));
+    switch hierarchy_parse_range(field_or_null(item, "selectionRange")) {
+        case option.Option.Some(v): sel_range = v;
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    if !hierarchy_pos_le(full_range.start, sel_range.start) ||
+       !hierarchy_pos_le(sel_range.end, full_range.end) {
+        return option.Option[HierarchyKey].None;
+    }
+    var name = "";
+    switch field_string(item, "name") {
+        case option.Option.Some(value): {
+            if value == "" { return option.Option[HierarchyKey].None; }
+            name = value;
+        }
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    var uri = "";
+    switch field_string(item, "uri") {
+        case option.Option.Some(value): {
+            if value == "" { return option.Option[HierarchyKey].None; }
+            uri = value;
+        }
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    let path = file_path(uri);
+    if path == "" { return option.Option[HierarchyKey].None; }
+    let data = field_or_null(item, "data");
+    if !hierarchy_is_object(data) {
+        return option.Option[HierarchyKey].None;
+    }
+    var data_uri = "";
+    switch field_string(data, "uri") {
+        case option.Option.Some(value): {
+            if value == "" || value != uri {
+                return option.Option[HierarchyKey].None;
+            }
+            data_uri = value;
+        }
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    var data_name = "";
+    switch field_string(data, "name") {
+        case option.Option.Some(value): {
+            if value == "" || value != name {
+                return option.Option[HierarchyKey].None;
+            }
+            data_name = value;
+        }
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    var module = "";
+    switch field_string(data, "module") {
+        case option.Option.Some(value): {
+            if value == "" { return option.Option[HierarchyKey].None; }
+            module = value;
+        }
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    var line = i64(-1);
+    switch field_integer(data, "line") {
+        case option.Option.Some(value): {
+            if value < 0 { return option.Option[HierarchyKey].None; }
+            line = value;
+        }
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    var character = i64(-1);
+    switch field_integer(data, "character") {
+        case option.Option.Some(value): {
+            if value < 0 { return option.Option[HierarchyKey].None; }
+            character = value;
+        }
+        case option.Option.None: return option.Option[HierarchyKey].None;
+    }
+    let ignored_uri = data_uri;
+    let ignored_name = data_name;
+    return option.Option[HierarchyKey].Some(HierarchyKey(uri: uri, path: path,
+        name: name, module: module, line: line, character: character));
+}
+
+func hierarchy_target(service Service, key HierarchyKey)
+    option.Option[editornavigate.CallHierarchyNode] {
+    let view = hierarchy_view_for_uri(service, key.uri);
+    switch view.resolved {
+        case option.Option.None:
+            return option.Option[editornavigate.CallHierarchyNode].None;
+        case option.Option.Some(resolved): {
+            return editornavigate.lookup_call_hierarchy_node(resolved,
+                key.name, key.module, key.path, key.line, key.character);
+        }
+    }
+}
+
+func incoming_calls_query(service Service, id json.Value, params json.Value)
+    bool throws os.Error {
+    let values = vec.empty[json.Value]();
+    let key_option = hierarchy_key(params);
+    if !option.is_some(key_option) {
+        return respond(service.output, id, "result", json_array(values));
+    }
+    var key = HierarchyKey(uri: "", path: "", name: "", module: "",
+        line: -1, character: -1);
+    switch key_option {
+        case option.Option.Some(value): key = value;
+        case option.Option.None: {}
+    }
+    switch hierarchy_target(service, key) {
+        case option.Option.None: {}
+        case option.Option.Some(target): {
+            let view = hierarchy_view_for_uri(service, key.uri);
+            switch view.resolved {
+                case option.Option.Some(resolved): {
+                    for call in editornavigate.incoming_calls(resolved,
+                        view.typed, target) {
+                        let from = hierarchy_node_json(service, view,
+                            call.caller);
+                        switch from {
+                            case json.Value.Null: {}
+                            case _: {
+                                let ranges = vec.empty[json.Value]();
+                                for span in call.from_ranges {
+                                    let range = hierarchy_span_range(service,
+                                        view.sources, view.snapshot, span);
+                                    switch range {
+                                        case json.Value.Null: {}
+                                        case _: vec.push(ranges, range);
+                                    }
+                                }
+                                vec.push(values, json_object([
+                                    member("from", from),
+                                    member("fromRanges",
+                                        json_array(ranges))]));
+                            }
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+    }
+    if service.failed[0] {
+        return respond_error(service.output, id, -32603,
+            "Language server checks failed");
+    }
+    return respond(service.output, id, "result", json_array(values));
+}
+
+func outgoing_calls_query(service Service, id json.Value, params json.Value)
+    bool throws os.Error {
+    let values = vec.empty[json.Value]();
+    let key_option = hierarchy_key(params);
+    if !option.is_some(key_option) {
+        return respond(service.output, id, "result", json_array(values));
+    }
+    var key = HierarchyKey(uri: "", path: "", name: "", module: "",
+        line: -1, character: -1);
+    switch key_option {
+        case option.Option.Some(value): key = value;
+        case option.Option.None: {}
+    }
+    switch hierarchy_target(service, key) {
+        case option.Option.None: {}
+        case option.Option.Some(target): {
+            let view = hierarchy_view_for_uri(service, key.uri);
+            switch view.resolved {
+                case option.Option.Some(resolved): {
+                    for call in editornavigate.outgoing_calls(resolved,
+                        view.typed, target) {
+                        let to = hierarchy_node_json(service, view,
+                            call.callee);
+                        switch to {
+                            case json.Value.Null: {}
+                            case _: {
+                                let ranges = vec.empty[json.Value]();
+                                for span in call.from_ranges {
+                                    let range = hierarchy_span_range(service,
+                                        view.sources, view.snapshot, span);
+                                    switch range {
+                                        case json.Value.Null: {}
+                                        case _: vec.push(ranges, range);
+                                    }
+                                }
+                                vec.push(values, json_object([
+                                    member("to", to),
+                                    member("fromRanges",
+                                        json_array(ranges))]));
+                            }
+                        }
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+    }
+    if service.failed[0] {
+        return respond_error(service.output, id, -32603,
+            "Language server checks failed");
+    }
+    return respond(service.output, id, "result", json_array(values));
+}

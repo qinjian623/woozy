@@ -93,6 +93,12 @@ func initialize_result() json.Value {
     vec.push(capabilities, member("foldingRangeProvider", json_bool(true)));
     vec.push(capabilities,
         member("selectionRangeProvider", json_bool(true)));
+    vec.push(capabilities,
+        member("documentHighlightProvider", json_bool(true)));
+    vec.push(capabilities, member("codeLensProvider",
+        json_object([member("resolveProvider", json_bool(false))])));
+    vec.push(capabilities,
+        member("callHierarchyProvider", json_bool(true)));
     vec.push(capabilities, member("codeActionProvider",
         json_object([member("codeActionKinds",
             json_array([json_string("quickfix"),
@@ -548,6 +554,36 @@ func handle_message(service Service,
                                               field_or_null(message, "params")) {
                         return terminate(state, 1);
                     }
+                } else if method == "textDocument/documentHighlight" {
+                    if !document_highlight_query(service, id,
+                                                 field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "textDocument/codeLens" {
+                    if !code_lens_query(service, id,
+                                        field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "textDocument/prepareCallHierarchy" {
+                    if !prepare_call_hierarchy_query(service, id,
+                            field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "callHierarchy/incomingCalls" {
+                    if !incoming_calls_query(service, id,
+                            field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
+                } else if method == "callHierarchy/outgoingCalls" {
+                    if !outgoing_calls_query(service, id,
+                            field_or_null(message, "params")) {
+                        return terminate(state, 1);
+                    }
+                    if service.failed[0] { return terminate(state, 1); }
                 } else if !respond_error(output, id, -32601,
                                          "Method not found") {
                     return terminate(state, 1);

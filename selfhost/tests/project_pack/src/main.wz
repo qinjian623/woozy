@@ -1,0 +1,836 @@
+// Standalone tests for the pure app/wzcc/projectpack engine.
+//
+// Every check uses the real packer/verifier.  The suite covers deterministic
+// packing across input permutations, round-trip verification, external hash
+// and manifest checks, tampered gzip/tar/payload bytes, missing and extra
+// files, symlink entries, Tar-Slip paths, reserved and duplicate paths,
+// metadata validation, the directory exclusion helper and both CLI argument
+// parsers.  The final line is a JSON envelope containing one real archive in
+// hex so run.py can unpack it with Python's tarfile and verify every byte
+// independently.
+package app;
+
+import "compiler/wzcc/projectpack" as projectpack;
+import "std/compress" as compress;
+import "std/crypto" as crypto;
+import "std/hex" as hex;
+import "std/io" as io;
+import "std/json" as json;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/tar" as tar;
+import "std/text" as text;
+import "std/vec" as vec;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+struct PackOutcome {
+    ok bool;
+    result projectpack.PackResult;
+    error string;
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func empty_result() projectpack.PackResult {
+    return projectpack.PackResult(archive_bytes: vec.empty[u8](),
+        archive_sha256: "", manifest_json: "", root_prefix: "",
+        file_count: 0, total_bytes: 0);
+}
+
+func try_pack(meta projectpack.PackMetadata,
+              files Vec[projectpack.PackFile]) PackOutcome {
+    var outcome = PackOutcome(ok: false, result: empty_result(), error: "");
+    try {
+        outcome.result = projectpack.pack_files(meta, files);
+        outcome.ok = true;
+    } catch error projectpack.PackError {
+        outcome.error = projectpack.pack_error_text(error);
+    }
+    return outcome;
+}
+
+func bytes_equal(left Vec[u8], right Vec[u8]) bool {
+    if vec.len(left) != vec.len(right) { return false; }
+    for var index usize = 0; index < vec.len(left); index += 1 {
+        if left[index] != right[index] { return false; }
+    }
+    return true;
+}
+
+func copy_bytes(data Vec[u8]) Vec[u8] {
+    let out = vec.empty[u8]();
+    for byte in data { vec.push(out, byte); }
+    return out;
+}
+
+func blob_bytes() Vec[u8] {
+    let out = vec.empty[u8]();
+    for value in [u8(0), 1, 2, 3, 254, 255, 0, 127, 128, 10, 13, 9] {
+        vec.push(out, value);
+    }
+    return out;
+}
+
+func sample_files() Vec[projectpack.PackFile] {
+    let files = vec.empty[projectpack.PackFile]();
+    vec.push(files, projectpack.PackFile(path: "README.md",
+        data: text.bytes("# project pack sample\n"), executable: false));
+    vec.push(files, projectpack.PackFile(path: "bin/tool",
+        data: text.bytes("#!/bin/sh\nprintf 'tool\\n'\n"),
+        executable: true));
+    vec.push(files, projectpack.PackFile(path: "data/blob.bin",
+        data: blob_bytes(), executable: false));
+    vec.push(files, projectpack.PackFile(path: "empty.txt",
+        data: vec.empty[u8](), executable: false));
+    vec.push(files, projectpack.PackFile(path: "src/main.wz",
+        data: text.bytes("package app;\nfunc main() i32 { return 0; }\n"),
+        executable: false));
+    return files;
+}
+
+func one_file(path string, data string) Vec[projectpack.PackFile] {
+    let files = vec.empty[projectpack.PackFile]();
+    vec.push(files, projectpack.PackFile(path: path,
+        data: text.bytes(data), executable: false));
+    return files;
+}
+
+func reversed_files(files Vec[projectpack.PackFile])
+    Vec[projectpack.PackFile] {
+    let out = vec.empty[projectpack.PackFile]();
+    for var index usize = 0; index < vec.len(files); index += 1 {
+        vec.push(out, files[vec.len(files) - 1 - index]);
+    }
+    return out;
+}
+
+func rotated_files(files Vec[projectpack.PackFile], shift usize)
+    Vec[projectpack.PackFile] {
+    let out = vec.empty[projectpack.PackFile]();
+    let length = vec.len(files);
+    if length == 0 { return out; }
+    for var index usize = 0; index < length; index += 1 {
+        vec.push(out, files[(index + shift) % length]);
+    }
+    return out;
+}
+
+func field_value(document json.Value, name string) option.Option[json.Value] {
+    return json.field(document, name);
+}
+
+func field_string(document json.Value, name string) string {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.String(item): return item;
+                default: return "";
+            }
+        }
+        case option.Option.None: return "";
+    }
+}
+
+func field_number(document json.Value, name string) string {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Number(item): return item;
+                default: return "";
+            }
+        }
+        case option.Option.None: return "";
+    }
+}
+
+func field_bool(document json.Value, name string) bool {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Bool(item): return item;
+                default: return false;
+            }
+        }
+        case option.Option.None: return false;
+    }
+}
+
+func field_items(document json.Value, name string) Vec[json.Value] {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): {
+            switch value {
+                case json.Value.Array(items): return items;
+                default: return vec.empty[json.Value]();
+            }
+        }
+        case option.Option.None: return vec.empty[json.Value]();
+    }
+}
+
+func parse_text(value string) json.Value {
+    var document = json.Value.Null;
+    try { document = json.parse(value); }
+    catch error json.Error {}
+    return document;
+}
+
+func expected_total(files Vec[projectpack.PackFile]) u64 {
+    var total u64 = 0;
+    for file in files { total += u64(vec.len(file.data)); }
+    return total;
+}
+
+func test_basic_pack(t inout Test) projectpack.PackResult {
+    let meta = projectpack.PackMetadata(name: "demo", version: "1.2.3");
+    let files = sample_files();
+    let outcome = try_pack(meta, files);
+    check(inout t, outcome.ok, "pack: sample files pack successfully");
+    if !outcome.ok { return empty_result(); }
+    let result = outcome.result;
+    check(inout t, result.root_prefix == "demo-1.2.3",
+        "pack: deterministic root prefix");
+    check(inout t, result.file_count == vec.len(files),
+        "pack: file count excludes the manifest");
+    check(inout t, result.total_bytes == expected_total(files),
+        "pack: total bytes are exact");
+    check(inout t, vec.len(result.archive_bytes) > 0,
+        "pack: archive bytes are non-empty");
+    check(inout t, text.byte_len(result.archive_sha256) == 64,
+        "pack: archive sha256 is 64 characters");
+
+    let document = parse_text(result.manifest_json);
+    check(inout t, field_number(document, "schema_version") == "1",
+        "manifest: schema_version is 1");
+    check(inout t, field_string(document, "package") == "demo",
+        "manifest: package name");
+    check(inout t, field_string(document, "version") == "1.2.3",
+        "manifest: version");
+    check(inout t, field_string(document, "root_prefix") == "demo-1.2.3",
+        "manifest: root prefix");
+    check(inout t, field_number(document, "file_count") == "5",
+        "manifest: file_count");
+    check(inout t, field_number(document, "total_bytes") ==
+        strconv.format_u64(result.total_bytes), "manifest: total_bytes");
+    let entries = field_items(document, "files");
+    check(inout t, vec.len(entries) == vec.len(files),
+        "manifest: files array length");
+    let expected_order = ["README.md", "bin/tool", "data/blob.bin",
+        "empty.txt", "src/main.wz"];
+    for var index usize = 0; index < vec.len(entries); index += 1 {
+        if index < vec.len(expected_order) {
+            check(inout t, field_string(entries[index], "path") ==
+                expected_order[index], "manifest: deterministic path order");
+        }
+    }
+    if vec.len(entries) == vec.len(files) && vec.len(files) >= 1 {
+        // The first entry is README.md in both the manifest and the sample.
+        let sha = field_string(entries[0], "sha256");
+        check(inout t, sha == crypto.sha256_hex(files[0].data),
+            "manifest: file sha256 matches content");
+        check(inout t, field_number(entries[0], "size") ==
+            strconv.format_u64(u64(vec.len(files[0].data))),
+            "manifest: file size matches content");
+    }
+    return result;
+}
+
+func test_reproducibility(t inout Test, base projectpack.PackResult) {
+    let meta = projectpack.PackMetadata(name: "demo", version: "1.2.3");
+    let reversed = try_pack(meta, reversed_files(sample_files()));
+    check(inout t, reversed.ok, "repeat: reversed input packs");
+    if reversed.ok {
+        check(inout t, bytes_equal(base.archive_bytes,
+            reversed.result.archive_bytes),
+            "repeat: reversed input gives identical archive bytes");
+        check(inout t, base.archive_sha256 ==
+            reversed.result.archive_sha256,
+            "repeat: reversed input gives identical archive sha256");
+        check(inout t, base.manifest_json == reversed.result.manifest_json,
+            "repeat: reversed input gives identical manifest");
+    }
+    let rotated = try_pack(meta, rotated_files(sample_files(), 3));
+    check(inout t, rotated.ok, "repeat: rotated input packs");
+    if rotated.ok {
+        check(inout t, bytes_equal(base.archive_bytes,
+            rotated.result.archive_bytes),
+            "repeat: rotated input gives identical archive bytes");
+        check(inout t, base.manifest_json == rotated.result.manifest_json,
+            "repeat: rotated input gives identical manifest");
+    }
+}
+
+func test_verify(t inout Test, base projectpack.PackResult) {
+    let report = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None, option.Option[string].None);
+    check(inout t, report.ok, "verify: valid archive round-trips");
+    check(inout t, report.package_name == "demo" &&
+        report.version == "1.2.3", "verify: package metadata");
+    check(inout t, report.root_prefix == "demo-1.2.3",
+        "verify: root prefix");
+    check(inout t, report.file_count == base.file_count &&
+        report.total_bytes == base.total_bytes,
+        "verify: counts match the packer");
+    check(inout t, vec.len(report.errors) == 0,
+        "verify: no errors for a valid archive");
+
+    let matching = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].Some(base.archive_sha256),
+        option.Option[string].None);
+    check(inout t, matching.ok, "verify: external sha256 matches");
+
+    let uppercase = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].Some(text.ascii_upper(base.archive_sha256)),
+        option.Option[string].None);
+    check(inout t, uppercase.ok,
+        "verify: external sha256 is case-insensitive");
+
+    let mismatch = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].Some(
+            "0000000000000000000000000000000000000000000000000000000000000000"),
+        option.Option[string].None);
+    check(inout t, !mismatch.ok && vec.len(mismatch.errors) > 0,
+        "verify: wrong external sha256 is rejected");
+
+    let bad_hex = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].Some("not-a-hash"),
+        option.Option[string].None);
+    check(inout t, !bad_hex.ok && vec.len(bad_hex.errors) > 0,
+        "verify: malformed external sha256 is rejected");
+
+    let manifest_match = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None,
+        option.Option[string].Some(base.manifest_json));
+    check(inout t, manifest_match.ok,
+        "verify: external manifest matches byte-for-byte");
+
+    let manifest_whitespace = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None,
+        option.Option[string].Some("  \n" + base.manifest_json + "\n"));
+    check(inout t, manifest_whitespace.ok,
+        "verify: external manifest matches canonically");
+
+    let manifest_mismatch = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None,
+        option.Option[string].Some("{\"schema_version\":1}"));
+    check(inout t, !manifest_mismatch.ok &&
+        vec.len(manifest_mismatch.errors) > 0,
+        "verify: wrong external manifest is rejected");
+
+    let reordered = reordered_manifest(base, false, false);
+    check(inout t, text.byte_len(reordered) > 0,
+        "verify: reordered manifest was built");
+    let reordered_report = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None,
+        option.Option[string].Some(reordered));
+    check(inout t, reordered_report.ok,
+        "verify: reordered manifest object keys match canonically");
+
+    let wrong_value = reordered_manifest(base, false, true);
+    let wrong_value_report = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None,
+        option.Option[string].Some(wrong_value));
+    check(inout t, !wrong_value_report.ok &&
+        vec.len(wrong_value_report.errors) > 0,
+        "verify: reordered manifest with a different value is rejected");
+
+    let reversed_manifest = reordered_manifest(base, true, false);
+    let reversed_report = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None,
+        option.Option[string].Some(reversed_manifest));
+    check(inout t, !reversed_report.ok &&
+        vec.len(reversed_report.errors) > 0,
+        "verify: reordered files array is rejected");
+}
+
+func required_field(document json.Value, name string) json.Value {
+    let found = field_value(document, name);
+    switch found {
+        case option.Option.Some(value): return value;
+        case option.Option.None: return json.Value.Null;
+    }
+}
+
+// Rebuild the sample manifest with shuffled object keys and, optionally, a
+// changed version value or a reversed files array.
+func reordered_manifest(base projectpack.PackResult, reverse_files bool,
+                        bad_version bool) string {
+    let document = parse_text(base.manifest_json);
+    let files = field_items(document, "files");
+    let reordered_files = vec.empty[json.Value]();
+    let length = vec.len(files);
+    for var offset usize = 0; offset < length; offset += 1 {
+        var index = offset;
+        if reverse_files { index = length - 1 - offset; }
+        let item = files[index];
+        let members = vec.empty[json.Member]();
+        vec.push(members, json.Member(name: "sha256",
+            value: required_field(item, "sha256")));
+        vec.push(members, json.Member(name: "size",
+            value: required_field(item, "size")));
+        vec.push(members, json.Member(name: "path",
+            value: required_field(item, "path")));
+        vec.push(reordered_files, json.Value.Object(members));
+    }
+    var version = required_field(document, "version");
+    if bad_version { version = json.Value.String("9.9.9"); }
+    let members = vec.empty[json.Member]();
+    vec.push(members, json.Member(name: "files",
+        value: json.Value.Array(reordered_files)));
+    vec.push(members, json.Member(name: "version", value: version));
+    vec.push(members, json.Member(name: "package",
+        value: required_field(document, "package")));
+    vec.push(members, json.Member(name: "total_bytes",
+        value: required_field(document, "total_bytes")));
+    vec.push(members, json.Member(name: "schema_version",
+        value: required_field(document, "schema_version")));
+    vec.push(members, json.Member(name: "root_prefix",
+        value: required_field(document, "root_prefix")));
+    vec.push(members, json.Member(name: "file_count",
+        value: required_field(document, "file_count")));
+    var out = "";
+    try {
+        out = json.serialize(json.Value.Object(members));
+    } catch error json.Error {}
+    return out;
+}
+
+func make_archive(entries Vec[tar.Entry]) Vec[u8] {
+    var raw = vec.empty[u8]();
+    try {
+        raw = tar.encode(entries);
+    } catch error tar.Error {
+        return vec.empty[u8]();
+    }
+    return compress.gzip_compress(raw);
+}
+
+func archive_entries(base projectpack.PackResult,
+                     files Vec[projectpack.PackFile], skip string,
+                     mutate string, replacement Vec[u8],
+                     extra Vec[projectpack.PackFile]) Vec[tar.Entry] {
+    let entries = vec.empty[tar.Entry]();
+    vec.push(entries, tar.regular(
+        base.root_prefix + "/PACK_MANIFEST.json",
+        text.bytes(base.manifest_json), 420));
+    for file in files {
+        if file.path == skip { continue; }
+        var payload = file.data;
+        if file.path == mutate { payload = replacement; }
+        var mode u32 = 420;
+        if file.executable { mode = 493; }
+        vec.push(entries, tar.regular(base.root_prefix + "/" + file.path,
+            payload, mode));
+    }
+    for file in extra {
+        vec.push(entries, tar.regular(base.root_prefix + "/" + file.path,
+            file.data, 420));
+    }
+    return entries;
+}
+
+func test_tampering(t inout Test, base projectpack.PackResult) {
+    // A corrupted gzip trailer must not crash verification.
+    let broken_gzip = copy_bytes(base.archive_bytes);
+    if vec.len(broken_gzip) > 0 {
+        broken_gzip[vec.len(broken_gzip) - 1] =
+            broken_gzip[vec.len(broken_gzip) - 1] ^ 1;
+    }
+    let broken_report = projectpack.verify_archive(broken_gzip,
+        option.Option[string].None, option.Option[string].None);
+    check(inout t, !broken_report.ok &&
+        vec.len(broken_report.errors) > 0,
+        "tamper: corrupted gzip bytes are rejected");
+
+    let empty_report = projectpack.verify_archive(vec.empty[u8](),
+        option.Option[string].None, option.Option[string].None);
+    check(inout t, !empty_report.ok, "tamper: empty archive is rejected");
+
+    // Corrupting the first tar header byte keeps gzip valid but breaks the
+    // ustar header checksum, so the tar decoder must reject it.
+    var tar_bytes = vec.empty[u8]();
+    var have_tar = false;
+    try {
+        tar_bytes = compress.gzip_decompress_limited(base.archive_bytes,
+            projectpack.MAX_ARCHIVE_BYTES);
+        have_tar = true;
+    } catch error compress.Error {}
+    check(inout t, have_tar, "tamper: sample gzip decompresses");
+    if have_tar {
+        let changed_tar = copy_bytes(tar_bytes);
+        if vec.len(changed_tar) > 0 { changed_tar[0] = changed_tar[0] ^ 1; }
+        let changed_report = projectpack.verify_archive(
+            compress.gzip_compress(changed_tar), option.Option[string].None,
+            option.Option[string].None);
+        check(inout t, !changed_report.ok &&
+            vec.len(changed_report.errors) > 0,
+            "tamper: corrupted tar header is rejected");
+    }
+
+    // Same-length payload change: the manifest size still matches, so only the
+    // per-file SHA-256 comparison can catch it.
+    let samples = sample_files();
+    let changed_payload = copy_bytes(samples[0].data);
+    if vec.len(changed_payload) > 0 { changed_payload[0] = 33; }
+    let sha_tamper = make_archive(archive_entries(base, samples, "",
+        "README.md", changed_payload, vec.empty[projectpack.PackFile]()));
+    let sha_report = projectpack.verify_archive(sha_tamper,
+        option.Option[string].None, option.Option[string].None);
+    check(inout t, !sha_report.ok && vec.len(sha_report.errors) > 0,
+        "tamper: changed file content is rejected by SHA-256");
+
+    let missing = make_archive(archive_entries(base, samples, "README.md",
+        "", vec.empty[u8](), vec.empty[projectpack.PackFile]()));
+    let missing_report = projectpack.verify_archive(missing,
+        option.Option[string].None, option.Option[string].None);
+    check(inout t, !missing_report.ok &&
+        vec.len(missing_report.errors) > 0,
+        "tamper: missing manifested file is rejected");
+
+    let extra = vec.empty[projectpack.PackFile]();
+    vec.push(extra, projectpack.PackFile(path: "extra.txt",
+        data: text.bytes("extra\n"), executable: false));
+    let extra_archive = make_archive(archive_entries(base, samples, "", "",
+        vec.empty[u8](), extra));
+    let extra_report = projectpack.verify_archive(extra_archive,
+        option.Option[string].None, option.Option[string].None);
+    check(inout t, !extra_report.ok &&
+        vec.len(extra_report.errors) > 0,
+        "tamper: extra unmanifested file is rejected");
+
+    var symlink_entries = archive_entries(base, samples, "", "",
+        vec.empty[u8](), vec.empty[projectpack.PackFile]());
+    vec.push(symlink_entries, tar.symlink(base.root_prefix + "/link",
+        "../outside"));
+    let symlink_report = projectpack.verify_archive(
+        make_archive(symlink_entries), option.Option[string].None,
+        option.Option[string].None);
+    check(inout t, !symlink_report.ok &&
+        vec.len(symlink_report.errors) > 0,
+        "tamper: symlink entry is rejected");
+
+    let slip_entries = vec.empty[tar.Entry]();
+    vec.push(slip_entries, tar.regular(
+        base.root_prefix + "/PACK_MANIFEST.json",
+        text.bytes(base.manifest_json), 420));
+    vec.push(slip_entries, tar.regular(base.root_prefix + "/../evil",
+        text.bytes("evil\n"), 420));
+    let slip_report = projectpack.verify_archive(make_archive(slip_entries),
+        option.Option[string].None, option.Option[string].None);
+    check(inout t, !slip_report.ok &&
+        vec.len(slip_report.errors) > 0,
+        "tamper: Tar-Slip parent path is rejected");
+}
+
+func test_manifest_limits(t inout Test, base projectpack.PackResult) {
+    let zero_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+    let max_manifest = "{\"schema_version\":1,\"package\":\"demo\"," +
+        "\"version\":\"1.2.3\",\"root_prefix\":\"demo-1.2.3\"," +
+        "\"file_count\":2,\"total_bytes\":0,\"files\":[" +
+        "{\"path\":\"a\",\"size\":18446744073709551615,\"sha256\":\"" +
+        zero_sha + "\"}," +
+        "{\"path\":\"b\",\"size\":1,\"sha256\":\"" + zero_sha +
+        "\"}]}";
+    let max_entries = vec.empty[tar.Entry]();
+    vec.push(max_entries, tar.regular(
+        base.root_prefix + "/PACK_MANIFEST.json", text.bytes(max_manifest),
+        420));
+    let max_report = projectpack.verify_archive(make_archive(max_entries),
+        option.Option[string].None, option.Option[string].None);
+    check(inout t,
+        !max_report.ok && vec.len(max_report.errors) > 0 &&
+        max_report.errors[0] ==
+            "PACK_MANIFEST.json file sizes exceed the archive limit",
+        "manifest: u64-max size is rejected before accumulation with size-limit error");
+
+    let sum_manifest = "{\"schema_version\":1,\"package\":\"demo\"," +
+        "\"version\":\"1.2.3\",\"root_prefix\":\"demo-1.2.3\"," +
+        "\"file_count\":2,\"total_bytes\":67108864,\"files\":[" +
+        "{\"path\":\"a\",\"size\":67108864,\"sha256\":\"" +
+        zero_sha + "\"}," +
+        "{\"path\":\"b\",\"size\":1,\"sha256\":\"" + zero_sha +
+        "\"}]}";
+    let sum_entries = vec.empty[tar.Entry]();
+    vec.push(sum_entries, tar.regular(
+        base.root_prefix + "/PACK_MANIFEST.json", text.bytes(sum_manifest),
+        420));
+    let sum_report = projectpack.verify_archive(make_archive(sum_entries),
+        option.Option[string].None, option.Option[string].None);
+    check(inout t,
+        !sum_report.ok && vec.len(sum_report.errors) > 0 &&
+        sum_report.errors[0] ==
+            "PACK_MANIFEST.json file sizes exceed the archive limit",
+        "manifest: accumulating past archive limit fails with size-limit error");
+}
+
+func test_pack_errors(t inout Test) {
+    let good = projectpack.PackMetadata(name: "demo", version: "1.0.0");
+    let invalid_name = try_pack(
+        projectpack.PackMetadata(name: "../x", version: "1.0.0"),
+        sample_files());
+    check(inout t, !invalid_name.ok && invalid_name.error != "",
+        "pack error: invalid metadata name is rejected");
+
+    let invalid_version = try_pack(
+        projectpack.PackMetadata(name: "demo", version: ""), sample_files());
+    check(inout t, !invalid_version.ok && invalid_version.error != "",
+        "pack error: empty version is rejected");
+
+    let empty = try_pack(good, vec.empty[projectpack.PackFile]());
+    check(inout t, !empty.ok && empty.error != "",
+        "pack error: empty file list is rejected");
+
+    let too_many = vec.empty[projectpack.PackFile]();
+    let empty_data = vec.empty[u8]();
+    for var i usize = 0; i < projectpack.MAX_FILES; i += 1 {
+        vec.push(too_many, projectpack.PackFile(
+            path: "f/" + strconv.format_u64(u64(i)),
+            data: empty_data, executable: false));
+    }
+    let over_count = try_pack(good, too_many);
+    check(inout t,
+        !over_count.ok &&
+        over_count.error == "archive error: archive exceeds maximum file count",
+        "pack error: MAX_FILES payload files (+ manifest) exceeds entry limit");
+
+    let invalid_path = try_pack(good, one_file("../x", "x"));
+    check(inout t, !invalid_path.ok && invalid_path.error != "",
+        "pack error: parent path is rejected");
+
+    let backslash = try_pack(good, one_file("a\\b", "x"));
+    check(inout t, !backslash.ok && backslash.error != "",
+        "pack error: backslash path is rejected");
+
+    let reserved = try_pack(good, one_file("PACK_MANIFEST.json", "{}"));
+    check(inout t, !reserved.ok && reserved.error != "",
+        "pack error: reserved manifest path is rejected");
+
+    let duplicate_files = sample_files();
+    vec.push(duplicate_files, projectpack.PackFile(path: "README.md",
+        data: text.bytes("duplicate\n"), executable: false));
+    let duplicate = try_pack(good, duplicate_files);
+    check(inout t, !duplicate.ok && duplicate.error != "",
+        "pack error: duplicate path is rejected");
+}
+
+func test_exclusions(t inout Test) {
+    check(inout t, projectpack.should_exclude_path(".git/config", false),
+        "exclude: .git is always excluded");
+    check(inout t, projectpack.should_exclude_path(".git/config", true),
+        "exclude: .git is excluded even with hidden files");
+    check(inout t, projectpack.should_exclude_path("target/debug/a", true),
+        "exclude: target is always excluded");
+    check(inout t, projectpack.should_exclude_path("build/a", true),
+        "exclude: build is always excluded");
+    check(inout t, projectpack.should_exclude_path("out/a", true),
+        "exclude: out is always excluded");
+    check(inout t, projectpack.should_exclude_path(
+        ".woozy-cache/a", true), "exclude: cache directory is always excluded");
+    check(inout t, projectpack.should_exclude_path("src/.hidden/a", false),
+        "exclude: hidden segment is excluded by default");
+    check(inout t, !projectpack.should_exclude_path("src/.hidden/a", true),
+        "exclude: hidden segment is kept with --include-hidden");
+    check(inout t, !projectpack.should_exclude_path("src/main.wz", false),
+        "exclude: ordinary source path is kept");
+    check(inout t, !projectpack.should_exclude_path(".env", true),
+        "exclude: hidden file is kept with --include-hidden");
+}
+
+func test_cli_parser(t inout Test) {
+    let parsed = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--project", "lang.toml", "--output", "dist/a.tar.gz",
+        "--manifest-out", "dist/a.json", "--include-hidden", "--format",
+        "json"]);
+    check(inout t, parsed.valid, "cli pack: valid combination");
+    check(inout t, parsed.project == "lang.toml" &&
+        parsed.output == "dist/a.tar.gz" &&
+        parsed.manifest_out == "dist/a.json" && parsed.include_hidden &&
+        parsed.json, "cli pack: options forwarded");
+
+    let missing_project = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--output", "a.tar.gz"]);
+    check(inout t, !missing_project.valid &&
+        text.starts_with(missing_project.error, "E_DRIVER_ARGUMENT"),
+        "cli pack: missing --project is rejected");
+
+    let missing_output = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--project", "lang.toml"]);
+    check(inout t, !missing_output.valid &&
+        text.starts_with(missing_output.error, "E_DRIVER_ARGUMENT"),
+        "cli pack: missing --output is rejected");
+
+    let missing_value = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--project"]);
+    check(inout t, !missing_value.valid &&
+        text.starts_with(missing_value.error, "E_DRIVER_ARGUMENT"),
+        "cli pack: missing flag value is rejected");
+
+    let duplicate = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--project", "a", "--project", "b", "--output", "x"]);
+    check(inout t, !duplicate.valid &&
+        text.starts_with(duplicate.error, "E_DRIVER_ARGUMENT"),
+        "cli pack: duplicate --project is rejected");
+
+    let unknown = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--project", "a", "--output", "x", "--bogus"]);
+    check(inout t, !unknown.valid &&
+        text.starts_with(unknown.error, "E_DRIVER_ARGUMENT"),
+        "cli pack: unknown flag is rejected");
+
+    let positional = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--project", "a", "--output", "x", "stray"]);
+    check(inout t, !positional.valid &&
+        text.starts_with(positional.error, "E_DRIVER_ARGUMENT"),
+        "cli pack: positional argument is rejected");
+
+    let bad_format = projectpack.parse_pack_arguments(["woozyc", "pack",
+        "--project", "a", "--output", "x", "--format", "text"]);
+    check(inout t, !bad_format.valid &&
+        text.starts_with(bad_format.error, "E_DRIVER_ARGUMENT"),
+        "cli pack: non-json format is rejected");
+
+    let verify = projectpack.parse_verify_arguments(["woozyc", "verify",
+        "--archive", "a.tar.gz", "--sha256",
+        "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        "--manifest", "a.json", "--format", "json"]);
+    check(inout t, verify.valid, "cli verify: valid combination");
+    check(inout t, verify.archive == "a.tar.gz" &&
+        verify.sha256 != "" && verify.manifest == "a.json" && verify.json,
+        "cli verify: options forwarded");
+
+    let missing_archive = projectpack.parse_verify_arguments(
+        ["woozyc", "verify", "--format", "json"]);
+    check(inout t, !missing_archive.valid &&
+        text.starts_with(missing_archive.error, "E_DRIVER_ARGUMENT"),
+        "cli verify: missing --archive is rejected");
+
+    let bad_sha = projectpack.parse_verify_arguments(["woozyc", "verify",
+        "--archive", "a.tar.gz", "--sha256", "abc"]);
+    check(inout t, !bad_sha.valid &&
+        text.starts_with(bad_sha.error, "E_DRIVER_ARGUMENT"),
+        "cli verify: malformed --sha256 is rejected");
+
+    let bad_sha_character = projectpack.parse_verify_arguments(
+        ["woozyc", "verify", "--archive", "a.tar.gz", "--sha256",
+         "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]);
+    check(inout t, !bad_sha_character.valid &&
+        text.starts_with(bad_sha_character.error, "E_DRIVER_ARGUMENT"),
+        "cli verify: non-hex --sha256 is rejected");
+
+    let duplicate_archive = projectpack.parse_verify_arguments(
+        ["woozyc", "verify", "--archive", "a", "--archive", "b"]);
+    check(inout t, !duplicate_archive.valid &&
+        text.starts_with(duplicate_archive.error, "E_DRIVER_ARGUMENT"),
+        "cli verify: duplicate --archive is rejected");
+
+    let unknown_verify = projectpack.parse_verify_arguments(
+        ["woozyc", "verify", "--archive", "a", "--bogus"]);
+    check(inout t, !unknown_verify.valid &&
+        text.starts_with(unknown_verify.error, "E_DRIVER_ARGUMENT"),
+        "cli verify: unknown flag is rejected");
+}
+
+func test_renderers(t inout Test, base projectpack.PackResult) {
+    let pack_document = parse_text(projectpack.render_pack_result(base,
+        "sample.tar.gz", true));
+    check(inout t, field_number(pack_document, "schema_version") == "1",
+        "render pack: schema_version");
+    check(inout t, field_bool(pack_document, "ok"),
+        "render pack: ok");
+    check(inout t, field_string(pack_document, "archive") ==
+        "sample.tar.gz", "render pack: archive path");
+    check(inout t, field_string(pack_document, "archive_sha256") ==
+        base.archive_sha256, "render pack: archive sha256");
+    check(inout t, field_string(pack_document, "root_prefix") ==
+        base.root_prefix, "render pack: root prefix");
+    check(inout t, field_number(pack_document, "file_count") ==
+        strconv.format_u64(u64(base.file_count)),
+        "render pack: file count");
+    check(inout t, field_number(pack_document, "total_bytes") ==
+        strconv.format_u64(base.total_bytes), "render pack: total bytes");
+    check(inout t, field_string(pack_document, "manifest_json") ==
+        base.manifest_json, "render pack: embedded manifest JSON");
+
+    let report = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None, option.Option[string].None);
+    let verify_document = parse_text(projectpack.render_verify_report(report,
+        "sample.tar.gz", true));
+    check(inout t, field_bool(verify_document, "ok"),
+        "render verify: ok");
+    check(inout t, field_string(verify_document, "package") == "demo",
+        "render verify: package");
+    check(inout t, field_string(verify_document, "version") == "1.2.3",
+        "render verify: version");
+    check(inout t, field_string(verify_document, "root_prefix") ==
+        base.root_prefix, "render verify: root prefix");
+    check(inout t, field_string(verify_document, "archive_sha256") ==
+        base.archive_sha256, "render verify: archive sha256");
+    check(inout t, vec.len(field_items(verify_document, "errors")) == 0,
+        "render verify: error array is empty");
+}
+
+func envelope(test Test, pack_document json.Value, verify_document json.Value,
+              sample_archive_hex string, sample_sha256 string) string {
+    let members = vec.empty[json.Member]();
+    vec.push(members, json.Member(name: "checks",
+        value: json.Value.Number(strconv.format_u64(u64(test.checks)))));
+    vec.push(members, json.Member(name: "failures",
+        value: json.Value.Number(strconv.format_u64(u64(test.failures)))));
+    let labels = vec.empty[json.Value]();
+    for label in test.failed {
+        vec.push(labels, json.Value.String(label));
+    }
+    vec.push(members, json.Member(name: "failed",
+        value: json.Value.Array(labels)));
+    vec.push(members, json.Member(name: "pack_json", value: pack_document));
+    vec.push(members, json.Member(name: "verify_json", value: verify_document));
+    vec.push(members, json.Member(name: "sample_archive_hex",
+        value: json.Value.String(sample_archive_hex)));
+    vec.push(members, json.Member(name: "sample_archive_sha256",
+        value: json.Value.String(sample_sha256)));
+    try {
+        return json.serialize(json.Value.Object(members));
+    } catch error json.Error {
+        return "{}";
+    }
+}
+
+func main() i32 throws os.Error {
+    var test = Test(checks: 0, failures: 0, failed: vec.empty[string]());
+    let base = test_basic_pack(inout test);
+    if base.archive_sha256 != "" {
+        test_reproducibility(inout test, base);
+        test_verify(inout test, base);
+        test_tampering(inout test, base);
+        test_manifest_limits(inout test, base);
+        test_renderers(inout test, base);
+    }
+    test_pack_errors(inout test);
+    test_exclusions(inout test);
+    test_cli_parser(inout test);
+
+    let pack_document = parse_text(projectpack.render_pack_result(base,
+        "sample.tar.gz", true));
+    let verify_report = projectpack.verify_archive(base.archive_bytes,
+        option.Option[string].None, option.Option[string].None);
+    let verify_document = parse_text(projectpack.render_verify_report(
+        verify_report, "sample.tar.gz", true));
+    io.println(envelope(test, pack_document, verify_document,
+        hex.encode(base.archive_bytes), base.archive_sha256));
+    return i32(test.failures);
+}

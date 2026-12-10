@@ -1,0 +1,991 @@
+// Document highlights, code lenses and workspace call hierarchy.
+//
+// Every entry point starts from the resolver/HIR identity at the requested
+// position and never searches the buffer for a spelling: a shadowing local or a
+// same-named declaration in another module is a different symbol and therefore
+// never appears in highlight, reference-count or call-hierarchy results.
+//
+// Call sites are discovered by walking the resolved project's ASTs and asking
+// the resolver which symbol the callee name binds to, so module-qualified
+// `m.fn(...)`, direct `fn(...)` and calls nested in blocks, if/for/switch/try
+// and function literals all contribute.  The HIR is used only to map a resolved
+// symbol to its declaration origin and to classify typed reads/writes.
+package editornavigate;
+
+import "app/wzcc/hir" as hir;
+import "app/wzcc/lexer" as lexer;
+import "app/wzcc/model" as model;
+import "app/wzcc/parser" as parser;
+import "app/wzcc/source" as source;
+import "std/option" as option;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// LSP DocumentHighlightKind ordinals.
+pub const HIGHLIGHT_TEXT u32 = 1;
+pub const HIGHLIGHT_READ u32 = 2;
+pub const HIGHLIGHT_WRITE u32 = 3;
+
+// LSP SymbolKind ordinal used by CallHierarchyItem.
+pub const HIERARCHY_FUNCTION_KIND i32 = 12;
+
+// Frozen AstKind ordinals used here (see app/wzcc/model).
+const HIER_AST_BINDING u32 = 3;
+const HIER_AST_FUNCTION u32 = 4;
+const HIER_AST_STRUCT u32 = 5;
+const HIER_AST_ENUM u32 = 6;
+const HIER_AST_FIELD u32 = 9;
+const HIER_AST_VARIANT u32 = 10;
+const HIER_AST_GENERIC_PARAMETER u32 = 11;
+const HIER_AST_PARAMETER u32 = 12;
+const HIER_AST_ASYNC u32 = 13;
+const HIER_AST_NAMED_TYPE u32 = 15;
+const HIER_AST_FUNCTION_TYPE u32 = 16;
+const HIER_AST_PARENTHESIZED_TYPE u32 = 17;
+const HIER_AST_ASSIGN u32 = 20;
+const HIER_AST_FORIN u32 = 23;
+const HIER_AST_CATCH u32 = 27;
+const HIER_AST_BIND_PATTERN u32 = 47;
+const HIER_AST_NAME u32 = 34;
+const HIER_AST_UNARY u32 = 36;
+const HIER_AST_CALL u32 = 38;
+const HIER_AST_ARGUMENT u32 = 39;
+const HIER_AST_MEMBER u32 = 40;
+const HIER_AST_NEUTRAL_BRACKET u32 = 41;
+const HIER_AST_PARENTHESIZED u32 = 46;
+
+const HIER_SYMBOL_FUNCTION u32 = 2;
+
+pub struct DocumentHighlightItem {
+    pub span model.Span;
+    pub kind u32;
+}
+
+pub struct CodeLensItem {
+    pub span model.Span;
+    pub title string;
+    pub command string;
+    pub has_arguments bool;
+}
+
+pub struct CallHierarchyNode {
+    pub symbol usize;
+    pub decl_snapshot u64;
+    pub path string;
+    pub module string;
+    pub name string;
+    pub detail string;
+    pub range model.Span;
+    pub selection model.Span;
+    pub line u64;
+    pub character u64;
+}
+
+pub struct IncomingCall {
+    pub caller CallHierarchyNode;
+    pub from_ranges Vec[model.Span];
+}
+
+pub struct OutgoingCall {
+    pub callee CallHierarchyNode;
+    pub from_ranges Vec[model.Span];
+}
+
+// ---------------------------------------------------------------------------
+// small source/AST helpers
+
+func hier_parse(snapshot model.Source) model.ParseResult {
+    let lexed = lexer.lex(snapshot);
+    return parser.parse(lexed);
+}
+
+func hier_span_before(left model.Span, right model.Span) bool {
+    if left.snapshot != right.snapshot {
+        return left.snapshot < right.snapshot;
+    }
+    if left.begin_byte != right.begin_byte {
+        return left.begin_byte < right.begin_byte;
+    }
+    return left.end_byte < right.end_byte;
+}
+
+func hier_sort_spans(values Vec[model.Span]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && hier_span_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+}
+
+func hier_push_span(out Vec[model.Span], span model.Span) {
+    if span.end_byte < span.begin_byte { return; }
+    for existing in out {
+        if same_span(existing, span) { return; }
+    }
+    vec.push(out, span);
+}
+
+func hier_source_for_id(resolved model.ResolvedProject, id u64)
+    option.Option[model.Source] {
+    for parsed in resolved.project.files {
+        let candidate = parsed.lexed.source;
+        if candidate.id == id {
+            return option.Option[model.Source].Some(candidate);
+        }
+    }
+    return option.Option[model.Source].None;
+}
+
+func hier_module_path(resolved model.ResolvedProject, symbol usize) string {
+    if symbol >= vec.len(resolved.symbols) { return ""; }
+    let module = resolved.symbols[symbol].module;
+    if module >= vec.len(resolved.project.modules) { return ""; }
+    return resolved.project.modules[module].logical_path;
+}
+
+func hier_definition_ast(resolved model.ResolvedProject, symbol usize) u32 {
+    if symbol >= vec.len(resolved.symbols) { return 0; }
+    switch resolved.symbols[symbol].definition {
+        case option.Option.None: return 0;
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.None: return 0;
+                case option.Option.Some(parsed): {
+                    if reference.node >= vec.len(parsed.nodes) { return 0; }
+                    return model.ast_kind_id(
+                        parsed.nodes[reference.node].kind);
+                }
+            }
+        }
+    }
+}
+
+func hier_is_workspace_function(resolved model.ResolvedProject,
+                                symbol usize) bool {
+    if symbol >= vec.len(resolved.symbols) { return false; }
+    let kind = model.symbol_kind_id(resolved.symbols[symbol].kind);
+    if kind != HIER_SYMBOL_FUNCTION { return false; }
+    if hier_definition_ast(resolved, symbol) != HIER_AST_FUNCTION {
+        return false;
+    }
+    let declaration = definition_span(resolved, symbol);
+    if !option.is_some(declaration) { return false; }
+    return span_in_project(resolved, option_span_get(declaration));
+}
+
+func hier_function_name_index(parsed model.ParseResult,
+                              node_index usize) option.Option[usize] {
+    return ide_function_name_index(parsed, node_index);
+}
+
+func hier_type_name_index(parsed model.ParseResult, node_index usize,
+                          keyword string) option.Option[usize] {
+    return ide_type_name_index(parsed, node_index, keyword);
+}
+
+// The callee name token after stripping parentheses, indexing suffixes and
+// member access: `a.b`, `a.b()` and `Box[i32](...)` all end at their last name.
+func hier_callee_name_token(parsed model.ParseResult, call_index usize)
+    option.Option[usize] {
+    if call_index >= vec.len(parsed.nodes) {
+        return option.Option[usize].None;
+    }
+    let call = parsed.nodes[call_index];
+    if model.ast_kind_id(call.kind) != HIER_AST_CALL ||
+       vec.len(call.children) == 0 {
+        return option.Option[usize].None;
+    }
+    var current = call.children[0];
+    for true {
+        if current >= vec.len(parsed.nodes) {
+            return option.Option[usize].None;
+        }
+        let node = parsed.nodes[current];
+        let kind = model.ast_kind_id(node.kind);
+        if (kind == HIER_AST_PARENTHESIZED ||
+            kind == HIER_AST_NEUTRAL_BRACKET) &&
+           vec.len(node.children) != 0 {
+            current = node.children[0];
+            continue;
+        }
+        if kind == HIER_AST_MEMBER {
+            if node.token_end > node.token_begin {
+                return option.Option[usize].Some(node.token_end - 1);
+            }
+            return option.Option[usize].None;
+        }
+        if kind == HIER_AST_NAME {
+            if node.token_begin < node.token_end {
+                return option.Option[usize].Some(node.token_begin);
+            }
+            return option.Option[usize].None;
+        }
+        if node.token_end > node.token_begin {
+            return option.Option[usize].Some(node.token_end - 1);
+        }
+        return option.Option[usize].None;
+    }
+}
+
+func hier_expression_span(parsed model.ParseResult,
+                          node_index usize) model.Span {
+    if node_index >= vec.len(parsed.nodes) { return empty_span(); }
+    let node = parsed.nodes[node_index];
+    let kind = model.ast_kind_id(node.kind);
+    if kind == HIER_AST_MEMBER && node.token_end > node.token_begin {
+        return parsed.lexed.tokens[node.token_end - 1].span;
+    }
+    if kind == HIER_AST_NAME && node.token_begin < node.token_end {
+        return parsed.lexed.tokens[node.token_begin].span;
+    }
+    return node.span;
+}
+
+// True when the occurrence is the direct left-hand side of `=`/`+=`/... or the
+// trailing member name of that place (`p.field = ...`).
+func hier_lhs_write(parsed model.ParseResult, span model.Span) bool {
+    for node in parsed.nodes {
+        if model.ast_kind_id(node.kind) != HIER_AST_ASSIGN ||
+           vec.len(node.children) == 0 {
+            continue;
+        }
+        let lhs = node.children[0];
+        if lhs >= vec.len(parsed.nodes) { continue; }
+        let place = parsed.nodes[lhs];
+        let kind = model.ast_kind_id(place.kind);
+        if same_span(place.span, span) { return true; }
+        if kind == HIER_AST_MEMBER && place.token_end > place.token_begin &&
+           same_span(parsed.lexed.tokens[place.token_end - 1].span, span) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when the occurrence is an `inout x` call argument expression (or the
+// trailing member name of `inout p.field`).
+func hier_inout_write(parsed model.ParseResult, span model.Span) bool {
+    for node in parsed.nodes {
+        if model.ast_kind_id(node.kind) != HIER_AST_UNARY ||
+           vec.len(node.children) != 1 {
+            continue;
+        }
+        if node.token_begin >= vec.len(parsed.lexed.tokens) ||
+           node.token_begin >= node.token_end {
+            continue;
+        }
+        if parsed.lexed.tokens[node.token_begin].spelling != "inout" {
+            continue;
+        }
+        let child = node.children[0];
+        if child >= vec.len(parsed.nodes) { continue; }
+        let inner = parsed.nodes[child];
+        let kind = model.ast_kind_id(inner.kind);
+        if same_span(inner.span, span) { return true; }
+        if kind == HIER_AST_MEMBER && inner.token_end > inner.token_begin &&
+           same_span(parsed.lexed.tokens[inner.token_end - 1].span, span) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// HIR place payloads mark a write even when the syntax is a more complex place
+// than a plain name or member.
+func hier_typed_write(typed_value option.Option[hir.HirModule],
+                      span model.Span) bool {
+    switch typed_value {
+        case option.Option.None: return false;
+        case option.Option.Some(typed): {
+            for node in typed.nodes {
+                if !same_span(node.source.span, span) { continue; }
+                switch node.data {
+                    case hir.NodeData.Place(_): return true;
+                    case hir.NodeData.FieldPlace(_): return true;
+                    default: {}
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// document highlight
+
+func hier_highlight_before(left DocumentHighlightItem,
+                           right DocumentHighlightItem) bool {
+    if left.span.snapshot != right.span.snapshot {
+        return left.span.snapshot < right.span.snapshot;
+    }
+    if left.span.begin_byte != right.span.begin_byte {
+        return left.span.begin_byte < right.span.begin_byte;
+    }
+    return left.span.end_byte < right.span.end_byte;
+}
+
+func hier_highlight_same(left DocumentHighlightItem,
+                         right DocumentHighlightItem) bool {
+    return left.kind == right.kind && same_span(left.span, right.span);
+}
+
+func hier_highlight_sort(items Vec[DocumentHighlightItem]) {
+    for var index usize = 1; index < vec.len(items); index += 1 {
+        let value = items[index];
+        var cursor = index;
+        for cursor > 0 && hier_highlight_before(value, items[cursor - 1]) {
+            items[cursor] = items[cursor - 1];
+            cursor -= 1;
+        }
+        items[cursor] = value;
+    }
+    var write usize = 0;
+    for var read usize = 0; read < vec.len(items); read += 1 {
+        if write == 0 || !hier_highlight_same(items[write - 1], items[read]) {
+            items[write] = items[read];
+            write += 1;
+        }
+    }
+    for vec.len(items) > write {
+        let ignored = vec.pop(items);
+    }
+}
+
+// All occurrences of the symbol at (snapshot, byte) inside that same document.
+// The declaration, assignment left-hand sides and `inout` arguments are Write;
+// everything else the resolver binds to the symbol is Read.
+pub func document_highlights(snapshot model.Source, byte u64,
+                             resolved_value
+                                 option.Option[model.ResolvedProject],
+                             typed_value option.Option[hir.HirModule])
+    option.Option[Vec[DocumentHighlightItem]] {
+    if !snapshot.valid { return option.Option[Vec[DocumentHighlightItem]].None; }
+    switch resolved_value {
+        case option.Option.None:
+            return option.Option[Vec[DocumentHighlightItem]].None;
+        case option.Option.Some(resolved): {
+            let target_option = target_at(snapshot, byte, resolved,
+                typed_value);
+            if !option.is_some(target_option) {
+                return option.Option[Vec[DocumentHighlightItem]].None;
+            }
+            let location_option = find_location(resolved, snapshot);
+            if !option.is_some(location_option) {
+                return option.Option[Vec[DocumentHighlightItem]].None;
+            }
+            var location = Location(module: 0, file: 0, parse: 0);
+            switch location_option {
+                case option.Option.Some(value): location = value;
+                case option.Option.None: {}
+            }
+            let parsed = resolved.project.files[location.parse];
+            let declaration = definition_span(resolved,
+                option_usize(target_option));
+            let items = vec.empty[DocumentHighlightItem]();
+            for span in references(snapshot, byte, true,
+                option.Option[model.ResolvedProject].Some(resolved),
+                typed_value) {
+                if span.snapshot != snapshot.id { continue; }
+                var kind = HIGHLIGHT_READ;
+                if option.is_some(declaration) &&
+                   same_span(option_span_get(declaration), span) {
+                    kind = HIGHLIGHT_WRITE;
+                } else if hier_lhs_write(parsed, span) ||
+                          hier_inout_write(parsed, span) ||
+                          hier_typed_write(typed_value, span) {
+                    kind = HIGHLIGHT_WRITE;
+                }
+                vec.push(items, DocumentHighlightItem(span: span, kind: kind));
+            }
+            hier_highlight_sort(items);
+            return option.Option[Vec[DocumentHighlightItem]].Some(items);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// code lenses
+
+func hier_count_title(count usize) string {
+    if count == 0 { return "0 references"; }
+    if count == 1 { return "1 reference"; }
+    return strconv.format_u64(u64(count)) + " references";
+}
+
+// Every resolved reference of `symbol` across the project, excluding its own
+// declaration.  Occurrence identities are the primary source; typed payloads
+// add member/generic references the resolver keeps deferred.
+func hierarchy_references(resolved model.ResolvedProject,
+                          typed_value option.Option[hir.HirModule],
+                          symbol usize) Vec[model.Span] {
+    let out = vec.empty[model.Span]();
+    let declaration = definition_span(resolved, symbol);
+    var typed = hir.empty_module(resolved, 0,
+        model.CheckConfig(backend: model.Backend.Native, word_bits: 64));
+    var has_typed = false;
+    switch typed_value {
+        case option.Option.Some(value): {
+            if typed_matches(resolved, value) {
+                typed = value;
+                has_typed = true;
+            }
+        }
+        case option.Option.None: {}
+    }
+    for occurrence in resolved.occurrences {
+        var candidate = occurrence.symbol;
+        if has_typed {
+            candidate = declaration_symbol_for(typed, candidate);
+        }
+        if candidate != symbol { continue; }
+        if option.is_some(declaration) &&
+           same_span(option_span_get(declaration), occurrence.span) {
+            continue;
+        }
+        hier_push_span(out, occurrence.span);
+    }
+    if has_typed {
+        for span in typed_reference_spans(typed, symbol) {
+            if option.is_some(declaration) &&
+               same_span(option_span_get(declaration), span) {
+                continue;
+            }
+            hier_push_span(out, span);
+        }
+    }
+    hier_sort_spans(out);
+    return out;
+}
+
+func hier_type_text(parsed model.ParseResult, node_index usize) string {
+    if node_index >= vec.len(parsed.nodes) { return ""; }
+    let node = parsed.nodes[node_index];
+    var out = "";
+    var index = node.token_begin;
+    for index < node.token_end && index < vec.len(parsed.lexed.tokens) {
+        out += parsed.lexed.tokens[index].spelling;
+        index += 1;
+    }
+    return out;
+}
+
+func hier_has_child_kind(parsed model.ParseResult, node model.AstNode,
+                         kind u32) bool {
+    for child in node.children {
+        if child < vec.len(parsed.nodes) &&
+           model.ast_kind_id(parsed.nodes[child].kind) == kind {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Mirrors app/wzcc/projecttest discovery: `pub func test_*()` with no value
+// parameters, no generic parameters, not async, Unit result and either no
+// throws type or `throws os.Error`.
+func hier_is_project_test(parsed model.ParseResult, name_index usize,
+                          node_index usize) bool {
+    if name_index >= vec.len(parsed.lexed.tokens) ||
+       node_index >= vec.len(parsed.nodes) {
+        return false;
+    }
+    let name = parsed.lexed.tokens[name_index].spelling;
+    if !text.starts_with(name, "test_") { return false; }
+    let node = parsed.nodes[node_index];
+    if node.token_begin >= vec.len(parsed.lexed.tokens) ||
+       parsed.lexed.tokens[node.token_begin].spelling != "pub" {
+        return false;
+    }
+    if hier_has_child_kind(parsed, node, HIER_AST_ASYNC) { return false; }
+    if hier_has_child_kind(parsed, node, HIER_AST_GENERIC_PARAMETER) {
+        return false;
+    }
+    let signature = parser.split_signature(parsed.nodes, parsed.lexed.tokens,
+        node_index);
+    if !signature.valid || vec.len(signature.parameters) != 0 { return false; }
+    if signature.has_result &&
+       hier_type_text(parsed, signature.result) != "Unit" {
+        return false;
+    }
+    if signature.has_throws_type &&
+       hier_type_text(parsed, signature.throws_type) != "os.Error" {
+        return false;
+    }
+    return true;
+}
+
+func hier_lens_before(left CodeLensItem, right CodeLensItem) bool {
+    if left.span.begin_byte != right.span.begin_byte {
+        return left.span.begin_byte < right.span.begin_byte;
+    }
+    if left.command != right.command { return left.command < right.command; }
+    return left.title < right.title;
+}
+
+func hier_lens_same(left CodeLensItem, right CodeLensItem) bool {
+    return same_span(left.span, right.span) && left.command == right.command &&
+        left.title == right.title;
+}
+
+func hier_lens_sort(items Vec[CodeLensItem]) {
+    for var index usize = 1; index < vec.len(items); index += 1 {
+        let value = items[index];
+        var cursor = index;
+        for cursor > 0 && hier_lens_before(value, items[cursor - 1]) {
+            items[cursor] = items[cursor - 1];
+            cursor -= 1;
+        }
+        items[cursor] = value;
+    }
+    var write usize = 0;
+    for var read usize = 0; read < vec.len(items); read += 1 {
+        if write == 0 || !hier_lens_same(items[write - 1], items[read]) {
+            items[write] = items[read];
+            write += 1;
+        }
+    }
+    for vec.len(items) > write {
+        let ignored = vec.pop(items);
+    }
+}
+
+// Reference-count lenses on every top-level func/struct/enum declaration in the
+// requested document, plus `Run main` and `Run test` runnable lenses.
+pub func code_lenses(snapshot model.Source,
+                     resolved_value option.Option[model.ResolvedProject],
+                     typed_value option.Option[hir.HirModule])
+    Vec[CodeLensItem] {
+    let out = vec.empty[CodeLensItem]();
+    if !snapshot.valid || vec.len(snapshot.original) == 0 { return out; }
+    var parsed = hier_parse(snapshot);
+    if !parsed.has_value { return out; }
+    var resolved = option.Option[model.ResolvedProject].None;
+    switch resolved_value {
+        case option.Option.Some(project): {
+            switch find_location(project, snapshot) {
+                case option.Option.Some(location): {
+                    if location.parse < vec.len(project.project.files) {
+                        parsed = project.project.files[location.parse];
+                        resolved = option.Option[model.ResolvedProject].Some(
+                            project);
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    if !parsed.has_value || parsed.root >= vec.len(parsed.nodes) {
+        return out;
+    }
+    for child in parsed.nodes[parsed.root].children {
+        if child >= vec.len(parsed.nodes) { continue; }
+        let kind = model.ast_kind_id(parsed.nodes[child].kind);
+        var name_index = option.Option[usize].None;
+        if kind == HIER_AST_FUNCTION {
+            name_index = hier_function_name_index(parsed, child);
+        } else if kind == HIER_AST_STRUCT {
+            name_index = hier_type_name_index(parsed, child, "struct");
+        } else if kind == HIER_AST_ENUM {
+            name_index = hier_type_name_index(parsed, child, "enum");
+        } else {
+            continue;
+        }
+        if !option.is_some(name_index) { continue; }
+        let index = option_usize(name_index);
+        if index >= vec.len(parsed.lexed.tokens) { continue; }
+        let span = parsed.lexed.tokens[index].span;
+        let name = parsed.lexed.tokens[index].spelling;
+        if kind == HIER_AST_FUNCTION {
+            if name == "main" {
+                vec.push(out, CodeLensItem(span: span, title: "Run main",
+                    command: "woozy.run", has_arguments: false));
+            }
+            if hier_is_project_test(parsed, index, child) {
+                vec.push(out, CodeLensItem(span: span, title: "Run test",
+                    command: "woozy.runTest", has_arguments: false));
+            }
+        }
+        var count usize = 0;
+        switch resolved {
+            case option.Option.Some(project): {
+                switch declaration_symbol(project, span) {
+                    case option.Option.Some(symbol): {
+                        count = vec.len(hierarchy_references(project,
+                            typed_value, symbol));
+                    }
+                    case option.Option.None: {}
+                }
+            }
+            case option.Option.None: {}
+        }
+        vec.push(out, CodeLensItem(span: span, title: hier_count_title(count),
+            command: "woozy.showReferences", has_arguments: true));
+    }
+    hier_lens_sort(out);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// call hierarchy items
+
+func hier_make_node(resolved model.ResolvedProject, symbol usize)
+    option.Option[CallHierarchyNode] {
+    if !hier_is_workspace_function(resolved, symbol) {
+        return option.Option[CallHierarchyNode].None;
+    }
+    let selection_option = definition_span(resolved, symbol);
+    if !option.is_some(selection_option) {
+        return option.Option[CallHierarchyNode].None;
+    }
+    let selection = option_span_get(selection_option);
+    var range = selection;
+    switch resolved.symbols[symbol].definition {
+        case option.Option.Some(reference): {
+            switch parse_of_ref(resolved, reference) {
+                case option.Option.Some(parsed): {
+                    if reference.node < vec.len(parsed.nodes) {
+                        range = parsed.nodes[reference.node].span;
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: {}
+    }
+    if range.end_byte < selection.end_byte ||
+       range.begin_byte > selection.begin_byte {
+        range = selection;
+    }
+    var path = "";
+    var line = u64(0);
+    var character = u64(0);
+    switch hier_source_for_id(resolved, selection.snapshot) {
+        case option.Option.Some(declaration): {
+            path = declaration.path;
+            let position = source.position(declaration,
+                selection.begin_byte);
+            line = position.line;
+            character = position.character;
+        }
+        case option.Option.None: {}
+    }
+    let module = hier_module_path(resolved, symbol);
+    var detail = symbol_declaration_text(resolved, symbol);
+    if detail == "" { detail = module; }
+    return option.Option[CallHierarchyNode].Some(CallHierarchyNode(
+        symbol: symbol, decl_snapshot: selection.snapshot, path: path,
+        module: module, name: symbol_name(resolved, symbol), detail: detail,
+        range: range, selection: selection, line: line, character: character));
+}
+
+// The function declaration or resolved call site at (snapshot, byte).
+pub func prepare_call_hierarchy(snapshot model.Source, byte u64,
+                                resolved model.ResolvedProject,
+                                typed_value option.Option[hir.HirModule])
+    option.Option[CallHierarchyNode] {
+    if !snapshot.valid { return option.Option[CallHierarchyNode].None; }
+    let target_option = target_at(snapshot, byte, resolved, typed_value);
+    if !option.is_some(target_option) {
+        return option.Option[CallHierarchyNode].None;
+    }
+    return hier_make_node(resolved, option_usize(target_option));
+}
+
+// Re-resolves an item's stable identity against the newest analysis.  The
+// key must carry a name, module and file path and non-negative declaration
+// coordinates.  Matching is strict: the declaration must have the same name in
+// the same module and the same file.  A line shift after an edit is tolerated
+// only when that exact (file, module, name) triple has one declaration; a
+// deleted function or a key that names a different file/module never matches.
+pub func lookup_call_hierarchy_node(resolved model.ResolvedProject,
+                                    name string, module string, path string,
+                                    line i64, character i64)
+    option.Option[CallHierarchyNode] {
+    if name == "" || module == "" || path == "" ||
+       line < 0 || character < 0 {
+        return option.Option[CallHierarchyNode].None;
+    }
+    var exact = option.Option[CallHierarchyNode].None;
+    var unique = option.Option[CallHierarchyNode].None;
+    var matches usize = 0;
+    for var symbol usize = 0; symbol < vec.len(resolved.symbols);
+        symbol += 1 {
+        if symbol_name(resolved, symbol) != name { continue; }
+        if hier_module_path(resolved, symbol) != module { continue; }
+        let node_option = hier_make_node(resolved, symbol);
+        if !option.is_some(node_option) { continue; }
+        var node = CallHierarchyNode(symbol: 0, decl_snapshot: 0, path: "",
+            module: "", name: "", detail: "", range: empty_span(),
+            selection: empty_span(), line: 0, character: 0);
+        switch node_option {
+            case option.Option.Some(value): node = value;
+            case option.Option.None: {}
+        }
+        if node.name != name || node.module != module || node.path != path {
+            continue;
+        }
+        matches += 1;
+        unique = option.Option[CallHierarchyNode].Some(node);
+        if node.line == u64(line) && node.character == u64(character) {
+            exact = option.Option[CallHierarchyNode].Some(node);
+        }
+    }
+    if option.is_some(exact) { return exact; }
+    if matches == 1 { return unique; }
+    return option.Option[CallHierarchyNode].None;
+}
+
+// ---------------------------------------------------------------------------
+// call graph
+
+struct HierCallSite {
+    caller usize;
+    callee usize;
+    span model.Span;
+}
+
+struct HierGroup {
+    target usize;
+    spans Vec[model.Span];
+}
+
+func hier_enclosing_function(parsed model.ParseResult, call_index usize)
+    option.Option[usize] {
+    if call_index >= vec.len(parsed.nodes) {
+        return option.Option[usize].None;
+    }
+    let call = parsed.nodes[call_index];
+    var best = option.Option[usize].None;
+    var best_length u64 = 0;
+    for var index usize = 0; index < vec.len(parsed.nodes); index += 1 {
+        let node = parsed.nodes[index];
+        if model.ast_kind_id(node.kind) != HIER_AST_FUNCTION { continue; }
+        if node.span.snapshot != call.span.snapshot ||
+           node.span.begin_byte > call.span.begin_byte ||
+           call.span.end_byte > node.span.end_byte {
+            continue;
+        }
+        let length = node.span.end_byte - node.span.begin_byte;
+        if !option.is_some(best) || length < best_length {
+            best = option.Option[usize].Some(index);
+            best_length = length;
+        }
+    }
+    return best;
+}
+
+func hier_function_symbol(resolved model.ResolvedProject, location Location,
+                          parsed model.ParseResult, function_index usize)
+    option.Option[usize] {
+    switch hier_function_name_index(parsed, function_index) {
+        case option.Option.Some(token_index): {
+            if token_index < vec.len(parsed.lexed.tokens) {
+                let span = parsed.lexed.tokens[token_index].span;
+                switch declaration_symbol(resolved, span) {
+                    case option.Option.Some(symbol):
+                        return option.Option[usize].Some(symbol);
+                    case option.Option.None: {}
+                }
+            }
+        }
+        case option.Option.None: {}
+    }
+    let reference = model.NodeRef(module: location.module, file: location.file,
+        node: function_index);
+    for symbol in resolved.symbols {
+        switch symbol.definition {
+            case option.Option.Some(definition): {
+                if definition.module == reference.module &&
+                   definition.file == reference.file &&
+                   definition.node == reference.node {
+                    return option.Option[usize].Some(symbol.id);
+                }
+            }
+            case option.Option.None: {}
+        }
+    }
+    return option.Option[usize].None;
+}
+
+func hier_scan_calls(resolved model.ResolvedProject,
+                     typed_value option.Option[hir.HirModule])
+    Vec[HierCallSite] {
+    let out = vec.empty[HierCallSite]();
+    var typed = hir.empty_module(resolved, 0,
+        model.CheckConfig(backend: model.Backend.Native, word_bits: 64));
+    var has_typed = false;
+    switch typed_value {
+        case option.Option.Some(value): {
+            if typed_matches(resolved, value) {
+                typed = value;
+                has_typed = true;
+            }
+        }
+        case option.Option.None: {}
+    }
+    let project = resolved.project;
+    for var module_index usize = 0; module_index < vec.len(project.modules);
+        module_index += 1 {
+        let module = project.modules[module_index];
+        for var file_index usize = 0; file_index < vec.len(module.files);
+            file_index += 1 {
+            let parse_index = module.files[file_index];
+            if parse_index >= vec.len(project.files) { continue; }
+            let parsed = project.files[parse_index];
+            if !parsed.has_value { continue; }
+            let location = Location(module: module_index, file: file_index,
+                parse: parse_index);
+            for var call_index usize = 0;
+                call_index < vec.len(parsed.nodes); call_index += 1 {
+                if model.ast_kind_id(parsed.nodes[call_index].kind) !=
+                   HIER_AST_CALL {
+                    continue;
+                }
+                let token_option = hier_callee_name_token(parsed, call_index);
+                if !option.is_some(token_option) { continue; }
+                let token_index = option_usize(token_option);
+                if token_index >= vec.len(parsed.lexed.tokens) { continue; }
+                let token = parsed.lexed.tokens[token_index];
+                let hit_option = resolved_hit(resolved, location, parsed,
+                    token_index, token.span);
+                if !option.is_some(hit_option) { continue; }
+                var hit = Hit(has_symbol: false, symbol: 0, has_type: false,
+                    type_id: 0);
+                switch hit_option {
+                    case option.Option.Some(value): hit = value;
+                    case option.Option.None: {}
+                }
+                if !hit.has_symbol { continue; }
+                var callee = hit.symbol;
+                if has_typed {
+                    callee = declaration_symbol_for(typed, callee);
+                }
+                if !hier_is_workspace_function(resolved, callee) { continue; }
+                let enclosing = hier_enclosing_function(parsed, call_index);
+                if !option.is_some(enclosing) { continue; }
+                let caller_option = hier_function_symbol(resolved, location,
+                    parsed, option_usize(enclosing));
+                if !option.is_some(caller_option) { continue; }
+                vec.push(out, HierCallSite(caller: option_usize(caller_option),
+                    callee: callee, span: token.span));
+            }
+        }
+    }
+    return out;
+}
+
+func hier_group_add(groups Vec[HierGroup], target usize, span model.Span) {
+    for var index usize = 0; index < vec.len(groups); index += 1 {
+        if groups[index].target != target { continue; }
+        hier_push_span(groups[index].spans, span);
+        return;
+    }
+    let spans = vec.empty[model.Span]();
+    vec.push(spans, span);
+    vec.push(groups, HierGroup(target: target, spans: spans));
+}
+
+func hier_node_before(left CallHierarchyNode,
+                      right CallHierarchyNode) bool {
+    if left.path != right.path { return left.path < right.path; }
+    if left.line != right.line { return left.line < right.line; }
+    return left.character < right.character;
+}
+
+func hier_incoming_before(left IncomingCall, right IncomingCall) bool {
+    return hier_node_before(left.caller, right.caller);
+}
+
+func hier_outgoing_before(left OutgoingCall, right OutgoingCall) bool {
+    return hier_node_before(left.callee, right.callee);
+}
+
+func hier_sort_incoming(values Vec[IncomingCall]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && hier_incoming_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+}
+
+func hier_sort_outgoing(values Vec[OutgoingCall]) {
+    for var index usize = 1; index < vec.len(values); index += 1 {
+        let value = values[index];
+        var cursor = index;
+        for cursor > 0 && hier_outgoing_before(value, values[cursor - 1]) {
+            values[cursor] = values[cursor - 1];
+            cursor -= 1;
+        }
+        values[cursor] = value;
+    }
+}
+
+// Callers of `node` grouped by enclosing function.  Self-recursion and several
+// call sites in one caller are both represented.
+pub func incoming_calls(resolved model.ResolvedProject,
+                        typed_value option.Option[hir.HirModule],
+                        node CallHierarchyNode) Vec[IncomingCall] {
+    let out = vec.empty[IncomingCall]();
+    let groups = vec.empty[HierGroup]();
+    for site in hier_scan_calls(resolved, typed_value) {
+        if site.callee != node.symbol { continue; }
+        hier_group_add(groups, site.caller, site.span);
+    }
+    for group in groups {
+        let caller_option = hier_make_node(resolved, group.target);
+        if !option.is_some(caller_option) { continue; }
+        var caller = CallHierarchyNode(symbol: 0, decl_snapshot: 0, path: "",
+            module: "", name: "", detail: "", range: empty_span(),
+            selection: empty_span(), line: 0, character: 0);
+        switch caller_option {
+            case option.Option.Some(value): caller = value;
+            case option.Option.None: {}
+        }
+        let ranges = vec.empty[model.Span]();
+        for span in group.spans { hier_push_span(ranges, span); }
+        hier_sort_spans(ranges);
+        vec.push(out, IncomingCall(caller: caller, from_ranges: ranges));
+    }
+    hier_sort_incoming(out);
+    return out;
+}
+
+// Callees of `node` grouped by target function.  Cross-module calls and
+// repeated calls to one callee are both represented.
+pub func outgoing_calls(resolved model.ResolvedProject,
+                        typed_value option.Option[hir.HirModule],
+                        node CallHierarchyNode) Vec[OutgoingCall] {
+    let out = vec.empty[OutgoingCall]();
+    let groups = vec.empty[HierGroup]();
+    for site in hier_scan_calls(resolved, typed_value) {
+        if site.caller != node.symbol { continue; }
+        hier_group_add(groups, site.callee, site.span);
+    }
+    for group in groups {
+        let callee_option = hier_make_node(resolved, group.target);
+        if !option.is_some(callee_option) { continue; }
+        var callee = CallHierarchyNode(symbol: 0, decl_snapshot: 0, path: "",
+            module: "", name: "", detail: "", range: empty_span(),
+            selection: empty_span(), line: 0, character: 0);
+        switch callee_option {
+            case option.Option.Some(value): callee = value;
+            case option.Option.None: {}
+        }
+        let ranges = vec.empty[model.Span]();
+        for span in group.spans { hier_push_span(ranges, span); }
+        hier_sort_spans(ranges);
+        vec.push(out, OutgoingCall(callee: callee, from_ranges: ranges));
+    }
+    hier_sort_outgoing(out);
+    return out;
+}
