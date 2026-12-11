@@ -1306,3 +1306,50 @@ pub func resolve_project_module_templates(project model.Project, module_id usize
     return resolve_collected(prepare_project(project).value, false,
         option.Option[usize].Some(module_id), requested);
 }
+
+pub func is_top_level_function(resolved model.ResolvedProject,
+                               symbol model.Symbol) bool {
+    if model.symbol_kind_id(symbol.kind) !=
+       model.symbol_kind_id(model.SymbolKind.Function) {
+        return false;
+    }
+    switch symbol.definition {
+        case option.Option.None: return false;
+        case option.Option.Some(definition): {
+            if definition.module >= vec.len(resolved.project.modules) {
+                return false;
+            }
+            let owner = resolved.project.modules[definition.module];
+            if definition.file >= vec.len(owner.files) { return false; }
+            let file_index = owner.files[definition.file];
+            if file_index >= vec.len(resolved.project.files) { return false; }
+            let parsed = resolved.project.files[file_index];
+            if parsed.root >= vec.len(parsed.nodes) ||
+               definition.node >= vec.len(parsed.nodes) {
+                return false;
+            }
+            if kind_id(parsed.nodes[definition.node].kind) != AST_FUNCTION {
+                return false;
+            }
+            for child in parsed.nodes[parsed.root].children {
+                if child == definition.node { return true; }
+            }
+            return false;
+        }
+    }
+}
+
+pub func entry_main(resolved model.ResolvedProject) option.Option[usize] throws model.SupportError {
+    var entry = option.Option[usize].None;
+    for symbol in resolved.symbols {
+        if symbol.module == resolved.project.entry &&
+           symbol.name == "main" &&
+           is_top_level_function(resolved, symbol) {
+            if option.is_some(entry) {
+                throw model.SupportError.Invalid("ambiguous entry name");
+            }
+            entry = option.Option[usize].Some(symbol.id);
+        }
+    }
+    return entry;
+}

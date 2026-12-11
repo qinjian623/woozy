@@ -228,15 +228,8 @@ func project_function_count(resolved model.ResolvedProject) usize {
     return count;
 }
 
-func find_main(resolved model.ResolvedProject) option.Option[usize] {
-    for symbol in resolved.symbols {
-        var function = false;
-        switch symbol.kind { case model.SymbolKind.Function: function = true; default: {} }
-        if function && symbol.module == resolved.project.entry && symbol.name == "main" {
-            return option.Option[usize].Some(symbol.id);
-        }
-    }
-    return option.Option[usize].None;
+func find_main(resolved model.ResolvedProject) option.Option[usize] throws model.SupportError {
+    return resolve.entry_main(resolved);
 }
 
 func unsupported_ast(project_value model.Project, package_value MakePackage) option.Option[string] {
@@ -321,9 +314,14 @@ pub func source_make_build(input Options, original model.Project,
         return finish(input, manager.snapshots, resolved.state, resolved.failure,
             resolved.has_value, resolved.diagnostics);
     }
-    switch find_main(resolved.value) {
-        case option.Option.None: return missing_main(input, manager.snapshots);
-        case option.Option.Some(main_symbol): {}
+    try {
+        switch find_main(resolved.value) {
+            case option.Option.None: return missing_main(input, manager.snapshots);
+            case option.Option.Some(main_symbol): {}
+        }
+    } catch problem model.SupportError {
+        return fail(input, manager.snapshots, "E_INTERNAL_ERROR", "toolchain",
+            support_text(problem), model.FailureKind.Internal);
     }
     var stage = toolio.Stage(directory: "", path: "", preserve: false);
     try { stage = toolio.stage(input.output, "source-make"); }
@@ -689,7 +687,14 @@ func source_make_compile(options Options, manager source.Manager, state MakeStat
         checked = sema.check_project_package_cached(resolved,
             option.Option[model.CheckConfig].None, hirverify.VerifyMode.Backend, cache,
             package_value.id);
-        main_symbol = find_main(resolved.value);
+        try {
+            main_symbol = find_main(resolved.value);
+        } catch problem model.SupportError {
+            write_status(package_value, status);
+            write_log("module-" + package_value.fixed + ".log", log);
+            return fail(options, manager.snapshots, "E_INTERNAL_ERROR", "toolchain",
+                support_text(problem), model.FailureKind.Internal);
+        }
     }
     if !render.succeeded(checked.state, option.is_some(checked.value), checked.diagnostics) {
         write_status(package_value, status);

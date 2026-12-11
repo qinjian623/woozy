@@ -25,16 +25,7 @@ func support_text(problem model.SupportError) string {
     }
 }
 func native_entry(resolved model.ResolvedProject) option.Option[usize] throws model.SupportError {
-    var entry = option.Option[usize].None;
-    for symbol in resolved.symbols {
-        var function = false;
-        switch symbol.kind { case model.SymbolKind.Function: function = true; default: {} }
-        if function && symbol.module == resolved.project.entry && symbol.name == "main" {
-            if option.is_some(entry) { throw model.SupportError.Invalid("ambiguous entry name"); }
-            entry = option.Option[usize].Some(symbol.id);
-        }
-    }
-    return entry;
+    return resolve.entry_main(resolved);
 }
 func missing_main(options Options, sources Vec[model.Source]) i32 throws os.Error {
     return fail(options, sources, "E_CAPABILITY_UNAVAILABLE", "codegen",

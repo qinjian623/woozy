@@ -516,6 +516,68 @@ func test_cross_tool_output() i32 throws os.Error {
     return 0;
 }
 
+func test_gzip_concat_and_trailing() i32 {
+    let ok = text.bytes("ok\n");
+    let end = text.bytes("end\n");
+    let gz_ok = compress.gzip_compress(ok);
+    let gz_end = compress.gzip_compress(end);
+    let gz_empty = compress.gzip_compress(vec.empty[u8]());
+
+    let double_ok = vec.empty[u8]();
+    push_bytes(double_ok, gz_ok);
+    push_bytes(double_ok, gz_ok);
+    let ok_then_end = vec.empty[u8]();
+    push_bytes(ok_then_end, gz_ok);
+    push_bytes(ok_then_end, gz_end);
+    let three_members = vec.empty[u8]();
+    push_bytes(three_members, gz_empty);
+    push_bytes(three_members, gzip_all_optional());
+    push_bytes(three_members, gz_end);
+    let expected_three = vec.empty[u8]();
+    push_bytes(expected_three, text.bytes(text.repeat("abcdefghij", 1000)));
+    push_bytes(expected_three, end);
+
+    try {
+        if !bytes_eq(compress.gzip_decompress(double_ok),
+            text.bytes("ok\nok\n")) { return 180; }
+        if !bytes_eq(compress.gzip_decompress(ok_then_end),
+            text.bytes("ok\nend\n")) { return 181; }
+        if !bytes_eq(compress.gzip_decompress(three_members),
+            expected_three) { return 182; }
+        if !bytes_eq(compress.gzip_decompress_limited(ok_then_end, 7),
+            text.bytes("ok\nend\n")) { return 183; }
+    } catch error compress.Error { return 184; }
+
+    if !expect_gzip_limited(ok_then_end, 6, E_LIMIT) { return 185; }
+
+    let bad_second_crc = clone_bytes(ok_then_end);
+    let second_crc = vec.len(bad_second_crc) - 8;
+    bad_second_crc[second_crc] = bad_second_crc[second_crc] ^ 1;
+    if !expect_gzip(bad_second_crc, E_CHECKSUM) { return 186; }
+
+    let truncated_second = ok_then_end[0:vec.len(ok_then_end) - 2];
+    if !expect_gzip(truncated_second, E_TRUNCATED) { return 187; }
+
+    let trailing_garbage = clone_bytes(gz_ok);
+    for var index usize = 0; index < 20; index += 1 {
+        vec.push(trailing_garbage, 0x41);
+    }
+    if !expect_gzip(trailing_garbage, E_INVALID_HEADER) { return 188; }
+
+    let short_trailing = clone_bytes(gz_ok);
+    vec.push(short_trailing, 0x00);
+    if !expect_gzip(short_trailing, E_TRUNCATED) { return 189; }
+
+    let zlib_ok = compress.zlib_compress(ok);
+    let zlib_trailing = vec.empty[u8]();
+    push_bytes(zlib_trailing, zlib_ok[0:vec.len(zlib_ok) - 4]);
+    vec.push(zlib_trailing, 0x00);
+    push_bytes(zlib_trailing, zlib_ok[vec.len(zlib_ok) - 4:vec.len(zlib_ok)]);
+    if !expect_zlib(zlib_trailing, E_INVALID_DATA) { return 190; }
+
+    return 0;
+}
+
 func main() i32 {
     try {
         var code = test_log_levels();
@@ -535,6 +597,8 @@ func main() i32 {
         code = test_errors();
         if code != 0 { return code; }
         code = test_limits();
+        if code != 0 { return code; }
+        code = test_gzip_concat_and_trailing();
         if code != 0 { return code; }
         code = test_cross_tool_output();
         if code != 0 { return code; }

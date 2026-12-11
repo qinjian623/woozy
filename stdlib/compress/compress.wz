@@ -374,12 +374,19 @@ pub func deflate_compress(data Vec[u8]) Vec[u8] {
 
 struct BitReader {
     data Vec[u8];
+    end usize;
     // state[0] pending low-order bits, state[1] their count, state[2] next byte.
     state Vec[u64];
 }
 
+func bit_reader_range(data Vec[u8], start usize, end usize) BitReader {
+    let state = vec.make[u64](3, 0);
+    state[2] = u64(start);
+    return BitReader(data: data, end: end, state: state);
+}
+
 func bit_reader(data Vec[u8]) BitReader {
-    return BitReader(data: data, state: vec.make[u64](3, 0));
+    return bit_reader_range(data, 0, vec.len(data));
 }
 
 func read_bits(reader BitReader, count u32) u32 throws Error {
@@ -388,7 +395,7 @@ func read_bits(reader BitReader, count u32) u32 throws Error {
     var bits = reader.state[1];
     var position = reader.state[2];
     for bits < u64(count) {
-        if position >= u64(vec.len(reader.data)) { throw Error.Truncated; }
+        if position >= u64(reader.end) { throw Error.Truncated; }
         pending |= u64(reader.data[usize(position)]) << bits;
         position += 1;
         bits += 8;
@@ -407,6 +414,11 @@ func read_align(reader BitReader) {
     let drop = u32(reader.state[1] % 8);
     reader.state[0] >>= drop;
     reader.state[1] -= u64(drop);
+}
+
+func reader_byte_offset(reader BitReader) usize {
+    read_align(reader);
+    return usize(reader.state[2]) - usize(reader.state[1] / 8);
 }
 
 // Huffman stores one three-entry node per trie node: left child, right child,
@@ -647,8 +659,14 @@ func inflate_block(reader BitReader, trees CodeTrees, out Vec[u8],
     return;
 }
 
-func inflate(data Vec[u8], maximum usize) Vec[u8] throws Error {
-    let reader = bit_reader(data);
+struct InflateResult {
+    output Vec[u8];
+    next usize;
+}
+
+func inflate_range(data Vec[u8], start usize, end usize,
+    maximum usize) InflateResult throws Error {
+    let reader = bit_reader_range(data, start, end);
     let out = vec.empty[u8]();
     var final = false;
     for !final {
@@ -666,7 +684,12 @@ func inflate(data Vec[u8], maximum usize) Vec[u8] throws Error {
             throw Error.InvalidData;
         }
     }
-    return out;
+    let next = reader_byte_offset(reader);
+    return InflateResult(output: out, next: next);
+}
+
+func inflate(data Vec[u8], maximum usize) Vec[u8] throws Error {
+    return inflate_range(data, 0, vec.len(data), maximum).output;
 }
 
 pub func deflate_decompress(data Vec[u8]) Vec[u8] throws Error {
@@ -700,9 +723,10 @@ pub func zlib_decompress_limited(data Vec[u8], max_output usize) Vec[u8] throws 
     if (cmf >> 4) > 7 { throw Error.InvalidHeader; }
     if (u32(cmf) * 256 + u32(flg)) % 31 != 0 { throw Error.InvalidHeader; }
     if (flg & 0x20) != 0 { throw Error.InvalidHeader; }
-    let out = deflate_decompress_limited(data[2:count - 4], max_output);
-    if adler32(out) != u32_be(data, count - 4) { throw Error.ChecksumMismatch; }
-    return out;
+    let decoded = inflate_range(data, 2, count - 4, max_output);
+    if decoded.next != count - 4 { throw Error.InvalidData; }
+    if adler32(decoded.output) != u32_be(data, count - 4) { throw Error.ChecksumMismatch; }
+    return decoded.output;
 }
 
 pub func zlib_decompress(data Vec[u8]) Vec[u8] throws Error {
@@ -739,33 +763,50 @@ func skip_cstring(data Vec[u8], offset usize, limit usize) usize throws Error {
 pub func gzip_decompress_limited(data Vec[u8], max_output usize) Vec[u8] throws Error {
     let count = vec.len(data);
     if count < 18 { throw Error.Truncated; }
-    if data[0] != 0x1F || data[1] != 0x8B { throw Error.InvalidHeader; }
-    if data[2] != 8 { throw Error.InvalidHeader; }
-    let flags = data[3];
-    if (flags & 0xE0) != 0 { throw Error.InvalidHeader; }
-    let trailer = count - 8;
-    var offset usize = 10;
-    if offset > trailer { throw Error.Truncated; }
-    if (flags & 0x04) != 0 {
-        if offset + 2 > trailer { throw Error.Truncated; }
-        let extra_length = usize(data[offset]) | (usize(data[offset + 1]) << 8);
-        offset += 2;
-        if extra_length > trailer - offset { throw Error.Truncated; }
-        offset += extra_length;
-    }
-    if (flags & 0x08) != 0 { offset = skip_cstring(data, offset, trailer); }
-    if (flags & 0x10) != 0 { offset = skip_cstring(data, offset, trailer); }
-    if (flags & 0x02) != 0 {
-        if offset + 2 > trailer { throw Error.Truncated; }
-        let stored = u32(data[offset]) | (u32(data[offset + 1]) << 8);
-        if (crc32(data[0:offset]) & 65535) != stored { throw Error.ChecksumMismatch; }
-        offset += 2;
-    }
-    if offset > trailer { throw Error.Truncated; }
-    let out = deflate_decompress_limited(data[offset:trailer], max_output);
-    if crc32(out) != u32_le(data, trailer) { throw Error.ChecksumMismatch; }
-    if u32(vec.len(out) % 4294967296) != u32_le(data, trailer + 4) {
-        throw Error.LengthMismatch;
+    var out = vec.empty[u8]();
+    var pos usize = 0;
+    var first = true;
+    for pos < count {
+        if count - pos < 18 { throw Error.Truncated; }
+        if data[pos] != 0x1F || data[pos + 1] != 0x8B { throw Error.InvalidHeader; }
+        if data[pos + 2] != 8 { throw Error.InvalidHeader; }
+        let flags = data[pos + 3];
+        if (flags & 0xE0) != 0 { throw Error.InvalidHeader; }
+        let body_limit = count - 8;
+        var offset = pos + 10;
+        if offset > body_limit { throw Error.Truncated; }
+        if (flags & 0x04) != 0 {
+            if body_limit - offset < 2 { throw Error.Truncated; }
+            let extra_length = usize(data[offset]) | (usize(data[offset + 1]) << 8);
+            offset += 2;
+            if extra_length > body_limit - offset { throw Error.Truncated; }
+            offset += extra_length;
+        }
+        if (flags & 0x08) != 0 { offset = skip_cstring(data, offset, body_limit); }
+        if (flags & 0x10) != 0 { offset = skip_cstring(data, offset, body_limit); }
+        if (flags & 0x02) != 0 {
+            if body_limit - offset < 2 { throw Error.Truncated; }
+            let stored = u32(data[offset]) | (u32(data[offset + 1]) << 8);
+            if (crc32(data[pos:offset]) & 65535) != stored { throw Error.ChecksumMismatch; }
+            offset += 2;
+        }
+        if offset > body_limit { throw Error.Truncated; }
+        let remaining = max_output - vec.len(out);
+        let decoded = inflate_range(data, offset, body_limit, remaining);
+        let trailer = decoded.next;
+        if trailer > body_limit { throw Error.Truncated; }
+        if crc32(decoded.output) != u32_le(data, trailer) { throw Error.ChecksumMismatch; }
+        if u32(vec.len(decoded.output) % 4294967296) != u32_le(data, trailer + 4) {
+            throw Error.LengthMismatch;
+        }
+        pos = trailer + 8;
+        if first {
+            if pos == count { return decoded.output; }
+            out = decoded.output;
+            first = false;
+        } else {
+            for byte in decoded.output { vec.push(out, byte); }
+        }
     }
     return out;
 }

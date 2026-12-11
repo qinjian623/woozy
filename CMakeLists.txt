@@ -256,6 +256,11 @@ if(BUILD_TESTING)
         --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
         --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(selfhost.project_pack.native-o${opt} PROPERTIES TIMEOUT 240)
+      add_test(NAME selfhost.entry_main.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/entry_main/run.py"
+        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+        --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(selfhost.entry_main.native-o${opt} PROPERTIES TIMEOUT 240)
     endforeach()
     add_test(NAME selfhost.project_test_runner.native COMMAND "${LANG_TEST_PYTHON}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_test_runner/run.py"

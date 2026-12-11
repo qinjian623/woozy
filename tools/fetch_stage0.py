@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,11 +73,77 @@ def safe_extract_tar_gz(archive_path: Path, destination: Path) -> Path:
             target = (destination / member.name).resolve()
             if destination != target and destination not in target.parents:
                 raise ValueError(f"Path traversal in stage0 archive: {member.name}")
-        archive.extractall(destination)
+        if hasattr(tarfile, "data_filter"):
+            archive.extractall(destination, filter="data")
+        else:
+            archive.extractall(destination)
     compiler = destination / "woozy/woozyc"
     if not compiler.is_file():
         raise ValueError(f"Extracted stage0 archive missing woozy/woozyc: {destination}")
     return compiler
+
+
+def _replace_file(source: Path, target: Path) -> None:
+    try:
+        os.replace(source, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        fd, tmp_name = tempfile.mkstemp(prefix=".stage0-file-", dir=target.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copy2(source, tmp_path)
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
+def _install_staged_tree(stage_dir: Path, destination: Path) -> None:
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise ValueError(f"Output path is not a directory: {destination}")
+    dirs: list[Path] = []
+    files: list[Path] = []
+    for root, dirnames, filenames in os.walk(stage_dir):
+        root_path = Path(root)
+        rel_root = root_path.relative_to(stage_dir)
+        for dirname in sorted(dirnames):
+            rel = rel_root / dirname
+            target = destination / rel
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
+                raise ValueError(f"Refusing to overwrite non-directory path: {target}")
+            dirs.append(rel)
+        for filename in sorted(filenames):
+            rel = rel_root / filename
+            target = destination / rel
+            if target.is_symlink() or (target.exists() and target.is_dir()):
+                raise ValueError(f"Refusing to overwrite directory or symlink: {target}")
+            files.append(rel)
+    destination.mkdir(parents=True, exist_ok=True)
+    for rel in dirs:
+        (destination / rel).mkdir(parents=True, exist_ok=True)
+    for rel in files:
+        _replace_file(stage_dir / rel, destination / rel)
+
+
+def extract_and_verify_stage0(archive_path: Path, destination: Path,
+                              require_selfhost: bool = True) -> tuple[Path, str]:
+    destination = destination.expanduser()
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise ValueError(f"Output path is not a directory: {destination}")
+    resolved_dest = destination.resolve()
+    parent = resolved_dest.parent
+    stage_parent = parent if (parent.exists() and os.access(parent, os.W_OK)) else None
+    with tempfile.TemporaryDirectory(prefix=".stage0-unpack-", dir=stage_parent) as tmp_dir:
+        stage_dir = Path(tmp_dir)
+        staged_compiler = safe_extract_tar_gz(archive_path, stage_dir)
+        version = verify_compiler_binary(staged_compiler, require_selfhost=require_selfhost)
+        _install_staged_tree(stage_dir, resolved_dest)
+    compiler = resolved_dest / "woozy/woozyc"
+    if not compiler.is_file():
+        raise ValueError(f"Installed stage0 compiler missing: {compiler}")
+    return compiler, version
 
 
 def pin_artifact(lock_path: Path, target: str, url: str, archive_path: Path,
@@ -118,11 +186,10 @@ def resolve_stage0(args: argparse.Namespace) -> tuple[int, dict]:
             raise ValueError(f"Stage-0 archive SHA-256 mismatch: {actual_sha} != {expected_sha}")
         if not args.out_dir:
             raise ValueError("--out-dir is required when extracting an archive")
-        out_dir = Path(args.out_dir).expanduser().resolve()
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        compiler = safe_extract_tar_gz(archive, out_dir)
-        version = verify_compiler_binary(compiler, require_selfhost=not args.allow_non_selfhost)
+        out_dir = Path(args.out_dir).expanduser()
+        compiler, version = extract_and_verify_stage0(
+            archive, out_dir, require_selfhost=not args.allow_non_selfhost
+        )
         return 0, {"status": "ok", "source": "local_archive", "target": target,
                    "archive_sha256": actual_sha, "compiler": str(compiler), "version": version}
 
@@ -151,10 +218,9 @@ def resolve_stage0(args: argparse.Namespace) -> tuple[int, dict]:
         archive.unlink(missing_ok=True)
         raise ValueError(f"Downloaded stage0 SHA-256 mismatch: {actual_sha} != {expected_sha}")
     extract_dir = out_dir / "extracted"
-    if extract_dir.exists():
-        shutil.rmtree(extract_dir)
-    compiler = safe_extract_tar_gz(archive, extract_dir)
-    version = verify_compiler_binary(compiler, require_selfhost=not args.allow_non_selfhost)
+    compiler, version = extract_and_verify_stage0(
+        archive, extract_dir, require_selfhost=not args.allow_non_selfhost
+    )
     return 0, {"status": "ok", "source": "pinned_release", "target": target,
                "archive_sha256": actual_sha, "compiler": str(compiler), "version": version}
 

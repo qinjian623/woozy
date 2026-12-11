@@ -1,0 +1,230 @@
+package app;
+
+import "compiler/wzcc/lexer" as lexer;
+import "compiler/wzcc/model" as model;
+import "compiler/wzcc/parser" as parser;
+import "compiler/wzcc/resolve" as resolve;
+import "compiler/wzcc/source" as source;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+struct Test {
+    checks usize;
+    failures usize;
+    failed Vec[string];
+}
+
+func check(t inout Test, ok bool, label string) {
+    t.checks += 1;
+    if !ok {
+        t.failures += 1;
+        vec.push(t.failed, label);
+    }
+}
+
+func build_single_module(files Vec[string]) model.Project {
+    var result = model.empty_project();
+    result.entry = 0;
+    var module = model.Module(id: 0, logical_path: "app", identity: "app",
+        package_name: "app", files: vec.empty[usize](),
+        imports: vec.empty[model.Import](),
+        foreign_exports: vec.empty[model.ForeignExport](),
+        binding: option.Option[model.BindingModuleRef].None,
+        c_binding: option.Option[usize].None);
+    for var index usize = 0; index < vec.len(files); index += 1 {
+        let id = u64(index + 1);
+        let path = "app/file" + strconv.format_u64(id) + ".wz";
+        let snapshot = source.snapshot(id, id, id, path, text.bytes(files[index]));
+        let parsed = parser.parse(lexer.lex(snapshot));
+        vec.push(result.files, parsed);
+        vec.push(module.files, index);
+    }
+    vec.push(result.modules, module);
+    return result;
+}
+
+func resolve_ok(t inout Test, files Vec[string], label string) option.Option[model.ResolvedProject] {
+    let built = build_single_module(files);
+    for parsed in built.files {
+        check(inout t, parsed.has_value && vec.len(parsed.diagnostics) == 0,
+            label + ": parse succeeded");
+    }
+    let resolved = resolve.resolve_project(built);
+    check(inout t, resolved.has_value && vec.len(resolved.diagnostics) == 0,
+        label + ": resolve succeeded");
+    if !resolved.has_value { return option.Option[model.ResolvedProject].None; }
+    return option.Option[model.ResolvedProject].Some(resolved.value);
+}
+
+func test_top_level_and_impl_method_main(t inout Test) {
+    let src = "package app;\n" +
+        "struct Worker { x i32; }\n" +
+        "impl Worker {\n" +
+        "    func main(self Worker) i32 { return self.x; }\n" +
+        "}\n" +
+        "func main() i32 {\n" +
+        "    let w = Worker(x: 7);\n" +
+        "    return w.main();\n" +
+        "}\n";
+    switch resolve_ok(inout t, [src], "top+impl(self)") {
+        case option.Option.None: {}
+        case option.Option.Some(resolved): {
+            var main_count usize = 0;
+            var top_count usize = 0;
+            var top_id usize = 0;
+            for symbol in resolved.symbols {
+                if symbol.module == resolved.project.entry && symbol.name == "main" {
+                    main_count += 1;
+                    if resolve.is_top_level_function(resolved, symbol) {
+                        top_count += 1;
+                        top_id = symbol.id;
+                    }
+                }
+            }
+            check(inout t, main_count == 2, "top+impl(self): two main symbols exist");
+            check(inout t, top_count == 1, "top+impl(self): exactly one top-level main");
+            try {
+                switch resolve.entry_main(resolved) {
+                    case option.Option.Some(id):
+                        check(inout t, id == top_id, "top+impl(self): entry_main picks top-level main");
+                    case option.Option.None:
+                        check(inout t, false, "top+impl(self): entry_main returned None");
+                }
+            } catch problem model.SupportError {
+                check(inout t, false, "top+impl(self): entry_main threw ambiguous error");
+            }
+        }
+    }
+}
+
+func test_top_level_and_static_impl_main(t inout Test) {
+    let src = "package app;\n" +
+        "struct Tool {}\n" +
+        "impl Tool {\n" +
+        "    func main() i32 { return 99; }\n" +
+        "}\n" +
+        "func main() i32 { return 0; }\n";
+    switch resolve_ok(inout t, [src], "top+static-impl") {
+        case option.Option.None: {}
+        case option.Option.Some(resolved): {
+            var top_id usize = 0;
+            var top_found = false;
+            for symbol in resolved.symbols {
+                if symbol.module == resolved.project.entry && symbol.name == "main" &&
+                   resolve.is_top_level_function(resolved, symbol) {
+                    top_id = symbol.id;
+                    top_found = true;
+                }
+            }
+            check(inout t, top_found, "top+static-impl: found top-level main");
+            try {
+                switch resolve.entry_main(resolved) {
+                    case option.Option.Some(id):
+                        check(inout t, id == top_id, "top+static-impl: entry_main picks top-level main");
+                    case option.Option.None:
+                        check(inout t, false, "top+static-impl: entry_main returned None");
+                }
+            } catch problem model.SupportError {
+                check(inout t, false, "top+static-impl: entry_main threw ambiguous error");
+            }
+        }
+    }
+}
+
+func test_impl_method_only_has_no_entry(t inout Test) {
+    let src = "package app;\n" +
+        "struct OnlyImpl {}\n" +
+        "impl OnlyImpl {\n" +
+        "    func main() i32 { return 42; }\n" +
+        "}\n";
+    switch resolve_ok(inout t, [src], "impl-only") {
+        case option.Option.None: {}
+        case option.Option.Some(resolved): {
+            var method_seen = false;
+            for symbol in resolved.symbols {
+                if symbol.module == resolved.project.entry && symbol.name == "main" {
+                    method_seen = true;
+                    check(inout t, !resolve.is_top_level_function(resolved, symbol),
+                        "impl-only: impl method is not top-level");
+                }
+            }
+            check(inout t, method_seen, "impl-only: impl main symbol exists");
+            try {
+                check(inout t, !option.is_some(resolve.entry_main(resolved)),
+                    "impl-only: entry_main returns None");
+            } catch problem model.SupportError {
+                check(inout t, false, "impl-only: entry_main threw unexpectedly");
+            }
+        }
+    }
+}
+
+func test_trait_and_trait_impl_only_has_no_entry(t inout Test) {
+    let src = "package app;\n" +
+        "trait Runner {\n" +
+        "    func main(self Self) i32;\n" +
+        "}\n" +
+        "struct Job {}\n" +
+        "impl Runner for Job {\n" +
+        "    func main(self Job) i32 { return 1; }\n" +
+        "}\n";
+    switch resolve_ok(inout t, [src], "trait-impl-only") {
+        case option.Option.None: {}
+        case option.Option.Some(resolved): {
+            var main_count usize = 0;
+            for symbol in resolved.symbols {
+                if symbol.module == resolved.project.entry && symbol.name == "main" {
+                    main_count += 1;
+                    check(inout t, !resolve.is_top_level_function(resolved, symbol),
+                        "trait-impl-only: trait/impl method is not top-level");
+                }
+            }
+            check(inout t, main_count == 2, "trait-impl-only: trait and impl main symbols exist");
+            try {
+                check(inout t, !option.is_some(resolve.entry_main(resolved)),
+                    "trait-impl-only: entry_main returns None");
+            } catch problem model.SupportError {
+                check(inout t, false, "trait-impl-only: entry_main threw unexpectedly");
+            }
+        }
+    }
+}
+
+func test_plain_top_level_main(t inout Test) {
+    let src = "package app;\nfunc main() i32 { return 0; }\n";
+    switch resolve_ok(inout t, [src], "plain-main") {
+        case option.Option.None: {}
+        case option.Option.Some(resolved): {
+            try {
+                check(inout t, option.is_some(resolve.entry_main(resolved)),
+                    "plain-main: entry_main returns Some");
+            } catch problem model.SupportError {
+                check(inout t, false, "plain-main: entry_main threw unexpectedly");
+            }
+        }
+    }
+}
+
+func main() i32 {
+    var t = Test(checks: 0, failures: 0, failed: vec.empty[string]());
+    test_top_level_and_impl_method_main(inout t);
+    test_top_level_and_static_impl_main(inout t);
+    test_impl_method_only_has_no_entry(inout t);
+    test_trait_and_trait_impl_only_has_no_entry(inout t);
+    test_plain_top_level_main(inout t);
+    try {
+        io.println("entry-main-test checks");
+        io.println(strconv.format_u64(u64(t.checks)));
+        io.println("entry-main-test failures");
+        io.println(strconv.format_u64(u64(t.failures)));
+        for item in t.failed {
+            io.println("FAIL: " + item);
+        }
+    } catch error os.Error { return 2; }
+    if t.failures != 0 { return 1; }
+    return 0;
+}

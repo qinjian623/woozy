@@ -95,6 +95,101 @@ class FetchStage0Test(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fetch_stage0.safe_extract_tar_gz(archive, root / "out")
 
+    def make_stage0_archive(self, root: Path, name: str, binary_payload: bytes,
+                            extra_files: dict[str, bytes] | None = None) -> Path:
+        stage = root / f"build-{name}"
+        compiler = stage / "woozy/woozyc"
+        compiler.parent.mkdir(parents=True, exist_ok=True)
+        compiler.write_bytes(binary_payload)
+        compiler.chmod(0o755)
+        for rel, content in (extra_files or {}).items():
+            target = stage / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        archive = root / f"{name}.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for item in sorted(stage.rglob("*")):
+                tar.add(item, arcname=str(item.relative_to(stage)), recursive=False)
+        return archive
+
+    def test_local_archive_preserves_unrelated_files_and_updates_archive_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = self.make_lock(root)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            keep_log = out_dir / "keep.log"
+            keep_log.write_text("important-log\n", encoding="utf-8")
+            nested_keep = out_dir / "notes/keep.txt"
+            nested_keep.parent.mkdir(parents=True)
+            nested_keep.write_text("nested\n", encoding="utf-8")
+            inside_keep = out_dir / "woozy/custom.txt"
+            inside_keep.parent.mkdir(parents=True)
+            inside_keep.write_text("user-file\n", encoding="utf-8")
+
+            archive_v1 = self.make_stage0_archive(
+                root, "v1", b"\x7fELF-fake-v1", {"woozy/runtime/marker.txt": b"v1"}
+            )
+            archive_v2 = self.make_stage0_archive(
+                root, "v2", b"\x7fELF-fake-v2", {"woozy/runtime/marker.txt": b"v2"}
+            )
+
+            fake_run = mock.Mock(returncode=0, stdout="woozyc 0.1.0-selfhost\n", stderr="")
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(fetch_stage0.subprocess, "run", return_value=fake_run):
+                os.environ.pop("WOOZY_STAGE0", None)
+                args_v1 = argparse.Namespace(
+                    lock=lock, target="linux-x86_64", out_dir=out_dir,
+                    local_compiler=None, local_archive=str(archive_v1), sha256=None,
+                    require_pinned=False, allow_non_selfhost=False,
+                )
+                code, report = fetch_stage0.resolve_stage0(args_v1)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["compiler"], str((out_dir / "woozy/woozyc").resolve()))
+                self.assertEqual(keep_log.read_text(encoding="utf-8"), "important-log\n")
+                self.assertEqual(nested_keep.read_text(encoding="utf-8"), "nested\n")
+                self.assertEqual(inside_keep.read_text(encoding="utf-8"), "user-file\n")
+                self.assertEqual((out_dir / "woozy/woozyc").read_bytes(), b"\x7fELF-fake-v1")
+                self.assertEqual((out_dir / "woozy/runtime/marker.txt").read_bytes(), b"v1")
+
+                args_v2 = argparse.Namespace(
+                    lock=lock, target="linux-x86_64", out_dir=out_dir,
+                    local_compiler=None, local_archive=str(archive_v2), sha256=None,
+                    require_pinned=False, allow_non_selfhost=False,
+                )
+                code2, _ = fetch_stage0.resolve_stage0(args_v2)
+                self.assertEqual(code2, 0)
+                self.assertEqual(keep_log.read_text(encoding="utf-8"), "important-log\n")
+                self.assertEqual(nested_keep.read_text(encoding="utf-8"), "nested\n")
+                self.assertEqual(inside_keep.read_text(encoding="utf-8"), "user-file\n")
+                self.assertEqual((out_dir / "woozy/woozyc").read_bytes(), b"\x7fELF-fake-v2")
+                self.assertEqual((out_dir / "woozy/runtime/marker.txt").read_bytes(), b"v2")
+
+    def test_failed_verification_leaves_out_dir_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = self.make_lock(root)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            keep_log = out_dir / "keep.log"
+            keep_log.write_text("keep-me\n", encoding="utf-8")
+            existing_compiler = out_dir / "woozy/woozyc"
+            existing_compiler.parent.mkdir(parents=True)
+            existing_compiler.write_bytes(b"existing-binary")
+
+            bad_archive = self.make_stage0_archive(root, "bad", b"not-an-elf-binary")
+            args = argparse.Namespace(
+                lock=lock, target="linux-x86_64", out_dir=out_dir,
+                local_compiler=None, local_archive=str(bad_archive), sha256=None,
+                require_pinned=False, allow_non_selfhost=False,
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("WOOZY_STAGE0", None)
+                with self.assertRaises(ValueError):
+                    fetch_stage0.resolve_stage0(args)
+            self.assertEqual(keep_log.read_text(encoding="utf-8"), "keep-me\n")
+            self.assertEqual(existing_compiler.read_bytes(), b"existing-binary")
+
 
 if __name__ == "__main__":
     unittest.main()

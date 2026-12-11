@@ -1553,7 +1553,7 @@ func hierarchy_key(params json.Value)
 }
 
 func hierarchy_target(service Service, key HierarchyKey)
-    option.Option[editornavigate.CallHierarchyNode] {
+    option.Option[editornavigate.CallHierarchyNode] throws os.Error {
     let view = hierarchy_view_for_uri(service, key.uri);
     switch view.resolved {
         case option.Option.None:

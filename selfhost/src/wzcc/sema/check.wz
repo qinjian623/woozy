@@ -296,17 +296,16 @@ pub func prepare_packages(input model.ResolveResult,
         var checker = make_checker(input.value, actual_config);
         prepare_declarations(inout checker);
         var count usize = 0;
-        var entry = option.Option[usize].None;
         for symbol in input.value.symbols {
             switch symbol.kind {
-                case model.SymbolKind.Function: {
-                    count += 1;
-                    if symbol.module == input.value.project.entry && symbol.name == "main" {
-                        entry = option.Option[usize].Some(symbol.id);
-                    }
-                }
+                case model.SymbolKind.Function: count += 1;
                 default: {}
             }
+        }
+        var entry = option.Option[usize].None;
+        try { entry = resolve.entry_main(input.value); }
+        catch problem model.SupportError {
+            return option.Option[PreparedPackages].None;
         }
         return option.Option[PreparedPackages].Some(
             PreparedPackages(checker: checker, function_count: count, entry: entry));
