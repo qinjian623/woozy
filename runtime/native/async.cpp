@@ -110,9 +110,9 @@ using host::ThreadId;
 namespace darwin = lang::native::darwin;
 using darwin::AsyncEvent;
 using darwin::async_queue;
-using darwin::async_register;
+using darwin::async_update;
 using darwin::async_token;
-using darwin::async_unregister;
+using darwin::async_ready;
 using darwin::async_wait;
 inline void async_close(int queue) noexcept { (void)close(queue); }
 #else
@@ -130,6 +130,7 @@ constexpr int kEpollCloexec = 0x80000;
 
 constexpr int kEpollCtlAdd = 1;
 constexpr int kEpollCtlDel = 2;
+constexpr int kEpollCtlMod = 3;
 struct __attribute__((packed)) AsyncEvent {
   uint32_t events;
   uint64_t data;
@@ -143,16 +144,18 @@ struct Timespec {
 inline int64_t async_queue() noexcept {
   return lx::syscall6(kSysEpollCreate1, kEpollCloexec, 0, 0, 0, 0, 0);
 }
-inline int64_t async_register(int queue, int fd, uint32_t events,
-                              uint64_t token) noexcept {
-  AsyncEvent event{events, token};
-  return lx::syscall6(kSysEpollCtl, queue, kEpollCtlAdd, fd,
-                      reinterpret_cast<long>(&event), 0, 0);
+inline int64_t async_update(int queue, int fd, uint32_t before,
+                            uint32_t after, uint64_t token) noexcept {
+  const auto op = !before ? kEpollCtlAdd : !after ? kEpollCtlDel : kEpollCtlMod;
+  AsyncEvent event{after, token};
+  const auto result = lx::syscall6(kSysEpollCtl, queue, op, fd,
+                                   reinterpret_cast<long>(&event), 0, 0);
+  // A descriptor already closed by its owner has no watch to remove.
+  return !after ? 0 : result;
 }
-inline void async_unregister(int queue, int fd, uint32_t) noexcept {
-  AsyncEvent unused{};
-  (void)lx::syscall6(kSysEpollCtl, queue, kEpollCtlDel, fd,
-                    reinterpret_cast<long>(&unused), 0, 0);
+inline uint32_t async_ready(const AsyncEvent &event) noexcept {
+  constexpr uint32_t kErrorOrHangup = 0x008 | 0x010;
+  return event.events & kErrorOrHangup ? ~uint32_t{0} : event.events;
 }
 inline int64_t async_wait(int queue, AsyncEvent *events, int max, int timeout) noexcept {
   return lx::syscall6(kSysEpollWait, queue, reinterpret_cast<long>(events),
@@ -209,6 +212,7 @@ struct Future {
   uint32_t gc_registered;
   uint64_t deadline;
   uint64_t watch_id;
+  Future *next_watch;
   void *handle;
   void (*resume)(void *);
   void (*destroy)(void *);
@@ -277,6 +281,10 @@ ThreadId g_executor_tid = 0; // 0 = unbound; bound by the first executor call
 // this gate; it keeps refs == 1 through the real GC unregister instead.
 uint64_t g_fork_gate = 0;
 uint64_t g_watch_id = 0;
+// Borrowed links, protected by g_lock. Waits on the same fd are contiguous.
+// The low bits of the event token select a bucket, never a pointer.
+constexpr uint64_t kWatchBuckets = 256;
+Future *g_watches[kWatchBuckets] = {};
 #if defined(__APPLE__)
 // Darwin IDs use all 64 bits. Only the owner may access its nesting count.
 uint32_t g_fork_depth = 0;
@@ -291,7 +299,7 @@ uint32_t g_epoll_needs_rebuild = 0;
 
 void fail(const char *message) noexcept {
   (void)message;
-  lang_native_panic_v1(7, 0, 0, 0);
+  lang_native_panic_v1(10, 0, 0, 0);
 }
 
 #if defined(__APPLE__)
@@ -538,7 +546,7 @@ bool try_retain_nonzero(Future *future) noexcept {
     if (refs == 0)
       return false; // last owner already dropped it: never revive
     if (refs == ~uint64_t{0})
-      fail("async future reference-count-overflow");
+      lang_native_panic_v1(7, 0, 0, 0);
     if (__atomic_compare_exchange_n(&future->refs, &refs, refs + 1, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
       return true;
@@ -576,10 +584,13 @@ Future *registry_next_retained(Future *future) noexcept {
   return next_live_locked(future);
 }
 
+void deregister_fd_locked(Future *future) noexcept;
+
 // Remove every executor-table link. The caller holds the executor lock. A
 // Future is freed only after this unlink, so a concurrent walk holding the lock
 // can still read a zero-count node's chain but never a freed node.
 void unlink_executor_tables_locked(Future *future) noexcept {
+  deregister_fd_locked(future);
 #if defined(__APPLE__)
   if (registry_remove_locked(future))
     wake_event_queue_locked();
@@ -696,8 +707,33 @@ uint32_t interests(const Future *future) noexcept {
   return future->events ? future->events : kReadInterest;
 }
 
-uint64_t watch_token(const Future *future) noexcept {
-  return future->watch_id;
+Future **watch_link_locked(int fd) noexcept {
+  Future **link = &g_watches[static_cast<uint32_t>(fd) % kWatchBuckets];
+  while (*link && (*link)->fd != fd)
+    link = &(*link)->next_watch;
+  return link;
+}
+
+// Consume a single contiguous fd group. Adding and removing one wait only
+// changes the kernel registration when the union of interests changes.
+uint32_t group_interests(Future *&cursor) noexcept {
+  const int fd = cursor->fd;
+  uint32_t mask = 0;
+  do {
+    mask |= interests(cursor);
+    cursor = cursor->next_watch;
+  } while (cursor && cursor->fd == fd);
+  return mask;
+}
+
+void update_watch(int queue, int fd, uint32_t before, uint32_t after,
+                  uint64_t token) noexcept {
+  if (before == after || queue < 0)
+    return;
+  const auto result = async_update(queue, fd, before, after, token);
+  if (result < 0)
+    lang_native_panic_v1(11, static_cast<uint64_t>(-result),
+                         static_cast<uint32_t>(fd), after);
 }
 
 int ensure_event_queue_locked() noexcept {
@@ -707,18 +743,15 @@ int ensure_event_queue_locked() noexcept {
   }
   const auto fd = async_queue();
   if (fd < 0)
-    fail("async event queue creation");
+    lang_native_panic_v1(12, static_cast<uint64_t>(-fd), 0, 0);
   // The child never changes the parent's event queue. Rebuild its own queue
   // from the descriptor registration intent copied at fork.
   if (g_epoll_needs_rebuild) {
-    for (Future *future = g_all; future; future = future->next_all) {
-      if (load_status(future) != kPending || future->kind != kKindFd ||
-          !(future->flags & kFdRegistered))
-        continue;
-      if (async_register(static_cast<int>(fd), future->fd, interests(future),
-                         watch_token(future)) < 0) {
-        async_close(static_cast<int>(fd));
-        fail("async event queue rebuild");
+    for (Future *cursor : g_watches) {
+      while (cursor) {
+        Future *first = cursor;
+        const auto mask = group_interests(cursor);
+        update_watch(static_cast<int>(fd), first->fd, 0, mask, first->watch_id);
       }
     }
     g_epoll_needs_rebuild = 0;
@@ -743,18 +776,27 @@ int ensure_event_queue() noexcept {
   return ensure_event_queue_locked();
 }
 
-void deregister_fd(Future *future) noexcept {
-  if (!future)
-    return;
-  ExecutorLockGuard guard;
+void deregister_fd_locked(Future *future) noexcept {
   if (!(future->flags & kFdRegistered))
     return;
-  if (g_epoll >= 0)
-    async_unregister(g_epoll, future->fd, interests(future));
-  // Before a deferred rebuild g_epoll is -1. Clearing the local intent is the
-  // only change; the parent's inherited instance is never touched.
+  Future **head = watch_link_locked(future->fd);
+  Future **link = head;
+  while (*link != future)
+    link = &(*link)->next_watch;
+  *link = future->next_watch;
+  Future *cursor = *head;
+  const uint32_t left = cursor && cursor->fd == future->fd
+                            ? group_interests(cursor) : 0;
+  // Between fork and the deferred rebuild only the child's local list changes.
+  update_watch(g_epoll, future->fd, left | interests(future), left, future->watch_id);
   future->flags &= ~kFdRegistered;
   future->watch_id = 0;
+  future->next_watch = nullptr;
+}
+
+void deregister_fd(Future *future) noexcept {
+  ExecutorLockGuard guard;
+  deregister_fd_locked(future);
 }
 
 void register_fd(Future *future) noexcept {
@@ -767,19 +809,24 @@ void register_fd(Future *future) noexcept {
 #endif
   if (future->flags & kFdRegistered)
     return;
-#if defined(__APPLE__)
-  // kqueue EV_ADD would replace an existing registration. Match the epoll
-  // contract that only one future may register a given descriptor.
-  for (Future *other = g_all; other; other = other->next_all)
-    if (other->kind == kKindFd && (other->flags & kFdRegistered) &&
-        other->fd == future->fd)
-      fail("descriptor already registered");
-#endif
-  if (++g_watch_id == 0)
-    fail("watch token overflow");
-  future->watch_id = g_watch_id;
-  if (async_register(queue, future->fd, interests(future), watch_token(future)) < 0)
-    fail("async descriptor registration");
+  Future **head = watch_link_locked(future->fd);
+  Future *cursor = *head;
+  uint32_t before = 0;
+  if (cursor) {
+    future->watch_id = cursor->watch_id;
+    before = group_interests(cursor);
+  } else {
+    // Never reuse a token when an fd number is closed and reopened.
+    const auto bucket = static_cast<uint32_t>(future->fd) % kWatchBuckets;
+    const auto generation = g_watch_id / kWatchBuckets + 1;
+    if (generation > UINT64_MAX / kWatchBuckets)
+      fail("watch token overflow");
+    g_watch_id = generation * kWatchBuckets + bucket;
+    future->watch_id = g_watch_id;
+  }
+  update_watch(queue, future->fd, before, before | interests(future), future->watch_id);
+  future->next_watch = *head;
+  *head = future;
   future->flags |= kFdRegistered;
 }
 
@@ -1038,7 +1085,7 @@ void scope_add(Future *group, Future *member) noexcept {
   // its final status through the ordinary Task handle.
   auto *link = static_cast<ScopeLink *>(lang_alloc_v1(sizeof(ScopeLink), 16));
   if (!link)
-    fail("async scope link allocation");
+    lang_native_panic_v1(5, 0, 0, 0);
   bool linked = false;
   {
     ExecutorLockGuard guard;
@@ -1077,7 +1124,6 @@ void destroy_future(Future *future) noexcept {
   // A future with zero references cannot be listed as a waiter or hold a parent
   // reference: each link owns a reference. Clear stale links defensively
   // without touching reference counts.
-  deregister_fd(future);
   scope_detach_members(future);
   // A group owns one reference per linked completion-notification leaf. Drop
   // those before the group storage disappears so the borrowed back-link can
@@ -1124,7 +1170,7 @@ void retain(Future *future) noexcept {
   uint64_t refs = __atomic_load_n(&future->refs, __ATOMIC_RELAXED);
   for (;;) {
     if (refs == ~uint64_t{0})
-      fail("async future reference-count-overflow");
+      lang_native_panic_v1(7, 0, 0, 0);
     if (__atomic_compare_exchange_n(&future->refs, &refs, refs + 1, false,
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
       return;
@@ -1503,12 +1549,13 @@ void run_one(Future *future) noexcept {
     future->flags |= kSuspended;
 }
 
-Future *retain_watch(uint64_t token, bool listener_shutdown) noexcept {
+Future *retain_watch(uint64_t token, uint32_t ready, bool listener_shutdown) noexcept {
   if (token == 0) return nullptr; // internal wake event
   (void)listener_shutdown;
   ExecutorLockGuard guard;
-  for (Future *future = g_all; future; future = future->next_all)
-    if (future->kind == kKindFd && future->watch_id == token &&
+  for (Future *future = g_watches[token % kWatchBuckets]; future;
+       future = future->next_watch)
+    if (future->watch_id == token && (interests(future) & ready) &&
 #if defined(__APPLE__)
         (!listener_shutdown ||
          darwin::async_live_read_watch(g_epoll, future->fd, token)) &&
@@ -1556,11 +1603,7 @@ void run_loop(Future *until) noexcept {
     if (count < 0) {
       if (count == kEintr)
         continue;
-#if defined(__APPLE__)
-      fail("kqueue wait");
-#else
-      return;
-#endif
+      lang_native_panic_v1(12, static_cast<uint64_t>(-waited), 0, 0);
     }
     for (int i = 0; i < count; ++i) {
       const uint64_t token = async_token(events[i]);
@@ -1574,7 +1617,8 @@ void run_loop(Future *until) noexcept {
 #else
           false;
 #endif
-      if (Future *future = retain_watch(token, listener_shutdown)) {
+      const auto ready = async_ready(events[i]);
+      while (Future *future = retain_watch(token, ready, listener_shutdown)) {
         complete(future, kDone);
         release(future);
       }
@@ -1586,7 +1630,7 @@ void run_loop(Future *until) noexcept {
 Future *new_future(uint32_t kind) noexcept {
   auto *memory = static_cast<Future *>(lang_alloc_v1(sizeof(Future), 16));
   if (!memory)
-    fail("async future allocation");
+    lang_native_panic_v1(5, 0, 0, 0);
   auto *future = static_cast<Future *>(memory);
   future->refs = 1;
   future->status = kPending;
@@ -1597,6 +1641,7 @@ Future *new_future(uint32_t kind) noexcept {
   future->gc_registered = 0;
   future->deadline = 0;
   future->watch_id = 0;
+  future->next_watch = nullptr;
   future->handle = nullptr;
   future->resume = nullptr;
   future->destroy = nullptr;

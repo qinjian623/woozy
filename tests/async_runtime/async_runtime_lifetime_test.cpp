@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "../../runtime/native/gc.hpp"
@@ -254,6 +255,8 @@ void check_clean(const char *where) noexcept {
   expect(g_ready_tail == nullptr, "ready tail empty");
   expect(g_current == nullptr, "no current frame");
   expect(g_epoll == -1, "epoll closed");
+  for (auto *watch : g_watches)
+    expect(!watch, "no registered descriptor waits");
   expect_equal(g_live_blocks.load(), 0, "no live future allocations");
   expect_equal(g_bad_frees.load(), 0, "no double frees");
 }
@@ -752,6 +755,60 @@ void scenario_fd_ready() noexcept {
   check_clean("after shutdown");
 }
 
+void scenario_shared_fd() noexcept {
+  g_scenario = "shared-fd";
+  int pair[2];
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+    expect(false, "socketpair created");
+    return;
+  }
+  auto watch = [&](int events) {
+    auto *wait = static_cast<Future *>(lang_async_wait_fd_v1(pair[0], events));
+    lang_async_scope_activate_v1(wait);
+    return wait;
+  };
+  Future *first = watch(1);
+  Future *second = watch(1);
+  Future *cancelled = watch(1);
+  Future *writer = watch(4);
+  Future *both = watch(5);
+  Future *dropped = watch(4);
+  const auto token = first->watch_id;
+  lang_async_task_release_v1(dropped);
+  lang_async_cancel_v1(cancelled);
+  expect_equal(lang_async_status_v1(cancelled), kCancelled, "one read cancelled");
+  // Rebuild the copied watch list as a child executor would do after fork.
+  async_close(g_epoll);
+  g_epoll = -1;
+  g_epoll_needs_rebuild = 1;
+  lang_async_run_until_v1(writer);
+  expect_equal(lang_async_status_v1(writer), kDone, "write ready");
+  expect_equal(lang_async_status_v1(both), kDone, "combined wait ready");
+  expect_equal(lang_async_status_v1(first), kPending, "write does not wake reader");
+  expect_equal(lang_async_status_v1(second), kPending, "other reader stays pending");
+
+  Future *late = watch(4);
+  lang_async_cancel_v1(late);
+  expect(::write(pair[1], "x", 1) == 1, "socket primed");
+  lang_async_run_until_v1(first);
+  expect_equal(lang_async_status_v1(first), kDone, "reader survives write cancel");
+  expect_equal(lang_async_status_v1(second), kDone, "one event wakes both readers");
+  expect(!has_event_source(), "no stale interests after shared wait");
+
+  Future *replacement = watch(1);
+  expect(replacement->watch_id != token, "new watch generation");
+  expect(!retain_watch(token, 1, false), "stale event cannot wake replacement");
+  lang_async_run_until_v1(replacement);
+  expect_equal(lang_async_status_v1(replacement), kDone, "re-registered reader ready");
+  Future *all[] = {first, second, cancelled, writer, both, late, replacement};
+  for (auto *future : all)
+    lang_async_task_release_v1(future);
+  ::close(pair[0]);
+  ::close(pair[1]);
+  lang_async_shutdown_v1();
+  check_clean("after shared fd");
+}
+
 // An unawaited timer that is dropped before it expires leaves no registry
 // node and no epoll interest.
 void scenario_timer_dropped_before_expiry() noexcept {
@@ -1246,6 +1303,7 @@ const Scenario kScenarios[] = {
     {"sequential-awaits", scenario_sequential_awaits},
     {"fd-waiter-cancel", scenario_fd_waiter_cancel},
     {"fd-ready", scenario_fd_ready},
+    {"shared-fd", scenario_shared_fd},
     {"timer-dropped-before-expiry", scenario_timer_dropped_before_expiry},
     {"timer-expires-then-release", scenario_timer_expires_then_release},
     {"timer-completion-cancels-later-timer", scenario_timer_completion_cancels_later_timer},

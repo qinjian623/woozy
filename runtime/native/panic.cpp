@@ -50,15 +50,14 @@ static inline long sys_write(int fd, const void *buf, size_t count) noexcept {
 #endif
 
 #if defined(__APPLE__) && defined(__aarch64__)
-// libSystem publishes the process environment. This branch is only reached
-// when the native start object is absent (hosted link / standalone harness).
+// Darwin always starts through libSystem, without the Linux start object.
 extern char **environ;
-#endif
-
+#elif defined(__x86_64__) && defined(__linux__)
 // Set by runtime/native/start.cpp from the initial Linux stack. The weak
 // declaration keeps this translation unit linkable on its own; in that case
 // the address is null and the /proc fallback below is used.
 extern "C" const char *const *lang_native_startup_envp __attribute__((weak));
+#endif
 
 namespace {
 
@@ -639,11 +638,11 @@ static void emit_stack_scan(TraceWriter &out, uintptr_t origin,
 
 [[gnu::no_stack_protector]]
 static bool backtrace_requested() noexcept {
+#if defined(__x86_64__) && defined(__linux__)
   if (&lang_native_startup_envp != nullptr) {
     const char *const *envp = lang_native_startup_envp;
     if (envp != nullptr) return lookup_in_envp(envp);
   }
-#if defined(__x86_64__) && defined(__linux__)
   return lookup_in_proc_environ();
 #elif defined(__APPLE__) && defined(__aarch64__)
   return lookup_in_envp(reinterpret_cast<const char *const *>(environ));
@@ -782,6 +781,8 @@ extern "C" [[noreturn]] void lang_native_panic_v1(uint32_t cause,
                      : cause == 8 ? "active-iteration"
                      : cause == 9 ? "vec-slice"
                      : cause == 10 ? "runtime-handle-misuse"
+                     : cause == 11 ? "async-descriptor-registration"
+                     : cause == 12 ? "async-event-queue"
                                   : "invalid-cause";
 
   size_t len = 0;

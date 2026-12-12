@@ -1,0 +1,29 @@
+package app;
+import "std/async" as tasks;
+import "std/net" as net;
+import "std/os" as os;
+
+async func read_ready(fd i32) Unit {
+    await tasks.readable(fd);
+}
+
+async func main() i32 throws os.Error {
+    let pair = net.socketpair(net.AF_UNIX, net.SOCK_STREAM | net.SOCK_NONBLOCK, 0);
+    let fd = net.fd(pair.first);
+    let first = read_ready(fd);
+    let second = read_ready(fd);
+    let cancelled = read_ready(fd);
+    tasks.spawn(first);
+    tasks.spawn(second);
+    tasks.spawn(cancelled);
+    await tasks.writable(fd);
+    if tasks.finished(first) || tasks.finished(second) { return 1; }
+    tasks.cancel(cancelled);
+    net.send_all(pair.second, [42], 0);
+    await first;
+    await second;
+    if !tasks.finished(cancelled) { return 2; }
+    net.close(pair.first);
+    net.close(pair.second);
+    return 0;
+}

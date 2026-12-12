@@ -136,7 +136,8 @@
 // inherited reference from the final releaser's vanished thread), but never a
 // registered zero-ref node. The releasing mutator does not enter SAFE, poll or
 // call user code during the unregister window; a concurrent stop cannot
-// succeed there. epoll/owned-edge removal runs after the executor unlink.
+// succeed there. Descriptor watches are unlinked under the same lock as the
+// registry. Owned-edge removal runs after the executor unlink.
 //
 // ## Threading
 //
@@ -285,6 +286,8 @@ void *lang_async_scope_wait_v1() LANG_ASYNC_NOEXCEPT;
 uint32_t lang_async_current_cancelled_v1(void) LANG_ASYNC_NOEXCEPT;
 uint32_t lang_async_await_v1(void *target) LANG_ASYNC_NOEXCEPT;
 void *lang_async_sleep_v1(int64_t milliseconds) LANG_ASYNC_NOEXCEPT;
+// One leaf per call. Multiple leaves may share a descriptor and interest;
+// cancellation removes only that leaf. Close the fd after all leaves finish.
 void *lang_async_wait_fd_v1(int32_t fd, int32_t events) LANG_ASYNC_NOEXCEPT;
 void lang_async_run_v1(void) LANG_ASYNC_NOEXCEPT;
 void lang_async_run_until_v1(void *future) LANG_ASYNC_NOEXCEPT;

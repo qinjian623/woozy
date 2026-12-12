@@ -40,23 +40,27 @@ inline int async_queue() noexcept {
   return queue;
 }
 
-inline int async_register(int queue, int fd, uint32_t interests,
-                          uint64_t token) noexcept {
-  if (interests & ~(kAsyncRead | kAsyncWrite)) return -22;
-  if (interests & kAsyncRead) {
+inline int async_update(int queue, int fd, uint32_t before, uint32_t after,
+                        uint64_t token) noexcept {
+  if (after & ~(kAsyncRead | kAsyncWrite)) return -22;
+  const uint32_t removed = before & ~after;
+  if (removed & kAsyncRead)
+    (void)async_change(queue, fd, EVFILT_READ, EV_DELETE, 0, 0);
+  if (removed & kAsyncWrite)
+    (void)async_change(queue, fd, EVFILT_WRITE, EV_DELETE, 0, 0);
+  const uint32_t added = after & ~before;
+  if (added & kAsyncRead) {
     const int status = async_change(queue, fd, EVFILT_READ, EV_ADD, 0, token);
     if (status < 0) return status;
   }
-  if (interests & kAsyncWrite)
+  if (added & kAsyncWrite)
     return async_change(queue, fd, EVFILT_WRITE, EV_ADD, 0, token);
   return 0;
 }
 
-inline void async_unregister(int queue, int fd, uint32_t interests) noexcept {
-  if (interests & kAsyncRead)
-    (void)async_change(queue, fd, EVFILT_READ, EV_DELETE, 0, 0);
-  if (interests & kAsyncWrite)
-    (void)async_change(queue, fd, EVFILT_WRITE, EV_DELETE, 0, 0);
+inline uint32_t async_ready(const AsyncEvent &event) noexcept {
+  // A listener shutdown is delivered as EVFILT_USER to its readers.
+  return event.filter == EVFILT_WRITE ? kAsyncWrite : kAsyncRead;
 }
 
 inline int async_wake(int queue) noexcept {

@@ -24,6 +24,7 @@ target_link_options(lang_darwin_core INTERFACE -Wl,-U,_lang_vec_observe_v1)
 
 include(CTest)
 if(BUILD_TESTING)
+  add_subdirectory(../../tests/async_runtime async_runtime)
   foreach(suite IN ITEMS os network async ipc signal box_cell)
     add_executable(woozy_darwin_${suite}_test ../../tests/native/darwin_${suite}_runtime_test.cpp)
     target_compile_features(woozy_darwin_${suite}_test PRIVATE cxx_std_20)

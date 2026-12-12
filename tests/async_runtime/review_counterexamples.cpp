@@ -59,6 +59,8 @@ int main(int argc, char **argv) {
         return 2;
       void *fd_wait = lang_async_wait_fd_v1(fds[0], 0x001);
       lang_async_scope_activate_v1(fd_wait);
+      void *peer = lang_async_wait_fd_v1(fds[0], 0x001);
+      lang_async_scope_activate_v1(peer);
       void *timer = lang_async_sleep_v1(5);
       std::thread worker([&]() {
         const char byte = 'x';
@@ -67,6 +69,10 @@ int main(int argc, char **argv) {
       });
       lang_async_run_until_v1(timer);
       worker.join();
+      lang_async_run_until_v1(peer);
+      if (lang_async_status_v1(peer) != kDone)
+        return 3;
+      lang_async_task_release_v1(peer);
       lang_async_task_release_v1(timer);
       close(fds[0]);
       close(fds[1]);

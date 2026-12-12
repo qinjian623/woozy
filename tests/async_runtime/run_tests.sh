@@ -68,33 +68,38 @@ UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 run_logged O0 "$(build_host O0 -O0)"
 run_logged O2 "$(build_host O2 -O2)"
 
-# The two independent review counterexamples, built exactly like the external
-# ASan harness (a hosted sanitizer binary that includes the executor unit).
+# The independent review counterexamples use a hosted sanitizer binary
+# that includes the executor unit.
 review_binary="$out/async_review_counterexamples"
 "$cxx" -std=c++20 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-  -fno-exceptions -fno-rtti "$here/review_counterexamples.cpp" -o "$review_binary"
-ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
-UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  -fno-exceptions -fno-rtti -pthread "$here/review_counterexamples.cpp" -o "$review_binary"
+(
+  export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
+  export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
   run_logged review-registry "$review_binary"
-ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
-UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   run_logged review-cancel-waiter "$review_binary" second
+  run_logged review-epoll-race "$review_binary" epoll
+)
 
-# Freestanding build with the exact flags of lang_native_runtime. The executor
-# must stay self-contained: only the three documented runtime entry points may
-# remain undefined, so including gc_program.hpp must not add link dependencies.
+# Freestanding builds require the task GC hooks and may use the weak TID cache
+# from start.cpp. Reject dependencies on libc, libstdc++, or any other helpers.
 freestanding_object="$out/async.freestanding.o"
 "$cxx" -std=c++20 -O2 -ffreestanding -fno-builtin -fno-exceptions -fno-rtti \
   -fno-sanitize=all -fno-builtin-memcpy -fno-builtin-memset \
   -fno-builtin-memmove -c "$runtime_source" -o "$freestanding_object"
-undefined="$("$nm_bin" -u "$freestanding_object" | awk '{print $NF}' | sort -u)"
-expected=$'lang_alloc_v1\nlang_free_v1\nlang_native_panic_v1'
+undefined="$("$nm_bin" -u "$freestanding_object" | awk '{print $(NF-1), $NF}' | LC_ALL=C sort -u)"
+expected='U lang_alloc_v1
+U lang_free_v1
+U lang_gc_program_register_v1
+U lang_gc_program_unregister_v1
+U lang_native_panic_v1
+w lang_native_cached_tid'
 if [[ "$undefined" != "$expected" ]]; then
   echo "unexpected undefined symbols in freestanding async.o:" >&2
   printf '%s\n' "$undefined" >&2
   exit 1
 fi
 echo "== freestanding =="
-echo "async.cpp freestanding object clean (only lang_alloc_v1/lang_free_v1/lang_native_panic_v1 undefined)"
+echo "async.cpp freestanding object uses only expected runtime symbols"
 
 echo "All async runtime lifetime tests passed. Logs: $out"

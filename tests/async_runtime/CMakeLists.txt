@@ -47,3 +47,20 @@ set_tests_properties(
   PROPERTIES
   TIMEOUT 120
   ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
+if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
+  foreach(mode IN ITEMS native-o0 native-o2)
+    foreach(project IN ITEMS shared_fd invalid_fd)
+      set(expectation)
+      if(project STREQUAL invalid_fd)
+        set(expectation --panic async-descriptor-registration)
+      endif()
+      add_test(NAME native.async_${project}.${mode}
+        COMMAND "${LANG_TEST_PYTHON}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/../tooling/stdlib_project_test.py"
+          "${LANG_TEST_COMPILER}" "${CMAKE_CURRENT_SOURCE_DIR}/${project}/lang.toml"
+          "${mode}" --libxml "${LANG_TEST_LIBXML_DIR}" ${expectation})
+      set_tests_properties(native.async_${project}.${mode} PROPERTIES TIMEOUT 240)
+    endforeach()
+  endforeach()
+endif()
