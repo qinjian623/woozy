@@ -211,12 +211,15 @@ extern "C" void lang_handle_release_v1(LangHandle *handle) noexcept {
   uint64_t refs = __atomic_load_n(&handle->refs, __ATOMIC_RELAXED);
   for (;;) {
     if (!refs) lang_handle_panic_v1();
+    // The last release must acquire prior users' accesses before destroying
+    // their wait mutex. Keep this ordering on the CAS itself so race
+    // detectors can observe the synchronization across the release sequence.
+    const int order = refs == 1 ? __ATOMIC_ACQ_REL : __ATOMIC_RELEASE;
     if (__atomic_compare_exchange_n(&handle->refs, &refs, refs - 1, false,
-                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                                    order, __ATOMIC_RELAXED))
       break;
   }
   if (refs == 1) {
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     // The last release can be the caller's or the runner's. Detach before the
     // hosted destroy joins/detaches the pthread and frees the state.
     lang_weak_detach_v1(handle->weak_control);

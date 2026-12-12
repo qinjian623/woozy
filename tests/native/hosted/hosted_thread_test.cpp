@@ -548,6 +548,9 @@ extern "C" void __wrap_lang_free_v1(void *pointer) {
 
 int main() {
   try {
+    // TSan can start its own background thread before main. Require the
+    // process to return to the exact count observed before any Woozy thread.
+    const int idle_threads = thread_count();
     check_main_thread_libc();
     const uint64_t parent_fs = fs_base();
     const uint64_t parent_canary = canary();
@@ -681,7 +684,7 @@ int main() {
       return detached_shared.counts.drops.load(std::memory_order_acquire) == 1 &&
              detached_shared.detached_result.load(std::memory_order_acquire) ==
                  expected_sum() + 42 &&
-             was_freed(detached_address) && thread_count() == 1;
+             was_freed(detached_address) && thread_count() == idle_threads;
     }, "last-handle cleanup did not finish and release the pthread state");
     lang_vec_release_v1(detached_values);
 
