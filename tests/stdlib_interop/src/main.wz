@@ -1,0 +1,44 @@
+package app;
+
+import "std/compress" as compress;
+import "std/csv" as csv;
+import "std/fs" as fs;
+import "std/json" as json;
+import "std/os" as os;
+import "std/process" as process;
+import "std/tar" as tar;
+import "std/text" as text;
+import "std/vec" as vec;
+
+// The Python driver supplies trusted inputs in a fresh working directory.
+func main() i32 throws os.Error {
+    try {
+        let value = json.parse(fs.read_text("input.json"));
+        let wrapped = json.Value.Array([value, json.Value.Null, json.Value.String("回传😀")]);
+        fs.write_text("output.json",json.serialize(wrapped),0o600);
+    } catch error json.Error { return 11; }
+
+    try {
+        let rows = csv.parse(fs.read_text("input.csv"));
+        vec.push(rows,["来自 Woozy", "a,b", "a\"b", "", "x\r\ny"]);
+        fs.write_text("output.csv",csv.serialize(rows),0o600);
+    } catch error csv.Error { return 12; }
+
+    try {
+        let entries = tar.decode(fs.read_file("input.tar"));
+        vec.push(entries,tar.regular("输出.bin",text.bytes("Wz\0😀"),0o640));
+        fs.write_file("output.tar",tar.encode(entries),0o600);
+    } catch error tar.Error { return 13; }
+
+    let args = process.args();
+    if vec.len(args) < 2 { return 14; }
+    for var i usize = 1; i < vec.len(args); i += 1 {
+        let name = args[i];
+        try {
+            let data = compress.gzip_decompress_limited(fs.read_file(name+".gz"),65537);
+            fs.write_file(name+".raw",data,0o600);
+            fs.write_file(name+".out.gz",compress.gzip_compress(data),0o600);
+        } catch error compress.Error { return 15; }
+    }
+    return 0;
+}

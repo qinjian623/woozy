@@ -1,0 +1,46 @@
+package app;
+
+struct Tree {
+    value i32;
+    children Vec[Tree];
+}
+
+enum ProbeError { Missing; }
+
+func same[T](item T) T { return item; }
+
+func consume(values move Vec[Tree]) i32 {
+    let tree = same(values[0]);
+    let plus = func(delta i32) i32 {
+        return tree.value + tree.children[0].value + delta;
+    };
+    return plus(2);
+}
+
+func probe(ok bool, count inout i32) i32 throws ProbeError {
+    defer { count += 1; }
+    if !ok { throw ProbeError.Missing; }
+    let leaf = Tree(value: 5, children: []);
+    let items = [Tree(value: 10, children: [leaf])];
+    return consume(move items);
+}
+
+func round32(x f32) f32 {
+    let next = x + 1.0;
+    return next - x;
+}
+
+func mixed() i32 {
+    if round32(16777216.0) != 0.0 { return 151; }
+    if round32(16777218.0) != 2.0 { return 152; }
+    var count i32 = 0;
+    try {
+        let result = probe(true, inout count);
+        if result != 17 || count != 1 { return 153; }
+        let unexpected = probe(false, inout count);
+        return 154;
+    } catch error ProbeError {
+        if count != 2 { return 155; }
+    }
+    return 0;
+}
