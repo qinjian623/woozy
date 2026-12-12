@@ -1,4 +1,4 @@
-"""Check generated wrapping arithmetic against a separate integer evaluator."""
+"""Check wrapping arithmetic and observable results after incremental source edits."""
 
 import argparse
 import hashlib
@@ -15,6 +15,12 @@ from source_make_test import MANIFEST
 
 OPS = {"+": operator.add, "-": operator.sub, "*": operator.mul,
        "&": operator.and_, "|": operator.or_, "^": operator.xor}
+
+ITEMS = """package items;
+pub struct Item { pub code i32; pub parts Vec[i32]; }
+pub func next_item() Item { return Item(code: 200, parts: [2]); }
+pub func pick[T](first T, second T) T { return first; }
+"""
 
 
 def i32(n):
@@ -43,10 +49,34 @@ def generate(root, seed, count):
         source, expected = expression(rng, x, rng.randint(1, 4))
         body.append(f"pub func f{n}(x i32) i32 {{ return {source}; }}")
         main.append(f"    if calc.f{n}({x}) != {expected} {{ return {n + 1}; }}")
+    main.append("    let value = cache_probe();\n    if value != 0 { return value; }")
     main.append("    return 0;\n}")
     (root / "src/calc/calc.wz").write_text("\n".join(body) + "\n")
     (root / "src/main.wz").write_text("\n".join(main) + "\n")
     return body
+
+
+def variants(root, seed, count, cached):
+    items = root / "src/items/items.wz"
+    mixed = root / "src/mixed.wz"
+    items.write_text(ITEMS)
+    mixed.write_bytes(Path(__file__).with_name("mixed.wz").read_bytes())
+    for phase in (["cold", "warm", "edit"] if cached else ["cold"]):
+        body = generate(root, seed + int(phase == "edit"), count)
+        yield phase, 0, body
+
+    # Change only one file per build. Keep expected exits outside the program
+    # so a stale executable cannot pass by also reusing its old assertions.
+    generic = ITEMS.replace("return first;", "return second;")
+    items.write_text(generic)
+    yield "generic", 200 + 2 - 10, body
+    mixed.write_text(mixed.read_text().replace("picked.code +", "picked.code -"))
+    yield "closure", 200 - 2 - 10, body
+    layout = generic.replace("pub code i32; pub parts Vec[i32];", "pub parts Vec[i32]; pub code i32;")
+    if layout == generic:
+        raise AssertionError("expected to reorder Item fields")
+    items.write_text(layout.replace("parts: [2]", "parts: [7]"))
+    yield "owned-layout", 200 - 7 - 10, body
 
 
 def call(command, root, status):
@@ -66,8 +96,8 @@ def call(command, root, status):
 
 def check(root, cli, seed, count):
     (root / "src/calc").mkdir(parents=True)
+    (root / "src/items").mkdir()
     (root / "lang.toml").write_text(MANIFEST)
-    (root / "src/mixed.wz").write_bytes(Path(__file__).with_name("mixed.wz").read_bytes())
     main = root / "src/main.wz"
     common = ["--project", "lang.toml", "--format", "json"]
     program = root / "out/program"
@@ -78,15 +108,19 @@ def check(root, cli, seed, count):
             command = [cli, "build", *common, "--opt", opt, "--out-dir", "out", *flags]
             if flags:
                 command.extend(["--cache-dir", f"{mode}-{opt}"])
-            for phase in (["cold", "warm", "edit"] if flags else ["cold"]):
-                body = generate(root, seed + int(phase == "edit"), count)
+
+            for phase, expected, body in variants(root, seed, count, bool(flags)):
                 start = time.monotonic()
                 call(command, root, 0)
                 elapsed = time.monotonic() - start
                 code = subprocess.run([program], cwd=root, timeout=10).returncode
-                if code != 0:
-                    raise AssertionError((mode, opt, phase, code,
+                if code != expected:
+                    raise AssertionError((mode, opt, phase, code, expected,
                                           body[code] if 0 < code <= count else "mixed.wz or abnormal exit"))
+                if phase == "warm":
+                    stats = json.loads((root / "out/cache-statistics.json").read_text())
+                    if stats["object_hits"] != 3:  # app, app/calc and app/items
+                        raise AssertionError((mode, opt, phase, stats))
                 print(f"{mode} O{opt} {phase}: {elapsed:.3f}s", flush=True)
             previous = hashlib.sha256(program.read_bytes()).digest()
             main.write_text(main.read_text().replace("calc.f0(", "calc.missing("))

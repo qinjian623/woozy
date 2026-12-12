@@ -330,6 +330,11 @@ if(BUILD_TESTING)
       set_tests_properties(selfhost.project_fmt.native-o${opt} PROPERTIES TIMEOUT 480)
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      if(NOT LANG_WOOZY_COMPILER STREQUAL "")
+        add_selfhost_test(native.resource_limits tests/resource_limits/run_tests.py
+          --compiler "${LANG_TEST_COMPILER}")
+        set_tests_properties(native.resource_limits PROPERTIES TIMEOUT 480)
+      endif()
       add_test(NAME native.panic_backtrace COMMAND "${LANG_TEST_PYTHON}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_panic_backtrace/run.py"
         --compiler "${LANG_TEST_COMPILER}")

@@ -14,7 +14,7 @@ TOOL_TESTS = {
 }
 COMPILER_TESTS = {
     "tooling.editor_cli", "tooling.native_only_cli", "native.source_make_private_trait",
-    "native.cases.check", "native.differential",
+    "native.cases.check", "native.differential", "native.resource_limits",
     "native.async_shared_fd.native-o0", "native.async_shared_fd.native-o2",
     "native.async_invalid_fd.native-o0", "native.async_invalid_fd.native-o2",
     "stdlib.websocket.native-o0", "stdlib.websocket.native-o2",

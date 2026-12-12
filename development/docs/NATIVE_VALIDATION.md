@@ -31,6 +31,7 @@ ctest --test-dir "$tests" --output-on-failure --no-tests=error -j 2 \
 | 标准库公开声明变化 | `tooling.stdlib_api`，[检查方法及限制](STDLIB_API.md) |
 | 依赖变更、离线打包、空筛选 | `tooling.lock_cli`、`tooling.vendor`、`selfhost.project_pack.cli`、`selfhost.project_test_runner.cli` |
 | 断线写入、多个任务等同一描述符 | `stdlib.websocket.*`、`native.async_*` |
+| 写满设备、耗尽文件描述符后恢复、分配失败退出 | [native.resource_limits](../../tests/resource_limits/README.md)，Linux x86_64，O0 和 O2 |
 | 未保存的编辑、外部文件变化、跨项目跳转 | `tooling.editor_cli`、`tooling.editor_semantics` |
 
 历史记录 `selfhost/corpus.json` 包含早期开发阶段的源码摘要和 Python 后端用例。其冻结检查与当前原生测试分开。新增原生用例可以直接加到 CTest。不要用当前文件的摘要覆盖旧记录，或将历史上的跳过项计入通过数。
@@ -41,7 +42,7 @@ ctest --test-dir "$tests" --output-on-failure --no-tests=error -j 2 \
 python3.12 -B tests/incremental/differential_test.py --cli "$cli" --seed 42 --count 64
 ```
 
-该脚本生成有符号 32 位表达式，并在每次运算后用独立的整数运算计算回绕值。[固定用例](../../tests/incremental/mixed.wz)同时检查浮点舍入、递归数据、泛型、闭包、移动参数、原地修改和抛错时的清理。普通编译、`--package-objects` 和 `--source-make` 分别执行 O0、O2 程序。两种分包模式会重用缓存，再修改源码并重新运行。错误版本必须返回源码错误，且保留上次的程序。遇到失败时保留随机种子、表达式和失败的编译参数，将精简后的源码加入固定用例。脚本输出的耗时是单次墙钟时间，不能用来推断其他工程的加速比。
+该脚本生成有符号 32 位表达式，并在每次运算后用独立的整数运算计算回绕值。[固定用例](../../tests/incremental/mixed.wz)同时检查浮点舍入、递归数据、泛型、闭包、移动参数、原地修改和抛错时的清理。普通编译、`--package-objects` 和 `--source-make` 分别执行 O0、O2 程序。两种分包模式再次编译时必须命中三个包的对象缓存。随后分别修改算术表达式、泛型函数体、闭包和含有 `Vec` 的结构体布局与内容。测试脚本按预先计算的退出码判断运行的是哪一版程序，避免旧程序用旧断言自行通过。编译有错的版本必须返回源码错误，且保留上次的程序。遇到失败时保留随机种子、表达式和失败的编译参数，将精简后的源码加入固定用例。脚本输出的耗时是单次墙钟时间，不能用来推断其他工程的加速比。
 
 [编译计时工具](BUILD_BENCHMARK.md)可分别记录冷、热缓存下的耗时、CPU 时间、最高单进程 RSS 和 LLVM 子进程耗时。不要把并行子进程耗时相加作为总耗时。
 
@@ -50,6 +51,9 @@ python3.12 -B tests/incremental/differential_test.py --cli "$cli" --seed 42 --co
 `woozyc test -g --project lang.toml --out-dir build/debug` 会保留可调试的测试程序。[项目工具说明](TOOLING.md)给出了按名称筛选、导出 JSON 与 JUnit、只重跑失败项的命令。需要检查实际执行到的源代码行时，使用[测试覆盖率工具](TEST_COVERAGE.md)。它按 DWARF 中存在的行地址计数，无法据此推断分支覆盖率。
 
 ## 运行库检查
+
+在 Linux x86_64 上，`native.resource_limits` 向 `/dev/full` 写入少量数据来检查 ENOSPC。文件描述符和虚拟地址空间限制只对独立测试进程生效。测试检查错误码、退出状态和标准错误输出。它不需要占满磁盘或主机内存。
+
 
 以下命令分别编译开启地址、泄漏、未定义行为检测的版本和开启数据竞争检测的版本。使用安装了相应 sanitizer 运行库的 Clang。并发测试包括 ARC、线程对象和循环回收。检测对象是测试实际链接的运行库和对应的 C++ 用例。
 

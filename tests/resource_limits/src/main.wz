@@ -1,0 +1,67 @@
+package app;
+
+import "std/os" as os;
+import "std/process" as process;
+import "std/vec" as vec;
+
+const ENOSPC i32 = 28;
+const EMFILE i32 = 24;
+const RESERVATION usize = 67108864;
+
+func expected(error os.Error, number i32) bool {
+    switch error {
+        case os.Error.System(code, completed): return code == number && completed == 0;
+        default: return false;
+    }
+}
+
+func full_device() i32 throws os.Error {
+    let file = os.open("/dev/full", os.O_WRONLY | os.O_NOFOLLOW, 0);
+    var failed = false;
+    try { os.write_all_text(file, "x"); }
+    catch error os.Error { failed = expected(error, ENOSPC); }
+    os.close(file);
+    if !failed { return 10; }
+    os.write_all_text(os.stdout(), "ENOSPC 28 completed=0\n");
+    return 0;
+}
+
+func descriptors() i32 throws os.Error {
+    // The driver leaves descriptors 0, 1 and 2 open and sets RLIMIT_NOFILE to 4.
+    let flags = os.O_WRONLY | os.O_NOFOLLOW;
+    let first = os.open("/dev/null", flags, 0);
+    var failed = false;
+    try {
+        let extra = os.open("/dev/null", flags, 0);
+        os.close(extra);
+    } catch error os.Error { failed = expected(error, EMFILE); }
+    os.close(first);
+    if !failed || os.fd(first) != 3 { return 20; }
+    let next = os.open("/dev/null", flags, 0);
+    os.write_all_text(next, "x");
+    os.close(next);
+    if os.fd(next) != 3 { return 21; }
+    os.write_all_text(os.stdout(), "EMFILE 24 completed=0 reused=3\n");
+    return 0;
+}
+
+func allocation() i32 throws os.Error {
+    let data = vec.empty[u8]();
+    vec.reserve(data, 4096);
+    if vec.capacity(data) < 4096 { return 30; }
+    os.write_all_text(os.stdout(), "small reserve ok\n");
+    // Reserve address space only. Never fill or touch the payload pages.
+    vec.reserve(data, RESERVATION);
+    if vec.capacity(data) < RESERVATION || vec.len(data) != 0 { return 31; }
+    os.write_all_text(os.stdout(), "large reserve ok\n");
+    return 0;
+}
+
+func main() i32 throws os.Error {
+    let args = process.args();
+    if vec.len(args) != 2 { return 2; }
+    if args[1] == "full" { return full_device(); }
+    if args[1] == "fds" { return descriptors(); }
+    if args[1] == "alloc" { return allocation(); }
+    return 2;
+}

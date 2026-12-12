@@ -1,5 +1,14 @@
 package app;
 
+import "app/items" as items;
+
+func cache_probe() i32 {
+    let first = items.Item(code: 8, parts: [2]);
+    let picked = items.pick(first, items.next_item());
+    let read = func() i32 { return picked.code + picked.parts[0]; };
+    return read() - 10;
+}
+
 struct Tree {
     value i32;
     children Vec[Tree];
