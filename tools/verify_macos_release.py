@@ -38,7 +38,7 @@ def check_chat(compiler, work):
         print(f"Chat O{opt}: {len(cases)} cases passed", flush=True)
 
 
-def verify(release, version, commit):
+def verify(release, version, commit, *, installed_only=False):
     if host_target() != "macos-arm64":
         raise ValueError("The release must be tested on macOS arm64")
     archive = "woozy-macos-arm64.tar.gz"
@@ -72,7 +72,11 @@ def verify(release, version, commit):
             raise ValueError(f"macOS package reported unexpected version {reported!r}")
 
         tooling = ROOT / "tests/tooling"
-        for name in ("installed_bundle_test.py", "dependency_lock_cli.py", "project_test_cli.py"):
+        run([sys.executable, "-B", tooling / "installed_bundle_test.py", compiler], cwd=work, timeout=300)
+        if installed_only:
+            print("macOS release archive and installed bundle passed", flush=True)
+            return
+        for name in ("dependency_lock_cli.py", "project_test_cli.py"):
             run([sys.executable, "-B", tooling / name, compiler], cwd=work, timeout=300)
         run([sys.executable, "-B", tooling / "editor_semantics_test.py", "--cli", compiler],
             cwd=work, timeout=300)
@@ -100,8 +104,10 @@ def main():
     parser.add_argument("--release-dir", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--installed-only", action="store_true",
+                        help="check archive contents, Hello, HTTP project checking and Iterator")
     args = parser.parse_args()
-    verify(args.release_dir.resolve(strict=True), args.version, args.commit)
+    verify(args.release_dir.resolve(strict=True), args.version, args.commit, installed_only=args.installed_only)
 
 
 if __name__ == "__main__":

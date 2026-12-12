@@ -40,7 +40,8 @@ STAGE0_FILE_MACROS = (
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def copy_sources(source, destination):
@@ -367,6 +368,23 @@ def _freeze_reference(source, destination):
     return source_hash
 
 
+def freeze_selfhost_seed(seed, destination, environment):
+    with seed.open("rb") as stream:
+        if stream.read(4) != b"\x7fELF":
+            raise RuntimeError(f"expected a Linux ELF Stage-0 compiler: {seed}")
+    result = subprocess.run([seed, "--version"], env=environment,
+                            text=True, capture_output=True, timeout=30)
+    version = result.stdout.strip()
+    if result.returncode or not re.fullmatch(
+            r"woozyc \S+-selfhost \(compiler-dev/1(?:, commit [0-9a-f]{40})?\)", version):
+        raise RuntimeError(f"expected a selfhost Stage-0 compiler, got {version!r}")
+    sha = _freeze_reference(seed, destination / "woozyc")
+    for name in ("stdlib", "runtime", "toolchain"):
+        (destination / name).symlink_to(Path("..") / name, target_is_directory=True)
+    return {"path_source": "selfhost", "version": version, "uses_copied_resources": True,
+            "seed": {"path": str(seed), "sha256": sha}}
+
+
 def _check_stage0_path(item, label):
     reported = Path(item.get("reported_path", item["path"]))
     if str(reported.resolve(strict=True)) != item["path"]:
@@ -511,12 +529,19 @@ def _frozen_inputs(output, stage0, toolchain, strict=True, env=None):
     if entry is not None:
         _add_file(snapshot, "stage0/seed_entry", entry, strict)
     _add_file(snapshot, "stage0/seed", stage0["seed"]["path"], strict)
+    _add_file(snapshot, "stage0_frozen/seed", output / "resources/stage0/woozyc",
+              strict)
+    snapshot["paths"]["selected_toolchain"] = str(toolchain.resolve())
+    if source == "selfhost":
+        # The contents were hashed above. Also verify where the seed finds them.
+        for name in ("stdlib", "runtime", "toolchain"):
+            target = (output / "resources/stage0" / name).resolve(strict=strict)
+            snapshot["paths"][f"stage0_route/{name}"] = str(target)
+        return snapshot
     if not unavailable:
         _add_file(snapshot, "stage0/helper",
                   route["helper"] if route is not None
                   else stage0["helper"]["path"], strict)
-    _add_file(snapshot, "stage0_frozen/seed", output / "resources/stage0/woozyc",
-              strict)
     _add_file(snapshot, "stage0_frozen/helper",
               output / "resources/stage0/lang_native_helper", strict)
     _add_file(snapshot, "stage0/build_ninja", stage0["build"]["build_ninja"],
@@ -563,7 +588,6 @@ def _frozen_inputs(output, stage0, toolchain, strict=True, env=None):
             if name in route["package_tools"]:
                 snapshot["paths"][f"stage0_route/package_tools/{name}"] = str(
                     route["package_tools"][name])
-    snapshot["paths"]["selected_toolchain"] = str(toolchain.resolve())
     return snapshot
 
 
@@ -632,7 +656,8 @@ def run(args):
             allowed_tools.add(str(executable))
         environment = dict(os.environ)
         environment.pop("WOOZY_LLVM_BIN", None)
-        source_make = getattr(args, "source_make", False)
+        selfhost_seed = getattr(args, "stage0_kind", "cpp") == "selfhost"
+        source_make = selfhost_seed or getattr(args, "source_make", False)
         if source_make and args.stages > 1:
             for name in ("MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKEOVERRIDES",
                          "MFLAGS", "MAKELEVEL", "MAKE_RESTARTS", "WOOZY_MAKE"):
@@ -644,26 +669,35 @@ def run(args):
         environment["LD_LIBRARY_PATH"] = ":".join(libraries)
 
         stage_label = "stage0"
-        stage0 = inspect_stage0(stage0_path, toolchain,
-                                package_objects=source_make, env=environment)
-        stage0["seed"]["entry_path"] = str(stage0_entry)
         frozen_stage0 = resources / "stage0"
         frozen_stage0.mkdir()
-        _freeze_reference(stage0["seed"]["path"], frozen_stage0 / "woozyc")
-        _freeze_reference(stage0["helper"]["path"],
-                          frozen_stage0 / "lang_native_helper")
-        if "ninja" in stage0.get("package_tools", {}):
-            _freeze_reference(stage0["package_tools"]["ninja"]["path"],
-                              frozen_stage0 / "ninja")
-        _compare_stage0_inputs(stage0, resources)
+        if selfhost_seed:
+            stage0 = freeze_selfhost_seed(stage0_path, frozen_stage0, environment)
+        else:
+            stage0 = inspect_stage0(stage0_path, toolchain,
+                                    package_objects=source_make, env=environment)
+            _freeze_reference(stage0["seed"]["path"], frozen_stage0 / "woozyc")
+            _freeze_reference(stage0["helper"]["path"],
+                              frozen_stage0 / "lang_native_helper")
+            if "ninja" in stage0.get("package_tools", {}):
+                _freeze_reference(stage0["package_tools"]["ninja"]["path"],
+                                  frozen_stage0 / "ninja")
+        stage0["seed"]["entry_path"] = str(stage0_entry)
+        if not selfhost_seed:
+            _compare_stage0_inputs(stage0, resources)
         report["stage0"] = stage0
         expected_inputs = _frozen_inputs(output, stage0, toolchain, strict=True,
                                          env=environment)
-        _compare_stage0_inputs(stage0, resources)
+        if selfhost_seed:
+            for key in ("stage0/seed_entry", "stage0/seed", "stage0_frozen/seed"):
+                if expected_inputs["files"][key] != stage0["seed"]["sha256"]:
+                    raise RuntimeError(f"Stage-0 compiler changed while freezing: {key}")
+        else:
+            _compare_stage0_inputs(stage0, resources)
         report["frozen_inputs"] = expected_inputs
         expected_digest = _snapshot_digest(expected_inputs)
 
-        compiler = stage0_path
+        compiler = frozen_stage0 / "woozyc" if selfhost_seed else stage0_path
         compiler_sha256 = stage0["seed"]["sha256"]
         for generation in range(1, args.stages + 1):
             stage_label = f"stage{generation}"
@@ -685,13 +719,14 @@ def run(args):
                        "--opt", args.opt, "--out-dir", str(stage / "build"),
                        "--format", "json"]
             if source_make:
-                if generation == 1:
+                if generation == 1 and not selfhost_seed:
                     command.append("--package-objects")
                 else:
                     command.extend(("--source-make", "--jobs", str(args.jobs)))
             trace = stage / "exec.log"
             traced = command
-            if generation > 1:
+            check_exec = strace is not None and (generation > 1 or selfhost_seed)
+            if check_exec:
                 traced = [str(strace), "--seccomp-bpf", "-f", "-qq", "-s", "16384",
                           "-e", "trace=execve,execveat", "-o", str(trace), *command]
             print(f"building {stage_label} with {compiler}", flush=True)
@@ -735,7 +770,7 @@ def run(args):
                         f"{stage_label} process cleanup was incomplete; "
                         "pipes were abandoned")
                 trace_error = None
-                if generation > 1:
+                if check_exec:
                     try:
                         record["executables"] = trace_executables(
                             trace, allowed_tools | {str(compiler.resolve())})
@@ -789,11 +824,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage0", type=Path,
                         default=ROOT / "build/woozy-stdlib-native/woozyc")
+    parser.add_argument("--stage0-kind", choices=("cpp", "selfhost"), default="cpp",
+                        help="use a C++ build tree or a native selfhost seed with frozen local resources")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--stages", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--opt", choices=("0", "2"), default="2")
     parser.add_argument("--jobs", type=int, default=1,
-                        help="parallel source-package jobs for stages 2 and 3 (default: 1)")
+                        help="parallel source-package jobs for selfhost compilers (default: 1)")
     parser.add_argument("--source-make", action="store_true",
                         help="use package objects for stage 1 and build from source packages for stages 2 and 3")
     parser.add_argument("--toolchain", type=Path, default=DEFAULT_LLVM)
@@ -808,7 +845,7 @@ def main():
     if _timeout_number(args.timeout) is None:
         parser.error("timeout must be a positive finite number")
     try:
-        if args.stages > 1 and args.opt == "0":
+        if (args.stages > 1 or args.stage0_kind == "selfhost") and args.opt == "0":
             # O0 compiler workers can exhaust Linux's 8 MiB default stack.
             minimum = 16 * 1024 * 1024
             soft, hard = resource.getrlimit(resource.RLIMIT_STACK)

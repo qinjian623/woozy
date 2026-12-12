@@ -9,9 +9,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -166,7 +166,8 @@ def _install_staged_tree(stage_dir: Path, destination: Path) -> None:
 
 
 def extract_and_verify_stage0(archive_path: Path, destination: Path,
-                              require_selfhost: bool = True) -> tuple[Path, str]:
+                              require_selfhost: bool = True,
+                              expected_version: str | None = None) -> tuple[Path, str]:
     destination = destination.expanduser()
     if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
         raise ValueError(f"Output path is not a directory: {destination}")
@@ -177,6 +178,8 @@ def extract_and_verify_stage0(archive_path: Path, destination: Path,
         stage_dir = Path(tmp_dir)
         staged_compiler = safe_extract_tar_gz(archive_path, stage_dir)
         version = verify_compiler_binary(staged_compiler, require_selfhost=require_selfhost)
+        if expected_version is not None and version.split()[:2] != ["woozyc", expected_version]:
+            raise ValueError(f"Stage-0 version mismatch: {version!r}, expected {expected_version!r}")
         _install_staged_tree(stage_dir, resolved_dest)
     compiler = resolved_dest / "woozy/woozyc"
     if not compiler.is_file():
@@ -206,8 +209,21 @@ def pin_artifact(lock_path: Path, target: str, url: str, archive_path: Path,
 def resolve_stage0(args: argparse.Namespace) -> tuple[int, dict]:
     lock = load_lock(args.lock)
     target = args.target or host_target()
+    stage0 = lock["stage0"]
+    artifact = stage0.get("artifacts", {}).get(target, {})
+    url = artifact.get("url", "")
+    expected_sha = artifact.get("archive_sha256", "")
 
-    local_compiler = args.local_compiler or os.environ.get("WOOZY_STAGE0", "")
+    if args.require_pinned:
+        if args.local_compiler or args.allow_non_selfhost:
+            raise ValueError("--require-pinned requires a selfhost archive, not a compiler override")
+        if not url or not expected_sha:
+            raise ValueError(f"No pinned stage0 artifact for {target} in {args.lock}")
+        if args.sha256 and args.sha256.lower() != expected_sha.lower():
+            raise ValueError("--sha256 differs from the pinned Stage-0 digest")
+    local_compiler = args.local_compiler
+    if not args.require_pinned and not args.local_archive:
+        local_compiler = local_compiler or os.environ.get("WOOZY_STAGE0", "")
     if local_compiler:
         binary = Path(local_compiler).expanduser().resolve()
         version = verify_compiler_binary(binary, require_selfhost=not args.allow_non_selfhost)
@@ -218,7 +234,7 @@ def resolve_stage0(args: argparse.Namespace) -> tuple[int, dict]:
         archive = Path(args.local_archive).expanduser().resolve()
         if not archive.is_file():
             raise ValueError(f"Local stage0 archive not found: {archive}")
-        expected_sha = args.sha256 or lock["stage0"]["artifacts"].get(target, {}).get("archive_sha256", "")
+        expected_sha = args.sha256 or expected_sha
         actual_sha = sha256_file(archive)
         if expected_sha and actual_sha != expected_sha.lower():
             raise ValueError(f"Stage-0 archive SHA-256 mismatch: {actual_sha} != {expected_sha}")
@@ -226,16 +242,13 @@ def resolve_stage0(args: argparse.Namespace) -> tuple[int, dict]:
             raise ValueError("--out-dir is required when extracting an archive")
         out_dir = Path(args.out_dir).expanduser()
         compiler, version = extract_and_verify_stage0(
-            archive, out_dir, require_selfhost=not args.allow_non_selfhost
+            archive, out_dir, require_selfhost=not args.allow_non_selfhost,
+            expected_version=stage0["version"] if args.require_pinned else None,
         )
         return 0, {"status": "ok", "source": "local_archive", "target": target,
                    "archive_sha256": actual_sha, "compiler": str(compiler), "version": version}
 
-    stage0 = lock["stage0"]
-    artifact = stage0.get("artifacts", {}).get(target, {})
-    url = artifact.get("url", "")
-    expected_sha = artifact.get("archive_sha256", "")
-    if not url or not expected_sha:
+    if not url and not expected_sha:
         if stage0.get("mode") == "pinned_release_or_transition" and not args.require_pinned:
             return EXIT_UNPINNED_TRANSITION, {
                 "status": "unpinned_transition",
@@ -244,6 +257,8 @@ def resolve_stage0(args: argparse.Namespace) -> tuple[int, dict]:
                            "pass WOOZY_STAGE0 or run one-time frozen C++ transition.",
             }
         raise ValueError(f"No pinned stage0 artifact for {target} in {args.lock}")
+    if not url or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha):
+        raise ValueError(f"Incomplete or invalid Stage-0 pin for {target} in {args.lock}")
 
     if not args.out_dir:
         raise ValueError("--out-dir is required when downloading a pinned stage0 archive")
@@ -257,7 +272,8 @@ def resolve_stage0(args: argparse.Namespace) -> tuple[int, dict]:
         raise ValueError(f"Downloaded stage0 SHA-256 mismatch: {actual_sha} != {expected_sha}")
     extract_dir = out_dir / "extracted"
     compiler, version = extract_and_verify_stage0(
-        archive, extract_dir, require_selfhost=not args.allow_non_selfhost
+        archive, extract_dir, require_selfhost=not args.allow_non_selfhost,
+        expected_version=stage0["version"],
     )
     return 0, {"status": "ok", "source": "pinned_release", "target": target,
                "archive_sha256": actual_sha, "compiler": str(compiler), "version": version}
@@ -291,7 +307,7 @@ def main() -> int:
             code = 0
         else:
             code, report = resolve_stage0(args)
-    except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
+    except (ValueError, OSError, KeyError, EOFError, tarfile.TarError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
         return 1
     if args.json:

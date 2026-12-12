@@ -1,6 +1,7 @@
 import argparse
 import errno
 import hashlib
+import io
 import os
 from pathlib import Path
 import platform
@@ -14,7 +15,35 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import build_release
 import install_toolchain
+import verify_release_tests as gate
 from build_release import METADATA_NAME, archive_bundle, metadata_text, write_metadata
+
+
+class CompilerTests(unittest.TestCase):
+    def test_require_compiler_in_each_enabled_test(self):
+        compiler = Path("/build/compiler/program")
+        tests = [{"name": name, "command": ["run-test", str(compiler)]}
+                 for name in sorted(gate.COMPILER_TESTS)]
+        tests.extend({"name": name, "command": ["run-test"]} for name in gate.TOOL_TESTS)
+        self.assertEqual(gate.select_tests(tests, compiler, False),
+                         gate.COMPILER_TESTS | gate.TOOL_TESTS)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            gate.select_tests(tests[1:], compiler, False)
+        with self.assertRaisesRegex(ValueError, "Expected"):
+            gate.select_tests(tests, Path("/seed/woozyc"), False)
+        tests[0]["properties"] = [{"name": "DISABLED", "value": True}]
+        with self.assertRaisesRegex(ValueError, "Disabled"):
+            gate.select_tests(tests, compiler, False)
+
+    def test_junit_rejects_skips_and_missing_or_duplicate_results(self):
+        passed = '<testcase name="required" status="run"/>'
+        def results(cases):
+            return io.StringIO(f"<testsuite>{cases}</testsuite>")
+
+        gate.verify_results(results(passed), {"required"})
+        for cases in ("", passed * 2, '<testcase name="required" status="run"><skipped/></testcase>'):
+            with self.subTest(cases=cases), self.assertRaises(ValueError):
+                gate.verify_results(results(cases), {"required"})
 
 
 class ReleaseArchiveTest(unittest.TestCase):

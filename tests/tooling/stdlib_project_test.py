@@ -13,6 +13,7 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("mode", choices=("native-o0", "native-o2"))
     parser.add_argument("--libxml")
+    parser.add_argument("--source-make", action="store_true")
     parser.add_argument("--panic", help="expected Native Panic reason")
     parser.add_argument("--expect-panic")
     args = parser.parse_args()
@@ -26,7 +27,10 @@ def main():
         command = [args.compiler.resolve(), "build", "--project", args.manifest.resolve(),
                    "--backend", "native", "--out-dir", out]
         command.extend(("--opt", args.mode[-1]))
-        subprocess.run(command, cwd=temporary, env=env, check=True, timeout=180)
+        if args.source_make:
+            command.extend(("--source-make", "--jobs", "2"))
+        subprocess.run(command, cwd=temporary, env=env, check=True,
+                       timeout=600 if args.source_make else 180)
         run = [out / "program"]
         if args.panic:
             result = subprocess.run(run, cwd=out, env=env, text=True,

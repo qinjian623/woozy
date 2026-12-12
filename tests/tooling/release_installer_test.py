@@ -172,6 +172,66 @@ class ReleaseInstallerTest(unittest.TestCase):
                 self.assertEqual(list(self.prefix.rglob("outside")), [])
                 self.releases.pop(0)
 
+    def test_exact_tag_and_digest_allow_rollback_but_reject_replaced_release(self):
+        self.publish("v0.1.0-rc.2")
+        digest = self.releases[0]["assets"][0]["digest"].removeprefix("sha256:")
+        self.publish("v0.2.0")
+        self.assertEqual(self.invoke("--yes")[0], 0)
+        newer = self.command.resolve()
+        command = ("--yes", "--version", "v0.1.0-rc.2", "--sha256")
+        self.download.reset_mock()
+        self.assertEqual(self.invoke(*command, "0" * 64)[0], 1)
+        self.download.assert_not_called()
+        self.assertEqual(self.command.resolve(), newer)
+        result, _, stderr = self.invoke(*command, digest)
+        self.assertEqual(result, 0, stderr)
+        older = self.command.resolve()
+        self.assertEqual(older.parent.name, "woozy-0.1.0-rc.2")
+        self.assertTrue(newer.is_file())
+        receipt = older.parent / install.ARCHIVE_RECEIPT
+        self.assertEqual(receipt.read_text(), digest + "\n")
+        receipt.unlink()
+        self.assertEqual(self.invoke(*command, digest)[0], 1)
+        self.assertEqual(self.command.resolve(), older)
+
+    def test_offline_archive_is_checked_on_install_reuse_and_rollback(self):
+        path = self.prefix.parent / ARCHIVE
+        old = package("v0.1.0")
+        new = package("v0.2.0")
+        def pinned(tag, data):
+            return ("--archive", str(path), "--version", tag,
+                    "--sha256", hashlib.sha256(data).hexdigest())
+
+        path.write_bytes(old)
+        first = pinned("v0.1.0", old)
+        second = pinned("v0.2.0", new)
+        self.assertEqual(self.invoke("--check", *first)[0], 0)
+        self.assertFalse(self.prefix.exists())
+        self.assertEqual(self.invoke("--yes", *first)[0], 0)
+        original = self.command.resolve()
+        self.assertEqual(self.invoke("--yes", *second)[0], 1)
+        self.assertEqual(self.invoke("--yes", *pinned("v0.2.0", old))[0], 1)
+        self.assertEqual(self.command.resolve(), original)
+        path.write_bytes(new)
+        self.assertEqual(self.invoke("--yes", *second)[0], 0)
+        newer = self.command.resolve()
+        self.assertEqual(self.invoke("--yes", *first)[0], 1)
+        self.assertEqual(self.command.resolve(), newer)
+        path.write_bytes(old)
+        self.assertEqual(self.invoke("--yes", *first)[0], 0)
+        self.assertEqual(self.command.resolve(), original)
+        self.download.assert_not_called()
+
+    def test_reject_invalid_pins_without_installing(self):
+        self.publish("v0.1.0")
+        for flags in (("--version", "v0.2.0"), ("--version", "v0.1.0-rc.01"),
+                      ("--version", "v0.1.0", "--sha256", "0"),
+                      ("--sha256", "0" * 64), ("--archive", "file.tar.gz")):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.invoke("--yes", *flags)[0], 1)
+                self.assertFalse(self.prefix.exists())
+        self.download.assert_not_called()
+
     def test_unmanaged_compiler_is_preserved(self):
         self.publish("v0.1.0-rc.2")
         self.command.parent.mkdir(parents=True)

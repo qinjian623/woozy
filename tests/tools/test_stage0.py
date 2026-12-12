@@ -15,6 +15,9 @@ PACKAGE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE / "tools"))
 import fetch_stage0
 
+sys.path.insert(0, str(PACKAGE / "selfhost"))
+import bootstrap
+
 
 class FetchStage0Test(unittest.TestCase):
     def make_lock(self, root: Path, mode: str = "pinned_release_or_transition",
@@ -66,6 +69,45 @@ class FetchStage0Test(unittest.TestCase):
                 os.environ.pop("WOOZY_STAGE0", None)
                 with self.assertRaises(ValueError):
                     fetch_stage0.resolve_stage0(args)
+
+    def test_strict_pin_checks_digest_and_version_before_updating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = self.make_stage0_archive(root, "candidate", b"ELF")
+            lock = self.make_lock(root, url="https://example.invalid/woozy.tar.gz",
+                                  sha=fetch_stage0.sha256_file(archive))
+            args = argparse.Namespace(
+                lock=lock, target="linux-x86_64", out_dir=root / "out",
+                local_compiler=None, local_archive=str(archive), sha256="0" * 64,
+                require_pinned=True, allow_non_selfhost=False,
+            )
+            with mock.patch.dict(os.environ, {"WOOZY_STAGE0": str(root / "other")}), \
+                    mock.patch.object(fetch_stage0, "verify_compiler_binary") as verify:
+                with self.assertRaisesRegex(ValueError, "differs from the pinned"):
+                    fetch_stage0.resolve_stage0(args)
+                verify.assert_not_called()
+                args.sha256 = None
+                verify.return_value = "woozyc 0.2.0-selfhost"
+                with self.assertRaisesRegex(ValueError, "version mismatch"):
+                    fetch_stage0.resolve_stage0(args)
+                self.assertFalse(args.out_dir.exists())
+                verify.return_value = "woozyc 0.1.0-selfhost (compiler-dev/1)"
+                code, report = fetch_stage0.resolve_stage0(args)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["source"], "local_archive")
+                args.local_compiler = str(root / "other")
+                with self.assertRaisesRegex(ValueError, "compiler override"):
+                    fetch_stage0.resolve_stage0(args)
+
+    def test_incomplete_pin_does_not_start_cpp_transition(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"WOOZY_STAGE0": ""}):
+            args = argparse.Namespace(
+                lock=self.make_lock(Path(tmp), url="https://example.invalid/woozy.tar.gz"),
+                target="linux-x86_64", out_dir=None, local_compiler=None, local_archive=None,
+                sha256=None, require_pinned=False, allow_non_selfhost=False,
+            )
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                fetch_stage0.resolve_stage0(args)
 
     def test_pin_updates_sha256_and_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,6 +285,63 @@ class FetchStage0Test(unittest.TestCase):
                     fetch_stage0.resolve_stage0(args)
             self.assertEqual(keep_log.read_text(encoding="utf-8"), "keep-me\n")
             self.assertEqual(existing_compiler.read_bytes(), b"existing-binary")
+
+
+class SelfhostBootstrapTest(unittest.TestCase):
+    def test_selfhost_seed_uses_frozen_resources_and_compares_generations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for folder in ("selfhost/src", "stdlib", "runtime", "llvm/bin"):
+                (root / folder).mkdir(parents=True)
+            for name in ("selfhost/src/main.wz", "selfhost/lang.toml", "stdlib/lib.wz"):
+                (root / name).write_text(name)
+            for name in bootstrap.RUNTIME_ARCHIVES:
+                (root / "runtime" / name).write_text(name)
+            for name in bootstrap.TOOL_NAMES:
+                (root / "llvm/bin" / name).write_text(name)
+            seed = root / "woozyc"
+            seed.write_bytes(b"\x7fELF")
+            seed.chmod(0o755)
+            args = argparse.Namespace(
+                stage0_kind="selfhost", stage0=seed, stages=3, opt="0", jobs=2,
+                toolchain=root / "llvm", runtime_dir=root / "runtime", libxml_dir=root,
+                strace=str(seed), timeout=10,
+            )
+
+            def process(command, cwd, env, timeout):
+                compiler = Path(command[command.index("build") - 1])
+                self.assertIn("--source-make", command)
+                self.assertNotIn("--package-objects", command)
+                self.assertEqual(command[command.index("--jobs") + 1], "2")
+                for name in ("runtime", "stdlib", "toolchain"):
+                    self.assertEqual((compiler.parent / name).resolve(), args.out_dir / "resources" / name)
+                trace = Path(command[command.index("-o") + 1])
+                trace.write_text(f'execve("{compiler}", [], 0) = 0')
+                output = Path(command[command.index("--out-dir") + 1])
+                output.mkdir()
+                binary = output / "program"
+                binary.write_bytes(b"different" if mismatch and output.parent.name == "stage3" else b"same")
+                binary.chmod(0o755)
+                return dict(stdout=b'{"status":"ok"}', stderr=b'', exit=0, timed_out=False,
+                            cleanup_complete=True, abandoned_pipes=False)
+
+            version = mock.Mock(stdout="woozyc 0.1.0-selfhost (compiler-dev/1)", returncode=0)
+            with mock.patch.object(bootstrap, "ROOT", root), \
+                    mock.patch.object(bootstrap.subprocess, "run", return_value=version), \
+                    mock.patch.object(bootstrap, "_run_process_impl", side_effect=process):
+                for mismatch in (False, True):
+                    args.out_dir = root / ("mismatch" if mismatch else "ok")
+                    if mismatch:
+                        with self.assertRaisesRegex(RuntimeError, "binaries differ"):
+                            bootstrap.run(args)
+                    else:
+                        bootstrap.run(args)
+                    report = json.loads((args.out_dir / "result.json").read_text())
+                    self.assertEqual(report["stage23_binary_equal"], not mismatch)
+                    self.assertTrue(report["stage0"]["uses_copied_resources"])
+                    self.assertEqual(report["stages"][0]["compiler"],
+                                     str(args.out_dir / "resources/stage0/woozyc"))
+                    self.assertEqual(len(report["stages"]), 3)
 
 
 if __name__ == "__main__":

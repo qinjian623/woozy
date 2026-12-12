@@ -31,6 +31,16 @@ jobs:
           cmake --build "$build" --parallel 2
           ctest --test-dir "$build" --output-on-failure --no-tests=error
 
+  linux-selfhost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bootstrap Linux compiler and run required selfhost tests
+        run: bash .github/workflows/linux-compiler.sh
+
   linux-frontend-frozen:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

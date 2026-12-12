@@ -2,33 +2,60 @@
 
 ## Linux x86_64
 
-`selfhost/bootstrap.py` 把同一份编译器和标准库源码复制到固定目录，再依次构建 stage1、stage2、stage3。stage1 使用现有 C++ 编译器；后两代只能使用上一代 Woozy 编译器，以及指定目录里的 opt、llc、Clang 和 LLD。运行库使用构建目录中已有的两个静态库。
+`selfhost/bootstrap.py` 将当前编译器源码、标准库源码和两份运行库复制到新目录。每一代都用同一份输入，第二代和第三代的可执行文件必须逐字节相同。输出目录必须为空。
 
-按源码包自举时，第一代用 C++ 种子的 `--package-objects` 入口，仍需 Ninja。第二、三代用上一代 Woozy 编译器执行 `--source-make`，编译器直接安排每个源码包的编译，汇总对象后链接。第二、三代的执行记录只允许上一代编译器和冻结的 LLVM 工具。
+### 使用已有的 Wz 编译器
+
+Linux 上用 `--stage0-kind selfhost` 选择原生 Wz 种子。可以传安装目录下的 `woozyc`，也可以传由当前开发版生成的可执行文件。种子必须支持 `--source-make --jobs N` 和当前标准库使用的内置函数。已发布的 `v0.1.0-rc.2` 缺少这两项支持，不能用它编译当前源码。
 
 ```sh
-python3 -B selfhost/bootstrap.py --source-make \
-  --out-dir "$PWD/build/selfhost-bootstrap" \
+cmake -S . -B build/runtime -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLANG_BUILD_CPP_COMPILER=OFF
+cmake --build build/runtime --parallel 2 --target lang_native_runtime lang_hosted_runtime
+python3.12 -B selfhost/bootstrap.py --stage0-kind selfhost \
+  --stage0 /absolute/path/to/woozyc --runtime-dir "$PWD/build/runtime/runtime" \
+  --toolchain /absolute/path/to/llvm-22.1.8 \
+  --out-dir "$PWD/build/selfhost-bootstrap" --opt 0 --jobs 2
+```
+
+脚本先检查种子的 ELF 文件头和 `--version`，再复制编译器。副本旁边的 `stdlib/`、`runtime/`、`toolchain/` 指向本次自举的资源。它不读取旧版安装目录中的这些资源，也不依赖 C++ 的 CMake 配置或 helper。每一代都用 `--source-make`，并在 `result.json` 中记录输入及输出的 SHA-256。多代检查从第一代开始用 `strace` 记录编译器和 LLVM 子进程。
+
+[Stage-0 锁文件](../../contracts/stage0.lock.json) 中的下载地址和摘要尚未填写。等兼容版本发布并记录后，可以运行以下命令获取种子，再将命令打印的文件路径传给 `--stage0`。
+
+```sh
+python3.12 -B tools/fetch_stage0.py --target linux-x86_64 --require-pinned \
+  --out-dir "$PWD/build/stage0"
+```
+
+`--require-pinned` 只接受锁文件指定的压缩包，核对 SHA-256 和编译器版本，忽略环境里的本机种子。已有压缩包时可同时传 `--local-archive FILE`。没有固定版本会报错。省略 `--require-pinned` 后，过渡模式下目标平台的地址和摘要都为空时返回 2，允许 CI 使用冻结的 C++ 种子。只填写其中一项、摘要不符或版本不同均会失败。
+
+### 使用冻结的 C++ 编译器过渡
+
+默认使用 `--stage0-kind cpp`。第一代用 C++ 种子的 `--package-objects`，需要 Ninja。第二、三代用上一代 Woozy 编译器执行 `--source-make`，按源码包编译并链接。
+
+```sh
+python3.12 -B selfhost/bootstrap.py --source-make \
+  --out-dir "$PWD/build/cpp-bootstrap" \
   --stage0 "$PWD/build/woozy-stdlib-native/woozyc" \
   --runtime-dir "$PWD/build/woozy-stdlib-native/native" \
   --opt 0 --jobs 6
 ```
 
-从仓库根目录运行这条命令。自举默认在仓库旁的 `toolchains/` 查找 LLVM 和兼容库，也可用 `WOOZY_TOOLCHAIN_ROOT` 指向目标机器上的同一目录布局。第二代起需要 Linux 的 `strace`，默认从 `PATH` 查找，可通过 `--strace` 指定。
+从仓库根目录运行这条命令。自举默认在仓库旁的 `toolchains/` 查找 LLVM 和兼容库。两代及以上需要 Linux 的 `strace`，默认从 `PATH` 查找，可通过 `--strace` 指定。
 
 习惯使用 Make 的开发者仍可运行 `make -C selfhost bootstrap`，也可从其他目录用 `make -f '/absolute/path to/repo/selfhost/Makefile' bootstrap` 独立调用；两种调用都允许通过 `MAKEFILES` 预载其他 Makefile，但不支持通过 `include` 或多份 `-f` 混用该入口。`OUT`、`STAGE0`、`RUNTIME_DIR` 和 `STRACE` 按字面值传给脚本；例如在 shell 中写 `OUT='/path with spaces/$name'`，不要为了 Make 额外转义 `$`。`PYTHON` 仍可指定命令及参数，例如 `PYTHON='python3 -I'`。
 
-Python 脚本默认构建三代，`--stages 2` 只构建到第二代。用 `--opt 0` 或 `--opt 2` 选择优化级别，每个包都执行 LLVM 校验。第二、三代用 `--jobs` 设置同时编译的包数，默认 1，省略对象缓存。可选的 Make 入口默认使用 `OPT=0`，并把 `STAGES`、`OPT` 和 `JOBS` 直接传给 Python 脚本。
+Python 脚本默认构建三代，`--stages 2` 只构建到第二代。用 `--opt 0` 或 `--opt 2` 选择优化级别，每个包都执行 LLVM 校验。Wz 编译器用 `--jobs` 设置同时编译的包数，默认 1，省略对象缓存。可选的 Make 入口默认使用 `OPT=0`，并把 `STAGES`、`OPT` 和 `JOBS` 直接传给 Python 脚本。
 
-`--opt 0` 构建第二代及后续版本时，脚本会把本次构建进程的栈上限提高到至少 16 MiB。系统硬上限低于 16 MiB 时，脚本会报错。
+使用 Wz 编译器按 `--opt 0` 编译时，脚本会把本次构建进程的栈上限提高到至少 16 MiB。系统硬上限低于 16 MiB 时，脚本会报错。
 
 自举源码按目录分包。`hirverify` 保留公共验证入口，声明、调用、节点、控制流、泛型实例和后端检查由六个子包实现。`semaeffects` 处理控制流和错误效果，`nativeadapter` 生成 C 适配器。各源码包生成自己的 LLVM IR 和对象文件，`OPT=2` 时每包完整执行一次 O2 和逐遍校验，再按固定顺序链接。
 
 ## 冻结输入与 stage0 实际来源
 
-脚本读取 stage0 同级的 `build.ninja` 和 `CMakeCache.txt`，要求 `LANG_ENABLE_LLVM=ON`。新版 C++ 编译器会主动报告实际使用的标准库、helper、运行库和 LLVM 工具路径；旧版仍从 CMake 编译宏确定资源。生成的报告会记下路径、解析后的目标和文件哈希，每一代构建前后都会重新核对，符号链接改向其他文件也会记为 `input_changes`。另存在 `resources/stage0` 的 seed 和 helper 只用来核对文件字节，实际构建仍从原路径启动。
+选择 C++ 种子时，脚本读取 stage0 同级的 `build.ninja` 和 `CMakeCache.txt`，要求 `LANG_ENABLE_LLVM=ON`。新版 C++ 编译器会主动报告实际使用的标准库、helper、运行库和 LLVM 工具路径；旧版仍从 CMake 编译宏确定资源。生成的报告会记下路径、解析后的目标和文件哈希，每一代构建前后都会重新核对，符号链接改向其他文件也会记为 `input_changes`。另存在 `resources/stage0` 的 seed 和 helper 只用来核对文件字节，实际构建仍从原路径启动。
 
-脚本会把 stage0 实际使用的 stdlib `.wz` 和两个运行库归档与冻结副本逐字节比较；无法解析宏、宏值冲突、路径缺失或字节不同，都会在 stage0 阶段直接失败。每一代运行前后还会重新核对全部冻结输入：compiler `.wz`、compiler manifest、stdlib `.wz` 集合、native/hosted 归档、两个 Python runtime 文件、`resources/runtime` 的全部文件、实际解析后的工具路径和字节，以及 seed/helper 及其 build 配置。任何新增、丢失或字节变化都会导致失败；缺失文件同样记录为输入变化（例如 before 为原哈希、after 为 missing），并在 `result.json` 的 `failed_stage` 和该代 `input_changes` 中保留阶段、路径和哈希。当前阶段发生任何异常都会把该 stage 标为 failed，避免未完成记录停留在 running。
+在 C++ 模式下，脚本会把 stage0 实际使用的 stdlib `.wz` 和两个运行库归档与冻结副本逐字节比较；无法解析宏、宏值冲突、路径缺失或字节不同，都会在 stage0 阶段直接失败。每一代运行前后还会重新核对全部冻结输入：compiler `.wz`、compiler manifest、stdlib `.wz` 集合、native/hosted 归档、`resources/runtime` 的全部文件、实际解析后的工具路径和字节，以及对应种子和资源路径。任何新增、丢失或字节变化都会导致失败；缺失文件同样记录为输入变化（例如 before 为原哈希、after 为 missing），并在 `result.json` 的 `failed_stage` 和该代 `input_changes` 中保留阶段、路径和哈希。当前阶段发生任何异常都会把该 stage 标为 failed，避免未完成记录停留在 running。
 
 每个阶段启动前先写入 `stages` 记录，再执行构建；stdout、stderr、退出码、`timed_out`、`cleanup_complete` 和 `abandoned_pipes` 都会落盘。超时清理复用 `corpus.py` 的进程组和管道清理 helper，会一并终止孙进程；若有子进程脱离进程组且仍持有管道，则在限定时间内返回并标记失败。超时或清理不完整一律不算 passed。
 

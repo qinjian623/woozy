@@ -68,7 +68,19 @@ python3.12 tests/tooling/installed_bundle_test.py "$HOME/.local/opt/woozy-curren
 
 要从 GitHub 安装、检查或升级已发布的编译器，使用 README 的[一键安装命令](../../README.cn.md#安装)。
 
-拿到压缩包和 SHA-256 文件后，在下载目录校验并解包。将整个 `woozy/` 目录放到希望安装的位置。
+要安装指定版本，给 [install.py](../../install.py) 传完整版本标签。下面以 Linux x86_64 的 [v0.1.0-rc.2](https://github.com/qinjian623/woozy/releases/tag/v0.1.0-rc.2) 为例。这个版本用于复查安装和升级，无法编译当前标准库。
+
+```sh
+python3.12 -B install.py --version v0.1.0-rc.2 \
+  --sha256 558d4c05c5ea48d7c870b304292c87bb5346b28a6685395017b0d55e921c90f7 \
+  --prefix "$HOME/.local/woozy-test" --yes
+```
+
+`--sha256` 需要 `--version`。安装器会核对 GitHub 公布的摘要（若有）、发行包的校验文件、压缩包实际字节和解包后的编译器版本。加上 `--archive /path/to/woozy-linux-x86_64.tar.gz` 后使用本地文件，全程无需联网。离线安装必须同时给出版本和独立确认过的 SHA-256。两个平台的文件不同，不能共用摘要。
+
+指定旧版本会将 `bin/woozyc` 切回旧目录，保留 `opt/` 下已安装的其他版本。省略 `--version` 后自动选择更新版本。新安装会把压缩包摘要记入版本目录里的 `.woozy-archive.sha256`，再次指定摘要时会核对这条记录。它记录安装时的来源，不检查用户后续对解包文件的修改。已存在的同版本目录缺记录或摘要不符时，安装器会拒绝切换，可换用新的 `--prefix`。
+
+也可以手动校验并解包，保留完整的 `woozy/` 目录。
 
 ```sh
 sha256sum -c woozy-linux-x86_64.tar.gz.sha256
@@ -78,13 +90,47 @@ tar -xzf woozy-linux-x86_64.tar.gz
 
 制作发行包时，用 Python 3.11 或以上版本运行 `tools/build_release.py`。编译器、运行库和 LLVM 参数与安装器相同。将 `--prefix` 换成 `--out-dir`，两个文件会一并写入新目录。用可重复的 `--notice FILE` 放入 LLVM 及随包复制的兼容库的许可证文件。需要的库取决于 LLVM 的来源，例如上述 Arch libxml2 还依赖 ICU。验证时用无工具链环境变量的 Linux x86_64 环境解包并构建原生示例。
 
-GitHub Actions 的 [日常检查](../../.github/workflows/ci.yml) 在 PR 和 `main` 更新时运行。Linux 构建编译器并执行对应回归，Apple Silicon 构建 Darwin 运行库并执行系统、网络、IPC、信号和异步等测试。
+### 按发布方式运行测试
 
-[发布工作流](../../.github/workflows/release.yml) 在版本标签推送或手动运行时构建 Linux x86_64 和 macOS arm64 两个包。Ubuntu 24.04 从源码构建 C++ 种子和 Woozy 编译器，并用后者按源码包生成 Mac 编译器的 Mach-O 对象，保留 LLVM 逐步校验。Mac 任务校验对象归档，在 Apple Silicon 上用本机 Xcode SDK 和 Darwin 运行库链接。两个平台都按 [工具链锁文件](../../contracts/toolchain.lock.json) 校验下载的 LLVM。
+GitHub Actions 的 [日常检查](../../.github/workflows/ci.yml) 在 PR 和 `main`、`native-only` 更新时运行。Linux 会检查运行库和冻结的 C++ 前端，另起任务从当前源码编译 Wz 编译器。Apple Silicon 运行 Darwin 运行库测试。
 
-两个包都要解包校验 SHA-256、版本和源码提交，再用解包后的编译器运行示例、标准库、编辑器和本机网络用例；Linux 在禁网容器中执行，源码调试分别用 GDB 和 LLDB 验证。
+[Linux 脚本](../../.github/workflows/linux-compiler.sh) 按锁文件校验 LLVM 和种子编译器。目标平台尚无固定种子时才从冻结的 C++ 源码生成种子。两种情况下都用新编译器运行[指定的测试](../../tools/verify_release_tests.py)。脚本先检查 CTest 的注册清单和编译器路径，再核对 JUnit 报告。缺项、禁用、跳过或测试失败都会让任务失败。已有新编译器及配套资源时可在本机复查，需 CMake 3.21 以上版本支持 `--output-junit`。
 
-在 Actions 中手动运行时只生成附件，可从该次运行的 **Artifacts** 下载产物。推送 `v0.1.0` 这类版本标签时，两个包都通过上述验证后才会一起发布到同一个 GitHub Release；带后缀的标签（例如 `v0.1.0-rc.1`）会发布为预发行版。
+```sh
+compiler=/absolute/path/to/compiler/program
+cmake -S . -B build/selfhost-test -G Ninja -DBUILD_TESTING=ON \
+  -DLANG_BUILD_CPP_COMPILER=OFF "-DLANG_WOOZY_COMPILER=$compiler"
+python3.12 -B tools/verify_release_tests.py --test-dir build/selfhost-test --compiler "$compiler"
+```
+
+[发布任务](../../.github/workflows/release.yml) 默认同时验证 Linux x86_64 和 macOS arm64。Ubuntu 24.04 用新编译器生成 Mac 编译器的 Mach-O 对象，Mac 校验对象归档，用本机 Xcode SDK 和 Darwin 运行库链接。两个平台都按 [工具链锁文件](../../contracts/toolchain.lock.json) 核对 LLVM。Linux 还在禁网容器中检查解包后的工具链。
+
+两个平台都用真实发行包检查首装、拒绝错误摘要、升级到候选包、重复安装和回滚。每次检查版本和源码提交，再编译运行 `examples/hello`。本机可在打包后运行如下命令，版本和提交须与打包参数一致。默认下载固定摘要的旧版本，加 `--previous-archive /path/to/old.tar.gz` 可离线验证。
+
+```sh
+python3.12 -B tools/verify_release_install.py --release-dir build/release \
+  --version 0.1.0-selfhost --commit "$(git rev-parse HEAD)"
+```
+
+**手动运行**只验证，不创建标签、不上传最终发行包、不发布。Linux 和 macOS 都实际执行安装、升级、回滚，并用解包后的编译器编译运行 Hello World 和迭代器示例，检查 HTTP 服务项目。选中 `linux_only` 可省去 Mac 编译和验证。默认分三项任务执行 Linux 编译和安装、Mac 对象生成、Apple Silicon 链接和安装。任务间传递的交叉编译工具和 Mac 对象归档保留一天。
+
+**推送版本标签**还会检查项目工具、调试器、聊天和 HTTP 服务。Linux 另起任务，用发行包中的编译器运行 `--stdlib` 指定的 `stdlib.*` 组和必跑清单。只有推送 `v*` 标签且 Linux、Mac 和标准库任务均通过后才会发布。带后缀的标签会发布为预发行版。
+
+### 检查线程、引用计数和垃圾回收
+
+在 Linux x86_64 安装 Clang、CMake、Ninja、OpenSSL 开发包后，分两次编译独立测试。两个目录都用带检测的运行库对象，不修改普通发行版运行库。
+
+```sh
+for tsan in OFF ON; do
+  dir="build/runtime-sanitizers-$tsan"
+  cmake -S tests/native/hosted/sanitizers -B "$dir" -G Ninja \
+    -DCMAKE_CXX_COMPILER=clang++ "-DWOOZY_TEST_TSAN=$tsan"
+  cmake --build "$dir" --parallel 2
+  ctest --test-dir "$dir" --no-tests=error --output-on-failure
+done
+```
+
+`OFF` 使用 ASan、泄漏检测和 UBSan。`ON` 使用 TSan，并让它在程序开始时启动自己的后台线程，便于核对测试前后的线程数。三项测试分别检查 Vec 并发引用计数、使用 pthread 的 hosted 线程和 GC 运行库。GC 测试沿用其专用分配器，线程测试不包含绕过 pthread 的原生 clone 线程。
 
 本机复查 LLVM 接入时，使用外层 toolchains/ 中的目录：
 

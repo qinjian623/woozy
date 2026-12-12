@@ -2,6 +2,11 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      linux_only:
+        description: 'Validate Linux only, skipping the macOS compiler and package'
+        type: boolean
+        default: false
   push:
     tags: ['v*']
 
@@ -11,76 +16,16 @@ permissions:
 jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install build dependencies
+      - name: Bootstrap Linux compiler and run required selfhost tests
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            build-essential cmake ninja-build pkg-config python3.12 curl jq \
-            libtomlplusplus-dev libjson-c-dev libgmp-dev libxml2-dev \
-            zlib1g-dev libzstd-dev libedit-dev libncurses-dev
-
-      - name: Verify and extract locked LLVM
-        run: |
-          lock=contracts/toolchain.lock.json
-          version=$(jq -er .llvm_version "$lock")
-          url=$(jq -er .artifact_sources.llvm "$lock")
-          sha=$(jq -er .artifact_hashes.llvm_archive_sha256 "$lock")
-          curl -fLsS --retry 3 "$url" -o "$RUNNER_TEMP/llvm.tar.xz"
-          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/llvm.tar.xz" | sha256sum -c -
-          python3.12 -B tools/extract_release_llvm.py "$RUNNER_TEMP/llvm.tar.xz" "$RUNNER_TEMP/llvm" "$version"
-          rm "$RUNNER_TEMP/llvm.tar.xz"
-
-      - name: Build runtimes and selfhost Woozy compiler
-        run: |
-          llvm="$RUNNER_TEMP/llvm"
-          python3.12 -B tools/validate_package.py
-          set +e
-          stage0_bin=$(python3.12 -B tools/fetch_stage0.py --target linux-x86_64 --out-dir "$RUNNER_TEMP/stage0")
-          stage0_status=$?
-          set -e
-          if [[ "$stage0_status" -eq 0 ]]; then
-            echo "Using pinned Stage-0 selfhost compiler: $stage0_bin"
-            rt_build="$RUNNER_TEMP/seed"
-            cmake -S . -B "$rt_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DLANG_BUILD_CPP_COMPILER=OFF \
-              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++"
-            cmake --build "$rt_build" --parallel 2 --target lang_native_runtime lang_hosted_runtime
-            ulimit -S -s 16384
-            WOOZY_LLVM_BIN="$llvm/bin" \
-              "$stage0_bin" build --project selfhost/lang.toml --source-make --jobs 2 --opt 0 \
-                --out-dir "$RUNNER_TEMP/compiler"
-          elif [[ "$stage0_status" -eq 2 ]]; then
-            echo "Stage-0 lock is in initial transition mode; building frozen C++ seed once."
-            seed="$RUNNER_TEMP/seed"
-            cmake -S . -B "$seed" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DLANG_ENABLE_LLVM=ON "-DLLVM_DIR=$llvm/lib/cmake/llvm" \
-              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++" \
-              "-Dzstd_STATIC_LIBRARY=/usr/lib/$(gcc -print-multiarch)/libzstd.a"
-            cmake --build "$seed" --parallel 2 --target woozyc \
-              lang_stdlib_fs_at_runtime_test lang_stdlib_fs_copy_runtime_test
-            ctest --test-dir "$seed" --output-on-failure -R '^(tooling\.(release_archive|stage0_lock|editor_cli)|stdlib\.)'
-            "$seed/woozyc" build --project selfhost/lang.toml --package-objects --opt 0 \
-              --out-dir "$RUNNER_TEMP/compiler"
-          else
-            exit "$stage0_status"
-          fi
-          compiler="$RUNNER_TEMP/compiler"
-          ln -s "$GITHUB_WORKSPACE/stdlib" "$compiler/stdlib"
-          ln -s "$RUNNER_TEMP/seed/runtime" "$compiler/runtime"
-          ln -s "$llvm/bin" "$compiler/toolchain"
-          if [[ "$stage0_status" -eq 0 ]]; then
-            test_build="$RUNNER_TEMP/selfhost-test"
-            cmake -S . -B "$test_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DLANG_BUILD_CPP_COMPILER=OFF "-DLANG_WOOZY_COMPILER=$compiler/program" \
-              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++"
-            ctest --test-dir "$test_build" --output-on-failure -R '^(tooling\.(release_archive|stage0_lock|editor_cli)|stdlib\.)'
-          fi
+          bash .github/workflows/linux-compiler.sh
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
             reported=$("$RUNNER_TEMP/compiler/program" --version)
@@ -123,6 +68,9 @@ jobs:
             --llvm-bin "$llvm/bin" --notice "$RUNNER_TEMP/LLVM-LICENSE.txt" \
             --version "$release_version" --commit "$GITHUB_SHA" "${extra[@]}"
 
+          python3.12 -B tools/verify_release_install.py --release-dir "$RUNNER_TEMP/release" \
+            --version "$release_version" --commit "$GITHUB_SHA"
+
       - name: Test the extracted archive offline
         run: |
           release_version=0.1.0-selfhost
@@ -134,7 +82,7 @@ jobs:
           RUN apt-get update && apt-get install --no-install-recommends -y \
               python3.12 gdb ninja-build binutils g++ && rm -rf /var/lib/apt/lists/*
           DOCKERFILE
-          docker run --rm --network none \
+          docker run --rm --network none --ulimit stack=33554432:33554432 \
             -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/release:/release:ro" \
             -v "$RUNNER_TEMP/llvm/bin/llvm-dwarfdump:/usr/local/bin/llvm-dwarfdump:ro" \
             woozy-release-smoke sh -euc '
@@ -154,6 +102,7 @@ jobs:
               fi
               cd /tmp
               python3.12 -B /source/tests/tooling/installed_bundle_test.py /tmp/woozy/woozyc
+              if [ "$3" = workflow_dispatch ]; then exit 0; fi
               python3.12 -B /source/tests/tooling/dependency_lock_cli.py /tmp/woozy/woozyc
               python3.12 -B /source/tests/tooling/project_test_cli.py /tmp/woozy/woozyc
               python3.12 -B /source/tests/tooling/editor_semantics_test.py --cli /tmp/woozy/woozyc
@@ -166,22 +115,83 @@ jobs:
                 --runtime /tmp/woozy/runtime/liblang_native_runtime.a
               python3.12 -B /source/tests/native/http_server/run_http_server.py \
                 --cli /tmp/woozy/woozyc --out /tmp/http
-            ' sh "$release_version" "$GITHUB_SHA"
+            ' sh "$release_version" "$GITHUB_SHA" "$GITHUB_EVENT_NAME"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
           name: woozy-linux-x86_64
           path: ${{ runner.temp }}/release/
           compression-level: 0
           if-no-files-found: error
 
+      - name: Prepare the Linux compiler and tools for Darwin object generation
+        if: github.event_name != 'workflow_dispatch' || !inputs.linux_only
+        run: |
+          cd "$RUNNER_TEMP"
+          tar --dereference -cf cross.tar -C compiler program toolchain/opt toolchain/llc toolchain/llvm-ar
+          sha256sum cross.tar > cross.sha256
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'workflow_dispatch' || !inputs.linux_only
+        with:
+          name: linux-darwin-cross-tools
+          path: |
+            ${{ runner.temp }}/cross.tar
+            ${{ runner.temp }}/cross.sha256
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+  linux-stdlib:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: woozy-linux-x86_64
+          path: ${{ runner.temp }}/release
+      - name: Test the packaged compiler against the full standard library group
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake ninja-build python3.12
+          (cd "$RUNNER_TEMP/release" && sha256sum -c woozy-linux-x86_64.tar.gz.sha256)
+          tar -xzf "$RUNNER_TEMP/release/woozy-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
+          compiler="$RUNNER_TEMP/woozy/woozyc"
+          build="$RUNNER_TEMP/package-tests"
+          cmake -S . -B "$build" -G Ninja -DBUILD_TESTING=ON \
+            -DLANG_BUILD_CPP_COMPILER=OFF "-DLANG_WOOZY_COMPILER=$compiler"
+          ulimit -S -s 32768
+          python3.12 -B tools/verify_release_tests.py --test-dir "$build" --compiler "$compiler" --stdlib
+
+  macos-objects:
+    if: github.event_name != 'workflow_dispatch' || !inputs.linux_only
+    needs: linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-darwin-cross-tools
+          path: ${{ runner.temp }}
       - name: Compile the macOS compiler object archive from source
         shell: bash
-        timeout-minutes: 240
         run: |
-          compiler="$RUNNER_TEMP/compiler"
+          (cd "$RUNNER_TEMP" && sha256sum -c cross.sha256)
+          compiler="$RUNNER_TEMP/cross-compiler"
+          mkdir "$compiler"
+          tar -xf "$RUNNER_TEMP/cross.tar" -C "$compiler"
+          ln -s "$GITHUB_WORKSPACE/stdlib" "$compiler/stdlib"
           objects="$RUNNER_TEMP/macos-objects"
-          ulimit -S -s 16384
+          ulimit -S -s 32768
           "$compiler/program" build --project selfhost/lang.toml --out-dir "$objects" \
             --source-make --jobs 2 --objects-only --target arm64-apple-macosx11.0.0 --opt 0 --format json
           cd "$objects"
@@ -190,6 +200,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: woozy-macos-compiler-objects
+          retention-days: 1
           path: |
             ${{ runner.temp }}/macos-objects/program.a
             ${{ runner.temp }}/macos-objects/make-report.json
@@ -198,9 +209,10 @@ jobs:
           if-no-files-found: error
 
   macos-arm64:
-    needs: linux-x86_64
+    if: github.event_name != 'workflow_dispatch' || !inputs.linux_only
+    needs: macos-objects
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -269,10 +281,15 @@ jobs:
             --compiler "$RUNNER_TEMP/compiler/woozyc" --runtime-dir "$RUNNER_TEMP/darwin-runtime" \
             --llvm-bin "$RUNNER_TEMP/llvm/bin" --notice "$RUNNER_TEMP/LLVM-LICENSE.txt" \
             --version "$release_version" --commit "$GITHUB_SHA"
-          python3.12 -B tools/verify_macos_release.py --release-dir "$RUNNER_TEMP/release" \
+          python3.12 -B tools/verify_release_install.py --release-dir "$RUNNER_TEMP/release" \
             --version "$release_version" --commit "$GITHUB_SHA"
+          extra=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then extra+=(--installed-only); fi
+          python3.12 -B tools/verify_macos_release.py --release-dir "$RUNNER_TEMP/release" \
+            --version "$release_version" --commit "$GITHUB_SHA" "${extra[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
           name: woozy-macos-arm64
           path: ${{ runner.temp }}/release/
@@ -281,7 +298,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [linux-x86_64, macos-arm64]
+    needs: [linux-x86_64, linux-stdlib, macos-arm64]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
