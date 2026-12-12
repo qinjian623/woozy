@@ -218,9 +218,9 @@ if(BUILD_TESTING)
     if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
       set(build_options)
       set(test_timeout 240)
-      # Building the full HTTP stack as one unit exceeds the default timeout
-      # on a freshly bootstrapped O0 compiler.
-      if(suite STREQUAL "websocket" AND NOT LANG_WOOZY_COMPILER STREQUAL "")
+      # Keep LLVM from optimizing all the generic containers or the entire
+      # HTTP stack in one module when testing a self-hosted compiler.
+      if(suite MATCHES "^(websocket|containers)$" AND NOT LANG_WOOZY_COMPILER STREQUAL "")
         set(build_options --source-make)
         set(test_timeout 690)
       endif()
@@ -301,33 +301,26 @@ if(BUILD_TESTING)
         --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(selfhost.entry_main.native-o${opt} PROPERTIES TIMEOUT 240)
     endforeach()
-    add_test(NAME selfhost.project_test_runner.native COMMAND "${LANG_TEST_PYTHON}" -B
-      "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_test_runner/run.py"
-      --woozyc "${LANG_TEST_COMPILER}")
-    set_tests_properties(selfhost.project_test_runner.native PROPERTIES TIMEOUT 600)
-    add_test(NAME selfhost.project_bench.native COMMAND "${LANG_TEST_PYTHON}" -B
-      "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_bench/run.py"
-      --woozyc "${LANG_TEST_COMPILER}")
-    set_tests_properties(selfhost.project_bench.native PROPERTIES TIMEOUT 600)
-    set(deps_build_args)
+    set(project_build_args)
     if(NOT LANG_WOOZY_COMPILER STREQUAL "")
-      set(deps_build_args --source-make)
+      set(project_build_args --source-make)
     endif()
-    add_test(NAME selfhost.project_deps.native COMMAND "${LANG_TEST_PYTHON}" -B
-      "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_deps/run.py"
-      --woozyc "${LANG_TEST_COMPILER}" ${deps_build_args})
+    foreach(suite IN ITEMS project_test_runner project_bench project_deps)
+      add_test(NAME selfhost.${suite}.native COMMAND "${LANG_TEST_PYTHON}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/${suite}/run.py"
+        --woozyc "${LANG_TEST_COMPILER}" ${project_build_args})
+    endforeach()
+    set_tests_properties(selfhost.project_test_runner.native selfhost.project_bench.native
+      PROPERTIES TIMEOUT 600)
     set_tests_properties(selfhost.project_deps.native PROPERTIES TIMEOUT 3600)
     foreach(opt IN ITEMS 0 2)
-      add_test(NAME selfhost.docgen.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/docgen/run.py"
-        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
-        --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(selfhost.docgen.native-o${opt} PROPERTIES TIMEOUT 480)
-      add_test(NAME selfhost.project_fmt.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_fmt/run.py"
-        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
-        --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(selfhost.project_fmt.native-o${opt} PROPERTIES TIMEOUT 480)
+      foreach(suite IN ITEMS docgen project_fmt)
+        add_test(NAME selfhost.${suite}.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/${suite}/run.py"
+          --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+          --libxml "${LANG_TEST_LIBXML_DIR}" ${project_build_args})
+        set_tests_properties(selfhost.${suite}.native-o${opt} PROPERTIES TIMEOUT 480)
+      endforeach()
     endforeach()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
       if(NOT LANG_WOOZY_COMPILER STREQUAL "")
@@ -342,6 +335,10 @@ if(BUILD_TESTING)
     endif()
   endif()
   if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
+    set(async_build_args)
+    if(NOT LANG_WOOZY_COMPILER STREQUAL "")
+      set(async_build_args --source-make)
+    endif()
     add_test(NAME stdlib.fs_helpers.native
       COMMAND "${LANG_TEST_PYTHON}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_fs_helpers/run.py"
@@ -353,7 +350,7 @@ if(BUILD_TESTING)
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
           "${CMAKE_BINARY_DIR}/task-group-results" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_task_group/run_tests.py"
-          --compiler "${LANG_TEST_COMPILER}" --libxml "${LANG_TEST_LIBXML_DIR}")
+          --compiler "${LANG_TEST_COMPILER}" --libxml "${LANG_TEST_LIBXML_DIR}" ${async_build_args})
       # This runner builds 28 projects serially at both O0 and O2. Keep the
       # per-build and per-program deadlines in run_tests.py for each case.
       if(NOT LANG_WOOZY_COMPILER STREQUAL "")
@@ -366,33 +363,34 @@ if(BUILD_TESTING)
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
           "${CMAKE_BINARY_DIR}/async-combinators-results" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_async_combinators/run_tests.py"
-          --compiler "${LANG_TEST_COMPILER}")
+          --compiler "${LANG_TEST_COMPILER}" ${async_build_args})
       set_tests_properties(stdlib.async_combinators.native PROPERTIES TIMEOUT 600)
     endif()
     foreach(opt IN ITEMS 0 2)
+      # O2 verification of the HTTP server package can exceed ten minutes.
+      # Keep per-scenario timeouts independent of the compiler deadline.
+      set(http_build_timeout 600)
+      if(NOT LANG_WOOZY_COMPILER STREQUAL "" AND opt EQUAL 2)
+        set(http_build_timeout 1200)
+      endif()
+      math(EXPR http_test_timeout "${http_build_timeout} + 90")
+      set(http_test_args --cli "${LANG_TEST_COMPILER}" --only-opt ${opt}
+          --build-timeout ${http_build_timeout} ${async_build_args})
       add_test(NAME stdlib.http_async_handler.native-o${opt}
         COMMAND "${LANG_TEST_PYTHON}" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
           "${CMAKE_BINARY_DIR}/http-async-handler-o${opt}-results" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_http_async_handler/run_async_handler.py"
-          --cli "${LANG_TEST_COMPILER}" --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(stdlib.http_async_handler.native-o${opt} PROPERTIES TIMEOUT 690)
+          ${http_test_args} --libxml "${LANG_TEST_LIBXML_DIR}")
+      set_tests_properties(stdlib.http_async_handler.native-o${opt} PROPERTIES TIMEOUT ${http_test_timeout})
       if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        set(stream_build_timeout 600)
-        if(NOT LANG_WOOZY_COMPILER STREQUAL "" AND opt EQUAL 2)
-          # LLVM verification of the selfhost compiler's O2 module alone
-          # can take most of the original ten-minute build allowance.
-          set(stream_build_timeout 1200)
-        endif()
-        math(EXPR stream_test_timeout "${stream_build_timeout} + 90")
         add_test(NAME stdlib.http_server_stream.native-o${opt}
           COMMAND "${LANG_TEST_PYTHON}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
             "${CMAKE_BINARY_DIR}/http-server-stream-o${opt}-results" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_http_server_stream/run_stream_server.py"
-            --cli "${LANG_TEST_COMPILER}" --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}"
-            --build-timeout ${stream_build_timeout})
-        set_tests_properties(stdlib.http_server_stream.native-o${opt} PROPERTIES TIMEOUT ${stream_test_timeout})
+            ${http_test_args} --libxml "${LANG_TEST_LIBXML_DIR}")
+        set_tests_properties(stdlib.http_server_stream.native-o${opt} PROPERTIES TIMEOUT ${http_test_timeout})
       endif()
     endforeach()
   endif()

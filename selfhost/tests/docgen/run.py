@@ -19,6 +19,8 @@ def main() -> int:
     parser.add_argument("--opt", choices=("0", "2"), action="append",
                         help="optimization level(s) to run (default: 0 and 2)")
     parser.add_argument("--libxml")
+    parser.add_argument("--source-make", action="store_true",
+                        help="use a private package cache for the self-hosted compiler")
     args = parser.parse_args()
 
     compiler = args.compiler.resolve()
@@ -42,6 +44,8 @@ def main() -> int:
                 "--opt", opt,
                 "--out-dir", str(out_dir),
             ]
+            if args.source_make:
+                build_cmd.extend(["--source-make", "--jobs", "2", "--cache-dir", str(temp / "cache")])
             subprocess.run(build_cmd, cwd=temporary, env=env, check=True, timeout=420)
             program = out_dir / "program"
             result = subprocess.run([str(program)], cwd=out_dir, env=env,

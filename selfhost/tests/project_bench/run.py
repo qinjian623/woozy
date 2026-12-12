@@ -199,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
         "--work-dir", default=None,
         help="output directory (default: a fresh temporary directory)")
     parser.add_argument(
+        "--source-make", action="store_true",
+        help="build the test program with the selfhost package compiler")
+    parser.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT,
         help=f"timeout in seconds for each command (default: {DEFAULT_TIMEOUT:g})")
     args = parser.parse_args(argv)
@@ -213,19 +216,28 @@ def main(argv: list[str] | None = None) -> int:
     work.mkdir(parents=True, exist_ok=True)
     print(f"woozyc: {compiler}")
     print(f"work-dir: {work}")
+    if args.source_make:
+        with tempfile.TemporaryDirectory(prefix="cache-", dir=work) as cache:
+            flags = ["--source-make", "--jobs", "2", "--cache-dir", cache]
+            return build_and_run(work, compiler, args.timeout, flags)
+    return build_and_run(work, compiler, args.timeout, [])
+
+
+def build_and_run(work: Path, compiler: Path, timeout: float,
+                  build_args: list[str]) -> int:
     manifest = str(HERE / "lang.toml")
 
     for opt in ("0", "2"):
         out = work / f"opt{opt}"
         built = run([str(compiler), "build", "--project", manifest,
-                     "--out-dir", str(out), "--opt", opt],
-                    f"build O{opt}", args.timeout)
+                     "--out-dir", str(out), "--opt", opt, *build_args],
+                    f"build O{opt}", timeout)
         expect_ok(built, f"build O{opt}")
         program = out / "program"
         if not program.is_file():
             fail(f"O{opt}: missing {program}")
         tested = run([str(program), str(compiler)], f"tests O{opt}",
-                     args.timeout, cwd=work)
+                     timeout, cwd=work)
         expect_ok(tested, f"tests O{opt}")
         stdout = tested.stdout
         stderr = tested.stderr

@@ -22,15 +22,15 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from http_test_build import Failure, build, parse_build_args
+
+
 MANIFEST = ROOT / "tests/stdlib_http_server_stream/lang.toml"
 LOOPBACK = "127.0.0.1"
 BACKPRESSURE_TOTAL = 262144 * 64
 HOLD_WRITE_BYTES = 33554432
 LARGE_FIXED_BYTES = 32768
-
-
-class Failure(AssertionError):
-    pass
 
 
 def check(condition, message):
@@ -2571,47 +2571,11 @@ ALIASES = {
 }
 
 
-def build(cli, out_dir, opt, timeout):
-    command = [
-        str(cli), "build", "--project", str(MANIFEST),
-        "--backend", "native", "--opt", str(opt), "--out-dir", str(out_dir),
-    ]
-    print("BUILD " + " ".join(command), flush=True)
-    result = subprocess.run(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1"),
-        timeout=timeout,
-    )
-    if result.returncode != 0:
-        raise Failure(
-            "build --opt %s failed (%d):\n%s\n%s" % (
-                opt, result.returncode,
-                result.stdout.decode("utf-8", "backslashreplace"),
-                result.stderr.decode("utf-8", "backslashreplace")))
-    program = out_dir / "program"
-    check(program.is_file(), "build did not publish %s" % program)
-    return program
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cli", required=True, help="isolated staged woozyc")
-    parser.add_argument("--out", default="/tmp/http-stream-server-results")
-    parser.add_argument("--only-opt", choices=("0", "2"))
-    parser.add_argument("--libxml", type=Path)
-    parser.add_argument("--build-timeout", type=int, default=600)
     parser.add_argument("--only-scenario",
                         help="run only the named scenario at each selected opt")
-    arguments = parser.parse_args()
-    if arguments.build_timeout <= 0:
-        parser.error("--build-timeout must be positive")
-    if arguments.libxml and arguments.libxml.is_dir():
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
-            str(arguments.libxml.resolve()), os.environ.get("LD_LIBRARY_PATH"),
-        )))
+    arguments = parse_build_args(parser, "/tmp/http-stream-server-results")
     names = [name for name, _ in SCENARIOS] + list(ALIASES)
     check(arguments.only_scenario is None or
           arguments.only_scenario in names,
@@ -2622,15 +2586,13 @@ def main():
     else:
         selected = [(name, run) for name, run in SCENARIOS
                     if arguments.only_scenario in (None, name)]
-    cli = Path(arguments.cli).resolve()
-    check(cli.is_file(), "compiler is not a file: %s" % cli)
     out = Path(arguments.out)
     out.mkdir(parents=True, exist_ok=True)
     options = [arguments.only_opt] if arguments.only_opt else ["0", "2"]
-    report = {"status": "passed", "compiler": str(cli), "builds": [], "runs": []}
+    report = {"status": "passed", "compiler": str(arguments.cli), "builds": [], "runs": []}
     try:
         for opt in options:
-            program = build(cli, out / ("opt" + opt), opt, arguments.build_timeout)
+            program = build(arguments, MANIFEST, out / ("opt" + opt), opt)
             report["builds"].append({"opt": int(opt), "program": str(program)})
             for name, run in selected:
                 report["runs"].append(run(program, int(opt)))

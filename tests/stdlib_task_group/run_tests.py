@@ -142,6 +142,7 @@ def run_positive(
     case: dict,
     opt: str,
     out_dir: Path,
+    build_args: list[str],
     build_timeout: float,
     run_timeout: float,
 ) -> dict:
@@ -158,6 +159,7 @@ def run_positive(
         opt,
         "--out-dir",
         str(build_dir),
+        *build_args,
     ]
     result = {
         "kind": "positive",
@@ -210,6 +212,7 @@ def run_reject(
     case: dict,
     opt: str,
     out_dir: Path,
+    build_args: list[str],
     build_timeout: float,
 ) -> dict:
     name = case["name"]
@@ -225,6 +228,7 @@ def run_reject(
         opt,
         "--out-dir",
         str(build_dir),
+        *build_args,
     ]
     result = {
         "kind": "reject",
@@ -269,12 +273,23 @@ def main() -> int:
     parser.add_argument("--cases", default=str(HERE / "cases.json"))
     parser.add_argument("--out", default="")
     parser.add_argument("--stage-dir", default="")
+    parser.add_argument(
+        "--source-make", action="store_true",
+        help="build with the self-hosted compiler and share a temporary package cache across cases",
+    )
     parser.add_argument("--build-timeout", type=float, default=120.0)
     parser.add_argument("--run-timeout", type=float, default=10.0)
     args = parser.parse_args()
     if not args.compiler:
         parser.error("--compiler is required (or set WOOZYC)")
 
+    if args.source_make:
+        with tempfile.TemporaryDirectory(prefix="woozy-task-group-cache.") as cache:
+            return run_suite(args, ["--source-make", "--jobs", "2", "--cache-dir", cache])
+    return run_suite(args, [])
+
+
+def run_suite(args: argparse.Namespace, build_args: list[str]) -> int:
     if args.libxml:
         library_paths = [args.libxml]
         if os.environ.get("LD_LIBRARY_PATH"):
@@ -325,6 +340,7 @@ def main() -> int:
                 case,
                 opt,
                 out_dir,
+                build_args,
                 args.build_timeout,
                 args.run_timeout,
             )
@@ -344,6 +360,7 @@ def main() -> int:
                 case,
                 opt,
                 out_dir,
+                build_args,
                 args.build_timeout,
             )
             results.append(result)

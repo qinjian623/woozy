@@ -22,12 +22,12 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from http_test_build import Failure, build, parse_build_args
+
+
 MANIFEST = ROOT / "tests/stdlib_http_async_handler/lang.toml"
 LOOPBACK = "127.0.0.1"
-
-
-class Failure(AssertionError):
-    pass
 
 
 def check(condition, message):
@@ -577,51 +577,16 @@ def scenario_registration(program, opt, mode):
         server.close()
 
 
-def build(cli, out_dir, opt):
-    command = [
-        str(cli), "build", "--project", str(MANIFEST),
-        "--backend", "native", "--opt", str(opt), "--out-dir", str(out_dir),
-    ]
-    print("BUILD " + " ".join(command), flush=True)
-    result = subprocess.run(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1"),
-        timeout=600,
-    )
-    if result.returncode != 0:
-        raise Failure(
-            "build --opt %s failed (%d):\n%s\n%s" % (
-                opt, result.returncode,
-                result.stdout.decode("utf-8", "backslashreplace"),
-                result.stderr.decode("utf-8", "backslashreplace")))
-    program = out_dir / "program"
-    check(program.is_file(), "build did not publish %s" % program)
-    return program
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cli", required=True, help="isolated staged woozyc")
-    parser.add_argument("--out", default="/tmp/http-async-handler-results")
-    parser.add_argument("--only-opt", choices=("0", "2"))
-    parser.add_argument("--libxml", type=Path)
-    arguments = parser.parse_args()
-    if arguments.libxml and arguments.libxml.is_dir():
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
-            str(arguments.libxml.resolve()), os.environ.get("LD_LIBRARY_PATH"),
-        )))
-    cli = Path(arguments.cli).resolve()
-    check(cli.is_file(), "compiler is not a file: %s" % cli)
+    arguments = parse_build_args(parser, "/tmp/http-async-handler-results")
     out = Path(arguments.out)
     out.mkdir(parents=True, exist_ok=True)
     options = [arguments.only_opt] if arguments.only_opt else ["0", "2"]
-    report = {"status": "passed", "compiler": str(cli), "builds": [], "runs": []}
+    report = {"status": "passed", "compiler": str(arguments.cli), "builds": [], "runs": []}
     try:
         for opt in options:
-            program = build(cli, out / ("opt" + opt), opt)
+            program = build(arguments, MANIFEST, out / ("opt" + opt), opt)
             report["builds"].append({"opt": int(opt), "program": str(program)})
             report["runs"].append(scenario_basic(program, int(opt)))
             report["runs"].append(scenario_stop_graceful(program, int(opt)))
