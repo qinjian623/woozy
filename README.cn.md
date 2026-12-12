@@ -30,6 +30,15 @@ func main() throws os.Error {
 - [调用 C 库](docs/FFI.md)：有类型的 C 绑定、指针、缓冲区、资源和回调。
 - [示例](examples/)：函数、数值、错误处理和参数传递；另有可运行的 [TCP 聊天 server/client](examples/chat/README.md) 和 [异步 HTTP server](examples/http_server/README.md)。
 
+## 在开发分支上试用
+
+这个分支包含尚未发布的命令和编译器修复。已安装的候选版可能缺少这些功能。升级时请参考[版本兼容说明](docs/COMPATIBILITY.md)。从源码编译后，可以运行[原生测试](development/docs/NATIVE_VALIDATION.md)或试用以下项目。
+
+- [文件同步和大文件统计](examples/filesync/README.md)
+- [异步 HTTP 和静态文件](examples/http_server/README.md)
+- [SQLite 和 PostgreSQL](examples/database/README.md)
+- [数据库 REST 服务](examples/database/rest/README.md)和[反向代理](examples/reverse_proxy/README.md)
+
 ## 安装
 
 Woozy 安装包面向 Linux x86_64 和 Apple Silicon，均包含 `woozyc`、标准库、运行库和锁定版本的 LLVM 工具。Mac 原生程序要求 macOS 14.4 或更新版本，编译时需要 Xcode Command Line Tools 或已安装的 macOS SDK。

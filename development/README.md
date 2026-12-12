@@ -5,6 +5,7 @@
 | 要做的事 | 入口 |
 | --- | --- |
 | 安装或打包自举版 | [安装工具链](docs/BUILD.md#安装自举版工具链)、[预编译发行包](docs/BUILD.md#预编译发行包) |
+| 验证原生编译器和实际项目 | [测试入口与结果](docs/NATIVE_VALIDATION.md)、[公开接口变化](docs/STDLIB_API.md)、[版本兼容说明](../docs/COMPATIBILITY.md) |
 | 执行项目测试和校验依赖 | [项目测试与依赖锁](docs/TOOLING.md#项目测试与依赖锁) |
 | 构建编译器、运行示例 | [构建与运行](docs/BUILD.md)、[自举检查](docs/SELFHOST_BOOTSTRAP.md) |
 | 配置编辑器、格式化和检查源码 | [编辑器配置](docs/EDITOR.md) |

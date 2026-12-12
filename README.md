@@ -32,6 +32,17 @@ Most of the guides below are in Chinese.
 - See [calling C libraries](docs/FFI.md) for typed C bindings, pointers, buffers, resources, and callbacks.
 - Browse the [examples](examples/) for functions, numbers, errors, and argument passing, or try the [TCP chat server and client](examples/chat/README.md) and the [async HTTP server](examples/http_server/README.md).
 
+## Try the development branch
+
+This branch includes commands and compiler fixes that shipped candidates may lack.
+See [version compatibility](docs/COMPATIBILITY.md) and [native validation](development/docs/NATIVE_VALIDATION.md)
+before upgrading. Try the examples with a compiler built from the same checkout.
+
+- [File synchronization and streaming statistics](examples/filesync/README.md)
+- [Async HTTP and static files](examples/http_server/README.md)
+- [SQLite and PostgreSQL bindings](examples/database/README.md)
+- [Database REST service](examples/database/rest/README.md) and [reverse proxy](examples/reverse_proxy/README.md)
+
 ## Install
 
 Woozy release packages target Linux x86_64 and Apple Silicon. Both include `woozyc`, the standard library, runtime files, and pinned LLVM tools. On a Mac, native programs target macOS 14.4 or later and compiling them requires the Xcode Command Line Tools or another installed macOS SDK.
