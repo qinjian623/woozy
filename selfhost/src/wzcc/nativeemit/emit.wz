@@ -159,10 +159,6 @@ func emit_selected(input nativeverify.VerifiedModule, entry usize, options Optio
         switch package_id {
             case option.Option.Some(selected): {
                 if selected >= vec.len(module.hir.resolved.project.modules) { throw emitcore.invalid("package selection is not a project module"); }
-                if vec.len(module.hir.resolved.project.c_bindings) != 0 {
-                    throw emitcore.Error.Failure("E_CAPABILITY_UNAVAILABLE", model.FailureKind.Unsupported,
-                        "package objects do not yet support C binding adapters");
-                }
             }
             case option.Option.None: {}
         }

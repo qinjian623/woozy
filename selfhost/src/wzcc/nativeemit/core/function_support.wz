@@ -13,6 +13,19 @@ pub func owns_function(state Emitter, symbol usize) bool {
         case option.Option.None: return true;
     }
 }
+
+// Separate workers can instantiate the same generic function. Its public
+// entry point must coalesce at link time, including coroutine starters.
+pub func source_linkage(state Emitter, symbol usize) string {
+    if !option.is_some(state.package_selection) { return "internal"; }
+    if state.emit_worker_instances {
+        for instance in state.input.hir.instances {
+            if instance.symbol == symbol { return "linkonce_odr"; }
+        }
+    }
+    return "";
+}
+
 pub func source_name(state Emitter, symbol usize) string throws Error {
     if !option.is_some(state.package_selection) { return "lang.fn." + number(symbol); }
     try {

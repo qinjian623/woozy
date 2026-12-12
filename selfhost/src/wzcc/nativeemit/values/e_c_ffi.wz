@@ -56,8 +56,8 @@ func resource_operation(c_type u32, copy bool,
         throw emitcore.e_unsupported("C resource has no retain_symbol and cannot be copied");
     }
     e_add_resource_used(c_type, inout state);
-    var name = e_release_symbol(c_type);
-    if copy { name = e_retain_symbol(c_type); }
+    var name = adapter_prefix(state) + e_release_symbol(c_type);
+    if copy { name = adapter_prefix(state) + e_retain_symbol(c_type); }
     return emitcore.declare_function(name, emitcore.Signature(result: "void", parameters: ["ptr"]),
         inout state);
 }
@@ -65,7 +65,8 @@ func resource_operation(c_type u32, copy bool,
 func callback_trampoline(symbol usize, c_type u32,
                          state inout emitcore.Emitter) emitcore.Value throws emitcore.Error {
     e_add_callback_used(symbol, c_type, inout state);
-    return emitcore.declare_function(e_callback_trampoline_symbol(symbol, c_type),
+    let name = adapter_prefix(state) + e_callback_trampoline_symbol(symbol, c_type);
+    return emitcore.declare_function(name,
         emitcore.Signature(result: "void", parameters: []), inout state);
 }
 
@@ -79,7 +80,8 @@ func callback_bridge(symbol usize, c_type u32,
     if !emitcore.e_c_decl_kind_is(declaration.kind, model.CDeclKind.Callback) {
         throw emitcore.invalid("C callback bridge type is not a C callback");
     }
-    let function_index = emitcore.new_function(e_callback_bridge_symbol(symbol, c_type),
+    let bridge_name = adapter_prefix(state) + e_callback_bridge_symbol(symbol, c_type);
+    let function_index = emitcore.new_function(bridge_name,
         emitcore.Signature(result: "void", parameters: ["ptr", "ptr"]), "", "nounwind",
         inout state);
     let function = emitcore.function_reference(state, function_index);
@@ -157,8 +159,8 @@ func registration_dispatcher(c_type u32, userdata usize,
     if userdata >= vec.len(declaration.parameters) {
         throw emitcore.invalid("managed callback userdata index out of range");
     }
-    let function_index = emitcore.new_function(
-        e_registration_callback_dispatch_symbol(c_type, userdata),
+    let dispatch_name = adapter_prefix(state) + e_registration_callback_dispatch_symbol(c_type, userdata);
+    let function_index = emitcore.new_function(dispatch_name,
         emitcore.Signature(result: "void", parameters: ["ptr", "ptr", "ptr"]), "",
         "nounwind", inout state);
     let function = emitcore.function_reference(state, function_index);
@@ -350,6 +352,7 @@ func c_foreign_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
             var slots Vec[emitcore.Value] = [];
             var borrows Vec[emitcore.RegistrationBorrow] = [];
             var registration_code = e_null();
+            let prefix = adapter_prefix(state);
             var registration_env = e_null();
             var registration_userdata = e_null();
             var has_registration_userdata = false;
@@ -358,7 +361,7 @@ func c_foreign_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
             switch registration {
                 case option.Option.Some(mapping): {
                     registration_trampoline = emitcore.declare_function(
-                        e_registration_callback_trampoline_symbol(
+                        prefix + e_registration_callback_trampoline_symbol(
                             mapping.callback_type,
                             mapping.callback_userdata_parameter),
                         emitcore.Signature(result: "void", parameters: []), inout state);
@@ -448,7 +451,7 @@ func c_foreign_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
             switch registration {
                 case option.Option.Some(mapping): {
                     let unregister = emitcore.declare_function(
-                        e_registration_unregister_symbol(mapping.resource_type),
+                        prefix + e_registration_unregister_symbol(mapping.resource_type),
                         emitcore.Signature(result: "void", parameters: ["ptr"]), inout state);
                     var create_args Vec[emitcore.Value] = [];
                     vec.push(create_args, registration_code);
@@ -469,7 +472,7 @@ func c_foreign_call(instruction nativeir.Instruction, args Vec[emitcore.Value],
             }
             let adapter_signature = emitcore.Signature(result: "void",
                 parameters: adapter_parameters);
-            let adapter = emitcore.declare_function(e_adapter_symbol(id), adapter_signature,
+            let adapter = emitcore.declare_function(prefix + e_adapter_symbol(id), adapter_signature,
                 inout state);
             var call_args Vec[emitcore.Value] = [];
             if has_out {

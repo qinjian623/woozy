@@ -17,7 +17,7 @@ pub enum Error { Failure(code string, kind model.FailureKind, message string); }
 func invalid(message string) Error { return Error.Failure("E_IR_INVALID", model.FailureKind.Internal, message); }
 func number(value usize) string { return strconv.format_u64(u64(value)); }
 pub struct UsedCallback { pub symbol usize; pub c_type u32; }
-pub struct AdapterState { pub project model.Project; pub used_callables Vec[u32]; pub used_resources Vec[u32]; pub used_callbacks Vec[UsedCallback]; pub adapter_source string; }
+pub struct AdapterState { pub prefix string; pub project model.Project; pub used_callables Vec[u32]; pub used_resources Vec[u32]; pub used_callbacks Vec[UsedCallback]; pub adapter_source string; }
 pub struct RegistrationCallback { pub resource_type u32; pub callback_type u32; pub callback_parameter usize; pub userdata_parameter usize; pub callback_userdata_parameter usize; }
 
 pub func e_c_type(project model.Project, id u32) model.CTypeDecl throws Error {
@@ -360,11 +360,11 @@ func e_c_emit_callback_trampoline(project model.Project, function usize,
         declaration.result.scalar == "Unit";
     var result = "void";
     if !unit { result = e_c_spelling(project, declaration.result, false); }
-    let bridge = e_callback_bridge_symbol(function, c_type);
+    let bridge = state.prefix + e_callback_bridge_symbol(function, c_type);
     state.adapter_source = state.adapter_source + "extern void " + bridge +
         "(void *out, void *const *args);\n";
     state.adapter_source = state.adapter_source + result + " " +
-        e_callback_trampoline_symbol(function, c_type) + "(";
+        state.prefix + e_callback_trampoline_symbol(function, c_type) + "(";
     for var index usize = 0; index < vec.len(declaration.parameters); index += 1 {
         if index != 0 { state.adapter_source = state.adapter_source + ", "; }
         let spelling = e_c_spelling(project,
@@ -408,11 +408,11 @@ func e_c_emit_registration_trampoline(project model.Project, c_type u32,
         declaration.result.scalar == "Unit";
     var result = "void";
     if !unit { result = e_c_spelling(project, declaration.result, false); }
-    let dispatch = e_registration_callback_dispatch_symbol(c_type, userdata);
+    let dispatch = state.prefix + e_registration_callback_dispatch_symbol(c_type, userdata);
     state.adapter_source = state.adapter_source + "extern void " + dispatch +
         "(void *context, void *out, void *const *args);\n";
     state.adapter_source = state.adapter_source + result + " " +
-        e_registration_callback_trampoline_symbol(c_type, userdata) + "(";
+        state.prefix + e_registration_callback_trampoline_symbol(c_type, userdata) + "(";
     for var index usize = 0; index < vec.len(declaration.parameters); index += 1 {
         if index != 0 { state.adapter_source = state.adapter_source + ", "; }
         let spelling = e_c_spelling(project,
@@ -483,7 +483,7 @@ func e_c_emit_callable(project model.Project, id u32,
         state.adapter_source = state.adapter_source + ");\n";
     }
     state.adapter_source = state.adapter_source + "void " +
-        e_adapter_symbol(id) + "(void *out";
+        state.prefix + e_adapter_symbol(id) + "(void *out";
     for var index usize = 0; index < vec.len(parameter_types); index += 1 {
         state.adapter_source = state.adapter_source + ", const void *a" +
             number(index);
@@ -544,7 +544,8 @@ func e_adapter_add_mapping(values inout Vec[ERegistrationMapping],
 }
 
 pub func finalize_c_adapter(state inout AdapterState) throws Error {
-    if vec.len(state.used_callables) == 0 {
+    // An importer can own a returned resource without calling any C function.
+    if vec.len(state.used_callables) == 0 && vec.len(state.used_resources) == 0 {
         state.adapter_source = "";
         return;
     }
@@ -634,20 +635,20 @@ pub func finalize_c_adapter(state inout AdapterState) throws Error {
                 state.adapter_source = state.adapter_source +
                     "extern void lang_c_registration_release_v1(void *);\n";
                 state.adapter_source = state.adapter_source + "void " +
-                    e_release_symbol(id) + "(void *p) { if (p) " +
+                    state.prefix + e_release_symbol(id) + "(void *p) { if (p) " +
                     "lang_c_registration_release_v1(p); }\n";
             }
             case option.Option.None: {
                 state.adapter_source = state.adapter_source + "extern void " +
                     declaration.release_symbol + "(void *);\n";
                 state.adapter_source = state.adapter_source + "void " +
-                    e_release_symbol(id) + "(void *p) { if (p) " +
+                    state.prefix + e_release_symbol(id) + "(void *p) { if (p) " +
                     declaration.release_symbol + "(p); }\n";
                 if declaration.retain_symbol != "" {
                     state.adapter_source = state.adapter_source + "extern void " +
                         declaration.retain_symbol + "(void *);\n";
                     state.adapter_source = state.adapter_source + "void " +
-                        e_retain_symbol(id) + "(void *p) { if (p) " +
+                        state.prefix + e_retain_symbol(id) + "(void *p) { if (p) " +
                         declaration.retain_symbol + "(p); }\n";
                 }
             }
@@ -660,7 +661,7 @@ pub func finalize_c_adapter(state inout AdapterState) throws Error {
                 state.adapter_source = state.adapter_source + "extern void " +
                     registration.unregister_symbol + "(void *);\n";
                 state.adapter_source = state.adapter_source + "void " +
-                    e_registration_unregister_symbol(id) + "(void *p) { if (p) " +
+                    state.prefix + e_registration_unregister_symbol(id) + "(void *p) { if (p) " +
                     registration.unregister_symbol + "(p); }\n";
             }
             case option.Option.None: {}

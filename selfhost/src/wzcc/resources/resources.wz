@@ -72,6 +72,16 @@ pub func darwin_clang(tools string, sdk string) Vec[string] {
     return [tools + "/clang", "--target=arm64-apple-macosx14.4", "-isysroot", sdk];
 }
 
+pub func adapter_command(tools string, target string, sdk string,
+                         source string, object string) Vec[string] {
+    var args = [tools + "/clang", "--target=" + target];
+    if sdk != "" { args = darwin_clang(tools, sdk); }
+    for flag in ["-std=c11", "-O2", "-fPIC", "-c", source, "-o", object] {
+        vec.push(args, flag);
+    }
+    return args;
+}
+
 pub func darwin_linker(tools string, sdk string) Vec[string] {
     let args = darwin_clang(tools, sdk);
     // A Linux-hosted Clang otherwise uses the legacy Darwin linker flags.

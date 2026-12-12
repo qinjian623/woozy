@@ -203,11 +203,8 @@ func compile(output nativeemit.Output, project model.Project, stage toolio.Stage
     let adapter = output.c_adapter_source != "";
     if adapter {
         write_sections(adapter_source, [output.c_adapter_source]);
-        var arguments = [tools + "/clang", "--target=" + output.triple];
-        if darwin { arguments = resources.darwin_clang(tools, sdk); }
-        for argument in ["-std=c11", "-O2", "-fPIC", "-c", adapter_source, "-o", adapter_object] {
-            vec.push(arguments, argument);
-        }
+        let arguments = resources.adapter_command(tools, output.triple, sdk,
+            adapter_source, adapter_object);
         link_tool(arguments, capture, true);
     }
     var arguments = resources.linux_linker(tools, output.triple, project.hosted);

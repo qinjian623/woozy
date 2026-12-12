@@ -16,19 +16,14 @@ The fixture has three canonical `model.Module` packages:
 `app.main` calls `app/libcore.combine` and `app/libmath.twice` across package
 boundaries.  The program exits with 19.
 
-## First-slice support
+## Related tests
 
-* Linux x86_64, Native/64, O0/O2.
-* Ordinary non-generic functions, including scalar and non-generic struct/enum examples.
-* Multiple files in one canonical package.
-* Cross-package `pub` ordinary function calls with stable source-derived names.
-* Imported functions are verified external declarations; their definitions are
-  emitted only by their own package.
-
-Other ordinary language features may work through the existing checker and
-backend, but are not claimed by these tests. Generics, traits/impls, async,
-lambdas, foreign/C bindings and `std/` package imports are
-rejected explicitly with `E_CAPABILITY_UNAVAILABLE`.
+The fixture covers ordinary functions and multiple source files in one package.
+`tests/incremental/private_trait_test.py` checks generic calls through private
+trait methods. `tests/incremental/source_make_test.py` checks cross-package async
+calls and two packages importing the same C function. C binding projects rebuild
+their objects on every invocation because the cache stores a single object per
+package and the C wrappers produce additional objects.
 
 ## Caches and logs
 

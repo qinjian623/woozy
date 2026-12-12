@@ -89,14 +89,6 @@ func b_incoming_has(state emitcore.Emitter, block usize) bool {
 
 // ---- declaration ------------------------------------------------------------
 
-func worker_instance(state emitcore.Emitter, symbol usize) bool {
-    if !state.emit_worker_instances { return false; }
-    for instance in state.input.hir.instances {
-        if instance.symbol == symbol { return true; }
-    }
-    return false;
-}
-
 func declare_source_functions(state inout emitcore.Emitter) throws emitcore.Error {
     for index in state.source_order {
         let function = state.input.functions[index];
@@ -113,9 +105,7 @@ func declare_source_functions(state inout emitcore.Emitter) throws emitcore.Erro
         var text_index usize = 0;
         var code = emitcore.Value(type_name: "ptr", reference: "");
         if emitcore.owns_function(state, function.symbol) {
-            var linkage = "internal";
-            if option.is_some(state.package_selection) { linkage = ""; }
-            if worker_instance(state, function.symbol) { linkage = "linkonce_odr"; }
+            let linkage = emitcore.source_linkage(state, function.symbol);
             text_index = emitcore.new_function(name, sig, linkage, "", inout state);
             code = emitcore.function_reference(state, text_index);
         } else { code = emitcore.declare_function(name, sig, inout state); }

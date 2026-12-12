@@ -25,7 +25,7 @@ WOOZY_LLVM_BIN=/path/to/llvm-22.1.8/bin \
   --objects-only --target arm64-apple-macosx11.0.0 --opt 2
 ```
 
-编译器按源码包分别检查并编译，LLVM `opt` 校验每个包，`llvm-ar` 把 Mach-O arm64 对象归档到 `program.a`。`--cache-dir` 可用于生成对象或链接程序。包含 async 的项目使用普通 `build` 或 `--package-objects`。C 绑定项目使用普通 `build`。
+编译器按源码包分别检查并编译，LLVM `opt` 校验每个包，`llvm-ar` 把 Mach-O arm64 对象归档到 `program.a`。`--cache-dir` 可用于生成对象或链接程序。`--source-make` 支持跨包调用 async 函数。含协程的包用 LLVM bitcode 保存优化后的调试信息。导入 C 绑定时，每个调用包会编译自己的 C 包装函数，此时即使指定 `--cache-dir` 也会重新编译。macOS 上编译 C 包装函数需要 SDK，包括 `--objects-only`。
 
 对象归档、完整程序、带调试信息的程序各用独立的 `--out-dir`。构建只更新本次输出的文件。
 
@@ -85,7 +85,7 @@ woozyc build --project lang.toml --out-dir build \
 
 `cache-statistics.json` 提供 parse/frontend/object 命中/未命中、被拒绝的前端记录、实际 body 检查数、LLVM 发射任务数/耗时、opt/llc 任务数和 `tool_digest_hits/misses/bytes_read`；`package-records.json` 列出逻辑包、键和对象命中。`package-build.log` 保存 Ninja 实际命令。`--format json` 的 stdout 只放协议 JSON。
 
-持久函数体格式目前仅覆盖普通标量节点，整包都符合格式条件才命中，不按函数分别命中；包内含泛型模板/实例、nominal、捕获、async、owned/GC 等不支持内容时，该包回退到原 checker。Native 分包可以编译这些既有功能，但不能据此声称这些函数体已经前端命中。C adapter 在新分包入口明确拒绝，原 build 继续支持。
+持久函数体格式目前仅覆盖普通标量节点，整包都符合格式条件才命中，不按函数分别命中；包内含泛型模板/实例、nominal、捕获、async、owned/GC 等不支持内容时，该包回退到原 checker。Native 分包可以编译这些既有功能，但不能据此声称这些函数体已经前端命中。含 C 绑定的项目使用普通 `build` 或 `--source-make`。`--package-objects` 仍会拒绝 C 绑定。
 
 仍需完成：公开类型、已检查泛型及其可达私有依赖的完整持久接口，完整语言 HIR 按包导入，移除跨包 checker/NativeIR 工作，以及 Ninja 前端依赖任务和并行调度。两版编译器已通过本轮针对性检查；SH31 尚无正式 Source O2 性能比较或三代自举结果。
 

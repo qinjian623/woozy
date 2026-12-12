@@ -8,6 +8,15 @@ import "std/vec" as vec;
 
 
 
+// Different workers can use the same C callable or callback. Scope
+// generated glue to the owning package while leaving C ABI names alone.
+func adapter_prefix(state emitcore.Emitter) string {
+    switch state.package_selection {
+        case option.Option.Some(id): return "wz_pkg_" + emitcore.number(id) + "_";
+        case option.Option.None: return "";
+    }
+}
+
 pub func e_adapter_symbol(callable u32) string {
     return nativeadapter.e_adapter_symbol(callable);
 }
@@ -61,7 +70,7 @@ pub func finalize_c_adapter(state inout emitcore.Emitter) throws emitcore.Error 
     for item in state.e.used_callbacks {
         vec.push(callbacks, nativeadapter.UsedCallback(symbol: item.symbol, c_type: item.c_type));
     }
-    var adapter = nativeadapter.AdapterState(project: project, used_callables: state.e.used_callables,
+    var adapter = nativeadapter.AdapterState(prefix: adapter_prefix(state), project: project, used_callables: state.e.used_callables,
         used_resources: state.e.used_resources, used_callbacks: callbacks, adapter_source: "");
     try { nativeadapter.finalize_c_adapter(inout adapter); }
     catch error nativeadapter.Error { throw emitcore.adapter_error(error); }

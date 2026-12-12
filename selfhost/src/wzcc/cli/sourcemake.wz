@@ -232,19 +232,6 @@ func find_main(resolved model.ResolvedProject) option.Option[usize] throws model
     return resolve.entry_main(resolved);
 }
 
-func unsupported_ast(project_value model.Project, package_value MakePackage) option.Option[string] {
-    if package_value.id >= vec.len(project_value.modules) { return option.Option[string].None; }
-    for file_id in project_value.modules[package_value.id].files {
-        let file = project_value.files[file_id];
-        for node in file.nodes {
-            if model.ast_kind_id(node.kind) == model.ast_kind_id(model.AstKind.Async) {
-                return option.Option[string].Some("source make does not support async functions");
-            }
-        }
-    }
-    return option.Option[string].None;
-}
-
 func check_toolchain(root string, stage_path string, names Vec[string], log inout string) bool throws os.Error {
     let tools = resources.llvm_bin(root);
     for name in names {
@@ -287,21 +274,17 @@ pub func source_make_build(input Options, original model.Project,
     }
     var packages = vec.empty[MakePackage]();
     for module_value in original.modules {
-        if option.is_some(module_value.binding) || option.is_some(module_value.c_binding) ||
-           vec.len(module_value.foreign_exports) != 0 || vec.len(module_value.files) == 0 {
+        // Imported C modules contain declarations only. Their callers emit
+        // the target-specific wrappers alongside the native object.
+        if option.is_some(module_value.c_binding) { continue; }
+        if option.is_some(module_value.binding) || vec.len(module_value.foreign_exports) != 0 ||
+           vec.len(module_value.files) == 0 {
             return fail(input, manager.snapshots, "E_CAPABILITY_UNAVAILABLE", "codegen",
-                "source make does not support binding-backed modules", model.FailureKind.Unsupported);
+                "source make requires source or C modules", model.FailureKind.Unsupported);
         }
         let package_value = MakePackage(id: module_value.id,
             fixed: fixed_id(module_value.id), logical_path: module_value.logical_path,
             identity: module_value.identity);
-        switch unsupported_ast(original, package_value) {
-            case option.Option.Some(message): {
-                return fail(input, manager.snapshots, "E_CAPABILITY_UNAVAILABLE", "codegen",
-                    message + ": " + module_value.logical_path, model.FailureKind.Unsupported);
-            }
-            case option.Option.None: {}
-        }
         vec.push(packages, package_value);
     }
     if vec.len(packages) == 0 {
@@ -339,11 +322,12 @@ pub func source_make_build(input Options, original model.Project,
     var tools = ["opt", "llc", "clang", "ld.lld"];
     if target == nativeemit.DARWIN_ARM64_TRIPLE {
         tools = ["opt", "llc", "llvm-ar"];
-        if !input.objects_only {
-            vec.push(tools, "clang"); vec.push(tools, "ld64.lld");
+        if !input.objects_only || vec.len(original.c_bindings) != 0 {
+            vec.push(tools, "clang");
+            if !input.objects_only { vec.push(tools, "ld64.lld"); }
             try {
                 let sdk = resources.darwin_sdk(stage.path + "/sdk-capture");
-                if !fs.is_file(os.stat(resources.runtime_archive(root, true, false))) { throw invalid_state(); }
+                if !input.objects_only && !fs.is_file(os.stat(resources.runtime_archive(root, true, false))) { throw invalid_state(); }
                 process.setenv("SDKROOT", sdk, true);
             } catch problem os.Error {
                 return fail(input, manager.snapshots, "E_TOOLCHAIN_MISSING", "link",
@@ -360,6 +344,9 @@ pub func source_make_build(input Options, original model.Project,
     write_log(stage.path + "/preflight.log", preflight);
     var cache_dir = input.cache_directory;
     if cache_dir != "" && !path.is_absolute(cache_dir) { cache_dir = path.join(os.getcwd(), cache_dir); }
+    // A cached .o alone cannot represent an additional compiled C wrapper.
+    // Rebuild C projects until the cache can store both as one unit.
+    if vec.len(original.c_bindings) != 0 { cache_dir = ""; }
     var manifest = input.project;
     if !path.is_absolute(manifest) { manifest = path.join(os.getcwd(), manifest); }
     let state = MakeState(manifest: manifest, cache_dir: cache_dir,
@@ -753,25 +740,29 @@ func source_make_compile(options Options, manager source.Manager, state MakeStat
                                 "package emission returned no LLVM output", model.FailureKind.Internal);
                         }
                         case option.Option.Some(output): {
-                            if output.c_adapter_source != "" {
+                            if output.c_adapter_source != "" &&
+                               !compile_adapter(package_value, output, inout log) {
                                 write_status(package_value, status);
                                 write_log("module-" + package_value.fixed + ".log", log);
-                                return fail(options, manager.snapshots, "E_CAPABILITY_UNAVAILABLE", "codegen",
-                                    "source make does not support C adapters", model.FailureKind.Unsupported);
+                                return fail(options, manager.snapshots, "E_NATIVE_BUILD_FAILED", "codegen",
+                                    "C adapter compilation failed", model.FailureKind.Source);
                             }
                             let object = object_name(package_value);
                             let llvm = OBJECT_DIR + "/pkg-" + package_value.fixed + ".ll";
-                            let verified_llvm = OBJECT_DIR + "/pkg-" + package_value.fixed + ".verified.ll";
+                            var verified_llvm = OBJECT_DIR + "/pkg-" + package_value.fixed + ".verified.ll";
                             write_sections(llvm, output.llvm_sections);
                             var passes = "verify";
                             if state.opt == "2" { passes = "verify,default<O2>,verify"; }
                             else if output.has_async { passes = "verify,default<O0>,verify"; }
                             let tools = resources.llvm_bin(resources.directory());
-                            let opt = run_logged([tools + "/opt", "-S",
-                                "-passes=" + passes, "-verify-each", "-mtriple=" + output.triple,
-                                "-mcpu=generic", llvm, "-o", verified_llvm],
-                                OBJECT_DIR + "/pkg-" + package_value.fixed + ".opt-capture",
-                                inout log, true);
+                            let opt_command = [tools + "/opt"];
+                            // As in nativebuild, keep coroutine debug labels in bitcode.
+                            if output.has_async { verified_llvm = llvm + ".verified.bc"; }
+                            else { vec.push(opt_command, "-S"); }
+                            for argument in ["-passes=" + passes, "-verify-each", "-mtriple=" + output.triple,
+                                "-mcpu=generic", llvm, "-o", verified_llvm] { vec.push(opt_command, argument); }
+                            let opt = run_logged(opt_command, OBJECT_DIR + "/pkg-" + package_value.fixed +
+                                ".opt-capture", inout log, true);
                             status.opt_jobs = 1;
                             if opt.exit_code != 0 || opt.signalled {
                                 write_status(package_value, status);
@@ -824,6 +815,32 @@ func write_sections(name string, sections Vec[string]) throws os.Error {
     fs.write_file(name, out, 0o600);
 }
 
+func adapter_path(item MakePackage) string {
+    return OBJECT_DIR + "/adapter-" + item.fixed;
+}
+
+func compile_adapter(item MakePackage, output nativeemit.Output,
+                     log inout string) bool throws os.Error {
+    let base = adapter_path(item);
+    write_sections(base + ".c", [output.c_adapter_source]);
+    let tools = resources.llvm_bin(resources.directory());
+    var sdk = "";
+    if output.triple == nativeemit.DARWIN_ARM64_TRIPLE {
+        sdk = resources.darwin_sdk(base + ".sdk");
+    }
+    let command = resources.adapter_command(tools, output.triple, sdk, base + ".c", base + ".o");
+    let result = run_logged(command, base + ".capture", inout log, false);
+    return result.exit_code == 0 && !result.signalled;
+}
+
+func append_objects(state MakeState, result Vec[string]) throws os.Error {
+    for item in state.packages {
+        vec.push(result, object_name(item));
+        let adapter = adapter_path(item) + ".o";
+        if fs.exists(adapter) { vec.push(result, adapter); }
+    }
+}
+
 func link_arguments(state MakeState, compile_program_object bool) Vec[string] throws os.Error {
     let root = resources.directory();
     let tools = resources.llvm_bin(root);
@@ -832,11 +849,11 @@ func link_arguments(state MakeState, compile_program_object bool) Vec[string] th
         if state.target == nativeemit.DARWIN_ARM64_TRIPLE {
             vec.push(result, tools + "/llvm-ar"); vec.push(result, "--format=darwin");
             vec.push(result, "rcsD"); vec.push(result, "program.a");
-            for package_value in state.packages { vec.push(result, object_name(package_value)); }
+            append_objects(state, result);
             return result;
         }
         vec.push(result, tools + "/ld.lld"); vec.push(result, "-r");
-        for package_value in state.packages { vec.push(result, object_name(package_value)); }
+        append_objects(state, result);
         vec.push(result, "-o"); vec.push(result, "program.o");
         return result;
     }

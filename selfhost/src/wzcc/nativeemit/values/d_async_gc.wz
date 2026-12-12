@@ -389,8 +389,8 @@ pub func declare_async(function_index usize, state inout emitcore.Emitter) emitc
     let text_index = emitcore.new_function("lang.async." + id, coroutine, "internal",
         "presplitcoroutine", inout state);
     var start_name = "lang.start." + id;
-    var start_linkage = "internal";
-    if option.is_some(state.package_selection) { start_name = emitcore.source_name(state, symbol); start_linkage = ""; }
+    let start_linkage = emitcore.source_linkage(state, symbol);
+    if option.is_some(state.package_selection) { start_name = emitcore.source_name(state, symbol); }
     let start = emitcore.new_function(start_name, start_signature, start_linkage, "", inout state);
     let resume_signature = emitcore.Signature(result: "void", parameters: ["ptr"]);
     let resume = emitcore.new_function("lang.resume." + id, resume_signature, "internal", "", inout state);
