@@ -2,12 +2,14 @@ package editorlsp;
 
 import "app/wzcc/editorproject" as editorproject;
 import "app/wzcc/model" as model;
+import "app/wzcc/paths" as paths;
 import "app/wzcc/project" as project;
 import "std/io" as io;
 import "std/json" as json;
 import "std/option" as option;
 import "std/os" as os;
 import "std/path" as path;
+import "std/set" as set;
 import "std/sync" as sync;
 import "std/text" as text;
 import "std/time" as time;
@@ -131,17 +133,24 @@ func forget_slot(state Service, index usize, affected Vec[string]) {
     let removed = vec.pop(state.slots);
 }
 
-func affected_project(slot Slot, document Document) bool {
+func affected_project(slot Slot, files set.Set[string], directories set.Set[string]) bool {
     switch slot.view {
         case option.Option.None: return true;
         case option.Option.Some(view): {
             if view.generation != slot.work.generation ||
                !option.is_some(view.analysis.resolved) { return true; }
-            let directory = path.dir(document.filename);
             for snapshot in view.analysis.sources {
-                if path.dir(snapshot.path) == directory { return true; }
+                if set.contains(directories, path.dir(snapshot.path)) { return true; }
             }
-            return option.is_some(snapshot_for_path(view.analysis.sources, document.filename));
+            // file_path canonicalizes notifications. A module can contain a
+            // symlink to a file elsewhere. Resolve each source at most once
+            // per batch instead of once for every event.
+            for snapshot in view.analysis.sources {
+                try {
+                    if set.contains(files, paths.canonical(snapshot.path)) { return true; }
+                } catch problem os.Error {}
+            }
+            return false;
         }
     }
 }
@@ -149,39 +158,96 @@ func affected_project(slot Slot, document Document) bool {
 // An imported module can have its own manifest. Capture all open sources,
 // including dependencies; only repeat work for a project they can affect.
 func schedule(state Service, document Document, closed_uri string) bool throws os.Error {
+    let files = set.new[string]();
+    set.add(files, document.filename);
+    return schedule_changes(state, [work_key(document)], files, false, closed_uri);
+}
+
+// Watch notifications can contain many edits to one package. Queue at most
+// one new generation per project and keep open buffers as the source of truth.
+func watched_changes(state Service, params json.Value) bool throws os.Error {
+    let files = set.new[string]();
+    let buffers = set.new[string]();
+    for document in state.documents { set.add(buffers, document.filename); }
+    let keys = vec.empty[string]();
+    var manifests = false;
+    var roots_changed = false;
+    switch array_items(field_or_null(params, "changes")) {
+        case option.Option.None: return true;
+        case option.Option.Some(events): {
+            for event in events {
+                let kind = option.unwrap_or(field_integer(event, "type"), 0);
+                if kind < 1 || kind > 3 { continue; }
+                let uri = option.unwrap_or(field_string(event, "uri"), "");
+                let filename = file_path(uri);
+                if filename == "" { continue; }
+                let base = path.base(filename);
+                if base == "lang.toml" || base == "lang.lock" {
+                    if base == "lang.toml" {
+                        manifests = true;
+                        // A new manifest at a source dependency root can
+                        // redirect imports of submodules. No file in that
+                        // root directory need have been loaded previously.
+                        if kind == 1 || kind == 3 { roots_changed = true; }
+                    }
+                    add_uri(keys, path.join(path.dir(filename), "lang.toml"));
+                } else if !text.ends_with(filename, ".wz") ||
+                          set.contains(buffers, filename) { continue; }
+                set.add(files, filename);
+            }
+        }
+    }
+    if set.is_empty(files) { return true; }
+    if manifests {
+        for var index usize = 0; index < vec.len(state.documents); index += 1 {
+            let document = state.documents[index];
+            let current = nearest_manifest(document.filename);
+            if current != document.manifest {
+                add_uri(keys, work_key(document));
+                state.documents[index].manifest = current;
+                add_uri(keys, work_key(state.documents[index]));
+                // Standalone checks have no project publication. Publish the
+                // current buffer's syntax diagnostics just as didOpen does.
+                if current == "" && !publish_document(state.output, state.documents[index]) {
+                    return false;
+                }
+            }
+        }
+    }
+    return schedule_changes(state, keys, files, roots_changed, "");
+}
+
+func schedule_changes(state Service, keys Vec[string], files set.Set[string],
+                      roots_changed bool, closed_uri string) bool throws os.Error {
     let open = vec.empty[Document]();
     for item in state.documents { vec.push(open, item); }
-    let changed_key = work_key(document);
+    let directories = set.new[string]();
+    for filename in set.values(files) { set.add(directories, path.dir(filename)); }
+    for slot in state.slots {
+        if slot.work.manifest == "" { continue; }
+        if roots_changed || affected_project(slot, files, directories) {
+            add_uri(keys, slot.work.key);
+        }
+    }
     let generation = state.generation[0] + 1;
     var scheduled = false;
     let affected = vec.empty[string]();
-    let keys = vec.empty[string]();
-    for slot in state.slots { vec.push(keys, slot.work.key); }
     for key in keys {
         let index = slot_index(state, key);
-        if index >= vec.len(state.slots) { continue; }
-        let manifest = state.slots[index].work.manifest;
-        if key != changed_key &&
-           (manifest == "" || !affected_project(state.slots[index], document)) { continue; }
         let owned = owned_documents(open, key);
         if vec.len(owned) == 0 {
-            forget_slot(state, index, affected);
+            if index < vec.len(state.slots) { forget_slot(state, index, affected); }
             continue;
         }
-        state.slots[index].work = Work(key: key, manifest: manifest,
-            generation: generation, documents: owned, open: open);
-        state.slots[index].pending = true;
-        scheduled = true;
-    }
-    if slot_index(state, changed_key) == vec.len(state.slots) {
-        let owned = owned_documents(open, changed_key);
-        if vec.len(owned) > 0 {
-            vec.push(state.slots, Slot(work: Work(key: changed_key,
-                manifest: document.manifest, generation: generation,
-                documents: owned, open: open),
-                pending: true, view: option.Option[View].None));
-            scheduled = true;
+        let work = Work(key: key, manifest: owned[0].manifest, generation: generation,
+            documents: owned, open: open);
+        if index == vec.len(state.slots) {
+            vec.push(state.slots, Slot(work: work, pending: true, view: option.Option[View].None));
+        } else {
+            state.slots[index].work = work;
+            state.slots[index].pending = true;
         }
+        scheduled = true;
     }
     if scheduled { state.generation[0] = generation; }
     if closed_uri != "" { add_uri(affected, closed_uri); }

@@ -34,7 +34,36 @@ struct Document {
     text string;
 }
 
-enum ServerState { Initial; Running; Shutdown; }
+enum ServerState { Initial; Running(register bool); Shutdown; }
+
+const WATCH_REQUEST string = "woozy-watch-projects";
+
+func supports_watch_registration(request json.Value) bool {
+    let params = field_or_null(request, "params");
+    let workspace = field_or_null(field_or_null(params, "capabilities"), "workspace");
+    let watching = field_or_null(workspace, "didChangeWatchedFiles");
+    switch field_or_null(watching, "dynamicRegistration") {
+        case json.Value.Bool(enabled): return enabled;
+        case _: return false;
+    }
+}
+
+func register_watchers(output io.Writer) bool throws os.Error {
+    let watchers = vec.empty[json.Value]();
+    for pattern in ["**/*.wz", "**/lang.toml", "**/lang.lock"] {
+        vec.push(watchers, json_object([member("globPattern", json_string(pattern))]));
+    }
+    let options = json_object([member("watchers", json_array(watchers))]);
+    let registration = json_object([member("id", json_string(WATCH_REQUEST)),
+        member("method", json_string("workspace/didChangeWatchedFiles")),
+        member("registerOptions", options)]);
+    let params = json_object([member("registrations", json_array([registration]))]);
+    let request = envelope();
+    vec.push(request, member("id", json_string(WATCH_REQUEST)));
+    vec.push(request, member("method", json_string("client/registerCapability")));
+    vec.push(request, member("params", params));
+    return send(output, json_object(request));
+}
 
 struct Outcome {
     stop bool;
@@ -432,6 +461,13 @@ func handle_message(service Service,
     }
     var id_ok = true;
     if has_id { id_ok = request_id_valid(id); }
+    // A registration reply is a response, not a request. Clients may decline
+    // watching and continue sending ordinary document notifications.
+    if protocol_ok && !option.is_some(json.field(message, "method")) &&
+       option.unwrap_or(field_string(message, "id"), "") == WATCH_REQUEST &&
+       (option.is_some(json.field(message, "result")) || option.is_some(json.field(message, "error"))) {
+        return proceed(state);
+    }
     if !protocol_ok || !method_ok || !id_ok {
         if !respond_error(output, json_null(), -32600,
                           "Invalid request") {
@@ -464,7 +500,7 @@ func handle_message(service Service,
                 if !respond(output, id, "result", initialize_result()) {
                     return terminate(state, 1);
                 }
-                return proceed(ServerState.Running);
+                return proceed(ServerState.Running(supports_watch_registration(message)));
             }
             if has_id && !respond_error(output, id, -32002,
                                         "Server not initialized") {
@@ -479,7 +515,11 @@ func handle_message(service Service,
             }
             return proceed(state);
         }
-        case ServerState.Running: {
+        case ServerState.Running(register): {
+            if register && method == "initialized" && !has_id {
+                if !register_watchers(output) { return terminate(state, 1); }
+                return proceed(ServerState.Running(false));
+            }
             if has_id {
                 if method == "shutdown" {
                     stop_checks(service);
@@ -590,7 +630,11 @@ func handle_message(service Service,
                 }
                 return proceed(state);
             }
-            if method == "textDocument/didOpen" ||
+            if method == "workspace/didChangeWatchedFiles" {
+                if !watched_changes(service, field_or_null(message, "params")) {
+                    return terminate(state, 1);
+                }
+            } else if method == "textDocument/didOpen" ||
                method == "textDocument/didChange" ||
                method == "textDocument/didClose" {
                 if !update_document(service, method, field_or_null(message, "params")) {

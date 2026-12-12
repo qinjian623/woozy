@@ -77,6 +77,9 @@ class Lsp:
             packet['params'] = params
         if request_id is not None:
             packet['id'] = request_id
+        self.write(packet)
+
+    def write(self, packet):
         body = json.dumps(packet, ensure_ascii=False).encode()
         self.process.stdin.write(f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
         self.process.stdin.flush()
@@ -174,6 +177,107 @@ def check_hierarchy_projects(client, root):
     assert [(c["from"]["name"], c["from"]["uri"]) for c in reply["result"]] == [
         ("caller", main.as_uri())], reply
 
+    # Reload an unopened dependency, keeping the unsaved caller in memory.
+    # A duplicate source event must suffice without touching the manifest.
+    dep.write_text("\n\n\n" + dep.read_text())
+    client.send("workspace/didChangeWatchedFiles", {"changes": [
+        {"uri": dep.as_uri(), "type": 2} for _ in range(2)
+    ]})
+    assert client.diagnostics(main.as_uri(), 2) == []
+    definition = client.request("textDocument/definition", {
+        "textDocument": {"uri": main.as_uri()},
+        "position": {"line": 2, "character": 21},
+    })
+    assert definition["uri"] == dep.as_uri(), definition
+    assert definition["range"]["start"]["line"] == 5, definition
+    incoming = client.request("callHierarchy/incomingCalls", {"item": {**work, **definition,
+        "selectionRange": definition["range"]}})
+    assert [c["from"]["name"] for c in incoming] == ["caller"], incoming
+
+
+def check_manifest_watches(client, root):
+    app = root / "consumer"
+    dep = root / "dependency"
+    main = app / "src/main.wz"
+    direct = dep / "sub/work.wz"
+    redirected = dep / "src/sub/work.wz"
+    for source in (main, direct, redirected):
+        source.parent.mkdir(parents=True)
+    manifest = ('schema_version = 1\n[package]\nname = "dependency"\n'
+                'source_root = "src"\nentry = "app"\n'
+                '[build]\nbackend = "native"\nword_bits = 64\n')
+    config = manifest.replace('"dependency"', '"consumer"') + (
+        '[dependencies.dep]\nkind = "source"\npath = "../dependency"\n')
+    project = app / "lang.toml"
+    dependency = dep / "lang.toml"
+    project.write_text(config)
+    direct.write_text("package sub;\npub func work() {}\n")
+    redirected.write_text(direct.read_text())
+    main.write_text('package app;\nimport "dep/sub" as sub;\nfunc main() { sub.work(); }\n')
+    uri = main.as_uri()
+
+    def notify(file, kind):
+        client.send("workspace/didChangeWatchedFiles", {
+            "changes": [{"uri": file.as_uri(), "type": kind}]})
+
+    def expect_target(path):
+        assert client.diagnostics(uri, 1) == []
+        result = client.request("textDocument/definition", {
+            "textDocument": {"uri": uri},
+            "position": {"line": 2, "character": 19},
+        })
+        assert result["uri"] == path.as_uri(), result
+
+    # The original dependency has no manifest or source in its top directory.
+    # Adding a manifest changes the directory used by the same logical import.
+    client.send("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "woozy", "version": 1, "text": main.read_text()}})
+    expect_target(direct)
+    dependency.write_text(manifest)
+    notify(dependency, 1)
+    expect_target(redirected)
+    dependency.unlink()
+    notify(dependency, 3)
+    expect_target(direct)
+
+    # On manifest removal the unsaved source is syntax-valid in standalone
+    # mode. Clear the previous unresolved-name diagnostic at the same version.
+    client.send("textDocument/didChange", {
+        "textDocument": {"uri": uri, "version": 2},
+        "contentChanges": [{"text": "package app;\nfunc main() { missing(); }\n"}],
+    })
+    assert client.diagnostics(uri, 2)
+    notify(main, 2)  # an open document is still backed by the editor buffer
+    project.unlink()
+    notify(project, 3)
+    assert client.diagnostics(uri, 2) == []
+    project.write_text(config)
+    notify(project, 1)
+    assert client.diagnostics(uri, 2)
+    client.send("textDocument/didClose", {"textDocument": {"uri": uri}})
+    assert client.diagnostics(uri) == []
+
+
+def check_watch_opt_out(cli, enabled):
+    with subprocess.Popen([cli, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        try:
+            client = Lsp(process)
+            client.request("initialize", {"capabilities": {"workspace": {
+                "didChangeWatchedFiles": {"dynamicRegistration": enabled}}}})
+            client.send("initialized", {})
+            if enabled:
+                request = client.receive()
+                assert request["method"] == "client/registerCapability", request
+                client.write({"jsonrpc": "2.0", "id": request["id"],
+                              "error": {"code": -32601, "message": "declined"}})
+            # No registration when disabled, and no error response to a refusal.
+            assert client.request("shutdown") is None
+            client.send("exit")
+            assert process.wait(timeout=TIMEOUT) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+
 
 def check_lsp(cli, path, formatted):
     path.write_bytes(UNFORMATTED)
@@ -189,7 +293,10 @@ def check_lsp(cli, path, formatted):
             capabilities = client.request('initialize', {
                 'processId': None,
                 'rootUri': path.parent.as_uri(),
-                'capabilities': {'general': {'positionEncodings': ['utf-16']}},
+                'capabilities': {
+                    'general': {'positionEncodings': ['utf-16']},
+                    'workspace': {'didChangeWatchedFiles': {'dynamicRegistration': True}},
+                },
             })['capabilities']
             assert capabilities['positionEncoding'] == 'utf-16', capabilities
             sync = capabilities['textDocumentSync']
@@ -197,6 +304,14 @@ def check_lsp(cli, path, formatted):
             assert change_kind in (1, 2), capabilities
             assert capabilities['documentFormattingProvider'] is True, capabilities
             client.send('initialized', {})
+            if capabilities.get('callHierarchyProvider'):
+                registration = client.receive()
+                assert registration.get('method') == 'client/registerCapability', registration
+                item, = registration['params']['registrations']
+                assert item['method'] == 'workspace/didChangeWatchedFiles', item
+                assert {w['globPattern'] for w in item['registerOptions']['watchers']} == {
+                    '**/*.wz', '**/lang.toml', '**/lang.lock'}
+                client.write({'jsonrpc': '2.0', 'id': registration['id'], 'result': None})
 
             client.send('textDocument/didOpen', {
                 'textDocument': {**document, 'languageId': 'woozy', 'version': 1, 'text': INVALID},
@@ -252,10 +367,14 @@ def check_lsp(cli, path, formatted):
             assert client.diagnostics(uri) == []
             assert path.read_bytes() == UNFORMATTED
             if capabilities.get('callHierarchyProvider'):
+                check_manifest_watches(client, path.parent)
                 check_hierarchy_projects(client, path.parent)
             assert client.request('shutdown') is None
             client.send('exit')
             assert process.wait(timeout=TIMEOUT) == 0
+            if capabilities.get('callHierarchyProvider'):
+                check_watch_opt_out(cli, False)
+                check_watch_opt_out(cli, True)
         finally:
             if process.poll() is None:
                 process.kill()

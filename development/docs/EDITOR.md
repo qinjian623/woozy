@@ -56,6 +56,15 @@ The server finds the nearest `lang.toml` above an open file. It uses unsaved
 text for open documents and reads the remaining project files from disk.
 An editor session never writes buffer contents to disk. Project checks run
 in a background thread, and checks for superseded revisions are discarded.
+
+Clients that advertise dynamic file-watcher registration receive a single
+`client/registerCapability` request after `initialized`. The three glob patterns are
+`**/*.wz`, `**/lang.toml` and `**/lang.lock`. When a file changes outside the editor, send a standard
+`workspace/didChangeWatchedFiles` notification with file URIs. Include changed
+`.wz` files, `lang.toml` and `lang.lock`. The self-hosted server checks each
+affected project once per notification, keeps unsaved buffers and rechecks
+which manifest owns a file when a manifest appears or disappears. The server
+does not watch the filesystem itself.
 Completion uses the current lexical scope, package exports, and members
 whose receiver type can be resolved. Incomplete code can leave some types
 unresolved. Hover and definition lookup use the current analysis.
