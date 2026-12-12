@@ -718,7 +718,7 @@ func serve_once(socket net.Socket) throws http.Error {
 
 普通响应使用 `Content-Length`。服务器会移除 handler 设置的 `Connection` 头，按请求版本和连接令牌决定 keep-alive 或 close；handler 明确要求 close 时关闭连接。HEAD、1xx、204 和 304 不发送正文；HEAD/304 缺少 `Content-Length` 时用 handler 正文长度补齐。普通响应中 handler 设置的 `Content-Length` 会被实际正文长度替换。handler 设置 `Transfer-Encoding`、非空 trailers 或非法状态码时，编码失败并返回 500。协议错误返回 400、408、413、417、431、501 或 505 并关闭；EOF 和 I/O 失败直接关闭。连接数超过 `max_connections` 时，新连接收到 503 后关闭；`max_requests` 到达上限后发送 close。正文超过 `large_body_threshold` 时先用 `encode_response_head` 编码头部再单独写出正文，避免完整复制一次正文。
 
-执行器是单线程的，handler 中的长时间 CPU 计算、阻塞文件 I/O 或阻塞 C 调用会阻塞所有连接。接受 32 个连接或处理 1024 个 keep-alive 响应后，任务让出 1 毫秒，避免繁忙的监听循环或流水线饿死其他描述符。普通 handler 返回完整的 Response。请求正文按 `Config.limits` 全量缓冲。完整规则见 [服务器文档](../stdlib/http_server/README.md)。
+执行器是单线程的，handler 中的长时间 CPU 计算、阻塞文件 I/O 或阻塞 C 调用会阻塞所有连接。每接受 32 个连接（包括因达到连接数上限而拒绝的连接）或处理 1024 个 keep-alive 响应后，任务让出 1 毫秒，避免繁忙的监听循环或流水线饿死其他描述符。普通 handler 返回完整的 Response。请求正文按 `Config.limits` 全量缓冲。完整规则见 [服务器文档](../stdlib/http_server/README.md)。
 
 ```wz
 import "std/http" as http;
@@ -1289,7 +1289,7 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 
 两者均为纯 Woozy 实现，零额外运行时依赖：
 
-- `std/websocket`：RFC 6455 WebSocket 握手、帧编解码与流式连接（`compute_accept_key`、`generate_client_key`、`client_request`、`server_response`、`validate_client_request`、`validate_server_response`、`encode_frame`、`decode_frame`、`Limits`/`default_limits`、`Connection`/`connection`/`feed`/`is_closed`/`close_fd`、`client_handshake`、`server_handshake`、`send_text`/`send_binary`/`send_ping`/`send_pong`/`send_close`/`send_frame`、`receive`）。支持掩码校验、分片消息重组、交错控制帧、UTF-8 校验及帧/消息大小上限。发送或收到 Close 后不能再发送数据帧。主动关闭后仍可接收对端的 Close。收到的 Close 只返回一次，尚未发送 Close 的一方可回复一次。调用方仍需用 `close_fd` 关闭底层描述符。
+- `std/websocket`：RFC 6455 WebSocket 握手、帧编解码与流式连接（`compute_accept_key`、`generate_client_key`、`client_request`、`server_response`、`validate_client_request`、`validate_server_response`、`encode_frame`、`decode_frame`、`Limits`/`default_limits`、`Connection`/`connection`/`feed`/`is_closed`/`close_fd`、`client_handshake`、`server_handshake`、`send_text`/`send_binary`/`send_ping`/`send_pong`/`send_close`/`send_frame`、`receive`）。支持掩码校验、分片消息重组、交错控制帧、UTF-8 校验及帧/消息大小上限。发送或收到 Close 后不能再发送数据帧。主动关闭后仍可接收对端的 Close。收到的 Close 只返回一次，尚未发送 Close 的一方可回复一次。调用方仍需用 `close_fd` 关闭底层描述符。向已断开的套接字写帧时，首次写入失败报告 `Error.Io`，后续写入报告 `Error.Closed`。
 - `std/glob`：确定性线性时间通配符匹配与目录遍历（`compile`、`matches`、`match_pattern`、`walk`、`Pattern`、`Error`）。支持 `*`、`?`、`**`（含零段匹配）、字符类 `[a-z]`/`[!...]`/`[^...]` 与花括号展开 `{a,b}`，匹配算法避免回溯爆炸（ReDoS-safe），`walk` 返回稳定排序的相对路径并按 fail-closed 原则向上抛出遍历错误。
 
 ## std/cbor 和 std/tar

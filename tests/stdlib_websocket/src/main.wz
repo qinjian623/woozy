@@ -1046,9 +1046,24 @@ func check_send_state() i32 {
         return 10;
     }
 
-    // A write failure marks the connection failed too. A descriptor opened
-    // read-only rejects write(2) with EBADF deterministically, avoiding the
-    // SIGPIPE/EPIPE timing of a TCP peer that closed.
+    // A disconnected socket must report Io even with default SIGPIPE.
+    try {
+        let pair = net.socketpair(net.AF_UNIX,net.SOCK_STREAM,0);
+        var conn = websocket.connection(net.fd(pair.first),websocket.Role.Server,limits);
+        defer { websocket.close_fd(inout conn); }
+        net.close(pair.second);
+        if send_text_error_code(inout conn,"disconnected") != 1 { return 18; }
+        if send_text_error_code(inout conn,"closed") != 7 { return 19; }
+    } catch caught os.Error { return 20; }
+
+    // Regular file descriptors remain supported in both directions.
+    try {
+        let file = os.open("/dev/null",os.O_WRONLY,0);
+        var conn = websocket.connection(os.fd(file),websocket.Role.Server,limits);
+        defer { websocket.close_fd(inout conn); }
+        if send_text_error_code(inout conn,"file") != 0 { return 21; }
+    } catch caught os.Error { return 22; }
+
     try {
         let file = os.open("/dev/null",os.O_RDONLY,0);
         var conn = websocket.connection(os.fd(file),websocket.Role.Client,

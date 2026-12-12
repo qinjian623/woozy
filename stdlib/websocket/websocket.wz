@@ -25,6 +25,7 @@ package websocket;
 
 import "std/base64" as base64;
 import "std/crypto" as crypto;
+import "std/net" as net;
 import "std/os" as os;
 import "std/random" as random;
 import "std/text" as text;
@@ -721,31 +722,31 @@ func write_all(conn inout Connection, data Vec[u8]) throws Error {
         conn.failed = true;
         throw Error.Closed;
     }
-    let length = vec.len(data);
-    var completed usize = 0;
-    for completed < length {
-        try {
-            let written = os.write(os.from_fd(conn.fd),data[completed:],
-                length - completed);
-            if written == 0 {
-                conn.failed = true;
-                throw Error.Io(os.Error.NoProgress(completed));
+    try {
+        send_bytes(conn.fd,data);
+    } catch caught os.Error {
+        conn.failed = true;
+        throw Error.Io(caught);
+    }
+}
+
+// net.send_all suppresses SIGPIPE for sockets and preserves partial counts.
+// A Connection also accepts regular files. Only retry ENOTSOCK before any
+// bytes were sent, never a failed socket write.
+func send_bytes(fd i32, data Vec[u8]) throws os.Error {
+    try {
+        net.send_all(net.from_fd(fd),data,0);
+    } catch caught os.Error {
+        switch caught {
+            case os.Error.System(code,count): {
+                if code == 88 && count == 0 {
+                    os.write_all(os.from_fd(fd),data);
+                    return;
+                }
             }
-            completed += written;
-        } catch caught os.Error {
-            switch caught {
-                case os.Error.Interrupted(code,ignored): continue;
-                case os.Error.WouldBlock(code,ignored):
-                    conn.failed = true;
-                    throw Error.Io(os.Error.WouldBlock(code,completed));
-                case os.Error.System(code,ignored):
-                    conn.failed = true;
-                    throw Error.Io(os.Error.System(code,completed));
-                case os.Error.NoProgress(ignored):
-                    conn.failed = true;
-                    throw Error.Io(os.Error.NoProgress(completed));
-            }
+            default: {}
         }
+        throw caught;
     }
 }
 

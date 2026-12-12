@@ -1040,15 +1040,16 @@ pub async func serve(server Server) Unit throws os.Error {
         if maximum != 0 && server.state[SERVER_ACTIVE] >= u64(maximum) {
             server.state[SERVER_REJECTED] += 1;
             reject_busy(peer);
-            continue;
-        }
-        let slot = register_connection(server,net.fd(peer));
-        server.state[SERVER_ACTIVE] += 1;
-        if server.streaming {
-            tasks.spawn(stream_connection(server,peer,slot));
         } else {
-            tasks.spawn(connection(server,peer,slot));
+            let slot = register_connection(server,net.fd(peer));
+            server.state[SERVER_ACTIVE] += 1;
+            if server.streaming {
+                tasks.spawn(stream_connection(server,peer,slot));
+            } else {
+                tasks.spawn(connection(server,peer,slot));
+            }
         }
+        // Refused connections also consume time on the executor.
         batch += 1;
         if batch >= ACCEPT_BATCH {
             batch = 0;

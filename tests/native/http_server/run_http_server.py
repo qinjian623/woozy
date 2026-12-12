@@ -699,8 +699,7 @@ def graceful_shutdown_case(program):
         failed = server.connect(timeout=5)
         failed_reader = Reader(failed)
         send_request(failed, "GET", "/error")
-        response = expect_response(failed_reader, 500, b"",
-                                   connection_header="close")
+        expect_response(failed_reader, 500, b"", connection_header="close")
         check(failed_reader.at_eof(), "handler error connection stayed open")
 
         slow = server.connect(timeout=5)
@@ -711,8 +710,7 @@ def graceful_shutdown_case(program):
         stop = server.connect(timeout=5)
         stop_reader = Reader(stop)
         send_request(stop, "GET", "/stop")
-        response = expect_response(stop_reader, 200, b"stopping",
-                                   connection_header="close")
+        expect_response(stop_reader, 200, b"stopping", connection_header="close")
         check(stop_reader.at_eof(), "stop connection stayed open")
         check(Reader(idle).at_eof(3.0), "idle connection stayed open")
 
@@ -755,6 +753,20 @@ def max_connections_case(program):
         response = read_response(reader)
         check(response["status"] == 503, response)
         check(reader.at_eof(), "503 did not close")
+        # Queue more refused connections than the accept batch while an
+        # existing keep-alive request is waiting for its response.
+        waiting = []
+        try:
+            for _ in range(96):
+                waiting.append(server.connect())
+            send_request(second, "GET", "/hello")
+            expect_response(Reader(second), 200, b"hello world")
+            for client in waiting:
+                response = read_response(Reader(client))
+                check(response["status"] == 503, response)
+        finally:
+            for client in waiting:
+                client.close()
         first.close()
         time.sleep(0.1)
         fourth = server.connect()
