@@ -618,6 +618,12 @@ pub func verifier_function(state Verifier, symbol usize) hir.HirFunction
 // Only real methods nested in an exported trait implementation are callable
 // across packages even when the method symbol itself is private.
 pub func external_trait_method(module hir.HirModule, symbol_id usize) bool {
+    return trait_impl_method(module, symbol_id, true);
+}
+
+// Checking an impl against its trait needs the declaration even when another
+// package cannot call the method. Keep the visibility check for actual calls.
+pub func trait_impl_method(module hir.HirModule, symbol_id usize, require_export bool) bool {
     if symbol_id >= vec.len(module.resolved.symbols) { return false; }
     let symbol = module.resolved.symbols[symbol_id];
     if !option.is_some(symbol.definition) { return false; }
@@ -629,7 +635,7 @@ pub func external_trait_method(module hir.HirModule, symbol_id usize) bool {
         if trait_ref.declaration >= vec.len(module.resolved.symbols) { continue; }
         let trait_symbol = module.resolved.symbols[trait_ref.declaration];
         if !symbol_is(trait_symbol.kind, model.SymbolKind.Trait) ||
-           !trait_symbol.exported || source.module != symbol.module ||
+           (require_export && !trait_symbol.exported) || source.module != symbol.module ||
            implementation.source.node.module != source.module ||
            implementation.source.node.file != source.file ||
            source.module >= vec.len(module.resolved.project.modules) { continue; }

@@ -11,6 +11,8 @@
 //     interleaved inside a fragmented message (RFC 6455 section 5.4); receive
 //     returns each control message as it arrives and keeps the partial data
 //     message in the Connection so the next call continues reassembly.
+//   * A sent Close ends data transfer but still allows receiving the peer's
+//     Close. A received Close is returned once and may be answered once.
 //   * All framing errors are typed Error values; malformed input never
 //     Panics. A Connection that hits a protocol or transport error is marked
 //     unusable and later calls report Closed.
@@ -109,6 +111,8 @@ pub struct Connection {
     partial Vec[u8];
     partial_kind u8;
     partial_size usize;
+    close_sent bool;
+    close_received bool;
     failed bool;
 }
 
@@ -388,6 +392,8 @@ pub func connection(fd i32, role Role, limits Limits) Connection {
         partial:vec.empty[u8](),
         partial_kind:FRAGMENT_NONE,
         partial_size:0,
+        close_sent:false,
+        close_received:false,
         failed:false);
 }
 
@@ -479,8 +485,15 @@ pub func send_close(conn inout Connection, code u16, reason string) throws Error
 // peer's byte stream is no longer trustworthy.
 pub func send_frame(conn inout Connection, frame Frame) throws Error {
     if conn.failed { throw Error.Closed; }
+    let closing = is_close(frame.opcode);
+    if conn.close_received && !closing { throw Error.Closed; }
+    if conn.close_sent && (closing || !is_control(frame.opcode)) { throw Error.Closed; }
     let data = encode_frame(frame,conn.limits);
     write_all(inout conn,data);
+    if closing {
+        conn.close_sent = true;
+        clear_partial(inout conn);
+    }
 }
 
 // receive returns the next complete Text/Binary message or the next control
@@ -488,7 +501,7 @@ pub func send_frame(conn inout Connection, frame Frame) throws Error {
 // control frame that arrives mid-fragment is returned immediately and the
 // partial data message is preserved for the next call.
 pub func receive(conn inout Connection) Message throws Error {
-    if conn.failed { throw Error.Closed; }
+    if conn.failed || conn.close_received { throw Error.Closed; }
     let message_limit = conn.limits.max_message_size;
     for true {
         var frame = Frame(
@@ -506,10 +519,14 @@ pub func receive(conn inout Connection) Message throws Error {
             conn.failed = true;
             throw Error.Protocol("peer used the wrong masking direction");
         }
+        // Data may already have been in flight when we sent Close.
+        // Discard it while waiting for the peer's closing handshake.
+        if conn.close_sent && !is_control(frame.opcode) { continue; }
 
         switch frame.opcode {
             case Opcode.Close: {
                 let info = close_info(frame.payload);
+                conn.close_received = true;
                 clear_partial(inout conn);
                 return Message.Close(info.code,info.reason);
             }

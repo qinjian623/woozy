@@ -23,6 +23,8 @@ import "std/vec" as vec;
 func discovery_source() string {
     return "package app;\n" +
         "\n" +
+        "import \"std/url\" as os;\n" +
+        "pub func test_wrong_module() throws os.Error {}\n" +
         "pub func test_ok() {}\n" +
         "\n" +
         "func test_private() {}\n" +
@@ -51,7 +53,7 @@ func discovery_nested() string {
 func exec_source() string {
     return "package app;\n" +
         "\n" +
-        "import \"std/os\" as os;\n" +
+        "import \"std/os\" as sys;\n" +
         "import \"app/support\" as support;\n" +
         "\n" +
         "pub func test_ok() {\n" +
@@ -63,14 +65,10 @@ func exec_source() string {
         "    }\n" +
         "}\n" +
         "\n" +
-        "pub func test_throw() throws os.Error {\n" +
-        "    throw os.Error.System(5, 0);\n" +
-        "}\n" +
-        "\n" +
-        "pub func test_control() throws os.Error {\n" +
+        "pub func test_control() throws sys.Error {\n" +
         "    let noise Vec[u8] = [27, 7, 8, 12, 0, 1, 31];\n" +
-        "    os.write_all(os.stderr(), noise);\n" +
-        "    throw os.Error.System(5, 0);\n" +
+        "    sys.write_all(sys.stderr(), noise);\n" +
+        "    throw sys.Error.System(5, 0);\n" +
         "}\n" +
         "\n" +
         "pub func test_boom() {\n" +
@@ -281,6 +279,10 @@ func execution_checks(state inout Checks, root string,
                       compiler string) throws os.Error {
     let directory = root + "/execute";
     make_project(directory, "exec_probe", exec_source());
+    fs.write_text(directory + "/src/throw.wz",
+        "package app;\nimport \"std/os\";\n" +
+        "pub func test_throw() throws os.Error { throw os.Error.System(5, 0); }\n",
+        0o644);
     fs.create_dir_all(directory + "/src/support", 0o777);
     fs.write_text(directory + "/src/support/support.wz",
         "package support;\n\npub func answer() i32 { return 42; }\n", 0o644);

@@ -12,9 +12,8 @@ import "std/vec" as vec;
 
 pub enum VerifyMode { Backend; StaticOnly; }
 
-// A public function from another canonical package.  It is a declaration
-// boundary, not a body: package verification may resolve its real source
-// signature but never traverses a definition.
+// Declaration from another package. A zero signature marks a trait impl
+// method needed only for verification. It is not emitted as an external call.
 pub struct ExternalFunction {
     pub symbol usize;
     pub owner usize;
@@ -179,25 +178,16 @@ func collect_externals(input hir.HirModule, package_id usize)
             signature: signature));
     }
     for implementation in input.impls {
-        if !option.is_some(implementation.trait_ref) || vec.len(implementation.params) != 0 { continue; }
+        if !option.is_some(implementation.trait_ref) { continue; }
         for method in implementation.methods {
             if method >= vec.len(input.resolved.symbols) || hircore.ids_contains(seen, method) { continue; }
             let symbol = input.resolved.symbols[method];
             if symbol.module == package_id || !option.is_some(symbol.definition) ||
-               !hircore.external_trait_method(input, method) { continue; }
+               !hircore.trait_impl_method(input, method, false) { continue; }
             var defined = false;
             for function in input.functions { if function.symbol == method { defined = true; } }
             for template in input.templates { if template.function.symbol == method { defined = true; } }
             if defined { continue; }
-            let reference = hircore.option_ref(symbol.definition);
-            let module = input.resolved.project.modules[reference.module];
-            let file = input.resolved.project.files[module.files[reference.file]];
-            let syntax = file.nodes[reference.node];
-            var generic = false;
-            for child in syntax.children {
-                if model.ast_kind_id(file.nodes[child].kind) == model.ast_kind_id(model.AstKind.GenericParameter) { generic = true; }
-            }
-            if generic { continue; }
             if !hircore.ids_insert(seen, method) { continue; }
             vec.push(result, ExternalFunction(symbol: method, owner: symbol.module, signature: 0));
         }

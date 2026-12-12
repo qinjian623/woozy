@@ -780,8 +780,11 @@ func check_messages() i32 {
     if receive_error_code(inout bad_utf8) != 7 { return 25; }
 
     // Close messages: explicit code/reason and the empty "no status" form.
-    var close_conn = server_input(masked_frame(true,websocket.Opcode.Close,
-        concat([close_payload(1000),bytes_of("bye")]),limits),limits);
+    var close_conn = server_input(concat([
+        masked_frame(true,websocket.Opcode.Close,
+            concat([close_payload(1000),bytes_of("bye")]),limits),
+        masked_frame(true,websocket.Opcode.Text,bytes_of("late"),limits),
+    ]),limits);
     try {
         switch websocket.receive(inout close_conn) {
             case websocket.Message.Close(code, reason): {
@@ -791,6 +794,7 @@ func check_messages() i32 {
             default: { return 28; }
         }
     } catch caught websocket.Error { return 150 + error_code(caught); }
+    if receive_error_code(inout close_conn) != 7 { return 37; }
     var empty_close = server_input(masked_frame(true,websocket.Opcode.Close,
         vec.empty[u8](),limits),limits);
     try {
@@ -819,7 +823,7 @@ func check_messages() i32 {
             default: { return 33; }
         }
     } catch caught websocket.Error { return 170 + error_code(caught); }
-    if receive_error_code(inout close_mid_conn) != 2 { return 34; }
+    if receive_error_code(inout close_mid_conn) != 7 { return 34; }
     return 0;
 }
 
@@ -986,6 +990,39 @@ func format_target_error_code(host string, target string, key string) i32 {
 
 func check_send_state() i32 {
     let limits = websocket.default_limits();
+
+    // Both descriptors remain writable throughout the closing handshake.
+    try {
+        let pair = net.socketpair(net.AF_UNIX,net.SOCK_STREAM,0);
+        var client = websocket.connection(net.fd(pair.first),
+            websocket.Role.Client,limits);
+        var server = websocket.connection(net.fd(pair.second),
+            websocket.Role.Server,limits);
+        defer { websocket.close_fd(inout client); websocket.close_fd(inout server); }
+        websocket.send_text(inout server,"in flight");
+        websocket.send_close(inout client,1000,"");
+        if send_text_error_code(inout client,"late") != 7 { return 11; }
+        switch websocket.receive(inout server) {
+            case websocket.Message.Close(code,reason): {}
+            default: return 12;
+        }
+        if send_binary_error_code(inout server,[42]) != 7 { return 13; }
+        websocket.send_close(inout server,1000,"");
+        switch websocket.receive(inout client) {
+            case websocket.Message.Close(code,reason): {}
+            default: return 14;
+        }
+        try {
+            websocket.send_close(inout server,1000,"");
+            return 15;
+        } catch caught websocket.Error {
+            if error_code(caught) != 7 { return 16; }
+        }
+    } catch caught os.Error {
+        return 17;
+    } catch caught websocket.Error {
+        return 18;
+    }
 
     // A protocol failure from receive marks the connection failed; later sends
     // must report Closed instead of writing to a stream whose framing is now

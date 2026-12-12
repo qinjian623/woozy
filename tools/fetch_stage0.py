@@ -19,6 +19,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOCK = ROOT / "contracts/stage0.lock.json"
 EXIT_UNPINNED_TRANSITION = 2
+INSTALL_MANIFEST = ".stage0-files.json"
 
 
 def host_target() -> str:
@@ -100,6 +101,32 @@ def _replace_file(source: Path, target: Path) -> None:
             raise
 
 
+def _obsolete_files(destination: Path, current: dict[str, str]) -> list[Path]:
+    manifest = destination / INSTALL_MANIFEST
+    if manifest.is_symlink() or (manifest.exists() and not manifest.is_file()):
+        raise ValueError(f"Invalid Stage-0 install manifest: {manifest}")
+    if not manifest.exists():
+        # A pre-manifest install cannot be distinguished from user files.
+        return []
+    previous = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(previous, dict) or "woozy/woozyc" not in previous:
+        raise ValueError(f"Invalid Stage-0 install manifest: {manifest}")
+    obsolete = []
+    for name in previous.keys() - current.keys():
+        rel = Path(name)
+        if not name.startswith("woozy/") or ".." in rel.parts or str(rel) != name:
+            raise ValueError(f"Invalid Stage-0 install path: {name}")
+        target = destination / rel
+        if target.is_symlink() or any((destination / parent).is_symlink() for parent in rel.parents):
+            raise ValueError(f"Refusing to remove through a symlink: {target}")
+        if not target.exists():
+            continue
+        if not target.is_file() or sha256_file(target) != previous[name]:
+            raise ValueError(f"Refusing to remove modified Stage-0 file: {target}")
+        obsolete.append(target)
+    return obsolete
+
+
 def _install_staged_tree(stage_dir: Path, destination: Path) -> None:
     if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
         raise ValueError(f"Output path is not a directory: {destination}")
@@ -120,11 +147,22 @@ def _install_staged_tree(stage_dir: Path, destination: Path) -> None:
             if target.is_symlink() or (target.exists() and target.is_dir()):
                 raise ValueError(f"Refusing to overwrite directory or symlink: {target}")
             files.append(rel)
+    # The release archive contains only woozy/. Keep the install record
+    # outside that tree and validate all removals before changing any files.
+    if any(item.name != "woozy" for item in stage_dir.iterdir()):
+        raise ValueError("Unexpected entry outside woozy/ in Stage-0 archive")
+    current = {str(rel): sha256_file(stage_dir / rel) for rel in files}
+    obsolete = _obsolete_files(destination, current)
+    manifest = stage_dir / INSTALL_MANIFEST
+    manifest.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     destination.mkdir(parents=True, exist_ok=True)
     for rel in dirs:
         (destination / rel).mkdir(parents=True, exist_ok=True)
+    for target in obsolete:
+        target.unlink()
     for rel in files:
         _replace_file(stage_dir / rel, destination / rel)
+    _replace_file(manifest, destination / INSTALL_MANIFEST)
 
 
 def extract_and_verify_stage0(archive_path: Path, destination: Path,

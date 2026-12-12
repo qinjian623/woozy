@@ -1272,7 +1272,7 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 
 四者均为纯 Woozy 实现，零额外运行时依赖：
 
-- `std/url`：RFC 3986 URL 解析与格式化（`parse`、`format`、`effective_port`、`remove_dot_segments`、`resolve`，支持 IPv6/IPvFuture、空 authority 保留与严格字符校验）、百分号编解码（`percent_encode`、`percent_decode`、`encode_query_component`、`decode_query_component`）及查询串读写（`parse_query`、`format_query`、`query_get`、`query_get_all`）。
+- `std/url`：RFC 3986 URL 解析与格式化（`parse`、`format`、`effective_port`、`remove_dot_segments`、`resolve`，支持 IPv6/IPvFuture、空 authority 保留与严格字符校验）、百分号编解码（`percent_encode`、`percent_decode`、`encode_query_component`、`decode_query_component`）及查询串读写（`parse_query`、`format_query`、`query_get`、`query_get_all`）。用户名、密码或主机名中的百分号转义不完整或包含非十六进制字符时，`parse` 返回 `InvalidPercentEncoding`，其中的偏移量从原始 URL 的第一个字节算起。
 - `std/cli`：显式类型命令行参数、长短选项（含短布尔选项组合与 `--` 终止）、子命令分发与帮助渲染（`FlagSpec`、`CommandSpec`、`Parsed`、`bool_flag`、`value_flag`、`command`、`parse`、`has_flag`、`flag_value`、`flag_values`、`flag_i64`、`render_help`）。
 - `std/log`：分级结构化日志（`Level`、`Format.Text`/`Format.Json`、`Field`/`FieldValue`、`format_record`、`Logger`、`logger`、`stderr_logger`、`set_level`、`enabled`、`log`/`debug`/`info`/`warn`/`error`），支持键值转义与 `sync.Mutex` 线程安全写入。
 - `std/compress`：IEEE `crc32`、RFC 1950 `adler32`、RFC 1951 `deflate_compress`/`deflate_decompress`（支持 Stored/Fixed/Dynamic Huffman 及严格树校验）、RFC 1950 `zlib_*`、RFC 1952 `gzip_*`（支持 `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`），以及带最大输出上限的 `*_decompress_limited` 防解压炸弹接口。
@@ -1289,7 +1289,7 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 
 两者均为纯 Woozy 实现，零额外运行时依赖：
 
-- `std/websocket`：RFC 6455 WebSocket 握手、帧编解码与流式连接（`compute_accept_key`、`generate_client_key`、`client_request`、`server_response`、`validate_client_request`、`validate_server_response`、`encode_frame`、`decode_frame`、`Limits`/`default_limits`、`Connection`/`connection`/`feed`/`is_closed`/`close_fd`、`client_handshake`、`server_handshake`、`send_text`/`send_binary`/`send_ping`/`send_pong`/`send_close`/`send_frame`、`receive`）。支持掩码校验、分片消息重组、交错控制帧、UTF-8 校验及帧/消息大小上限；连接不自动关闭底层描述符，调用方需显式关闭。
+- `std/websocket`：RFC 6455 WebSocket 握手、帧编解码与流式连接（`compute_accept_key`、`generate_client_key`、`client_request`、`server_response`、`validate_client_request`、`validate_server_response`、`encode_frame`、`decode_frame`、`Limits`/`default_limits`、`Connection`/`connection`/`feed`/`is_closed`/`close_fd`、`client_handshake`、`server_handshake`、`send_text`/`send_binary`/`send_ping`/`send_pong`/`send_close`/`send_frame`、`receive`）。支持掩码校验、分片消息重组、交错控制帧、UTF-8 校验及帧/消息大小上限。发送或收到 Close 后不能再发送数据帧。主动关闭后仍可接收对端的 Close。收到的 Close 只返回一次，尚未发送 Close 的一方可回复一次。调用方仍需用 `close_fd` 关闭底层描述符。
 - `std/glob`：确定性线性时间通配符匹配与目录遍历（`compile`、`matches`、`match_pattern`、`walk`、`Pattern`、`Error`）。支持 `*`、`?`、`**`（含零段匹配）、字符类 `[a-z]`/`[!...]`/`[^...]` 与花括号展开 `{a,b}`，匹配算法避免回溯爆炸（ReDoS-safe），`walk` 返回稳定排序的相对路径并按 fail-closed 原则向上抛出遍历错误。
 
 ## std/cbor 和 std/tar
@@ -1297,7 +1297,7 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 两者均为纯 Woozy 实现，零额外运行时与系统调用依赖：
 
 - `std/cbor`：RFC 8949 CBOR 二进制编解码（`Value`、`MapEntry`、`Error`、`encode`、`encode_canonical`、`decode`、`decode_limited`、`from_i64`、`as_i64`、`as_u64`、`map_get`）。完整覆盖 8 种主类型（含无损 `-1..-2^64` 负整数与 IEEE 754 half/single/double 浮点）、定长与不定长解码、RFC 8949 §4.2 规范确定性编码（最短整数/浮点与按编码字节序排序键并拒绝重复键），并在容器预分配前强制校验深度与条目上限（`DEFAULT_MAX_DEPTH`、`DEFAULT_MAX_ITEMS`）。
-- `std/tar`：POSIX ustar 归档编解码（`Entry`、`EntryType`、`Error`、`regular`、`directory`、`symlink`、`is_safe_relative_path`、`encode`、`decode`、`decode_limited`）。支持 512 字节 ustar 头校验和验证、长路径 `prefix` 拆分与重组、安全相对路径校验（防路径穿越）与条目/总字节上限控制，可与 `std/compress` 的 `gzip_compress`/`gzip_decompress` 组合读写 `.tar.gz`。
+- `std/tar`：POSIX ustar 归档编解码（`Entry`、`EntryType`、`Error`、`regular`、`directory`、`symlink`、`is_safe_relative_path`、`encode`、`decode`、`decode_limited`）。支持 512 字节 ustar 头校验和验证、长路径 `prefix` 拆分与重组、安全相对路径校验（防路径穿越）与条目/总字节上限控制，可与 `std/compress` 的 `gzip_compress`/`gzip_decompress` 组合读写 `.tar.gz`。解码时只从 POSIX ustar 头读取路径前缀，旧 GNU 头在同一位置存放时间。
 
 ## std/diff 和 std/template
 
@@ -1311,7 +1311,7 @@ Native 文件接口。`read_file(path)` 读取 UTF-8 JSON，`write_file(path, va
 两者均为纯 Woozy 实现，零额外运行时与系统调用依赖：
 
 - `std/ip`：严格 IPv4 / RFC 4291 & RFC 5952 IPv6 解析与规范格式化、CIDR 子网计算与地址分类（`Ipv4`、`Ipv6`、`IpAddr`、`Cidr`、`Error`、`parse_v4`/`format_v4`、`parse_v6`/`format_v6`、`parse_addr`/`format_addr`、`parse_cidr`/`format_cidr`、`cidr_is_valid`/`cidr_new`/`cidr_contains`/`cidr_network`/`cidr_broadcast_v4`、`v4_to_u32`/`u32_to_v4`/`v4_to_bytes`/`bytes_to_v4`/`v6_to_bytes`/`bytes_to_v6`、`equals`、`is_loopback`/`is_unspecified`/`is_private`/`is_link_local`/`is_multicast`）。
-- `std/dns`：RFC 1035 / RFC 3596 DNS 线缆格式编解码（`Header`、`Question`、`Record`、`Message`、`MxData`、`SrvData`、`DecodedName`、`Error`、`encode_name`/`decode_name`、`encode_query`、`encode_message`/`decode_message`、`parse_rdata_a`/`parse_rdata_aaaa`/`parse_rdata_name`/`decode_record_name`/`parse_rdata_mx`/`parse_rdata_txt`/`parse_rdata_srv`）。完整支持压缩指针解压及防指针环、跳转上限、标签 NUL 与记录数上限（`DEFAULT_MAX_RECORDS`）保护。
+- `std/dns`：RFC 1035 / RFC 3596 DNS 线缆格式编解码（`Header`、`Question`、`Record`、`Message`、`MxData`、`SrvData`、`DecodedName`、`Error`、`encode_name`/`decode_name`、`encode_query`、`encode_message`/`decode_message`、`parse_rdata_a`/`parse_rdata_aaaa`/`parse_rdata_name`/`decode_record_name`/`parse_rdata_mx`/`parse_rdata_txt`/`parse_rdata_srv`）。解码时检查压缩指针环、跳转次数和记录数（`DEFAULT_MAX_RECORDS`）。域名字符串用句点分隔标签。单个标签内包含句点或 NUL 时，`decode_name` 返回 `InvalidName`。
 
 ## std/jwt、std/mime、std/http_router 和 std/metrics
 

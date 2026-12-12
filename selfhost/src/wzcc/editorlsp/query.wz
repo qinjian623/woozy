@@ -1088,49 +1088,46 @@ func hierarchy_view(service Service, document Document)
     return result;
 }
 
-// Incoming/outgoing requests identify their target by a CallHierarchyItem that
-// may come from an earlier analysis.  Prefer the project that owns the item's
-// URI; otherwise use the newest installed project.
-func hierarchy_view_for_uri(service Service, uri string)
+// A dependency returned by prepare/incoming/outgoing need not be open.
+// Search current analyses before waiting. A worker clears pending as soon as
+// it takes the job, so a missing or stale generation is also work in flight.
+func hierarchy_view_for_item(service Service, key HierarchyKey)
     HierarchyView throws os.Error {
-    switch find_document(service.documents, uri) {
+    switch find_document(service.documents, key.uri) {
         case option.Option.Some(index): {
             return hierarchy_view(service, service.documents[index]);
         }
         case option.Option.None: {}
     }
-    for var index usize = 0; index < vec.len(service.slots); index += 1 {
-        if !service.slots[index].pending { continue; }
-        switch wait_for_view(service, index) {
-            case option.Option.Some(view): {
-                if view.generation == service.slots[index].work.generation {
-                    return hierarchy_installed(view);
+    let deadline = monotonic_ns() + 300000000;
+    for !service.failed[0] {
+        var waiting = false;
+        for slot in service.slots {
+            switch slot.view {
+                case option.Option.None: waiting = true;
+                case option.Option.Some(view): {
+                    if view.generation != slot.work.generation {
+                        waiting = true;
+                        continue;
+                    }
+                    if !option.is_some(view.analysis.resolved) { continue; }
+                    switch snapshot_for_path(view.analysis.sources, key.path) {
+                        case option.Option.Some(snapshot):
+                            return HierarchyView(has: true, snapshot: snapshot,
+                                sources: view.analysis.sources,
+                                resolved: view.analysis.resolved,
+                                typed: view.analysis.typed);
+                        case option.Option.None: {}
+                    }
                 }
             }
-            case option.Option.None: {}
         }
-    }
-    for slot in service.slots {
-        switch slot.view {
-            case option.Option.Some(view): {
-                if view.generation == slot.work.generation {
-                    return hierarchy_installed(view);
-                }
-            }
-            case option.Option.None: {}
-        }
+        if !waiting { break; }
+        let remaining = deadline - monotonic_ns();
+        if remaining <= 0 { break; }
+        let signaled = sync.wait_for(service.changed, service.gate, remaining);
     }
     return hierarchy_empty_view();
-}
-
-func hierarchy_installed(view View) HierarchyView {
-    var snapshot = source.snapshot(1, 1, 1, "", vec.empty[u8]());
-    if vec.len(view.analysis.sources) != 0 {
-        snapshot = view.analysis.sources[0];
-    }
-    return HierarchyView(has: true, snapshot: snapshot,
-        sources: view.analysis.sources, resolved: view.analysis.resolved,
-        typed: view.analysis.typed);
 }
 
 func hierarchy_source(service Service, sources Vec[model.Source],
@@ -1552,9 +1549,8 @@ func hierarchy_key(params json.Value)
         name: name, module: module, line: line, character: character));
 }
 
-func hierarchy_target(service Service, key HierarchyKey)
-    option.Option[editornavigate.CallHierarchyNode] throws os.Error {
-    let view = hierarchy_view_for_uri(service, key.uri);
+func hierarchy_target(view HierarchyView, key HierarchyKey)
+    option.Option[editornavigate.CallHierarchyNode] {
     switch view.resolved {
         case option.Option.None:
             return option.Option[editornavigate.CallHierarchyNode].None;
@@ -1578,10 +1574,10 @@ func incoming_calls_query(service Service, id json.Value, params json.Value)
         case option.Option.Some(value): key = value;
         case option.Option.None: {}
     }
-    switch hierarchy_target(service, key) {
+    let view = hierarchy_view_for_item(service, key);
+    switch hierarchy_target(view, key) {
         case option.Option.None: {}
         case option.Option.Some(target): {
-            let view = hierarchy_view_for_uri(service, key.uri);
             switch view.resolved {
                 case option.Option.Some(resolved): {
                     for call in editornavigate.incoming_calls(resolved,
@@ -1632,10 +1628,10 @@ func outgoing_calls_query(service Service, id json.Value, params json.Value)
         case option.Option.Some(value): key = value;
         case option.Option.None: {}
     }
-    switch hierarchy_target(service, key) {
+    let view = hierarchy_view_for_item(service, key);
+    switch hierarchy_target(view, key) {
         case option.Option.None: {}
         case option.Option.Some(target): {
-            let view = hierarchy_view_for_uri(service, key.uri);
             switch view.resolved {
                 case option.Option.Some(resolved): {
                     for call in editornavigate.outgoing_calls(resolved,

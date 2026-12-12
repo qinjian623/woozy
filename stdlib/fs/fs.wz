@@ -19,29 +19,20 @@ pub func read_file(name string) Vec[u8] throws os.Error {
 }
 pub func read_text(name string) string throws os.Error { return io.decode(read_file(name)); }
 
-trait FileContents {
-    func write_to(value Self, file os.File) throws os.Error;
-}
-impl FileContents for Vec[u8] {
-    func write_to(value Self, file os.File) throws os.Error { os.write_all(file,value); }
-}
-impl FileContents for string {
-    func write_to(value Self, file os.File) throws os.Error { os.write_all_text(file,value); }
-}
-
-func write_contents[T FileContents](name string, data T, mode u32) throws os.Error {
+func write_contents[T](name string, data T, mode u32,
+    write func(os.File, T) throws os.Error) throws os.Error {
     let file = os.open(name,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_CLOEXEC,mode);
     var closed = false;
     defer { if !closed { try { os.close(file); } catch error os.Error {} } }
-    data.write_to(file);
+    write(file,data);
     closed = true;
     os.close(file);
 }
 pub func write_file(name string, data Vec[u8], mode u32) throws os.Error {
-    write_contents(name,data,mode);
+    write_contents(name,data,mode,os.write_all);
 }
 pub func write_text(name string, value string, mode u32) throws os.Error {
-    write_contents(name,value,mode);
+    write_contents(name,value,mode,os.write_all_text);
 }
 // parent_path returns the caller's spelling through name's final separator.
 // Keeping that separator preserves leading "//" and repeated separators; no
@@ -64,7 +55,8 @@ func parent_path(name string) string {
 // is best-effort; cleanup errors are ignored so the original error is
 // preserved and rethrown. Rename is attempted only after writing, fchmod,
 // fsync and close all succeed.
-func write_contents_atomic[T FileContents](name string, data T, mode u32) throws os.Error {
+func write_contents_atomic[T](name string, data T, mode u32,
+    write func(os.File, T) throws os.Error) throws os.Error {
     let temporary = create_temp(parent_path(name),".atomic");
     var closed = false;
     var published = false;
@@ -72,7 +64,7 @@ func write_contents_atomic[T FileContents](name string, data T, mode u32) throws
         if !closed { try { os.close(temporary.file); } catch error os.Error {} }
         if !published { try { os.unlink(temporary.path); } catch error os.Error {} }
     }
-    data.write_to(temporary.file);
+    write(temporary.file,data);
     os.fchmod(temporary.file,mode);
     os.fsync(temporary.file);
     closed = true;
@@ -81,10 +73,10 @@ func write_contents_atomic[T FileContents](name string, data T, mode u32) throws
     published = true;
 }
 pub func write_file_atomic(name string, data Vec[u8], mode u32) throws os.Error {
-    write_contents_atomic(name,data,mode);
+    write_contents_atomic(name,data,mode,os.write_all);
 }
 pub func write_text_atomic(name string, value string, mode u32) throws os.Error {
-    write_contents_atomic(name,value,mode);
+    write_contents_atomic(name,value,mode,os.write_all_text);
 }
 pub func append_file(name string, data Vec[u8], mode u32) throws os.Error {
     let file = os.open(name,os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_CLOEXEC,mode);

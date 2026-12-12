@@ -50,6 +50,7 @@ def main() -> int:
     parser.add_argument("--opt", choices=("0", "2"), action="append",
                         help="optimization level(s) to run (default: 0 and 2)")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
+    parser.add_argument("--libxml")
     args = parser.parse_args()
 
     compiler = args.compiler.resolve()
@@ -57,6 +58,10 @@ def main() -> int:
     opts = args.opt or ["0", "2"]
 
     env = dict(os.environ)
+    if args.libxml and Path(args.libxml).is_dir():
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+            str(Path(args.libxml).resolve()), env.get("LD_LIBRARY_PATH"),
+        )))
     with tempfile.TemporaryDirectory(prefix="woozy-project-lint-") as temporary:
         temp = Path(temporary)
         for opt in opts:

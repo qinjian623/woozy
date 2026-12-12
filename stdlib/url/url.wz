@@ -324,24 +324,25 @@ func valid_scheme(value string) bool {
     return true;
 }
 
-func valid_reg_name(value string) bool {
-    let length = text.byte_len(value);
-    for var index usize = 0; index < length; index += 1 {
-        let byte = text.byte_at(value, index);
-        if byte >= 128 { return false; }
-        if byte == PERCENT { continue; }
-        if byte_is_unreserved(byte) || byte_is_sub_delim(byte) { continue; }
-        return false;
+func validate_escape(value string, start usize, index usize) throws Error {
+    if index + 2 >= text.byte_len(value) ||
+        !byte_is_hex(text.byte_at(value, index + 1)) ||
+        !byte_is_hex(text.byte_at(value, index + 2)) {
+        throw Error.InvalidPercentEncoding(start + index);
     }
-    return true;
 }
 
-func valid_userinfo(value string) bool {
+// Userinfo allows ":" in addition to the characters of a reg-name.
+func valid_authority_part(value string, start usize, userinfo bool) bool throws Error {
     let length = text.byte_len(value);
     for var index usize = 0; index < length; index += 1 {
         let byte = text.byte_at(value, index);
-        if byte >= 128 { return false; }
-        if byte == PERCENT || byte == COLON { continue; }
+        if byte == PERCENT {
+            validate_escape(value, start, index);
+            index += 2;
+            continue;
+        }
+        if userinfo && byte == COLON { continue; }
         if byte_is_unreserved(byte) || byte_is_sub_delim(byte) { continue; }
         return false;
     }
@@ -479,13 +480,7 @@ func validate_component(value string, start usize,
     for index < length {
         let byte = text.byte_at(value, index);
         if byte == PERCENT {
-            if index + 2 >= length {
-                throw Error.InvalidPercentEncoding(start + index);
-            }
-            if hex_value(text.byte_at(value, index + 1)) == 255 ||
-                hex_value(text.byte_at(value, index + 2)) == 255 {
-                throw Error.InvalidPercentEncoding(start + index);
-            }
+            validate_escape(value, start, index);
             index += 3;
             continue;
         }
@@ -526,7 +521,7 @@ func parse_authority(input string, start usize, end usize) Authority throws Erro
     let at = find_last_byte(input, AT, start, end);
     if at != MISSING {
         userinfo = slice_text(input, start, at);
-        if !valid_userinfo(userinfo) { throw Error.InvalidAuthority; }
+        if !valid_authority_part(userinfo, start, true) { throw Error.InvalidAuthority; }
         host_start = at + 1;
     }
     if host_start == end {
@@ -558,7 +553,7 @@ func parse_authority(input string, start usize, end usize) Authority throws Erro
             parse_port(slice_text(input, colon + 1, end)));
     }
     let host = slice_text(input, host_start, host_end);
-    if !valid_reg_name(host) { throw Error.InvalidHost; }
+    if !valid_authority_part(host, host_start, false) { throw Error.InvalidHost; }
     return Authority(userinfo: userinfo, host: host, ip_literal: false,
         port: port);
 }

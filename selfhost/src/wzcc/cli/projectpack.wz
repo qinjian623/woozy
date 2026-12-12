@@ -12,7 +12,6 @@ import "std/io" as io;
 import "std/option" as option;
 import "std/os" as os;
 import "std/path" as path;
-import "std/sort" as sort;
 import "std/strconv" as strconv;
 import "std/text" as text;
 import "std/toml" as toml;
@@ -28,12 +27,12 @@ struct PackProject {
 }
 
 struct Collector {
-    root string;
     absolute_root string;
     skip_output string;
     skip_manifest string;
     include_hidden bool;
     files Vec[projectpack.PackFile];
+    remaining usize;
     error string;
 }
 
@@ -61,10 +60,48 @@ func empty_pack_result() projectpack.PackResult {
         file_count: 0, total_bytes: 0);
 }
 
-func read_project(manifest_path string) PackProject {
+// Reject oversized regular files without reading them. Also bound every
+// read because the file can grow after fstat. The extra byte distinguishes
+// an exact fit from an overflow and never enters the collected data.
+func read_pack_bytes(file os.File, size i64, remaining usize)
+    option.Option[Vec[u8]] throws os.Error {
+    if size > i64(remaining) { return option.Option[Vec[u8]].None; }
+    let data = vec.empty[u8]();
+    let buffer = vec.make[u8](8192, 0);
+    for true {
+        let left = remaining - vec.len(data);
+        var request = vec.len(buffer);
+        if left < request { request = left + 1; }
+        var count usize = 0;
+        try {
+            count = os.read(file, buffer, request);
+        } catch problem os.Error {
+            switch problem {
+                case os.Error.Interrupted(code, completed): continue;
+                default: throw problem;
+            }
+        }
+        if count == 0 { return option.Option[Vec[u8]].Some(data); }
+        if count > left { return option.Option[Vec[u8]].None; }
+        if count == vec.len(buffer) { vec.extend(data, buffer); }
+        else { vec.extend(data, buffer[:count]); }
+    }
+}
+
+func read_project(manifest_path string, info inout os.FileInfo) PackProject {
     var source = "";
     try {
-        source = fs.read_text(manifest_path);
+        let file = os.open(manifest_path, os.O_RDONLY | os.O_CLOEXEC, 0);
+        defer { try { os.close(file); } catch error os.Error {} }
+        info = os.fstat(file);
+        switch read_pack_bytes(file, info.size, projectpack.MAX_ARCHIVE_BYTES) {
+            case option.Option.Some(data): source = io.decode(data);
+            case option.Option.None: {
+                return PackProject(ok: false,
+                    error: "archive exceeds maximum byte size", root: "",
+                    meta: projectpack.PackMetadata(name: "", version: ""));
+            }
+        }
     } catch problem os.Error {
         return PackProject(ok: false,
             error: "cannot read " + manifest_path + " (" + pack_os_text(problem) +
@@ -128,6 +165,10 @@ func empty_file_info() os.FileInfo {
         changed: os.Timespec(seconds: 0, nanoseconds: 0));
 }
 
+func same_identity(left os.FileInfo, right os.FileInfo) bool {
+    return left.device == right.device && left.inode == right.inode;
+}
+
 func same_file_target(left string, right string) bool {
     var left_info = empty_file_info();
     var right_info = empty_file_info();
@@ -138,15 +179,31 @@ func same_file_target(left string, right string) bool {
         available = true;
     } catch problem os.Error {}
     if !available { return false; }
-    return left_info.device == right_info.device &&
-        left_info.inode == right_info.inode;
+    return same_identity(left_info, right_info);
 }
 
-// directory_names reads raw Linux dirents from the already-open directory
-// descriptor. Keeping the descriptor pinned is what prevents a path swap from
-// changing which directory is walked.
-func directory_names(directory os.File) Vec[string] throws os.Error {
-    let names = vec.empty[string]();
+// A directory entry can change during traversal. Inspect the actual output
+// descriptor before truncating, even after the path checks have passed.
+func write_pack_output(name string, data Vec[u8], protected_files Vec[os.FileInfo])
+    throws os.Error {
+    let file = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644);
+    var closed = false;
+    defer { if !closed { try { os.close(file); } catch error os.Error {} } }
+    let info = os.fstat(file);
+    for existing in protected_files {
+        if same_identity(info, existing) { throw os.Error.System(22, 0); }
+    }
+    os.ftruncate(file, 0);
+    os.write_all(file, data);
+    closed = true;
+    os.close(file);
+    vec.push(protected_files, info);
+}
+
+// Process each batch while the directory descriptor is pinned. pack_files
+// sorts the accepted paths, so we need no unbounded list of directory names.
+func collect_entries(state inout Collector, directory os.File,
+                     relative string) throws os.Error {
     let buffer = vec.make[u8](8192, 0);
     for true {
         var count usize = 0;
@@ -158,7 +215,7 @@ func directory_names(directory os.File) Vec[string] throws os.Error {
                 default: throw problem;
             }
         }
-        if count == 0 { return names; }
+        if count == 0 { return; }
         var offset usize = 0;
         for offset < count {
             if count - offset < 20 { throw os.Error.System(5, 0); }
@@ -176,7 +233,8 @@ func directory_names(directory os.File) Vec[string] throws os.Error {
                 bytes[1] == 46;
             if !dot && !dotdot {
                 try {
-                    vec.push(names, text.from_bytes(bytes));
+                    collect_entry(inout state, directory, relative, text.from_bytes(bytes));
+                    if state.error != "" { return; }
                 } catch error text.Error {
                     throw os.Error.System(84, 0);
                 }
@@ -184,7 +242,6 @@ func directory_names(directory os.File) Vec[string] throws os.Error {
             offset += length;
         }
     }
-    return names;
 }
 
 func symlink_open_error(problem os.Error) bool {
@@ -216,7 +273,7 @@ func handle_child(state inout Collector, child os.File, relative string,
             pack_os_text(problem) + ")";
         return;
     }
-    if actual.device != expected.device || actual.inode != expected.inode ||
+    if !same_identity(actual, expected) ||
        (actual.mode & os.S_IFMT) != (expected.mode & os.S_IFMT) {
         state.error = "entry changed while packing: " + relative;
         return;
@@ -225,14 +282,26 @@ func handle_child(state inout Collector, child os.File, relative string,
         closed = true;
         collect_files(inout state, child, relative);
     } else if fs.is_file(actual) {
+        // Reserve one tar entry for PACK_MANIFEST.json.
+        if vec.len(state.files) >= projectpack.MAX_FILES - 1 {
+            state.error = "archive exceeds maximum file count";
+            return;
+        }
         var data = vec.empty[u8]();
         try {
-            data = io.read_all(child);
+            switch read_pack_bytes(child, actual.size, state.remaining) {
+                case option.Option.Some(bytes): data = bytes;
+                case option.Option.None: {
+                    state.error = "archive exceeds maximum byte size";
+                    return;
+                }
+            }
         } catch problem os.Error {
             state.error = "cannot read " + relative + " (" +
                 pack_os_text(problem) + ")";
             return;
         }
+        state.remaining -= vec.len(data);
         let executable = (actual.mode & EXECUTABLE_BITS) != 0;
         vec.push(state.files, projectpack.PackFile(path: relative,
             data: data, executable: executable));
@@ -241,77 +310,60 @@ func handle_child(state inout Collector, child os.File, relative string,
 
 func collect_files(state inout Collector, directory os.File,
                    relative string) {
-    var closed = false;
-    defer { if !closed { try { os.close(directory); } catch error os.Error {} } }
-    var names = vec.empty[string]();
+    defer { try { os.close(directory); } catch error os.Error {} }
     try {
-        names = directory_names(directory);
+        collect_entries(inout state, directory, relative);
     } catch problem os.Error {
         state.error = "cannot read directory " + relative + " (" +
             pack_os_text(problem) + ")";
+    }
+}
+
+func collect_entry(state inout Collector, directory os.File, relative string,
+                   name string) {
+    var child_relative = name;
+    if relative != "" { child_relative = relative + "/" + name; }
+    if projectpack.should_exclude_path(child_relative, state.include_hidden) {
         return;
     }
-    sort.sort_by(names, func(left string, right string) bool {
-        return left < right;
-    });
-    for name in names {
-        var child_relative = name;
-        if relative != "" { child_relative = relative + "/" + name; }
-        if projectpack.should_exclude_path(child_relative,
-            state.include_hidden) {
-            continue;
-        }
-        let candidate_absolute = path.join(state.absolute_root,
-            child_relative);
-        if candidate_absolute == state.skip_output {
-            continue;
-        }
-        if state.skip_manifest != "" &&
-           candidate_absolute == state.skip_manifest {
-            continue;
-        }
-        var expected = empty_file_info();
-        try {
-            expected = os.fstatat(directory, name, false);
-        } catch problem os.Error {
-            state.error = "cannot inspect " + child_relative + " (" +
-                pack_os_text(problem) + ")";
-            continue;
-        }
-        if fs.is_symlink(expected) { continue; }
-        if fs.is_dir(expected) {
-            try {
-                let child = os.openat(directory, name,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
-                    os.O_CLOEXEC, 0);
-                handle_child(inout state, child, child_relative, expected);
-            } catch problem os.Error {
-                note_open_error(inout state, child_relative, problem);
-            }
-        } else if fs.is_file(expected) {
-            try {
-                let child = os.openat(directory, name,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
-                    os.O_CLOEXEC, 0);
-                handle_child(inout state, child, child_relative, expected);
-            } catch problem os.Error {
-                note_open_error(inout state, child_relative, problem);
-            }
-        }
+    let candidate = path.join(state.absolute_root, child_relative);
+    if candidate == state.skip_output || candidate == state.skip_manifest {
+        return;
+    }
+    var expected = empty_file_info();
+    try {
+        expected = os.fstatat(directory, name, false);
+    } catch problem os.Error {
+        state.error = "cannot inspect " + child_relative + " (" +
+            pack_os_text(problem) + ")";
+        return;
+    }
+    var flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC;
+    if fs.is_dir(expected) { flags = flags | os.O_DIRECTORY; }
+    else if fs.is_file(expected) { flags = flags | os.O_NONBLOCK; }
+    else { return; }
+    try {
+        let child = os.openat(directory, name, flags, 0);
+        handle_child(inout state, child, child_relative, expected);
+    } catch problem os.Error {
+        note_open_error(inout state, child_relative, problem);
     }
 }
 
 func project_pack_command(options Options) i32 throws os.Error {
-    let project = read_project(options.project);
+    var project_info = empty_file_info();
+    let project = read_project(options.project, inout project_info);
     if !project.ok {
         io.eprintln("pack error: " + project.error);
         return 1;
     }
     var absolute_root = "";
+    var absolute_project = "";
     var absolute_output = "";
     var absolute_manifest = "";
     try {
         absolute_root = absolute_path(project.root);
+        absolute_project = absolute_path(options.project);
         absolute_output = absolute_path(options.output);
         if options.manifest_out != "" {
             absolute_manifest = absolute_path(options.manifest_out);
@@ -321,18 +373,30 @@ func project_pack_command(options Options) i32 throws os.Error {
             pack_os_text(problem) + ")");
         return 1;
     }
+    // Use the original paths for stat: cleaning ".." across a symlink can
+    // resolve to a different file than the one opened by the kernel.
+    if absolute_output == absolute_project ||
+       same_file_target(options.output, options.project) {
+        io.eprintln("pack error: --output and --project must name different files");
+        return 1;
+    }
     if options.manifest_out != "" {
+        if absolute_manifest == absolute_project ||
+           same_file_target(options.manifest_out, options.project) {
+            io.eprintln("pack error: --manifest-out and --project must name different files");
+            return 1;
+        }
         if absolute_output == absolute_manifest ||
-           same_file_target(absolute_output, absolute_manifest) {
+           same_file_target(options.output, options.manifest_out) {
             io.eprintln("pack error: --output and --manifest-out must name different files");
             return 1;
         }
     }
-    var collector = Collector(root: project.root,
-        absolute_root: absolute_root, skip_output: absolute_output,
+    var collector = Collector(absolute_root: absolute_root, skip_output: absolute_output,
         skip_manifest: absolute_manifest,
         include_hidden: options.include_hidden,
-        files: vec.empty[projectpack.PackFile](), error: "");
+        files: vec.empty[projectpack.PackFile](),
+        remaining: projectpack.MAX_ARCHIVE_BYTES, error: "");
     try {
         let root = os.open(project.root,
             os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, 0);
@@ -354,10 +418,11 @@ func project_pack_command(options Options) i32 throws os.Error {
         return 1;
     }
     try {
-        fs.write_file(options.output, result.archive_bytes, 0o644);
+        let protected_files = [project_info];
+        write_pack_output(options.output, result.archive_bytes, protected_files);
         if options.manifest_out != "" {
-            fs.write_file(options.manifest_out, text.bytes(result.manifest_json),
-                0o644);
+            write_pack_output(options.manifest_out, text.bytes(result.manifest_json),
+                protected_files);
         }
     } catch problem os.Error {
         io.eprintln("pack error: cannot write output (" + pack_os_text(problem) +

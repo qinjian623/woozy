@@ -4,6 +4,7 @@ package parser;
 // lexed, immutable token sequence; it never re-runs the lexer and never calls
 // the old frontend.
 import "app/wzcc/model" as model;
+import "std/text" as text;
 import "std/vec" as vec;
 
 const PARSE_DEPTH_LIMIT usize = 256;
@@ -986,4 +987,37 @@ pub func split_signature(file_nodes Vec[model.AstNode],
     }
     result.valid = true;
     return result;
+}
+
+// The default alias is the last component of the decoded logical import path.
+pub func import_alias(file model.ParseResult, node model.AstNode) string {
+    if node.token_end - node.token_begin > 3 {
+        return file.lexed.tokens[node.token_begin + 3].spelling;
+    }
+    let parts = text.split(file.lexed.tokens[node.token_begin + 1].string_value, "/");
+    return parts[vec.len(parts) - 1];
+}
+
+// Lightweight signature discovery has no resolved project. Match a qualified
+// type only against imports in the file that declares the function.
+pub func is_imported_type(file model.ParseResult, id usize,
+                          path string, name string) bool {
+    var node = file.nodes[id];
+    for model.ast_kind_id(node.kind) == AST_PARENTHESIZED_TYPE {
+        node = file.nodes[node.children[0]];
+    }
+    let tokens = file.lexed.tokens;
+    let start = node.token_begin;
+    if model.ast_kind_id(node.kind) != AST_NAMED_TYPE ||
+       node.token_end != start + 3 || tokens[start + 1].spelling != "." ||
+       tokens[start + 2].spelling != name { return false; }
+    let qualifier = tokens[start].spelling;
+    if qualifier == "_" { return false; }
+    for child in file.nodes[file.root].children {
+        let decl = file.nodes[child];
+        if model.ast_kind_id(decl.kind) == model.ast_kind_id(model.AstKind.Import) &&
+           tokens[decl.token_begin + 1].string_value == path &&
+           import_alias(file, decl) == qualifier { return true; }
+    }
+    return false;
 }

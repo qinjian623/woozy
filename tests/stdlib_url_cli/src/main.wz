@@ -76,6 +76,18 @@ func parse_kind(value string) string {
     }
 }
 
+func parse_percent_offset(value string) i64 {
+    try {
+        let parsed = url.parse(value);
+        return -1;
+    } catch error url.Error {
+        switch error {
+            case url.Error.InvalidPercentEncoding(offset): return i64(offset);
+            default: return -2;
+        }
+    }
+}
+
 func decode_kind(value string) string {
     try {
         let decoded = url.percent_decode(value);
@@ -492,6 +504,17 @@ func check_parse(failures inout usize) {
             userinfo.host == "example.com");
         check_text(inout failures, "parse-userinfo-invalid",
             parse_kind("http://a\\b@h/"), "authority");
+        check(inout failures, "parse-userinfo-truncated-escape",
+            parse_percent_offset("https://usr%@example.org/") == 11);
+        check(inout failures, "parse-userinfo-bad-escape",
+            parse_percent_offset("https://a:%0x@h/") == 10);
+        check(inout failures, "parse-host-bad-escape",
+            parse_percent_offset("https://a%xx.example/") == 9);
+        check(inout failures, "parse-host-truncated-escape-after-userinfo",
+            parse_percent_offset("https://u%40@a%2:80/") == 14);
+        let escaped = "https://a:%4f@ex%41mple.org/";
+        check_text(inout failures, "format-escaped-authority",
+            url.format(url.parse(escaped)), escaped);
         let empty_userinfo = url.parse("http://@h/");
         check(inout failures, "parse-empty-userinfo",
             empty_userinfo.userinfo == "");

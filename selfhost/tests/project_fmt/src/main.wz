@@ -224,6 +224,15 @@ func default_mode_checks(state inout Checks, root string) throws os.Error {
     let rejected_many = projectfmt.run_format(format_options(many, "", false,
         false));
     check_exit(inout state, "default multi target rejected", rejected_many, 2);
+
+    let link = directory + "/link.wz";
+    os.symlink(file, link);
+    let checked = projectfmt.run_format(format_options(one_path(link), "", true, false));
+    check_exit(inout state, "check follows symlink", checked, 1);
+    let refused = projectfmt.run_format(format_options(one_path(link), "", false, true));
+    check_exit(inout state, "write refuses symlink", refused, 2);
+    check(inout state, "write keeps link and target", refused.written == 0 &&
+        fs.is_symlink(os.lstat(link)) && slurp(file) == UNFORMATTED);
 }
 
 func discovery_checks(state inout Checks, root string) throws os.Error {
@@ -606,10 +615,43 @@ func init_checks(state inout Checks, root string) throws os.Error {
             !exists(directory));
     }
 
+    for keyword in ["", "for", "class", "extends", "extern", "operator"] {
+        let directory = root + "/trait";
+        let result = projectfmt.init_project(projectfmt.InitOptions(
+            directory: directory, name: keyword, library: true));
+        check(inout state, "init refuses library keyword " + keyword,
+            result.exit_code == 2 && !exists(directory));
+    }
+
+    for file in ["main.wz", "lib.wz"] {
+        let directory = root + "/existing_" + file;
+        make_dirs(directory + "/src");
+        let target = directory + "/src/" + file;
+        put(target, "original");
+        let result = projectfmt.init_project(projectfmt.InitOptions(
+            directory: directory, name: "demo", library: file == "lib.wz"));
+        check(inout state, "init refuses existing " + file, result.exit_code == 2 &&
+            vec.len(result.files) == 0 && slurp(target) == "original" &&
+            !exists(directory + "/lang.toml") && !exists(directory + "/.gitignore"));
+    }
+
+    let linked = root + "/linked";
+    make_dirs(linked + "/src");
+    os.symlink("missing", linked + "/src/main.wz");
+    let refused = projectfmt.init_project(projectfmt.InitOptions(
+        directory: linked, name: "", library: false));
+    check(inout state, "init refuses dangling symlink", refused.exit_code == 2 &&
+        !exists(linked + "/lang.toml") && !exists(linked + "/src/missing") &&
+        fs.is_symlink(os.lstat(linked + "/src/main.wz")));
+
     // A derived name is sanitized into an identifier.
     let dashed_directory = root + "/dashed-name";
+    make_dirs(dashed_directory);
+    put(dashed_directory + "/.gitignore", "keep");
     let dashed = projectfmt.init_project(projectfmt.InitOptions(
         directory: dashed_directory, name: "", library: false));
+    check(inout state, "init preserves gitignore",
+        slurp(dashed_directory + "/.gitignore") == "keep" && vec.len(dashed.files) == 2);
     check(inout state, "init sanitized exit", dashed.exit_code == 0);
     check(inout state, "init sanitized manifest", text.contains(
         slurp(dashed_directory + "/lang.toml"), "name = \"dashed_name\""));
@@ -634,9 +676,9 @@ func capability_checks(state inout Checks) throws os.Error {
     check(inout state, "capabilities backends", array_length(parsed, "backends") == 1 &&
         array_has(parsed, "backends", "native"));
     check(inout state, "capabilities commands count",
-        array_length(parsed, "commands") == 8);
+        array_length(parsed, "commands") == 14);
     for command in ["check", "build", "test", "lock", "fmt", "init", "lsp",
-                    "capabilities"] {
+                    "capabilities", "doc", "bench", "deps", "lint", "pack", "verify"] {
         check(inout state, "capabilities command " + command,
             array_has(parsed, "commands", command));
     }

@@ -781,6 +781,10 @@ func check_dns_names(failures inout usize) {
         name_status(hb("01ff00"),0),10);
     check_i32(inout failures,"name-nul-in-label",
         name_status(hb("0361006200"),0),3);
+    check_i32(inout failures,"name-dot-in-label",
+        name_status(hb("03612e6200"),0),3);
+    check_i32(inout failures,"name-dot-in-compressed-label",
+        name_status(hb("03612e6200c000"),5),3);
     check_i32(inout failures,"name-self-pointer",
         name_status(hb("000000000000000000000000c00c"),12),7);
     check_i32(inout failures,"name-two-pointer-loop",

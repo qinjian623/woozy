@@ -279,7 +279,18 @@ pub func pack_files(meta PackMetadata, files Vec[PackFile]) PackResult
         throw PackError.InvalidMetadata;
     }
     if vec.len(files) == 0 { throw PackError.EmptyFiles; }
+    // Check the inputs before duplicate detection and hashing. The generated
+    // manifest takes one entry, and tar headers and padding are checked below.
+    if vec.len(files) >= MAX_FILES {
+        throw PackError.ArchiveError("archive exceeds maximum file count");
+    }
+    var total u64 = 0;
     for file in files {
+        let size = u64(vec.len(file.data));
+        if size > u64(MAX_ARCHIVE_BYTES) - total {
+            throw PackError.ArchiveError("archive exceeds maximum byte size");
+        }
+        total += size;
         if !valid_file_path(file.path) {
             if file.path == "PACK_MANIFEST.json" {
                 throw PackError.ReservedPath(file.path);
@@ -301,12 +312,10 @@ pub func pack_files(meta PackMetadata, files Vec[PackFile]) PackResult
     });
 
     let files_manifest = vec.empty[ManifestEntry]();
-    var total u64 = 0;
     for file in sorted {
         let size = u64(vec.len(file.data));
         vec.push(files_manifest, ManifestEntry(path: file.path, size: size,
             sha256: crypto.sha256_hex(file.data)));
-        total += size;
     }
 
     var manifest_json = "";
@@ -318,12 +327,6 @@ pub func pack_files(meta PackMetadata, files Vec[PackFile]) PackResult
     }
 
     let root = meta.name + "-" + meta.version;
-    if vec.len(sorted) + 1 > MAX_FILES {
-        throw PackError.ArchiveError("archive exceeds maximum file count");
-    }
-    if total > u64(MAX_ARCHIVE_BYTES) {
-        throw PackError.ArchiveError("archive exceeds maximum byte size");
-    }
     let entries = vec.empty[tar.Entry]();
     vec.push(entries, tar.regular(root + "/PACK_MANIFEST.json",
         text.bytes(manifest_json), 420));

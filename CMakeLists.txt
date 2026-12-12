@@ -136,17 +136,25 @@ if(BUILD_TESTING)
     set(LANG_TEST_LIBXML_DIR "${LANG_DEFAULT_XML}" CACHE PATH "Legacy libxml directory for fixed LLVM tests" FORCE)
   endif()
   if(LANG_HAS_E2E_COMPILER AND LANG_TEST_PYTHON)
+    if(NOT LANG_WOOZY_COMPILER STREQUAL "")
+      add_test(NAME native.source_make_private_trait
+        COMMAND "${LANG_TEST_PYTHON}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental/private_trait_test.py"
+          --cli "${LANG_TEST_COMPILER}")
+      add_test(NAME selfhost.project_pack.cli
+        COMMAND "${LANG_TEST_PYTHON}" -B "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_pack/cli.py"
+          --compiler "${LANG_TEST_COMPILER}")
+    endif()
     add_test(NAME native.package_incremental_scalar
       COMMAND ${LANG_TEST_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py
         ${CMAKE_BINARY_DIR}/package-incremental-results
         -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental/package_objects_test.py
         --cli "${LANG_TEST_COMPILER}"
-        --libxml ${LANG_TEST_LIBXML_DIR})
+        --libxml "${LANG_TEST_LIBXML_DIR}")
     add_test(NAME native.package_incremental_fixtures
       COMMAND ${LANG_TEST_PYTHON} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py
         ${CMAKE_BINARY_DIR}/package-fixture-results
         -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental/fixture_cache_test.py
-        --cli "${LANG_TEST_COMPILER}" --libxml ${LANG_TEST_LIBXML_DIR}
+        --cli "${LANG_TEST_COMPILER}" --libxml "${LANG_TEST_LIBXML_DIR}"
         --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental/fixtures)
   endif()
   if(LANG_BUILD_CPP_COMPILER AND LANG_ENABLE_LLVM)
@@ -221,36 +229,23 @@ if(BUILD_TESTING)
       set_tests_properties(selfhost.render_human.${mode} PROPERTIES TIMEOUT 240)
     endforeach()
     foreach(opt IN ITEMS 0 2)
-      add_test(NAME selfhost.editor_lsp_features.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_features/run.py"
-        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
-        --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(selfhost.editor_lsp_features.native-o${opt} PROPERTIES TIMEOUT 240)
-      add_test(NAME selfhost.editor_lsp_rename.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_rename/run.py"
-        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
-        --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(selfhost.editor_lsp_rename.native-o${opt} PROPERTIES TIMEOUT 240)
-      add_test(NAME selfhost.editor_lsp_ide.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_ide/run.py"
-        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
-        --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(selfhost.editor_lsp_ide.native-o${opt} PROPERTIES TIMEOUT 240)
-      add_test(NAME selfhost.editor_lsp_hints.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_hints/run.py"
-        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
-        --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(selfhost.editor_lsp_hints.native-o${opt} PROPERTIES TIMEOUT 240)
+      # These suites each optimize a fresh copy of editornavigate.
+      set(editor_timeout 240)
+      if(opt EQUAL 2)
+        set(editor_timeout 720)
+      endif()
+      foreach(suite IN ITEMS features rename ide hints hierarchy)
+        add_test(NAME selfhost.editor_lsp_${suite}.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_${suite}/run.py"
+          --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
+          --libxml "${LANG_TEST_LIBXML_DIR}")
+        set_tests_properties(selfhost.editor_lsp_${suite}.native-o${opt} PROPERTIES TIMEOUT ${editor_timeout})
+      endforeach()
       add_test(NAME selfhost.project_lint.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_lint/run.py"
         --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
         --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(selfhost.project_lint.native-o${opt} PROPERTIES TIMEOUT 240)
-      add_test(NAME selfhost.editor_lsp_hierarchy.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/editor_lsp_hierarchy/run.py"
-        --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
-        --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(selfhost.editor_lsp_hierarchy.native-o${opt} PROPERTIES TIMEOUT 240)
       add_test(NAME selfhost.project_pack.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_pack/run.py"
         --compiler "${LANG_TEST_COMPILER}" --opt ${opt}
@@ -270,9 +265,13 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_bench/run.py"
       --woozyc "${LANG_TEST_COMPILER}")
     set_tests_properties(selfhost.project_bench.native PROPERTIES TIMEOUT 600)
+    set(deps_build_args)
+    if(NOT LANG_WOOZY_COMPILER STREQUAL "")
+      set(deps_build_args --source-make)
+    endif()
     add_test(NAME selfhost.project_deps.native COMMAND "${LANG_TEST_PYTHON}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/selfhost/tests/project_deps/run.py"
-      --woozyc "${LANG_TEST_COMPILER}")
+      --woozyc "${LANG_TEST_COMPILER}" ${deps_build_args})
     set_tests_properties(selfhost.project_deps.native PROPERTIES TIMEOUT 3600)
     foreach(opt IN ITEMS 0 2)
       add_test(NAME selfhost.docgen.native-o${opt} COMMAND "${LANG_TEST_PYTHON}" -B
@@ -306,7 +305,13 @@ if(BUILD_TESTING)
           "${CMAKE_BINARY_DIR}/task-group-results" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_task_group/run_tests.py"
           --compiler "${LANG_TEST_COMPILER}" --libxml "${LANG_TEST_LIBXML_DIR}")
-      set_tests_properties(stdlib.task_group.native PROPERTIES TIMEOUT 480)
+      # This runner builds 28 projects serially at both O0 and O2. Keep the
+      # per-build and per-program deadlines in run_tests.py for each case.
+      if(NOT LANG_WOOZY_COMPILER STREQUAL "")
+        set_tests_properties(stdlib.task_group.native PROPERTIES TIMEOUT 1800)
+      else()
+        set_tests_properties(stdlib.task_group.native PROPERTIES TIMEOUT 480)
+      endif()
       add_test(NAME stdlib.async_combinators.native
         COMMAND "${LANG_TEST_PYTHON}" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
@@ -324,13 +329,21 @@ if(BUILD_TESTING)
           --cli "${LANG_TEST_COMPILER}" --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
       set_tests_properties(stdlib.http_async_handler.native-o${opt} PROPERTIES TIMEOUT 690)
       if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(stream_build_timeout 600)
+        if(NOT LANG_WOOZY_COMPILER STREQUAL "" AND opt EQUAL 2)
+          # LLVM verification of the selfhost compiler's O2 module alone
+          # can take most of the original ten-minute build allowance.
+          set(stream_build_timeout 1200)
+        endif()
+        math(EXPR stream_test_timeout "${stream_build_timeout} + 90")
         add_test(NAME stdlib.http_server_stream.native-o${opt}
           COMMAND "${LANG_TEST_PYTHON}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_isolated.py"
             "${CMAKE_BINARY_DIR}/http-server-stream-o${opt}-results" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib_http_server_stream/run_stream_server.py"
-            --cli "${LANG_TEST_COMPILER}" --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}")
-        set_tests_properties(stdlib.http_server_stream.native-o${opt} PROPERTIES TIMEOUT 690)
+            --cli "${LANG_TEST_COMPILER}" --only-opt ${opt} --libxml "${LANG_TEST_LIBXML_DIR}"
+            --build-timeout ${stream_build_timeout})
+        set_tests_properties(stdlib.http_server_stream.native-o${opt} PROPERTIES TIMEOUT ${stream_test_timeout})
       endif()
     endforeach()
   endif()

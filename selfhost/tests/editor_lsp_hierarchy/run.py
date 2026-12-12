@@ -47,7 +47,8 @@ def main() -> int:
                 "--out-dir", str(out_dir),
                 "--format", "json",
             ]
-            subprocess.run(build_cmd, cwd=temporary, env=env, check=True, timeout=300)
+            subprocess.run(build_cmd, cwd=temporary, env=env, check=True,
+                           timeout=600 if opt == "2" else 300)
             program = out_dir / "program"
             result = subprocess.run([str(program)], cwd=out_dir, env=env,
                                     text=True, capture_output=True, timeout=90)

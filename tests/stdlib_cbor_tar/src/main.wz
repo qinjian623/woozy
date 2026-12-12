@@ -1010,12 +1010,22 @@ func check_tar_errors() i32 {
     wrong_version[264] = 57;
     repair_checksum(wrong_version,0);
     if tar_status(wrong_version) != 1 { failure += 1; }
-    var gnu_version = hb(TAR_FIXTURE_HEX);
+    var gnu_version = encode_one(tar.regular("a.txt",seq(10),0o644));
     gnu_version[262] = 32;
+    repair_checksum(gnu_version,0);
+    if tar_status(gnu_version) != 1 { failure += 1; }
     gnu_version[263] = 32;
     gnu_version[264] = 0;
+    // Old GNU stores atime at the POSIX prefix offset.
+    set_octal(gnu_version,345,12,1);
     repair_checksum(gnu_version,0);
-    if tar_status(gnu_version) != 0 { failure += 1; }
+    try {
+        let entries = tar.decode(gnu_version);
+        if vec.len(entries) != 1 || entries[0].name != "a.txt" { failure += 1; }
+    } catch error tar.Error { failure += 1; }
+    gnu_version[262] = 0;
+    repair_checksum(gnu_version,0);
+    if tar_status(gnu_version) != 1 { failure += 1; }
 
     // Directory entry with a nonzero size.
     var dir_size = encode_one(tar.regular("dirsize",seq(10),0o644));

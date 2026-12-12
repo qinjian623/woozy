@@ -13,11 +13,12 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--cli', type=Path, required=True)
 parser.add_argument('--fixtures', type=Path, default=Path(__file__).parent / 'fixtures')
 parser.add_argument('--out', type=Path, required=True)
-parser.add_argument('--libxml', type=Path, required=True)
+parser.add_argument('--libxml', required=True)
 args = parser.parse_args()
 args.out.mkdir(parents=True, exist_ok=False)
 env = os.environ.copy()
-env['LD_LIBRARY_PATH'] = str(args.libxml) + (':' + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
+if args.libxml:
+    env['LD_LIBRARY_PATH'] = args.libxml + (':' + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
 manifest = json.loads((args.fixtures / 'manifest.json').read_text())
 commands = []
 cases = []

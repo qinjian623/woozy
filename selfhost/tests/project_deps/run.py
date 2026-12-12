@@ -22,7 +22,8 @@ wrong ordering, a missing diamond marker or a silently stale lock.
 
 The binary looks for std/* at `<executable dir>/stdlib` (the installed layout),
 so this runner links the selected compiler's stdlib beside the built program.
-Building uses a plain `woozyc build` (no --source-make).
+The default build also works with the C++ seed. Selfhost CTest builds the
+compiler dependencies separately with --source-make.
 """
 from __future__ import annotations
 
@@ -445,13 +446,14 @@ def check_run(result: subprocess.CompletedProcess[str], opt: str) -> None:
 
 
 def build_and_run(work: Path, compiler: Path, stdlib: Path,
-                  opts: list[str], timeout: float) -> int:
+                  opts: list[str], timeout: float, source_make: bool) -> int:
     manifest = str(HERE / "lang.toml")
+    build_args = ["--source-make", "--jobs", str(min(8, os.cpu_count() or 4))] if source_make else []
     for opt in opts:
         out = work / f"opt{opt}"
         built = run([str(compiler), "build", "--project", manifest,
                      "--backend", "native", "--opt", opt,
-                     "--out-dir", str(out)],
+                     "--out-dir", str(out), *build_args],
                     f"build O{opt}", timeout)
         expect_ok(built, f"build O{opt}")
         program = out / "program"
@@ -485,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
         "--opt", choices=("0", "2"), action="append", default=None,
         help="optimization level(s) to run (default: 0 and 2)")
     parser.add_argument(
+        "--source-make", action="store_true",
+        help="build the test program with the selfhost package compiler")
+    parser.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT,
         help=f"timeout in seconds for each command (default: {DEFAULT_TIMEOUT:g})")
     args = parser.parse_args(argv)
@@ -508,12 +513,12 @@ def main(argv: list[str] | None = None) -> int:
         work.mkdir(parents=True, exist_ok=True)
         print(f"work-dir (kept): {work}")
         return build_and_run(work, compiler, stdlib.resolve(), opts,
-                             args.timeout)
+                             args.timeout, args.source_make)
     with tempfile.TemporaryDirectory(prefix="wz-project-deps-") as temporary:
         work = Path(temporary)
         print(f"work-dir (temporary): {work}")
         return build_and_run(work, compiler, stdlib.resolve(), opts,
-                             args.timeout)
+                             args.timeout, args.source_make)
 
 
 if __name__ == "__main__":

@@ -122,6 +122,59 @@ class Lsp:
         return params['diagnostics']
 
 
+def check_hierarchy_projects(client, root):
+    # Both projects use the same logical module names, but distinct files.
+    # Only main.wz is open. Follow a returned item into B's unopened dependency.
+    for name in ("first", "second"):
+        project = root / name
+        (project / "src/lib").mkdir(parents=True)
+        (project / "lang.toml").write_text(
+            f'schema_version = 1\n[package]\nname = "{name}"\n'
+            'source_root = "src"\nentry = "app"\n'
+            '[build]\nbackend = "native"\nword_bits = 64\n'
+        )
+        dep = project / "src/lib/lib.wz"
+        dep.write_text("package lib;\nfunc leaf() {}\npub func work() { leaf(); }\n")
+        main = project / "src/main.wz"
+        main.write_text('package app;\nimport "app/lib" as lib;\nfunc main() { lib.work(); }\n')
+        client.send("textDocument/didOpen", {"textDocument": {
+            "uri": main.as_uri(), "languageId": "woozy", "version": 1,
+            "text": main.read_text(),
+        }})
+        assert client.diagnostics(main.as_uri(), 1) == []
+
+    items = client.request("textDocument/prepareCallHierarchy", {
+        "textDocument": {"uri": main.as_uri()},
+        "position": {"line": 2, "character": 6},
+    })
+    assert len(items) == 1 and items[0]["name"] == "main", items
+    calls = client.request("callHierarchy/outgoingCalls", {"item": items[0]})
+    assert len(calls) == 1 and calls[0]["to"]["uri"] == dep.as_uri(), calls
+    work = calls[0]["to"]
+    outgoing = client.request("callHierarchy/outgoingCalls", {"item": work})
+    assert [(c["to"]["name"], c["to"]["uri"]) for c in outgoing] == [
+        ("leaf", dep.as_uri())], outgoing
+    incoming = client.request("callHierarchy/incomingCalls", {"item": work})
+    assert [(c["from"]["name"], c["from"]["uri"]) for c in incoming] == [
+        ("main", main.as_uri())], incoming
+
+    # Reuse the dependency item immediately after editing B. The reply must
+    # come from the new analysis, even if a worker already took the job.
+    client.send("textDocument/didChange", {
+        "textDocument": {"uri": main.as_uri(), "version": 2},
+        "contentChanges": [{"text": main.read_text().replace(
+            "func main() { lib.work(); }",
+            "func caller() { lib.work(); }\nfunc main() { caller(); }")}],
+    })
+    client.next_id += 1
+    client.send("callHierarchy/incomingCalls", {"item": work}, client.next_id)
+    assert client.diagnostics(main.as_uri(), 2) == []
+    reply = client.receive()
+    assert reply.get("id") == client.next_id, reply
+    assert [(c["from"]["name"], c["from"]["uri"]) for c in reply["result"]] == [
+        ("caller", main.as_uri())], reply
+
+
 def check_lsp(cli, path, formatted):
     path.write_bytes(UNFORMATTED)
     uri = path.as_uri()
@@ -140,7 +193,8 @@ def check_lsp(cli, path, formatted):
             })['capabilities']
             assert capabilities['positionEncoding'] == 'utf-16', capabilities
             sync = capabilities['textDocumentSync']
-            assert sync == 1 or sync['change'] == 1, capabilities
+            change_kind = sync['change'] if isinstance(sync, dict) else sync
+            assert change_kind in (1, 2), capabilities
             assert capabilities['documentFormattingProvider'] is True, capabilities
             client.send('initialized', {})
 
@@ -176,7 +230,7 @@ def check_lsp(cli, path, formatted):
             assert client.diagnostics(uri, 3) == []
             assert client.request('textDocument/formatting', format_params) == []
 
-            # Full text sync also sends the entire buffer after a one-character edit.
+            # Both sync modes accept full-buffer replacements.
             large_source = ('// ' + 'a' * 120 + '😀\n') * 1024
             change(4, large_source + formatted)
             assert client.diagnostics(uri, 4) == []
@@ -184,9 +238,21 @@ def check_lsp(cli, path, formatted):
             many_errors = client.diagnostics(uri, 5)
             assert many_errors[0]['code'] == 'E_LEX_INVALID_TOKEN'
             assert many_errors[-1]['range']['end'] == {'line': 0, 'character': 32768}
+            if change_kind == 2:
+                client.send('textDocument/didChange', {
+                    'textDocument': {**document, 'version': 6},
+                    'contentChanges': [{
+                        'range': {'start': {'line': 0, 'character': 0},
+                                  'end': {'line': 0, 'character': 32768}},
+                        'text': SOURCE.decode(),
+                    }],
+                })
+                assert client.diagnostics(uri, 6) == []
             client.send('textDocument/didClose', {'textDocument': document})
             assert client.diagnostics(uri) == []
             assert path.read_bytes() == UNFORMATTED
+            if capabilities.get('callHierarchyProvider'):
+                check_hierarchy_projects(client, path.parent)
             assert client.request('shutdown') is None
             client.send('exit')
             assert process.wait(timeout=TIMEOUT) == 0

@@ -608,6 +608,20 @@ func test_pack_errors(t inout Test) {
         over_count.error == "archive error: archive exceeds maximum file count",
         "pack error: MAX_FILES payload files (+ manifest) exceeds entry limit");
 
+    // Reuse one buffer so the test does not need to allocate the full limit.
+    let too_large = vec.empty[projectpack.PackFile]();
+    let chunk = vec.make[u8](projectpack.MAX_ARCHIVE_BYTES / 64, 0);
+    for var i usize = 0; i < 65; i += 1 {
+        vec.push(too_large, projectpack.PackFile(
+            path: "chunk/" + strconv.format_u64(u64(i)),
+            data: chunk, executable: false));
+    }
+    let over_size = try_pack(good, too_large);
+    check(inout t,
+        !over_size.ok &&
+        over_size.error == "archive error: archive exceeds maximum byte size",
+        "pack error: accumulated payload bytes exceed archive limit");
+
     let invalid_path = try_pack(good, one_file("../x", "x"));
     check(inout t, !invalid_path.ok && invalid_path.error != "",
         "pack error: parent path is rejected");

@@ -17,7 +17,8 @@ func set_externals(state inout hircore.Verifier, externals Vec[ExternalFunction]
         hircore.need(hircore.symbol_is(symbol.kind, model.SymbolKind.Function) &&
              external.owner < vec.len(state.m.resolved.project.modules) &&
              symbol.module == external.owner &&
-             (symbol.exported || hircore.external_trait_method(state.m, external.symbol) ||
+             (external.signature == 0 || symbol.exported ||
+              hircore.external_trait_method(state.m, external.symbol) ||
               hircalls.private_template_external(state, external.symbol)) &&
              option.is_some(symbol.definition) &&
              option.is_some(symbol.declaration),
@@ -28,7 +29,7 @@ func set_externals(state inout hircore.Verifier, externals Vec[ExternalFunction]
             model.SymbolKind.Function, model.AstKind.Function);
         let source_type_id = hircore.source_signature(inout state, source.node);
         if external.signature == 0 {
-            hircore.need(hircore.external_trait_method(state.m, external.symbol),
+            hircore.need(hircore.trait_impl_method(state.m, external.symbol, false),
                 "only impl method declarations may omit a signature");
             external.signature = source_type_id;
         }

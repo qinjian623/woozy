@@ -343,8 +343,7 @@ pub func discover_tests(manifest_path string, filter string,
             }
             var throws_os = false;
             if signature.has_throws_type {
-                if type_text(parsed.nodes, parsed.lexed.tokens,
-                             signature.throws_type) != "os.Error" {
+                if !parser.is_imported_type(parsed, signature.throws_type, "std/os", "Error") {
                     continue;
                 }
                 throws_os = true;

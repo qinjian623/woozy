@@ -55,11 +55,6 @@ jobs:
             WOOZY_LLVM_BIN="$llvm/bin" \
               "$stage0_bin" build --project selfhost/lang.toml --source-make --jobs 2 --opt 0 \
                 --out-dir "$RUNNER_TEMP/compiler"
-            test_build="$RUNNER_TEMP/selfhost-test"
-            cmake -S . -B "$test_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DLANG_BUILD_CPP_COMPILER=OFF "-DLANG_WOOZY_COMPILER=$RUNNER_TEMP/compiler/program" \
-              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++"
-            ctest --test-dir "$test_build" --output-on-failure -R '^(tooling\.(release_archive|stage0_lock|editor_cli)|stdlib\.)'
           elif [[ "$stage0_status" -eq 2 ]]; then
             echo "Stage-0 lock is in initial transition mode; building frozen C++ seed once."
             seed="$RUNNER_TEMP/seed"
@@ -74,6 +69,17 @@ jobs:
               --out-dir "$RUNNER_TEMP/compiler"
           else
             exit "$stage0_status"
+          fi
+          compiler="$RUNNER_TEMP/compiler"
+          ln -s "$GITHUB_WORKSPACE/stdlib" "$compiler/stdlib"
+          ln -s "$RUNNER_TEMP/seed/runtime" "$compiler/runtime"
+          ln -s "$llvm/bin" "$compiler/toolchain"
+          if [[ "$stage0_status" -eq 0 ]]; then
+            test_build="$RUNNER_TEMP/selfhost-test"
+            cmake -S . -B "$test_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DLANG_BUILD_CPP_COMPILER=OFF "-DLANG_WOOZY_COMPILER=$compiler/program" \
+              "-DCMAKE_C_COMPILER=$llvm/bin/clang" "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++"
+            ctest --test-dir "$test_build" --output-on-failure -R '^(tooling\.(release_archive|stage0_lock|editor_cli)|stdlib\.)'
           fi
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
@@ -175,11 +181,9 @@ jobs:
         run: |
           compiler="$RUNNER_TEMP/compiler"
           objects="$RUNNER_TEMP/macos-objects"
-          ln -s "$GITHUB_WORKSPACE/stdlib" "$compiler/stdlib"
           ulimit -S -s 16384
-          WOOZY_LLVM_BIN="$RUNNER_TEMP/llvm/bin" \
-            "$compiler/program" build --project selfhost/lang.toml --out-dir "$objects" \
-              --source-make --jobs 2 --objects-only --target arm64-apple-macosx11.0.0 --opt 0 --format json
+          "$compiler/program" build --project selfhost/lang.toml --out-dir "$objects" \
+            --source-make --jobs 2 --objects-only --target arm64-apple-macosx11.0.0 --opt 0 --format json
           cd "$objects"
           sha256sum program.a make-report.json > SHA256SUMS
 

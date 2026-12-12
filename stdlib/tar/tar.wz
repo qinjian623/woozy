@@ -340,27 +340,22 @@ func parse_text_field(header Vec[u8], offset usize, width usize) string throws E
     }
 }
 
-// magic_kind returns 1 for ustar (POSIX or old GNU), 0 for v7 and -1 for an
-// unrecognized magic or ustar version field. POSIX ustar uses magic "ustar\0"
-// with version "00"; the old GNU spelling uses magic "ustar " with version
-// " \0". Both are accepted, every other combination is InvalidHeader.
-func magic_kind(header Vec[u8]) i32 {
+// Only POSIX ustar stores a name prefix at offset 345. Old GNU starts
+// its timestamps there, and v7 has no prefix.
+func has_posix_prefix(header Vec[u8]) bool throws Error {
     if header[MAGIC_OFFSET] == 117 && header[MAGIC_OFFSET + 1] == 115 &&
        header[MAGIC_OFFSET + 2] == 116 && header[MAGIC_OFFSET + 3] == 97 &&
        header[MAGIC_OFFSET + 4] == 114 {
-        if header[MAGIC_OFFSET + 5] == 0 || header[MAGIC_OFFSET + 5] == 32 {
-            let posix_version = header[VERSION_OFFSET] == 48 &&
-                                header[VERSION_OFFSET + 1] == 48;
-            let gnu_version = header[VERSION_OFFSET] == 32 &&
-                              header[VERSION_OFFSET + 1] == 0;
-            if posix_version || gnu_version { return 1; }
-        }
-        return -1;
+        if header[MAGIC_OFFSET + 5] == 0 && header[VERSION_OFFSET] == 48 &&
+           header[VERSION_OFFSET + 1] == 48 { return true; }
+        if header[MAGIC_OFFSET + 5] == 32 && header[VERSION_OFFSET] == 32 &&
+           header[VERSION_OFFSET + 1] == 0 { return false; }
+        throw Error.InvalidHeader;
     }
     for var index usize = 0; index < 6; index += 1 {
-        if header[MAGIC_OFFSET + index] != 0 { return -1; }
+        if header[MAGIC_OFFSET + index] != 0 { throw Error.InvalidHeader; }
     }
-    return 0;
+    return false;
 }
 
 pub func decode(archive Vec[u8]) Vec[Entry] throws Error {
@@ -439,10 +434,9 @@ pub func decode_limited(archive Vec[u8], max_entries usize,
         position = data_start + padded;
         total += size;
 
-        let kind = magic_kind(header);
-        if kind < 0 { throw Error.InvalidHeader; }
+        let has_prefix = has_posix_prefix(header);
         var name = parse_text_field(header,0,NAME_LENGTH);
-        if kind == 1 {
+        if has_prefix {
             let prefix = parse_text_field(header,PREFIX_OFFSET,PREFIX_LENGTH);
             if text.len(prefix) != 0 {
                 if text.len(name) == 0 { throw Error.InvalidHeader; }

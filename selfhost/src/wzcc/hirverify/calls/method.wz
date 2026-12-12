@@ -1102,6 +1102,15 @@ func private_template_call(state hircore.Verifier, node hir.HirNode, symbol usiz
         if origin.module == target.module { defining_template = true; }
     }
     if !defining_template { return false; }
+    // Method selection happens during type checking. The member syntax
+    // has no resolved function symbol, unlike a reference to a free function.
+    // check_qualified_method_source also verifies the impl and receiver.
+    if hircore.trait_impl_method(state.m, symbol, false) {
+        switch source_method_call(state, node) {
+            case option.Option.Some(method): return method.name == target.name;
+            case option.Option.None: {}
+        }
+    }
     let file = hircore.verifier_file(state, node.source.node.module, node.source.node.file);
     if node.source.node.node >= vec.len(file.nodes) { return false; }
     let syntax = file.nodes[node.source.node.node];

@@ -147,22 +147,14 @@ struct Runner {
     active Vec[usize];
 }
 
-trait MatchInput {
-    func read(input inout Self, position usize) u32;
-}
-
 struct RuneInput { runes Vec[u32]; }
 
-impl MatchInput for RuneInput {
-    func read(input inout Self, position usize) u32 { return input.runes[position]; }
-}
+func read_rune(input inout RuneInput, position usize) u32 { return input.runes[position]; }
 
 struct CursorInput { subject string; offset u64; }
 
-impl MatchInput for CursorInput {
-    func read(input inout Self, position usize) u32 {
-        return text.cursor_next(input.subject, inout input.offset);
-    }
+func read_cursor(input inout CursorInput, position usize) u32 {
+    return text.cursor_next(input.subject, inout input.offset);
 }
 
 // On a non-overscanned match the cursor at the next unread code point
@@ -174,14 +166,12 @@ struct BoundedInput {
     ascii bool;
 }
 
-impl MatchInput for BoundedInput {
-    func read(input inout Self, position usize) u32 {
-        input.next = position + 1;
-        if input.ascii {
-            return u32(text.byte_at(input.cursor.subject,position));
-        }
-        return CursorInput.read(inout input.cursor,position);
+func read_bounded(input inout BoundedInput, position usize) u32 {
+    input.next = position + 1;
+    if input.ascii {
+        return u32(text.byte_at(input.cursor.subject,position));
     }
+    return read_cursor(inout input.cursor,position);
 }
 
 // Scratch holds the three frontiers used by one ordinary search.  A fresh
@@ -717,7 +707,8 @@ func reset_runner(runner Runner) {
 // Find the earliest start at or after from, then its longest end.
 // add_thread drains the stack. Each completed scan step clears both seed
 // vectors before advancing, so searches always return with empty scratch.
-func search_runner_with_scratch[T MatchInput](runner Runner, input inout T,
+func search_runner_with_scratch[T](runner Runner, input inout T,
+    read func(inout T, usize) u32,
     from usize, count usize, scratch Scratch) option.Option[Match] {
     reset_runner(runner);
     if from > count {
@@ -745,7 +736,7 @@ func search_runner_with_scratch[T MatchInput](runner Runner, input inout T,
            (vec.len(runner.active) == 0 || runner.starts[runner.active[0]] > best_start) {
             break;
         }
-        let rune = T.read(inout input, position);
+        let rune = read(inout input, position);
         let active = vec.len(runner.active);
         for var index usize = 0; index < active; index += 1 {
             let state = runner.active[index];
@@ -833,7 +824,7 @@ pub func find_from(compiled Pattern, value string, from usize) option.Option[Mat
     var subject = value;
     if from != 0 { subject = value[from:]; }
     var input = CursorInput(subject:subject, offset:0);
-    return search_runner_with_scratch(runner, inout input, from, count, make_scratch());
+    return search_runner_with_scratch(runner, inout input, read_cursor, from, count, make_scratch());
 }
 
 pub func is_match(compiled Pattern, value string) bool {
@@ -937,7 +928,7 @@ pub func find_all(compiled Pattern, value string) Vec[Match] {
     var search usize = 0;
     var done = false;
     for !done {
-        switch search_runner_with_scratch(runner, inout input, search, count, scratch) {
+        switch search_runner_with_scratch(runner, inout input, read_rune, search, count, scratch) {
             case option.Option.Some(found): {
                 vec.push(out, found);
                 if found.start == found.end {
@@ -1039,7 +1030,7 @@ func make_bounded_search(value string) BoundedSearch {
 func next_cursor_match(runner Runner, scratch Scratch, value string,
     state inout BoundedSearch) option.Option[CursorMatch] {
     if state.progress.search == NO_STATE { return option.Option[CursorMatch].None; }
-    let matched = search_runner_with_scratch(runner,inout state.input,state.progress.search,state.count,scratch);
+    let matched = search_runner_with_scratch(runner,inout state.input,read_bounded,state.progress.search,state.count,scratch);
     switch matched {
         case option.Option.None: return option.Option[CursorMatch].None;
         case option.Option.Some(found): {
@@ -1066,7 +1057,7 @@ func next_cursor_match(runner Runner, scratch Scratch, value string,
                 } else {
                     state.progress.search += 1;
                     if !state.needs_runes {
-                        let skipped = BoundedInput.read(inout state.input,found.end);
+                        let skipped = read_bounded(inout state.input,found.end);
                     }
                 }
             }
@@ -1087,7 +1078,7 @@ func split_runes(input inout RuneInput, runner Runner, scratch Scratch, value st
         if bounded && vec.len(out) + 1 >= limit {
             done = true;
         } else {
-            switch search_runner_with_scratch(runner, inout input, search, count, scratch) {
+            switch search_runner_with_scratch(runner, inout input, read_rune, search, count, scratch) {
                 case option.Option.Some(found): {
                     advance_split_cursor(value,found.start-decoded,inout cursor);
                     vec.push(out, text.compact_cursor_slice(value,piece_start,cursor));
@@ -1239,7 +1230,7 @@ func replace_runes(input inout RuneInput, runner Runner, scratch Scratch, value 
         if bounded && replaced >= limit {
             done = true;
         } else {
-            switch search_runner_with_scratch(runner, inout input, search, count, scratch) {
+            switch search_runner_with_scratch(runner, inout input, read_rune, search, count, scratch) {
                 case option.Option.Some(found): {
                     advance_split_cursor(value,found.start-decoded,inout cursor);
                     vec.push(ranges,piece_start);
@@ -1475,7 +1466,7 @@ func search_captures(runner inout CaptureRunner, input inout CursorInput, from u
            (active == 0 || runner.active[0].start > best_start) {
             break;
         }
-        let rune = CursorInput.read(inout input, position);
+        let rune = read_cursor(inout input, position);
         for var index usize = 0; index < active; index += 1 {
             let thread = runner.active[index];
             if best_start != NO_STATE && thread.start > best_start {

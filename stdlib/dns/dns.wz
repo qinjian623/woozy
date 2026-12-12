@@ -8,6 +8,8 @@
 // presentation form WITHOUT a trailing dot; the root decodes to "". This is
 // the same convention used by the existing std/net resolver helpers, and it
 // means encode_name(decode_name(packet,offset).name) recreates the wire name.
+// A dot inside a label has no escape in this format; decode_name rejects it
+// with InvalidName instead of silently splitting the label.
 //
 // Compression: decode_name implements RFC 1035 section 4.1.4 pointer
 // decompression with three independent safety checks:
@@ -269,7 +271,7 @@ pub func decode_name(packet Vec[u8], offset usize) DecodedName throws Error {
         if wire_len != 0 { vec.push(expanded,46); }
         for var index usize = 0; index < label_len; index += 1 {
             let byte = packet[position + 1 + index];
-            if byte == 0 { throw Error.InvalidName; }
+            if byte == 0 || byte == 46 { throw Error.InvalidName; }
             vec.push(expanded,byte);
         }
         wire_len = new_wire;

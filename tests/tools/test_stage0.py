@@ -128,10 +128,17 @@ class FetchStage0Test(unittest.TestCase):
             inside_keep.write_text("user-file\n", encoding="utf-8")
 
             archive_v1 = self.make_stage0_archive(
-                root, "v1", b"\x7fELF-fake-v1", {"woozy/runtime/marker.txt": b"v1"}
+                root, "v1", b"\x7fELF-fake-v1", {
+                    "woozy/runtime/marker.txt": b"v1",
+                    "woozy/stdlib/pkg/old.wz": b"package pkg;",
+                    "woozy/stdlib/removed/lib.wz": b"package removed;",
+                }
             )
             archive_v2 = self.make_stage0_archive(
-                root, "v2", b"\x7fELF-fake-v2", {"woozy/runtime/marker.txt": b"v2"}
+                root, "v2", b"\x7fELF-fake-v2", {
+                    "woozy/runtime/marker.txt": b"v2",
+                    "woozy/stdlib/pkg/new.wz": b"package pkg;",
+                }
             )
 
             fake_run = mock.Mock(returncode=0, stdout="woozyc 0.1.0-selfhost\n", stderr="")
@@ -151,6 +158,10 @@ class FetchStage0Test(unittest.TestCase):
                 self.assertEqual(inside_keep.read_text(encoding="utf-8"), "user-file\n")
                 self.assertEqual((out_dir / "woozy/woozyc").read_bytes(), b"\x7fELF-fake-v1")
                 self.assertEqual((out_dir / "woozy/runtime/marker.txt").read_bytes(), b"v1")
+                stdlib = out_dir / "woozy/stdlib"
+                self.assertTrue((stdlib / "pkg/old.wz").is_file())
+                user_file = stdlib / "removed/custom.wz"
+                user_file.write_bytes(b"package custom;")
 
                 args_v2 = argparse.Namespace(
                     lock=lock, target="linux-x86_64", out_dir=out_dir,
@@ -164,6 +175,49 @@ class FetchStage0Test(unittest.TestCase):
                 self.assertEqual(inside_keep.read_text(encoding="utf-8"), "user-file\n")
                 self.assertEqual((out_dir / "woozy/woozyc").read_bytes(), b"\x7fELF-fake-v2")
                 self.assertEqual((out_dir / "woozy/runtime/marker.txt").read_bytes(), b"v2")
+                self.assertFalse((stdlib / "pkg/old.wz").exists())
+                self.assertFalse((stdlib / "removed/lib.wz").exists())
+                self.assertEqual((stdlib / "pkg/new.wz").read_bytes(), b"package pkg;")
+                self.assertEqual(user_file.read_bytes(), b"package custom;")
+
+    def test_upgrade_refuses_changed_obsolete_files_before_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            first = self.make_stage0_archive(root, "first", b"v1", {"woozy/stdlib/pkg/old.wz": b"old"})
+            second = self.make_stage0_archive(root, "second", b"v2")
+            with mock.patch.object(fetch_stage0, "verify_compiler_binary", return_value="selfhost"):
+                fetch_stage0.extract_and_verify_stage0(first, out)
+                pkg = out / "woozy/stdlib/pkg"
+                old = pkg / "old.wz"
+                old.write_bytes(b"edited")
+                with self.assertRaisesRegex(ValueError, "modified"):
+                    fetch_stage0.extract_and_verify_stage0(second, out)
+                self.assertEqual(old.read_bytes(), b"edited")
+                old.write_bytes(b"old")
+                pkg.rename(root / "outside")
+                pkg.symlink_to(root / "outside")
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    fetch_stage0.extract_and_verify_stage0(second, out)
+                self.assertEqual((root / "outside/old.wz").read_bytes(), b"old")
+                self.assertEqual((out / "woozy/woozyc").read_bytes(), b"v1")
+
+    def test_upgrade_refuses_path_traversal_in_install_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            keep = root / "keep"
+            keep.write_bytes(b"value")
+            (out / fetch_stage0.INSTALL_MANIFEST).write_text(json.dumps({
+                "woozy/woozyc": "old", "woozy/../../keep": fetch_stage0.sha256_file(keep)
+            }), encoding="utf-8")
+            archive = self.make_stage0_archive(root, "new", b"v2")
+            with mock.patch.object(fetch_stage0, "verify_compiler_binary", return_value="selfhost"):
+                with self.assertRaisesRegex(ValueError, "install path"):
+                    fetch_stage0.extract_and_verify_stage0(archive, out)
+            self.assertEqual(keep.read_bytes(), b"value")
+            self.assertFalse((out / "woozy").exists())
 
     def test_failed_verification_leaves_out_dir_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:

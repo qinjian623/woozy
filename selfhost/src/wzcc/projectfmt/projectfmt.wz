@@ -23,6 +23,7 @@ package projectfmt;
 
 import "app/wzcc/editorformat" as editorformat;
 import "app/wzcc/input" as input;
+import "app/wzcc/lexer" as lexer;
 import "app/wzcc/manifest" as manifest;
 import "app/wzcc/render" as render;
 import "app/wzcc/source" as source;
@@ -215,8 +216,15 @@ func process_file(file string, options FormatOptions, summary inout FormatSummar
 // A 0o000 file stays 0o000. A stat failure returns -1 and records the I/O
 // error, so --write fails closed instead of guessing a mode.
 func stat_mode(file string, summary inout FormatSummary) i32 {
-    try { return i32(os.stat(file).mode & 0o777); }
-    catch problem os.Error {
+    try {
+        let info = os.lstat(file);
+        if fs.is_symlink(info) {
+            note_failure(inout summary,
+                "E_INPUT_IO: " + file + ": refusing to replace symbolic link");
+            return -1;
+        }
+        return i32(info.mode & 0o777);
+    } catch problem os.Error {
         note_failure(inout summary,
             "E_INPUT_IO: " + file + ": cannot read file mode (" +
             os_text(problem) + ")");
@@ -432,17 +440,6 @@ func identifier_byte(value u8) bool {
     return ascii_letter(value) || ascii_digit(value) || value == 95;
 }
 
-func valid_identifier(value string) bool {
-    if value == "" { return false; }
-    let length = text.byte_len(value);
-    for var index usize = 0; index < length; index += 1 {
-        let byte = text.byte_at(value, index);
-        if index == 0 && !(ascii_letter(byte) || byte == 95) { return false; }
-        if !identifier_byte(byte) { return false; }
-    }
-    return true;
-}
-
 // Keep a usable identifier from an arbitrary directory name: unsupported bytes
 // become '_' and a leading digit gains an '_' prefix.
 func sanitized_identifier(value string) string {
@@ -549,56 +546,72 @@ func library_template(name string) string {
         "}\n";
 }
 
-// Create a new project without ever touching an existing manifest: the check
-// runs before any directory or file is created.
+// A dangling symlink also occupies a name. Only ENOENT means it is free.
+func entry_exists(file string) bool throws os.Error {
+    try {
+        let info = os.lstat(file);
+        return true;
+    } catch problem os.Error {
+        switch problem {
+            case os.Error.System(code, completed): {
+                if code == 2 { return false; }
+                throw problem;
+            }
+            default: throw problem;
+        }
+    }
+}
+
+// Keep O_EXCL even after the preflight check: another process can create a
+// file between the two operations.
+func create_text(file string, value string, created Vec[string]) throws os.Error {
+    let out = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644);
+    var closed = false;
+    defer { if !closed { try { os.close(out); } catch error os.Error {} } }
+    vec.push(created, file);
+    os.write_all_text(out, value);
+    closed = true;
+    os.close(out);
+}
+
 pub func init_project(options InitOptions) InitResult {
     var directory = options.directory;
     if directory == "" { directory = "."; }
     var name = options.name;
     if name == "" { name = sanitized_identifier(directory_basename(directory)); }
-    if !valid_identifier(name) {
+    if !lexer.is_identifier(name) {
         return InitResult(exit_code: 2,
             message: "E_DRIVER_ARGUMENT: invalid package name: " + name,
             files: vec.empty[string]());
     }
     let manifest_path = path.join(directory, "lang.toml");
-    var exists = false;
-    try { exists = fs.exists(manifest_path); }
-    catch problem os.Error {
-        return InitResult(exit_code: 2,
-            message: "E_INPUT_IO: cannot inspect " + manifest_path,
-            files: vec.empty[string]());
-    }
-    if exists {
-        return InitResult(exit_code: 2,
-            message: "E_DRIVER_ARGUMENT: " + manifest_path +
-                " already exists; refusing to overwrite",
-            files: vec.empty[string]());
-    }
     let created = vec.empty[string]();
     let source_directory = path.join(directory, "src");
+    let ignore_path = path.join(directory, ".gitignore");
+    var source_path = path.join(source_directory, "main.wz");
     var kind = "executable";
-    if options.library { kind = "library"; }
+    if options.library {
+        kind = "library";
+        source_path = path.join(source_directory, "lib.wz");
+    }
     try {
-        fs.create_dir_all(source_directory, 0o777);
-        fs.write_text(manifest_path, manifest_template(name), 0o644);
-        vec.push(created, manifest_path);
-        if options.library {
-            let library_path = path.join(source_directory, "lib.wz");
-            fs.write_text(library_path, library_template(name), 0o644);
-            vec.push(created, library_path);
-        } else {
-            let main_path = path.join(source_directory, "main.wz");
-            fs.write_text(main_path, executable_template(name), 0o644);
-            vec.push(created, main_path);
+        for file in [manifest_path, source_path] {
+            if entry_exists(file) {
+                return InitResult(exit_code: 2,
+                    message: "E_DRIVER_ARGUMENT: " + file +
+                        " already exists; refusing to overwrite", files: created);
+            }
         }
-        let ignore_path = path.join(directory, ".gitignore");
-        var has_ignore = false;
-        try { has_ignore = fs.exists(ignore_path); }
-        catch problem os.Error {}
+        let has_ignore = entry_exists(ignore_path);
+        fs.create_dir_all(source_directory, 0o777);
+        create_text(manifest_path, manifest_template(name), created);
+        if options.library {
+            create_text(source_path, library_template(name), created);
+        } else {
+            create_text(source_path, executable_template(name), created);
+        }
         if !has_ignore {
-            fs.write_text(ignore_path, GITIGNORE_TEXT, 0o644);
-            vec.push(created, ignore_path);
+            create_text(ignore_path, GITIGNORE_TEXT, created);
         }
     } catch problem os.Error {
         return InitResult(exit_code: 2,
@@ -666,7 +679,7 @@ func json_array(values Vec[string]) string {
 // decide what to invoke without reading the sources.
 pub func capabilities_json(compiler_version string) string {
     let commands = ["check", "build", "test", "lock", "fmt", "init", "lsp",
-        "capabilities"];
+        "capabilities", "doc", "bench", "deps", "lint", "pack", "verify"];
     let build_flags = ["--opt", "-g", "--target", "--package-objects",
         "--source-make", "--jobs", "--cache-dir", "--objects-only", "--format"];
     let test_flags = ["--project", "--filter", "--list", "--opt", "--format"];

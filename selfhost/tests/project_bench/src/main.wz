@@ -32,6 +32,8 @@ const U64_MAX u64 = 0xffffffffffffffff;
 func discovery_source() string {
     return "package app;\n" +
         "\n" +
+        "import \"std/url\" as os;\n" +
+        "pub func bench_wrong_module() throws os.Error {}\n" +
         "pub func bench_ok() {}\n" +
         "\n" +
         "func bench_private() {}\n" +
@@ -64,10 +66,10 @@ func discovery_nested() string {
 func exec_source() string {
     return "package app;\n" +
         "\n" +
-        "import \"std/os\" as os;\n" +
+        "import \"std/os\" as sys;\n" +
         "\n" +
         "pub func bench_sum() {\n" +
-        "    let seed = i64(os.getpid()) % 1000;\n" +
+        "    let seed = i64(sys.getpid()) % 1000;\n" +
         "    var total = seed;\n" +
         "    var index i64 = 0;\n" +
         "    for index < 4096 {\n" +
@@ -83,10 +85,10 @@ func exec_source() string {
         "    if first == 0 { return; }\n" +
         "}\n" +
         "\n" +
-        "pub func bench_throw() throws os.Error {\n" +
+        "pub func bench_throw() throws sys.Error {\n" +
         "    let noise Vec[u8] = [27, 7, 8, 12, 0, 1, 31];\n" +
-        "    os.write_all(os.stdout(), noise);\n" +
-        "    throw os.Error.System(5, 0);\n" +
+        "    sys.write_all(sys.stdout(), noise);\n" +
+        "    throw sys.Error.System(5, 0);\n" +
         "}\n";
 }
 

@@ -451,9 +451,8 @@ func resolve(state inout Loader,manager inout source.Manager,name string,
             if !token.has_string_value||!logical(token.string_value) {
                 error(inout state,"E_IMPORT_PATH","invalid logical import",option.Option[model.Span].Some(node.span),model.FailureKind.Source);continue;
             }
-            let import_name=token.string_value;let import_parts=text.split(import_name,"/");
-            var alias=import_parts[vec.len(import_parts)-1];
-            if node.token_end-node.token_begin>3 {alias=ast.lexed.tokens[node.token_begin+3].spelling;}
+            let import_name=token.string_value;
+            let alias=parser.import_alias(ast,node);
             try {
                 let target=resolve(inout state,inout manager,import_name,config,option.Option[model.Span].Some(node.span));
                 vec.push(state.project.modules[id].imports,model.Import(file:file,node:node_id,target:target,alias:alias,span:node.span));

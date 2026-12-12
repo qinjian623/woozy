@@ -13,11 +13,12 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--cli', required=True, type=Path)
 parser.add_argument('--out', required=True, type=Path)
-parser.add_argument('--libxml', required=True, type=Path)
+parser.add_argument('--libxml', required=True)
 args = parser.parse_args()
 args.out.mkdir(parents=True, exist_ok=False)
 environment = os.environ.copy()
-environment['LD_LIBRARY_PATH'] = str(args.libxml) + (':' + environment['LD_LIBRARY_PATH'] if environment.get('LD_LIBRARY_PATH') else '')
+if args.libxml:
+    environment['LD_LIBRARY_PATH'] = args.libxml + (':' + environment['LD_LIBRARY_PATH'] if environment.get('LD_LIBRARY_PATH') else '')
 records = []
 
 def digest(data):
