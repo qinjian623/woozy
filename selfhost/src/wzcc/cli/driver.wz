@@ -62,8 +62,8 @@ func help_text() string {
         "       woozyc init [DIR] [--name NAME] [--lib]\n" +
         "       woozyc capabilities [--format json]\n" +
         "       woozyc lsp [--stdio]\n" +
-        "       woozyc test --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--format json]\n" +
-        "       woozyc bench --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--samples N] [--warmup-ms N] [--measure-ms N] [--format json]\n" +
+        "       woozyc test --project MANIFEST [--filter PATTERN] [--list] [--fail-if-no-tests] [-g [--out-dir DIR]] [--opt 0|2] [--format json]\n" +
+        "       woozyc bench --project MANIFEST [--filter PATTERN] [--list] [--fail-if-no-tests] [--opt 0|2] [--samples N] [--warmup-ms N] [--measure-ms N] [--format json]\n" +
         "       woozyc deps --project MANIFEST [--depth N] [--duplicates] [--stdlib] [--check-lock] [--format json]\n" +
         "       woozyc lint --project MANIFEST [--deny-warnings] [--rule RULE]... [--ignore RULE]... [--format json]\n" +
         "       woozyc pack --project MANIFEST --output FILE.tar.gz [--manifest-out FILE.json] [--include-hidden] [--format json]\n" +
@@ -150,8 +150,6 @@ pub func run(args Vec[string]) i32 throws os.Error {
     if options.command == "doc" { return doc_command(options); }
     if options.command == "init" { return init_command(options); }
     if options.command == "fmt" { return format_command(options); }
-    if options.command == "test" { return project_test_command(options, inout manager); }
-    if options.command == "bench" { return project_bench_command(options, inout manager); }
     if options.command == "deps" { return project_deps_command(options, inout manager); }
     if options.command == "lint" { return project_lint_command(options, inout manager); }
     if options.syntax { return syntax_command(options, inout manager); }

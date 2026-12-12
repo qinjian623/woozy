@@ -682,7 +682,8 @@ pub func capabilities_json(compiler_version string) string {
         "capabilities", "doc", "bench", "deps", "lint", "pack", "verify"];
     let build_flags = ["--opt", "-g", "--target", "--package-objects",
         "--source-make", "--jobs", "--cache-dir", "--objects-only", "--format"];
-    let test_flags = ["--project", "--filter", "--list", "--opt", "--format"];
+    let test_flags = ["--project", "--filter", "--list", "--opt", "--format",
+        "--fail-if-no-tests", "-g", "--out-dir"];
     let fmt_flags = ["--check", "--write", "-w", "--project"];
     return "{" +
         "\"schema_version\":1," +

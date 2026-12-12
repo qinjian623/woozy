@@ -1,5 +1,6 @@
 package dependencylock;
 import "app/wzcc/project" as project;
+import "app/wzcc/paths" as paths;
 import "app/wzcc/source" as source;
 import "app/wzcc/digest" as digest;
 import "app/wzcc/toolio" as toolio;
@@ -14,6 +15,27 @@ import "std/text" as text;
 import "std/vec" as vec;
 
 pub enum Error { Missing; Changed; Io; Unsupported; }
+
+// Unlocked test projects may contain only independent suites with no entry
+// module. Avoid loading the module graph in that case. A dangling symlink
+// counts as a lock and must fail the same O_NOFOLLOW check as build.
+pub func present(manifest string) bool throws Error {
+    var root = "";
+    try { root = path.dir(paths.canonical(manifest)); }
+    catch problem os.Error { throw Error.Io; }
+    try {
+        let info = os.lstat(root + "/lang.lock");
+        return true;
+    } catch problem os.Error {
+        switch problem {
+            case os.Error.System(code, completed): {
+                if code == 2 { return false; }
+            }
+            default: {}
+        }
+        throw Error.Io;
+    }
+}
 
 func relative(root string, filename string) string {
     let base = text.split(root, "/");

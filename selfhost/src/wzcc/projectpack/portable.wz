@@ -1,0 +1,114 @@
+// Resolve only against the files actually selected for the archive. A path
+// on the packer's machine cannot make a missing or excluded dependency valid.
+package projectpack;
+
+import "std/map" as map;
+import "std/option" as option;
+import "std/path" as path;
+import "std/text" as text;
+import "std/toml" as toml;
+import "std/vec" as vec;
+
+struct ArchivePaths {
+    files map.Map[string, usize];
+    directories map.Map[string, bool];
+}
+
+func archive_path(index ArchivePaths, base string, value string, file bool) string {
+    if value == "" || path.is_absolute(value) { return ""; }
+    var current = base;
+    for part in text.split(value, "/") {
+        if !map.contains(index.directories, current) { return ""; }
+        if part == "" || part == "." { continue; }
+        if part == ".." && current == "." { return ""; }
+        current = path.join(current, part);
+    }
+    if file {
+        if !map.contains(index.files, current) { return ""; }
+    } else if !map.contains(index.directories, current) { return ""; }
+    return current;
+}
+
+func inspect_manifest(name string, document toml.Value, index ArchivePaths,
+                      pending Vec[string], seen map.Map[string, bool]) string {
+    let base = path.dir(name);
+    switch toml.get(document, "package") {
+        case option.Option.Some(pkg): {
+            switch toml.get_string(pkg, "source_root") {
+                case option.Option.Some(root): {
+                    if archive_path(index, base, root, false) == "" {
+                        return name + ": source_root is outside or missing from the archive: " + root;
+                    }
+                }
+                case option.Option.None: {}
+            }
+        }
+        case option.Option.None: return name + ": missing package table";
+    }
+    let deps = option.unwrap_or(toml.get_table(document, "dependencies"),
+        vec.empty[toml.Entry]());
+    for dep in deps {
+        let prefix = name + ": dependency " + dep.key;
+        let kind = option.unwrap_or(toml.get_string(dep.value, "kind"), "");
+        if kind == "source" {
+            let value = option.unwrap_or(toml.get_string(dep.value, "path"), "");
+            let directory = archive_path(index, base, value, false);
+            if directory == "" {
+                return prefix + " is outside or missing from the archive: " +
+                    value + "; use a relative path to a copy under vendor/";
+            }
+            let nested = path.join(directory, "lang.toml");
+            if map.contains(index.files, nested) && !map.contains(seen, nested) {
+                map.insert(seen, nested, true);
+                vec.push(pending, nested);
+            }
+        } else if kind == "native" {
+            let binding = option.unwrap_or(toml.get_string(dep.value, "binding"), "");
+            if archive_path(index, base, binding, true) == "" {
+                return prefix + " has a nonportable native binding: " + binding;
+            }
+            let dirs = option.unwrap_or(toml.get_array(dep.value, "library_dirs"),
+                vec.empty[toml.Value]());
+            for item in dirs {
+                let directory = option.unwrap_or(toml.as_string(item), "");
+                if archive_path(index, base, directory, false) == "" {
+                    return prefix + " has a nonportable library directory: " + directory;
+                }
+            }
+        } else { return prefix + " has an unsupported kind"; }
+    }
+    return "";
+}
+
+// Follow direct and transitive source manifests iteratively, without treating
+// unrelated fixtures as dependencies. A source tree may have no manifest.
+pub func portability_error(manifest string, files Vec[PackFile]) string {
+    let index = ArchivePaths(files: map.new[string, usize](),
+        directories: map.new[string, bool]());
+    map.insert(index.directories, ".", true);
+    for var i usize = 0; i < vec.len(files); i += 1 {
+        let name = files[i].path;
+        map.insert(index.files, name, i);
+        var parent = path.dir(name);
+        for !map.contains(index.directories, parent) {
+            map.insert(index.directories, parent, true);
+            parent = path.dir(parent);
+        }
+    }
+    let pending = [manifest];
+    let seen = map.new[string, bool]();
+    map.insert(seen, manifest, true);
+    for var i usize = 0; i < vec.len(pending); i += 1 {
+        let name = pending[i];
+        let position = option.unwrap_or(map.get(index.files, name), vec.len(files));
+        if position == vec.len(files) { return name + " is missing from the archive"; }
+        var source = "";
+        try { source = text.from_bytes(files[position].data); }
+        catch error text.Error { return "cannot decode " + name; }
+        try {
+            let problem = inspect_manifest(name, toml.parse(source), index, pending, seen);
+            if problem != "" { return problem; }
+        } catch error toml.Error { return "cannot parse " + name; }
+    }
+    return "";
+}

@@ -238,9 +238,9 @@ def main(argv: list[str] | None = None) -> int:
                 "bench discovery_probe::bench_unit",
                 '{"benches":["discovery_probe/nested::bench_deep",'
                 '"discovery_probe::bench_boom","discovery_probe::bench_ok",'
-                '"discovery_probe::bench_unit"],"error":""}',
-                '{"benches":["discovery_probe::bench_ok"],"error":""}',
-                '{"benches":[],"error":""}',
+                '"discovery_probe::bench_unit"],"matched":4,"executed":0,"error":""}',
+                '{"benches":["discovery_probe::bench_ok"],"matched":1,"executed":0,"error":""}',
+                '{"benches":[],"matched":0,"executed":0,"error":""}',
                 "bench failed: 2 of 4 benchmarks"):
             if needle not in stdout:
                 fail(f"O{opt}: missing output {needle!r}\nstdout:\n{stdout}")

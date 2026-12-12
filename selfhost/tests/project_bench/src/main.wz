@@ -249,6 +249,8 @@ func listing_checks(state inout Checks, root string,
         "0", 3, 5, 20);
     check(inout state, "list no match exit",
         projectbench.run(missing_list, inout manager) == 0);
+    check(inout state, "strict list no match",
+        projectbench.run_with(missing_list, true, inout manager) == 2);
 
     let bounded_list = options(manifest, compiler, "", true, true, "0", 3,
         projectbench.MAX_DURATION_MS, projectbench.MAX_DURATION_MS);
@@ -281,6 +283,8 @@ func listing_checks(state inout Checks, root string,
         "missing", true, false, "0", 3, 5, 20);
     check(inout state, "run no match exit 0",
         projectbench.run(no_match_run, inout manager) == 0);
+    check(inout state, "strict run no match",
+        projectbench.run_with(no_match_run, true, inout manager) == 2);
 }
 
 func escaping_checks(state inout Checks) throws os.Error {

@@ -783,22 +783,32 @@ func push_row(options BenchOptions, rows Vec[string], bench DiscoveredBench,
     }
 }
 
-func report(options BenchOptions, rows Vec[string], error string,
-            code i32) i32 {
+struct RunSummary {
+    matched usize;
+    executed usize;
+}
+
+func counts(summary RunSummary) string {
+    return ",\"matched\":" + strconv.format_u64(u64(summary.matched)) +
+        ",\"executed\":" + strconv.format_u64(u64(summary.executed));
+}
+
+func report(options BenchOptions, rows Vec[string], summary RunSummary,
+            error string, code i32) i32 {
     if options.json {
-        emit("{\"benches\":[" + text.join(rows, ",") + "],\"error\":" +
-            json_string(error) + "}");
+        emit("{\"benches\":[" + text.join(rows, ",") + "]" + counts(summary) +
+            ",\"error\":" + json_string(error) + "}");
     } else if error != "" {
         emit_error(error);
     }
     return code;
 }
 
-func list_result(options BenchOptions, benches Vec[DiscoveredBench]) i32 {
+func list_result(options BenchOptions, benches Vec[DiscoveredBench], summary RunSummary) i32 {
     let names = vec.empty[string]();
     for bench in benches { vec.push(names, bench.full_name); }
     if options.json {
-        emit("{\"benches\":" + quoted_array(names) + ",\"error\":\"\"}");
+        emit("{\"benches\":" + quoted_array(names) + counts(summary) + ",\"error\":\"\"}");
         return 0;
     }
     for name in names { emit("bench " + name); }
@@ -809,6 +819,7 @@ func list_result(options BenchOptions, benches Vec[DiscoveredBench]) i32 {
 
 func execute(options BenchOptions, package_name string, project_dir string,
              benches Vec[DiscoveredBench], rows Vec[string]) i32 throws os.Error {
+    var summary = RunSummary(matched: vec.len(benches), executed: 0);
     try {
         let compiler = compiler_path(options);
         let stage = toolio.stage("/tmp", "wzbench");
@@ -824,12 +835,13 @@ func execute(options BenchOptions, package_name string, project_dir string,
         if built.exit_code != 0 {
             let outcome = failed_outcome("build_failed", built);
             for bench in benches { push_row(options, rows, bench, outcome); }
-            return report(options, rows, "bench error: harness build failed", 2);
+            return report(options, rows, summary, "bench error: harness build failed", 2);
         }
         let program = stage.path + "/out/program";
         var failed usize = 0;
         for bench in benches {
             let outcome = run_bench(program, capture, bench, options);
+            summary.executed += 1;
             if outcome.status != "passed" { failed += 1; }
             push_row(options, rows, bench, outcome);
         }
@@ -844,24 +856,30 @@ func execute(options BenchOptions, package_name string, project_dir string,
                     " of " + total + " benchmarks");
             }
         }
-        return report(options, rows, "", code);
+        return report(options, rows, summary, "", code);
     } catch problem toolio.Error {
         switch problem {
             case toolio.Error.System(error):
-                return report(options, rows, "bench error: " + os_text(error), 2);
+                return report(options, rows, summary, "bench error: " + os_text(error), 2);
             case toolio.Error.Rollback(backup, error):
-                return report(options, rows, "bench error: " + os_text(error), 2);
+                return report(options, rows, summary, "bench error: " + os_text(error), 2);
         }
     } catch problem os.Error {
-        return report(options, rows, "bench error: " + os_text(problem), 2);
+        return report(options, rows, summary, "bench error: " + os_text(problem), 2);
     }
 }
 
 pub func run(input BenchOptions, manager inout source.Manager) i32 throws os.Error {
+    return run_with(input, false, inout manager);
+}
+
+pub func run_with(input BenchOptions, fail_if_no_tests bool,
+                  manager inout source.Manager) i32 throws os.Error {
+    var summary = RunSummary(matched: 0, executed: 0);
     let problem = check_options(input);
     if problem != "" {
         let rows = vec.empty[string]();
-        return report(normalize(input), rows, problem, 2);
+        return report(normalize(input), rows, summary, problem, 2);
     }
     let options = normalize(input);
     let rows = vec.empty[string]();
@@ -873,28 +891,31 @@ pub func run(input BenchOptions, manager inout source.Manager) i32 throws os.Err
             if vec.len(loaded.diagnostics) != 0 {
                 message = loaded.diagnostics[0].message;
             }
-            return report(options, rows, message, 2);
+            return report(options, rows, summary, message, 2);
         }
         let project_dir = path_dir(main);
         let discovered = discover_benches(main, "", inout manager);
-        // The emptiness decision is taken before --filter so a filter that
-        // matches nothing stays a normal empty selection, not an error.
+        // An empty project is an error even without --fail-if-no-tests.
         if vec.len(discovered) == 0 {
-            return report(options, rows,
+            return report(options, rows, summary,
                 "no benchmarks found (expected pub func bench_*() returning Unit)",
                 2);
         }
         let benches = select_benches(discovered, options.filter);
-        if options.list_only { return list_result(options, benches); }
+        summary.matched = vec.len(benches);
+        if fail_if_no_tests && summary.matched == 0 {
+            return report(options, rows, summary, "no matching benchmarks", 2);
+        }
+        if options.list_only { return list_result(options, benches, summary); }
         if vec.len(benches) == 0 {
             if !options.json { emit("bench: no benchmarks match the filter"); }
-            return report(options, rows, "", 0);
+            return report(options, rows, summary, "", 0);
         }
         if !options.json { emit(table_header()); }
         return execute(options, loaded.value.package_name, project_dir, benches,
             rows);
     } catch problem os.Error {
-        return report(options, rows, "bench error: " + os_text(problem), 2);
+        return report(options, rows, summary, "bench error: " + os_text(problem), 2);
     }
 }
 

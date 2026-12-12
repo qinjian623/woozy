@@ -83,6 +83,52 @@ def check_pack(compiler: Path, root: Path) -> None:
     run(error="pack error: archive exceeds maximum file count")
 
 
+def check_dependencies(compiler: Path, root: Path) -> None:
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src/main.wz").write_text(
+        'package app;\nimport "lib" as lib;\nfunc main() { lib.test_ok(); }\n')
+    manifest = root / "lang.toml"
+    archive = root.parent / "sample.tar.gz"
+
+    def project(name, dependency, path):
+        return (f'schema_version = 1\n[package]\nname = "{name}"\nsource_root = "src"\n'
+                'entry = "app"\n[build]\nbackend = "native"\nword_bits = 64\n'
+                f'[dependencies.{dependency}]\nkind = "source"\npath = "{path}"\n')
+
+    def pack(expected_error=None):
+        result = subprocess.run([compiler, "pack", "--project", manifest, "--output", archive],
+                                text=True, capture_output=True, timeout=30)
+        if expected_error:
+            if (result.returncode != 1 or expected_error not in result.stderr
+                    or archive.exists()):
+                raise AssertionError(result)
+        else:
+            result.check_returncode()
+
+    library = root / "vendor/lib"
+    (library / "src").mkdir(parents=True)
+    (library / "src/lib.wz").write_text(
+        'package lib;\nimport "util" as util;\npub func test_ok() { util.run(); }\n')
+    utility = root / "vendor/util"
+    utility.mkdir()
+    (utility / "util.wz").write_text('package util;\npub func run() {}\n')
+    (root / "linked").symlink_to(library, target_is_directory=True)
+    for location in ("../lib", str(library), "missing", "linked", "linked/../lib"):
+        manifest.write_text(project("sample", "lib", location))
+        pack("dependency lib")
+    manifest.write_text(project("sample", "lib", "vendor/lib"))
+    nested = library / "lang.toml"
+    nested.write_text(project("lib", "util", "../../../util"))
+    pack("dependency util")
+    nested.write_text(project("lib", "util", "../util"))
+    pack()
+    with tarfile.open(archive) as packed:
+        required = {"vendor/lib/lang.toml", "vendor/lib/src/lib.wz", "vendor/util/util.wz"}
+        if not {"sample-0.0.0/" + name for name in required}.issubset(packed.getnames()):
+            raise AssertionError(packed.getnames())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
@@ -91,6 +137,7 @@ def main() -> None:
         root = Path(directory) / "project"
         root.mkdir()
         check_pack(args.compiler.resolve(), root)
+        check_dependencies(args.compiler.resolve(), Path(directory) / "portable")
     print("PASS: project_pack CLI")
 
 

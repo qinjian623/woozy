@@ -691,8 +691,9 @@ func capability_checks(state inout Checks) throws os.Error {
             array_has(parsed, "build_flags", flag));
     }
     check(inout state, "capabilities test flags",
-        array_length(parsed, "test_flags") == 5);
-    for flag in ["--project", "--filter", "--list", "--opt", "--format"] {
+        array_length(parsed, "test_flags") == 8);
+    for flag in ["--project", "--filter", "--list", "--opt", "--format",
+        "--fail-if-no-tests", "-g", "--out-dir"] {
         check(inout state, "capabilities test flag " + flag,
             array_has(parsed, "test_flags", flag));
     }

@@ -9,9 +9,9 @@ import "app/wzcc/source" as source;
 import "std/os" as os;
 
 func project_bench_command(options Options, manager inout source.Manager) i32 throws os.Error {
-    return projectbench.run(projectbench.BenchOptions(
+    return projectbench.run_with(projectbench.BenchOptions(
         manifest: options.project, compiler: "", filter: options.filter,
         list_only: options.list_only, json: options.json, opt: options.opt,
         samples: options.samples, warmup_ms: options.warmup_ms,
-        measure_ms: options.measure_ms), inout manager);
+        measure_ms: options.measure_ms), options.fail_if_no_tests, inout manager);
 }

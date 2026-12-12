@@ -99,14 +99,16 @@ def main(argv: list[str] | None = None) -> int:
                 "test discovery_probe::test_boom",
                 '{"suites":[],"tests":["discovery_probe/nested::test_deep",'
                 '"discovery_probe::test_boom","discovery_probe::test_ok",'
-                '"discovery_probe::test_unit"],"error":""}',
-                '{"suites":[],"tests":["discovery_probe::test_ok"],"error":""}',
-                '{"suites":[],"tests":[],"error":""}',
+                '"discovery_probe::test_unit"],"matched":4,"executed":0,"error":""}',
+                '{"suites":[],"tests":["discovery_probe::test_ok"],"matched":1,"executed":0,"error":""}',
+                '{"suites":[],"tests":[],"matched":0,"executed":0,"error":""}',
+                "test: 4 matched, 4 executed",
+                "test: 0 matched, 0 executed",
                 "alpha: passed",
                 "beta: passed",
                 "gamma: passed",
                 '{"suites":[{"suite":"beta","status":"passed","exit_code":0,'
-                '"output":""}],"error":""}',
+                '"output":""}],"matched":1,"executed":1,"error":""}',
                 "exec_probe::test_boom: run_failed",
                 "exec_probe::test_throw: run_failed",
                 "exec_probe::test_control: run_failed",

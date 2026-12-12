@@ -410,6 +410,12 @@ func project_pack_command(options Options) i32 throws os.Error {
         io.eprintln("pack error: " + collector.error);
         return 1;
     }
+    let portability = projectpack.portability_error(path.base(options.project),
+        collector.files);
+    if portability != "" {
+        io.eprintln("pack error: " + portability);
+        return 1;
+    }
     var result = empty_pack_result();
     try {
         result = projectpack.pack_files(project.meta, collector.files);

@@ -9,8 +9,8 @@ import "std/os" as os;
 
 func project_test_command(options Options,
                           manager inout source.Manager) i32 throws os.Error {
-    return projecttest.run(projecttest.TestOptions(
+    return projecttest.run_with(projecttest.TestOptions(
         project: options.project, json: options.json, filter: options.filter,
         list_only: options.list_only, opt: options.opt, compiler: ""),
-        inout manager);
+        options.fail_if_no_tests, options.debug_info, options.output, inout manager);
 }

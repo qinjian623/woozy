@@ -32,6 +32,7 @@ pub struct Options {
     pub backend string;
     pub filter string;
     pub list_only bool;
+    pub fail_if_no_tests bool;
     pub samples usize;
     pub warmup_ms u64;
     pub measure_ms u64;
@@ -79,7 +80,7 @@ pub func arguments(args Vec[string]) Options {
         command: "", syntax: false, format_check: false, format_write: false, lock_check: false, check_lock: false, package_objects: false, source_make: false, jobs: 1, objects_only: false,
         cache_directory: "", json: false,
         path: "", paths: vec.empty[string](), project: "", output: "", opt: "", debug_info: false, target: "", backend: "",
-        filter: "", list_only: false, samples: 0, warmup_ms: 0, measure_ms: 0,
+        filter: "", list_only: false, fail_if_no_tests: false, samples: 0, warmup_ms: 0, measure_ms: 0,
         init_name: "", init_lib: false,
         depth: 0, depth_seen: false, duplicates: false, stdlib: false,
         deny_warnings: false, rules: vec.empty[string](),
@@ -271,7 +272,7 @@ pub func arguments(args Vec[string]) Options {
         return options;
     }
     if options.command == "bench" {
-        options.error = "E_DRIVER_ARGUMENT: use bench --project MANIFEST [--filter PATTERN] [--list] [--opt 0|2] [--samples N] [--warmup-ms N] [--measure-ms N] [--format json]";
+        options.error = "E_DRIVER_ARGUMENT: use bench --project MANIFEST [--filter PATTERN] [--list] [--fail-if-no-tests] [--opt 0|2] [--samples N] [--warmup-ms N] [--measure-ms N] [--format json]";
         // The benchmark defaults live in projectbench; the CLI only has to
         // reject duplicates and out-of-range values before the driver runs.
         options.samples = projectbench.DEFAULT_SAMPLES;
@@ -291,6 +292,8 @@ pub func arguments(args Vec[string]) Options {
                 options.filter = next; index += 1;
             } else if argument == "--list" && !options.list_only {
                 options.list_only = true;
+            } else if argument == "--fail-if-no-tests" && !options.fail_if_no_tests {
+                options.fail_if_no_tests = true;
             } else if argument == "--opt" && options.opt == "" &&
                       (next == "0" || next == "2") {
                 options.opt = next; index += 1;
@@ -362,11 +365,27 @@ pub func arguments(args Vec[string]) Options {
                 options.filter = next; index += 1;
             } else if argument == "--list" && options.command == "test" && !options.list_only {
                 options.list_only = true;
+            } else if argument == "--fail-if-no-tests" && options.command == "test" &&
+                      !options.fail_if_no_tests {
+                options.fail_if_no_tests = true;
+            } else if argument == "-g" && options.command == "test" && !options.debug_info {
+                options.debug_info = true;
+            } else if argument == "--out-dir" && options.command == "test" &&
+                      options.output == "" && not_flag(next) {
+                options.output = next; index += 1;
             } else if argument == "--opt" && options.command == "test" &&
                       options.opt == "" && (next == "0" || next == "2") {
                 options.opt = next; index += 1;
             } else { return options; }
             index += 1;
+        }
+        if options.output != "" && !options.debug_info {
+            options.error = "E_DRIVER_ARGUMENT: test --out-dir requires -g";
+            return options;
+        }
+        if options.list_only && options.debug_info {
+            options.error = "E_DRIVER_ARGUMENT: test --list cannot be combined with -g";
+            return options;
         }
         options.valid = options.project != "";
         return options;

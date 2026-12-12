@@ -26,6 +26,7 @@ import "app/wzcc/source" as source;
 import "app/wzcc/toolio" as toolio;
 import "std/fs" as fs;
 import "std/os" as os;
+import "std/path" as path;
 import "std/sort" as sort;
 import "std/strconv" as strconv;
 import "std/text" as text;
@@ -54,6 +55,13 @@ pub struct DiscoveredTest {
     pub func_name string;
     pub full_name string;
     pub throws_os bool;
+}
+
+struct RunSummary {
+    matched usize;
+    executed usize;
+    debug_directory string;
+    programs Vec[string];
 }
 
 struct Outcome {
@@ -362,9 +370,10 @@ pub func discover_tests(manifest_path string, filter string,
 }
 
 func build_arguments(compiler string, manifest_path string, output string,
-                     opt string) Vec[string] {
+                     opt string, debug bool) Vec[string] {
     let argv = [compiler, "build", "--project", manifest_path,
         "--out-dir", output];
+    if debug { vec.push(argv, "-g"); }
     if opt != "" {
         vec.push(argv, "--opt");
         vec.push(argv, opt);
@@ -372,18 +381,44 @@ func build_arguments(compiler string, manifest_path string, output string,
     return argv;
 }
 
-func test_suite(directory string, compiler string, opt string) Outcome {
+func test_stage(summary RunSummary, prefix string) toolio.Stage throws toolio.Error {
+    if summary.debug_directory != "" {
+        return toolio.stage(summary.debug_directory, prefix);
+    }
+    return toolio.stage("/tmp", prefix);
+}
+
+func cleanup_stage(stage toolio.Stage) {
+    if stage.preserve {
+        try { os.unlink(stage.path + "/capture"); } catch problem os.Error {}
+    }
+    toolio.cleanup(stage);
+}
+
+func keep_program(stage inout toolio.Stage, program string, summary RunSummary, json bool) {
+    if summary.debug_directory == "" { return; }
+    stage.preserve = true;
+    vec.push(summary.programs, program);
+    if !json { emit("debug program: " + program); }
+}
+
+func test_suite(directory string, compiler string, options TestOptions,
+                summary inout RunSummary) Outcome {
     try {
         let previous = os.getcwd();
         os.chdir(directory);
         defer { try { os.chdir(previous); } catch problem os.Error {} }
-        let stage = toolio.stage("/tmp", "test");
-        defer { toolio.cleanup(stage); }
+        var stage = test_stage(summary, "test");
+        defer { cleanup_stage(stage); }
         let capture = stage.path + "/capture";
         let built = toolio.run(build_arguments(compiler,
-            directory + "/lang.toml", stage.path, opt), capture);
+            directory + "/lang.toml", stage.path, options.opt,
+            summary.debug_directory != ""), capture);
         if built.exit_code != 0 { return failed_run("build_failed", built); }
-        let ran = toolio.run([stage.path + "/program"], capture);
+        let program = stage.path + "/program";
+        keep_program(inout stage, program, summary, options.json);
+        let ran = toolio.run([program], capture);
+        summary.executed += 1;
         if ran.exit_code != 0 { return failed_run("run_failed", ran); }
         return Outcome(status: "passed", exit_code: 0, output: "");
     } catch problem toolio.Error {
@@ -399,11 +434,11 @@ func test_suite(directory string, compiler string, opt string) Outcome {
 }
 
 func run_suites(options TestOptions, root string, suites Vec[string],
-                rows Vec[string]) i32 throws os.Error {
+                rows Vec[string], summary inout RunSummary) i32 throws os.Error {
     let compiler = compiler_path(options);
     var result i32 = 0;
     for suite in suites {
-        let outcome = test_suite(root + "/" + suite, compiler, options.opt);
+        let outcome = test_suite(root + "/" + suite, compiler, options, inout summary);
         if outcome.status != "passed" { result = 1; }
         if options.json {
             vec.push(rows, "{\"suite\":" + json_string(suite) + ",\"status\":" +
@@ -504,11 +539,11 @@ func fail_all(options TestOptions, rows Vec[string],
 
 func run_function_tests(options TestOptions, package_name string,
                         project_dir string, tests Vec[DiscoveredTest],
-                        rows Vec[string]) i32 throws os.Error {
+                        rows Vec[string], summary inout RunSummary) i32 throws os.Error {
     try {
         let compiler = compiler_path(options);
-        let stage = toolio.stage("/tmp", "wztest");
-        defer { toolio.cleanup(stage); }
+        var stage = test_stage(summary, "wztest");
+        defer { cleanup_stage(stage); }
         let project = stage.path + "/project";
         fs.create_dir_all(project + "/src", 0o777);
         fs.write_text(project + "/lang.toml",
@@ -516,15 +551,18 @@ func run_function_tests(options TestOptions, package_name string,
         fs.write_text(project + "/src/main.wz", harness_source(tests), 0o644);
         let capture = stage.path + "/capture";
         let built = toolio.run(build_arguments(compiler,
-            project + "/lang.toml", stage.path + "/out", options.opt), capture);
+            project + "/lang.toml", stage.path + "/out", options.opt,
+            summary.debug_directory != ""), capture);
         if built.exit_code != 0 {
             return fail_all(options, rows, tests,
                 failed_run("build_failed", built));
         }
         let program = stage.path + "/out/program";
+        keep_program(inout stage, program, summary, options.json);
         var result i32 = 0;
         for test in tests {
             let ran = toolio.run([program, test.full_name], capture);
+            summary.executed += 1;
             var outcome = Outcome(status: "passed", exit_code: ran.exit_code,
                 output: "");
             if ran.exit_code != 0 {
@@ -546,14 +584,23 @@ func run_function_tests(options TestOptions, package_name string,
     }
 }
 
+func counts(summary RunSummary) string {
+    var result = ",\"matched\":" + strconv.format_u64(u64(summary.matched)) +
+        ",\"executed\":" + strconv.format_u64(u64(summary.executed));
+    if summary.debug_directory != "" {
+        result += ",\"debug_programs\":" + quoted_array(summary.programs);
+    }
+    return result;
+}
+
 func report(options TestOptions, suites Vec[string], tests Vec[string],
-            error string, code i32) i32 {
+            summary RunSummary, error string, code i32) i32 {
     if options.json {
         var body = "{\"suites\":[" + text.join(suites, ",") + "]";
         if vec.len(tests) != 0 || options.list_only {
             body += ",\"tests\":[" + text.join(tests, ",") + "]";
         }
-        emit(body + ",\"error\":" + json_string(error) + "}");
+        emit(body + counts(summary) + ",\"error\":" + json_string(error) + "}");
     } else if error != "" {
         emit_error(error);
     }
@@ -561,12 +608,12 @@ func report(options TestOptions, suites Vec[string], tests Vec[string],
 }
 
 func list_result(options TestOptions, suites Vec[string],
-                 tests Vec[DiscoveredTest]) i32 {
+                 tests Vec[DiscoveredTest], summary RunSummary) i32 {
     if options.json {
         let names = vec.empty[string]();
         for test in tests { vec.push(names, test.full_name); }
         emit("{\"suites\":" + quoted_array(suites) + ",\"tests\":" +
-            quoted_array(names) + ",\"error\":\"\"}");
+            quoted_array(names) + counts(summary) + ",\"error\":\"\"}");
         return 0;
     }
     for suite in suites { emit("suite " + suite); }
@@ -575,6 +622,13 @@ func list_result(options TestOptions, suites Vec[string],
 }
 
 pub func run(options TestOptions, manager inout source.Manager) i32 throws os.Error {
+    return run_with(options, false, false, "", inout manager);
+}
+
+pub func run_with(options TestOptions, fail_if_no_tests bool, debug bool, output string,
+                  manager inout source.Manager) i32 throws os.Error {
+    var summary = RunSummary(matched: 0, executed: 0, debug_directory: "",
+        programs: vec.empty[string]());
     let rows = vec.empty[string]();
     let test_rows = vec.empty[string]();
     try {
@@ -585,29 +639,42 @@ pub func run(options TestOptions, manager inout source.Manager) i32 throws os.Er
             if vec.len(parent.diagnostics) != 0 {
                 message = parent.diagnostics[0].message;
             }
-            return report(options, rows, test_rows, message, 2);
+            return report(options, rows, test_rows, summary, message, 2);
         }
         let project_dir = path_dir(main);
         let suites = discover_suites(project_dir, options.filter);
         let tests = discover_tests(main, options.filter, inout manager);
-        if options.list_only { return list_result(options, suites, tests); }
-        if options.filter == "" && vec.len(suites) == 0 && vec.len(tests) == 0 {
-            return report(options, rows, test_rows,
+        summary.matched = vec.len(suites) + vec.len(tests);
+        if fail_if_no_tests && summary.matched == 0 {
+            return report(options, rows, test_rows, summary, "no matching tests or suites", 2);
+        }
+        if options.list_only { return list_result(options, suites, tests, summary); }
+        if options.filter == "" && summary.matched == 0 {
+            return report(options, rows, test_rows, summary,
                 "no test projects found under tests/<suite>/lang.toml", 2);
+        }
+        if debug {
+            summary.debug_directory = output;
+            if output == "" { summary.debug_directory = project_dir + "/build/test-debug"; }
+            else if !path.is_absolute(output) { summary.debug_directory = os.getcwd() + "/" + output; }
         }
         var result i32 = 0;
         if vec.len(suites) != 0 {
-            let failed = run_suites(options, project_dir + "/tests", suites, rows);
+            let failed = run_suites(options, project_dir + "/tests", suites, rows, inout summary);
             if failed != 0 { result = 1; }
         }
         if vec.len(tests) != 0 {
             let failed = run_function_tests(options, parent.value.package_name,
-                project_dir, tests, test_rows);
+                project_dir, tests, test_rows, inout summary);
             if failed != 0 { result = 1; }
         }
-        return report(options, rows, test_rows, "", result);
+        if !options.json {
+            emit("test: " + strconv.format_u64(u64(summary.matched)) +
+                " matched, " + strconv.format_u64(u64(summary.executed)) + " executed");
+        }
+        return report(options, rows, test_rows, summary, "", result);
     } catch problem os.Error {
-        return report(options, rows, test_rows, "project test: " + os_text(problem), 2);
+        return report(options, rows, test_rows, summary, "project test: " + os_text(problem), 2);
     }
 }
 

@@ -129,8 +129,21 @@ func lock_error(options Options, sources Vec[model.Source], problem dependencylo
                 "lang.lock cannot pin native libraries", model.FailureKind.Unsupported);
     }
 }
+func run_project_tests(options Options, manager inout source.Manager) i32 throws os.Error {
+    if options.command == "test" { return project_test_command(options, inout manager); }
+    return project_bench_command(options, inout manager);
+}
+
 func project_command(input Options, manager inout source.Manager) i32 throws os.Error {
     var options = input;
+    // The generated harness has its own manifest and no lang.lock. Check the
+    // user's project first, before discovery or execution of any suite.
+    let testing = options.command == "test" || options.command == "bench";
+    if testing {
+        try { options.lock_check = dependencylock.present(options.project); }
+        catch problem dependencylock.Error { return lock_error(options, manager.snapshots, problem); }
+        if !options.lock_check { return run_project_tests(options, inout manager); }
+    }
     try {
         let library = option.Option[string].Some(resources.standard_library());
         let project_options = model.ProjectOptions(manifest: options.project,
@@ -153,6 +166,7 @@ func project_command(input Options, manager inout source.Manager) i32 throws os.
             if options.command == "lock" && !options.lock_check { dependencylock.update(snapshot, manager); }
             else { dependencylock.check(snapshot, manager, options.lock_check); }
         } catch problem dependencylock.Error { return lock_error(options, manager.snapshots, problem); }
+        if testing { return run_project_tests(options, inout manager); }
         if options.command == "lock" {
             return finish(options, manager.snapshots, loaded.state, loaded.failure, true, loaded.diagnostics);
         }

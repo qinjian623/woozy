@@ -311,6 +311,13 @@ func execution_checks(state inout Checks, root string,
         filter: "missing", list_only: false, opt: "0", compiler: compiler);
     check(inout state, "execution filter no match exit 0",
         projecttest.run(none, inout manager) == 0);
+    check(inout state, "strict filter no match exit 2",
+        projecttest.run_with(none, true, false, "", inout manager) == 2);
+    check(inout state, "debug test exit 0",
+        projecttest.run_with(passing, true, true, root + "/debug", inout manager) == 0);
+    let outputs = fs.read_dir(root + "/debug");
+    check(inout state, "debug program retained", vec.len(outputs) == 1 &&
+        fs.exists(root + "/debug/" + fs.name_text(outputs[0]) + "/out/program"));
 }
 
 func main() i32 throws os.Error {
