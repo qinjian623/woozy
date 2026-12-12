@@ -1,0 +1,145 @@
+// A loopback reverse proxy for the reservation API. The command line fixes
+// the upstream. Neither the request target nor any header can select it.
+package app;
+
+import "std/async" as tasks;
+import "std/http" as http;
+import "std/http_server" as server;
+import "std/io" as io;
+import "std/net" as net;
+import "std/os" as os;
+import "std/process" as process;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+func response_headers(headers Vec[http.Header]) Vec[http.Header] throws http.Error {
+    let result = vec.empty[http.Header]();
+    let connection = http.header_text_values(headers, "Connection");
+    for header in headers {
+        let name = text.ascii_lower(header.name);
+        if name != "content-type" && name != "location" && name != "allow" { continue; }
+        var local = false;
+        for value in connection {
+            for token in text.split(value, ",") {
+                if text.ascii_lower(text.trim(token)) == name { local = true; }
+            }
+        }
+        if !local { vec.push(result, header); }
+    }
+    return result;
+}
+
+// Each request gets a fresh nonblocking socket. Connection: close gives the
+// bounded response buffer an unambiguous end even for a close-delimited body.
+async func exchange(port u16, request http.Request) http.Response throws http.Error {
+    let host = "127.0.0.1:" + strconv.format_i64(i64(port));
+    let outgoing = http.encode_request(http.Request(
+        method:request.method, target:request.target, version:"HTTP/1.1",
+        headers:[http.text_header("Host", host), http.text_header("Connection", "close")],
+        body:request.body, trailers:vec.empty[http.Header]()));
+    let incoming = vec.empty[u8]();
+    try {
+        let socket = net.socket(net.AF_INET, net.SOCK_STREAM | net.SOCK_NONBLOCK | net.SOCK_CLOEXEC, 0);
+        defer { try { net.close(socket); } catch error os.Error {} }
+        var connecting = false;
+        try { net.connect(socket, net.ip("127.0.0.1", port)); }
+        catch error os.Error {
+            switch error {
+                case os.Error.System(code, n): {
+                    if code != 115 { throw error; }
+                    connecting = true;
+                }
+                case os.Error.Interrupted(code, n): connecting = true;
+                default: throw error;
+            }
+        }
+        if connecting {
+            await tasks.writable(net.fd(socket));
+            let code = net.getsockopt_int(socket, net.SOL_SOCKET, net.SO_ERROR);
+            if code != 0 { throw os.Error.System(code, 0); }
+        }
+
+        var sent usize = 0;
+        for sent < vec.len(outgoing) {
+            var wait = false;
+            try {
+                net.send_all(socket, outgoing[sent:], 0);
+                break;
+            } catch error os.Error {
+                switch error {
+                    case os.Error.WouldBlock(code, n): {
+                        sent += n;
+                        wait = true;
+                    }
+                    default: throw error;
+                }
+            }
+            if wait { await tasks.writable(net.fd(socket)); }
+        }
+
+        let chunk = vec.make[u8](4096, 0);
+        for true {
+            var wait = false;
+            try {
+                let count = net.recv(socket, chunk, vec.len(chunk), 0);
+                if count == 0 { break; }
+                if vec.len(incoming) + count > 73728 { throw http.Error.BodyTooLarge; }
+                vec.extend(incoming, chunk[0:count]);
+            } catch error os.Error {
+                switch error {
+                    case os.Error.WouldBlock(code, n): wait = true;
+                    case os.Error.Interrupted(code, n): continue;
+                    default: throw error;
+                }
+            }
+            if wait { await tasks.readable(net.fd(socket)); }
+        }
+    } catch error os.Error {
+        throw http.Error.Io(error);
+    }
+    let response = http.parse_response_limited(incoming, request.method, http.limits(8192, 65536, 48));
+    if response.status < 200 { throw http.Error.InvalidStatus; }
+    return http.Response(version:"HTTP/1.1", status:response.status,
+        reason:response.reason, headers:response_headers(response.headers),
+        body:response.body, trailers:vec.empty[http.Header]());
+}
+
+async func forward(port u16, request http.Request) http.Response throws http.Error {
+    if request.target != "/reservations" && !text.starts_with(request.target, "/reservations/") {
+        return server.text_response(404, "not found");
+    }
+    if request.method != "GET" && request.method != "POST" && request.method != "DELETE" {
+        let response = server.text_response(405, "method not allowed");
+        vec.push(response.headers, http.text_header("Allow", "GET, POST, DELETE"));
+        return response;
+    }
+    let outcome = await tasks.timeout(exchange(port, request), 2000);
+    switch outcome {
+        case tasks.TimeoutOutcome.Completed(response): return response;
+        case tasks.TimeoutOutcome.Failed(error): return server.text_response(502, "bad gateway");
+        case tasks.TimeoutOutcome.TimedOut: return server.text_response(504, "gateway timeout");
+    }
+}
+
+async func main() i32 throws os.Error {
+    let args = process.args();
+    if vec.len(args) != 2 { return 2; }
+    var port u16 = 0;
+    try {
+        let value = strconv.parse_u64(args[1]);
+        if value == 0 || value > 65535 { return 2; }
+        port = u16(value);
+    } catch error strconv.Error { return 2; }
+    let backend = port;
+    var config = server.default_config();
+    config.limits = http.limits(8192, 64, 48);
+    let listener = server.listen_async_with(net.ip("127.0.0.1", 0),
+        func(request http.Request) Task[http.Response, http.Error] {
+            return forward(backend, request);
+        }, config);
+    let local = server.local_address(listener);
+    io.println("LISTENING 127.0.0.1 " + strconv.format_i64(i64(local.port)));
+    await server.serve(listener);
+    return 0;
+}

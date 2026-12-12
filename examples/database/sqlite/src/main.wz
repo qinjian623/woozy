@@ -1,0 +1,37 @@
+package app;
+import "db/sqlite" as sql;
+
+const ROW i32 = 100;
+const DONE i32 = 101;
+
+func insert(db sql.Connection, value i32) bool {
+    let stmt = sql.insert_statement(db);
+    if sql.bind(stmt, value) != 0 { return false; }
+    return sql.step(stmt) == DONE;
+}
+
+func count(db sql.Connection, value i32) i32 {
+    let stmt = sql.count_statement(db);
+    if sql.bind(stmt, value) != 0 || sql.step(stmt) != ROW { return -1; }
+    let rows = sql.column_int(stmt, 0);
+    if sql.step(stmt) != DONE { return -1; }
+    return rows;
+}
+
+func exercise() i32 {
+    let db = sql.open_memory();
+    if sql.initialize(db) != 0 || sql.begin(db) != 0 { return 1; }
+    if !insert(db, 42) { return 2; }
+    if insert(db, 42) { return 7; }
+    if count(db, 42) != 1 || count(db, 7) != 0 { return 3; }
+    if sql.rollback(db) != 0 { return 4; }
+    if count(db, 42) != 0 { return 5; }
+    return 0;
+}
+
+func main() i32 {
+    let status = exercise();
+    if status != 0 { return status; }
+    if sql.close_result() != 0 { return 6; }
+    return 0;
+}

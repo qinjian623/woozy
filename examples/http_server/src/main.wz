@@ -2,17 +2,19 @@
 //
 //   woozyc build --project examples/http_server/lang.toml --backend native \
 //     --opt 2 --out-dir build/http-server
-//   build/http-server/program [HOST] [PORT]
+//   build/http-server/program [HOST] [PORT] [FILE ...]
 //
 // Defaults: 127.0.0.1:8080. Port 0 lets the kernel choose and the program
 // prints the actual port on the LISTENING line.
 package app;
 
+import "std/fs" as fs;
 import "std/http" as http;
 import "std/http_server" as server;
 import "std/io" as io;
 import "std/net" as net;
 import "std/os" as os;
+import "std/path" as path;
 import "std/process" as process;
 import "std/strconv" as strconv;
 import "std/text" as text;
@@ -40,6 +42,43 @@ func route(request http.Request) http.Response throws http.Error {
             trailers:vec.empty[http.Header]());
     }
     return server.text_response(404,"not found\n");
+}
+
+struct Asset {
+    target string;
+    body Vec[u8];
+}
+
+// Read only files named by the operator, before starting the event loop.
+// The handler compares complete URLs and never opens a client-supplied path.
+func with_assets(args Vec[string]) (func(http.Request) http.Response throws http.Error) throws os.Error {
+    let assets = vec.empty[Asset]();
+    var remaining i64 = 16777216;
+    for var i usize = 3; i < vec.len(args); i += 1 {
+        let target = "/files/" + path.base(args[i]);
+        for asset in assets {
+            if asset.target == target { throw os.Error.System(17,0); }
+        }
+        let info = os.lstat(args[i]);
+        if !fs.is_file(info) || info.size < 0 || info.size > remaining {
+            throw os.Error.System(22,0);
+        }
+        let data = fs.read_file(args[i]);
+        if i64(vec.len(data)) != info.size { throw os.Error.System(5,0); }
+        remaining -= info.size;
+        vec.push(assets,Asset(target:target,body:data));
+    }
+    return func(request http.Request) http.Response throws http.Error {
+        for asset in assets {
+            if request.target == asset.target && request.method == "GET" {
+                return http.Response(
+                    version:"HTTP/1.1", status:200, reason:text.bytes("OK"),
+                    headers:[http.text_header("Content-Type","application/octet-stream")],
+                    body:asset.body, trailers:vec.empty[http.Header]());
+            }
+        }
+        return route(request);
+    };
 }
 
 func parse_port(value string) u16 throws os.Error {
@@ -77,7 +116,7 @@ async func main() i32 throws os.Error {
     config.idle_timeout_ms = 60000;
     config.write_timeout_ms = 30000;
 
-    let listener = server.listen_with(address,route,config);
+    let listener = server.listen_with(address,with_assets(arguments),config);
     let local = server.local_address(listener);
     io.println("LISTENING "+host+" "+strconv.format_i64(i64(local.port)));
     await server.serve(listener);

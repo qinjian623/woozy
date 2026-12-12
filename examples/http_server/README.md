@@ -14,7 +14,7 @@ woozyc build --project examples/http_server/lang.toml --backend native \
 build/http-server/program 127.0.0.1 8080
 ```
 
-The program accepts `[HOST] [PORT]` and defaults to `127.0.0.1:8080`. `HOST` is
+The program accepts `[HOST] [PORT] [FILE ...]` and defaults to `127.0.0.1:8080`. `HOST` is
 a numeric IPv4/IPv6 literal (or `0.0.0.0` / `::`); DNS names are not resolved.
 Port `0` lets the kernel choose; the program prints the actual port:
 
@@ -22,10 +22,18 @@ Port `0` lets the kernel choose; the program prints the actual port:
 LISTENING 127.0.0.1 44677
 ```
 
+Optional files are loaded once at startup. For example,
+`build/http-server/program 127.0.0.1 8080 ./report.csv` serves the bytes at
+`/files/report.csv`. Use trusted regular files with distinct, URL-safe names
+and at most 16 MiB in total. Keep the files unchanged during startup. The server
+rejects duplicate names and final symlinks. It does not resolve request targets
+as filesystem paths or reload content until restart.
+
 ## Routes
 
 | Route | Method | Result |
 | --- | --- | --- |
+| `/files/NAME` | GET | bytes of a preloaded file |
 | `/` | any | `Woozy HTTP server\n` |
 | `/hello` | any | `hello world` |
 | `/health` | any | `ok` |
@@ -76,3 +84,21 @@ gate.
   connections. `stdlib/http_server/README.md` documents the exact lifecycle.
 - The server caps request bodies with `http.Limits` and exposes counters
   through `stats`.
+
+## Long-running check on Linux
+
+Run this from the repository root with a new output filename.
+
+```sh
+python3 examples/http_server/soak.py build/http-server/program \
+  --seconds 259200 --sample 60 --out build/http-72h.jsonl
+```
+
+The monitor starts one process on a loopback port, checks keep-alive requests,
+binary echo and short connections, and disconnects during a partial request.
+Each sample contains the cumulative request count, interval p99 and maximum
+latency, RSS, thread and descriptor counts. By default, more than 128 MiB of
+RSS growth, 16 extra descriptors, any unexpected response, or an early exit
+fails the run. These are configurable test budgets. A checkpoint marks each
+complete day. Only a final `passed` record means the requested duration ran.
+This uses a modest request rate. Use `bench.py` for throughput measurements.

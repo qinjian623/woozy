@@ -4,6 +4,10 @@ Woozy 程序可以按声明的 C 签名调用目标平台的 C 库。Linux x86_6
 
 构建环境见 [构建说明](../development/docs/BUILD.md)，编译器实现和开发协作见 [开发资料](../development/README.md)。
 
+自举编译器支持普通 `build` 和 `build --source-make`。分包时，每个调用 C 函数的源码包会生成独立的包装函数，多个包可以导入同一个库。C 绑定项目暂不复用分包对象缓存。`--package-objects` 仍不接受 C 绑定。
+
+[数据库示例](../examples/database/README.md)演示了 SQLite 和 PostgreSQL 的连接、查询、事务和资源释放。
+
 ## 1 一个完整的最小项目
 
 假设 C 库已经安装成 `libwz_cadd.a`（或 `.so`），只做 `i32` 加法：

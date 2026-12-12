@@ -1,0 +1,21 @@
+package app;
+import "db/postgres" as pg;
+
+const CONNECTION_OK i32 = 0;
+const TUPLES_OK i32 = 2;
+
+func main() i32 {
+    if pg.version() <= 0 { return 10; }
+    let db = pg.connect_local();
+    if pg.status(db) != CONNECTION_OK { return 11; }
+    let rows = pg.add(db, 19, 23);
+    if pg.result_status(rows) != TUPLES_OK { return 12; }
+    if pg.row_count(rows) != 1 || pg.column_count(rows) != 1 { return 13; }
+    if pg.length(rows, 0, 0) != 2 { return 14; }
+    let value = pg.value(rows, 0, 0);
+    // libpq returns "42" as two borrowed bytes owned by rows.
+    unsafe {
+        if value[0] != 52 || value[1] != 50 { return 15; }
+    }
+    return 0;
+}

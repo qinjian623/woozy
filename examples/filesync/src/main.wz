@@ -1,0 +1,210 @@
+package app;
+
+import "std/fs" as fs;
+import "std/io" as io;
+import "std/option" as option;
+import "std/os" as os;
+import "std/process" as process;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const CHUNK usize = 65536;
+
+func read_chunk(file os.File, buffer Vec[u8], limit usize) usize throws os.Error {
+    for true {
+        try { return os.read(file,buffer,limit); }
+        catch error os.Error {
+            switch error {
+                case os.Error.Interrupted(code,completed): continue;
+                default: throw error;
+            }
+        }
+    }
+    return 0;
+}
+
+// A final nonempty record counts as a line even without a terminating LF.
+func stats(input os.File) throws os.Error {
+    let buffer = vec.make[u8](CHUNK,0);
+    var bytes u64 = 0;
+    var lines u64 = 0;
+    var width u64 = 0;
+    var longest u64 = 0;
+    var zeros u64 = 0;
+    for true {
+        let count = read_chunk(input,buffer,CHUNK);
+        if count == 0 { break; }
+        bytes += u64(count);
+        for var i usize = 0; i < count; i += 1 {
+            let byte = buffer[i];
+            if byte == 10 {
+                lines += 1;
+                if width > longest { longest = width; }
+                width = 0;
+            } else {
+                width += 1;
+                if byte == 0 { zeros += 1; }
+            }
+        }
+    }
+    if width > 0 { lines += 1; }
+    if width > longest { longest = width; }
+    io.println("bytes="+strconv.format_u64(bytes)+" lines="+strconv.format_u64(lines)
+        +" max_line_bytes="+strconv.format_u64(longest)+" nul="+strconv.format_u64(zeros));
+}
+
+func same_bytes(left os.File, right os.File) bool throws os.Error {
+    let a = vec.make[u8](CHUNK,0);
+    let b = vec.make[u8](CHUNK,0);
+    for true {
+        let count = read_chunk(left,a,CHUNK);
+        if count == 0 { return read_chunk(right,b,1) == 0; }
+        // Two reads of regular files need not end at the same byte.
+        var offset usize = 0;
+        for offset < count {
+            let n = read_chunk(right,b,count-offset);
+            if n == 0 { return false; }
+            for var i usize = 0; i < n; i += 1 {
+                if a[offset+i] != b[i] { return false; }
+            }
+            offset += n;
+        }
+    }
+    return true;
+}
+
+func existing(name string) option.Option[os.FileInfo] throws os.Error {
+    try { return option.Option[os.FileInfo].Some(os.lstat(name)); }
+    catch error os.Error {
+        switch error {
+            case os.Error.System(code,completed): {
+                if code == 2 { return option.Option[os.FileInfo].None; }
+                throw error;
+            }
+            default: throw error;
+        }
+    }
+}
+
+func unchanged(name string, before os.FileInfo) bool throws os.Error {
+    let after = os.lstat(name);
+    return before.device == after.device && before.inode == after.inode
+        && before.size == after.size && before.changed.seconds == after.changed.seconds
+        && before.changed.nanoseconds == after.changed.nanoseconds;
+}
+
+func parent(name string) string {
+    switch text.find_last(name,"/") {
+        case option.Option.Some(i): return name[:i+1];
+        case option.Option.None: return ".";
+    }
+}
+
+func input_file(name string) os.File throws os.Error {
+    return os.open(name,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK,0);
+}
+
+func sync_file(source string, target string, replace bool) i32 throws os.Error {
+    let original = os.lstat(source);
+    if !fs.is_file(original) {
+        io.eprintln("expected a regular file: "+source);
+        return 1;
+    }
+    let input = input_file(source);
+    defer { try { os.close(input); } catch error os.Error {} }
+    let previous = existing(target);
+    switch previous {
+        case option.Option.Some(info): {
+            if !fs.is_file(info) {
+                io.eprintln("refusing non-regular target: "+target);
+                return 1;
+            }
+            if original.size == info.size {
+                let other = input_file(target);
+                defer { try { os.close(other); } catch error os.Error {} }
+                if same_bytes(input,other) && unchanged(source,original) && unchanged(target,info) {
+                    io.println("unchanged "+target);
+                    return 0;
+                }
+                os.lseek(input,0,os.SEEK_SET);
+            }
+            if !replace {
+                io.eprintln("conflict: "+target+" differs (use --replace to overwrite)");
+                return 1;
+            }
+        }
+        case option.Option.None: {}
+    }
+
+    let temp = fs.create_temp(parent(target),".filesync");
+    var closed = false;
+    var renamed = false;
+    defer {
+        if !closed { try { os.close(temp.file); } catch error os.Error {} }
+        if !renamed { try { os.unlink(temp.path); } catch error os.Error {} }
+    }
+    let buffer = vec.make[u8](CHUNK,0);
+    for true {
+        let count = read_chunk(input,buffer,CHUNK);
+        if count == 0 { break; }
+        if count == CHUNK { os.write_all(temp.file,buffer); }
+        else { os.write_all(temp.file,buffer[:count]); }
+    }
+    os.fsync(temp.file);
+    closed = true;
+    os.close(temp.file);
+    if !unchanged(source,original) {
+        io.eprintln("source changed during copy: "+source);
+        return 1;
+    }
+    switch previous {
+        case option.Option.None: {
+            // A concurrent creator wins. Never clobber the new file.
+            os.link(temp.path,target);
+            io.println("created "+target);
+        }
+        case option.Option.Some(info): {
+            if !unchanged(target,info) {
+                io.eprintln("target changed during copy: "+target);
+                return 1;
+            }
+            os.rename(temp.path,target);
+            renamed = true;
+            io.println("replaced "+target);
+        }
+    }
+    return 0;
+}
+
+func main() i32 throws os.Error {
+    let args = process.args();
+    let n = vec.len(args);
+    try {
+        if n == 3 && args[1] == "stats" {
+            if args[2] == "-" { stats(os.stdin()); return 0; }
+            if !fs.is_file(os.lstat(args[2])) {
+                io.eprintln("expected a regular file: "+args[2]);
+                return 1;
+            }
+            let file = input_file(args[2]);
+            defer { try { os.close(file); } catch error os.Error {} }
+            stats(file);
+            return 0;
+        }
+        if n == 4 && args[1] == "sync" && args[2] != "--replace" {
+            return sync_file(args[2],args[3],false);
+        }
+        if n == 5 && args[1] == "sync" && args[2] == "--replace" {
+            return sync_file(args[3],args[4],true);
+        }
+    } catch error os.Error {
+        switch error {
+            case os.Error.System(code,completed): io.eprintln("filesync: errno "+strconv.format_i64(i64(code)));
+            default: io.eprintln("filesync: I/O failed");
+        }
+        return 1;
+    }
+    io.eprintln("usage: filesync sync [--replace] SOURCE DEST | filesync stats FILE|-");
+    return 2;
+}

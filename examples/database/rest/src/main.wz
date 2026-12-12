@@ -1,0 +1,103 @@
+package app;
+
+import "db/sqlite" as sql;
+import "std/http" as http;
+import "std/http_server" as server;
+import "std/io" as io;
+import "std/net" as net;
+import "std/os" as os;
+import "std/strconv" as strconv;
+import "std/text" as text;
+import "std/vec" as vec;
+
+const PREFIX string = "/reservations/";
+const ROW i32 = 100;
+const DONE i32 = 101;
+const CONSTRAINT i32 = 19;
+
+func parse_id(value string) i32 {
+    try {
+        let n = strconv.parse_i64(value);
+        if n > 0 && n <= 2147483647 && strconv.format_i64(n) == value {
+            return i32(n);
+        }
+    } catch error strconv.Error {}
+    return 0;
+}
+
+func json(status i32, body string) http.Response {
+    let response = server.text_response(status, body);
+    vec.push(response.headers, http.text_header("Content-Type", "application/json"));
+    return response;
+}
+
+func database_error(code i32) http.Response {
+    if code == 5 || code == 6 { return json(503, "{\"error\":\"busy\"}"); }
+    return json(500, "{\"error\":\"database\"}");
+}
+
+func change(stmt sql.Statement, id i32) i32 {
+    let code = sql.bind(stmt, id);
+    if code != 0 { return code; }
+    return sql.step(stmt);
+}
+
+func route(request http.Request) http.Response throws http.Error {
+    let collection = request.target == "/reservations";
+    if !collection && !text.starts_with(request.target, PREFIX) {
+        return json(404, "{\"error\":\"route\"}");
+    }
+    if (collection && request.method != "POST") ||
+       (!collection && request.method != "GET" && request.method != "DELETE") {
+        let response = json(405, "{\"error\":\"method\"}");
+        var allowed = "GET, DELETE";
+        if collection { allowed = "POST"; }
+        vec.push(response.headers, http.text_header("Allow", allowed));
+        return response;
+    }
+
+    var id i32 = 0;
+    if collection {
+        try { id = parse_id(text.from_bytes(request.body)); }
+        catch error text.Error {}
+    } else {
+        id = parse_id(request.target[text.len(PREFIX):]);
+    }
+    if id == 0 { return json(400, "{\"error\":\"id\"}"); }
+    let key = strconv.format_i64(i64(id));
+    let body = "{\"id\":" + key + "}";
+
+    // The handler owns the connection and all its prepared statements.
+    let db = sql.open_store();
+    let ready = sql.initialize(db);
+    if ready != 0 { return database_error(ready); }
+    if collection {
+        let code = change(sql.insert_statement(db), id);
+        if code == CONSTRAINT { return json(409, "{\"error\":\"reserved\"}"); }
+        if code != DONE { return database_error(code); }
+        let response = json(201, body);
+        vec.push(response.headers, http.text_header("Location", PREFIX + key));
+        return response;
+    }
+    if request.method == "DELETE" {
+        let code = change(sql.delete_statement(db), id);
+        if code != DONE { return database_error(code); }
+        if sql.changes(db) == 1 { return server.text_response(204, ""); }
+    } else {
+        let stmt = sql.count_statement(db);
+        let code = change(stmt, id);
+        if code != ROW { return database_error(code); }
+        if sql.column_int(stmt, 0) == 1 { return json(200, body); }
+    }
+    return json(404, "{\"error\":\"missing\"}");
+}
+
+async func main() i32 throws os.Error {
+    var config = server.default_config();
+    config.limits = http.limits(8192, 64, 48);
+    let listener = server.listen_with(net.ip("127.0.0.1", 0), route, config);
+    let port = server.local_address(listener).port;
+    io.println("LISTENING 127.0.0.1 " + strconv.format_i64(i64(port)));
+    await server.serve(listener);
+    return 0;
+}

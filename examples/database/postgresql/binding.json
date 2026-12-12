@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "contract": "compiler-dev/1",
+  "abi": "c",
+  "target": "x86_64-linux-gnu",
+  "requires_hosted": true,
+  "modules": [
+    {"logical_path": "db/postgres", "provider": "native_library", "library": ""}
+  ],
+  "types": [
+    {"id": "db.Connection", "module": "db/postgres", "name": "Connection", "kind": "resource", "release_symbol": "PQfinish"},
+    {"id": "db.Rows", "module": "db/postgres", "name": "Rows", "kind": "resource", "release_symbol": "PQclear"}
+  ],
+  "callables": [
+    {"id": "db.version", "module": "db/postgres", "name": "version", "symbol": "PQlibVersion",
+     "parameters": [],
+     "result": {"type": "i32", "ownership": "value"}},
+    {"id": "db.connect_local", "module": "db/postgres", "name": "connect_local", "symbol": "example_connect",
+     "parameters": [],
+     "result": {"type": "db.Connection", "ownership": "owned", "release_symbol": "PQfinish"}},
+    {"id": "db.status", "module": "db/postgres", "name": "status", "symbol": "PQstatus",
+     "parameters": [{"name": "db", "type": "db.Connection"}],
+     "result": {"type": "i32", "ownership": "value"}},
+    {"id": "db.add", "module": "db/postgres", "name": "add", "symbol": "example_add",
+     "parameters": [{"name": "db", "type": "db.Connection"}, {"name": "a", "type": "i32"}, {"name": "b", "type": "i32"}],
+     "result": {"type": "db.Rows", "ownership": "owned", "release_symbol": "PQclear"}},
+    {"id": "db.result_status", "module": "db/postgres", "name": "result_status", "symbol": "PQresultStatus",
+     "parameters": [{"name": "rows", "type": "db.Rows"}],
+     "result": {"type": "i32", "ownership": "value"}},
+    {"id": "db.row_count", "module": "db/postgres", "name": "row_count", "symbol": "PQntuples",
+     "parameters": [{"name": "rows", "type": "db.Rows"}],
+     "result": {"type": "i32", "ownership": "value"}},
+    {"id": "db.column_count", "module": "db/postgres", "name": "column_count", "symbol": "PQnfields",
+     "parameters": [{"name": "rows", "type": "db.Rows"}],
+     "result": {"type": "i32", "ownership": "value"}},
+    {"id": "db.length", "module": "db/postgres", "name": "length", "symbol": "PQgetlength",
+     "parameters": [{"name": "rows", "type": "db.Rows"}, {"name": "row", "type": "i32"}, {"name": "column", "type": "i32"}],
+     "result": {"type": "i32", "ownership": "value"}},
+    {"id": "db.value", "module": "db/postgres", "name": "value", "symbol": "PQgetvalue",
+     "parameters": [{"name": "rows", "type": "db.Rows"}, {"name": "row", "type": "i32"}, {"name": "column", "type": "i32"}],
+     "result": {"type": "Ptr[u8]", "ownership": "borrowed"}}
+  ]
+}
