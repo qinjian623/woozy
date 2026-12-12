@@ -51,15 +51,103 @@ woozyc fmt [--check] FILE
 ```sh
 woozyc test --project lang.toml
 woozyc test --project lang.toml --format json
+woozyc test --project lang.toml --filter test_greet --fail-if-no-tests
+woozyc test --project lang.toml --filter test_greet -g --out-dir build/debug
+woozyc bench --project lang.toml --filter bench_parse --fail-if-no-tests
 woozyc lock --project lang.toml
 woozyc lock --project lang.toml --check
 ```
 
-项目测试按名称排序，发现清单目录下的 `tests/<suite>/lang.toml`。每套测试都是带 `main` 的独立原生项目。编译结果放在临时目录，测试程序的工作目录为该套件目录。全部通过返回 0，套件构建或运行失败返回 1，清单无法读取或没有套件等发现错误返回 2。JSON 报告包含套件名、状态、退出码和失败时的合并输出。
+项目测试会查找两类入口。清单目录下的 `tests/<suite>/lang.toml` 是带 `main` 的独立项目，运行时的工作目录是套件目录。源码树里的顶层 `pub func test_*()` 由同一个测试程序逐个启动进程执行。函数须返回 `Unit`，可以省略返回类型，可以声明 `throws os.Error`，其中 `os` 可以是 `std/os` 的导入别名。含参数、泛型或 `async` 的函数不参与发现。基准函数使用相同的签名限制和 `bench_*` 前缀。
+
+`--list` 只列出名称。`--filter` 按套件名或函数全名的子串筛选，默认允许筛选结果为空。自动化测试可加 `--fail-if-no-tests`，让 `test` 和 `bench` 在没有匹配项时返回 2，列举模式也适用。JSON 中 `matched` 是匹配数，`executed` 是实际执行数，包括运行失败的项。每个套件算一项，列举和编译失败不计入执行数。测试全部通过返回 0，编译或运行失败返回 1，发现错误返回 2。
+
+`test -g` 为测试程序生成调试信息，保留程序和生成的源码，默认放在项目的 `build/test-debug/`，也可用 `--out-dir` 指定其他目录。每次创建独立子目录，终端会打印程序路径，JSON 在 `debug_programs` 中列出路径。调试函数测试时，把测试全名作为程序的第一个参数，例如 `gdb --args /path/to/program demo::test_greet`。套件程序无需额外参数。调试结束后可删除对应子目录。普通测试仍自动清理临时目录。
 
 `lock` 在项目清单旁原子写入 `lang.lock`，保存声明的本地依赖位置和编译器实际加载的传递依赖文件及清单的 SHA-256。路径以清单目录为基准。项目自身源文件不记入锁中，导入新的依赖模块会改变已加载的文件集合。工具链自带的标准库也不记入此锁。
 
-有锁时，`check` 和 `build` 会对本次加载的源码快照进行校验。旧项目没有锁时仍可正常工作，`lock --check` 则要求锁存在。应检查锁文件差异后再提交。当前仅锁定本地 Woozy 源码依赖，遇到原生 C 库依赖时会明确报错。
+项目已有 `lang.lock` 时，`check`、`build`、`test` 和 `bench` 都会检查该锁。`test` 和 `bench` 在列举、生成临时项目和运行套件之前检查原项目的依赖。旧项目没有锁时仍可正常工作，`lock --check` 则要求锁存在。应检查锁文件差异后再提交。当前仅锁定本地 Woozy 源码依赖，遇到原生 C 库依赖时会明确报错。
+
+### 项目测试报告与失败重跑
+
+仓库中的 [tools/woozy_test.py](../../tools/woozy_test.py) 直接运行 `woozyc test`。它适用于用户项目的函数测试和独立测试套件。编译器仓库的 CTest 仍使用自己的报告。
+
+```sh
+python3 tools/woozy_test.py --project lang.toml --out-dir build/tests-1
+python3 tools/woozy_test.py --project lang.toml --out-dir build/tests-2 \
+  --rerun-failed build/tests-1/results.json
+```
+
+首次运行可用 `--filter` 按子串筛选。脚本先调用 `test --list --format json`，再核对实际结果中的名称、退出码、匹配数和执行数。旧版 JSON 缺少两个计数时，按逐项结果计算。每次使用新目录，写入 `results.json` 和 `junit.xml`。运行失败记为 JUnit 的 `failure`，编译或 I/O 失败记为 `error`。退出码 0 表示所选项全部通过，1 表示有失败，2 表示无法完成检查。空结果也返回 2。
+
+重跑要求清单绝对路径与前一次相同，默认沿用前一次的 `--opt`。脚本按失败项全名筛选。由于编译器按子串匹配，脚本会预先检查每个筛选词，合并可以一起运行的失败项。如果找不到之前的失败项、会额外执行其他测试、会重复执行某项，或上一次没有失败项，脚本会在运行测试前报错。此时可以去掉 `--rerun-failed` 重新运行整个项目。重跑报告只包含本次选择的项。
+
+### 生成可离线移交的依赖副本
+
+源码仓库附带独立工具 `tools/vendor.py`，需要 Python 3.11 及以上版本和自举版 `woozyc`。日常编译不调用该脚本。
+
+```sh
+python3 tools/vendor.py --project /work/app/lang.toml --out-dir /tmp/app-offline \
+  --compiler /path/to/woozyc --verify-pack --test
+python3 tools/vendor.py --workspace /work --out-dir /tmp/all-offline \
+  --compiler /path/to/woozyc
+```
+
+输出目录必须不存在，父目录须已存在，位置须在所有输入项目之外。工作区模式选取工作区下一层含 `lang.toml` 的非隐藏目录，每个项目生成独立副本。脚本递归查找本地源码依赖，把清单和非隐藏的 `.wz` 源文件复制到新目录，统一使用 `src/` 存放源码，依赖放在 `vendor/<包名>/`，保留主项目的 `tests/<套件>/`。清单按新的相对路径重写，同一目录的多个别名共用一份源码。不同目录声明同一个依赖包名、循环引用、版本不符或源码树中存在符号链接都会报错。当前不复制原生库、数据文件和其他运行资源。需要这些资源的工程须另外准备。
+
+脚本不改原项目，会按当前源码为新副本及测试套件生成 `lang.lock`，再执行 `lock --check` 和 `check`。若要确认原项目依赖没有变化，复制前先在原项目执行 `woozyc lock --project lang.toml --check`。`--test` 会运行所选项目的测试，只用于可信项目。`--verify-pack` 会打包新副本并执行 `verify`，再解压到空目录重复检查和可选的测试。临时压缩包会自动删除。
+
+除普通 `kind = "source"` 外，脚本也可从 Git 提交或 Woozy 发布包读取源码。额外的 `kind`、`url` 和依赖 `version` 字段只由该脚本解析。可以在单独的输入项目里使用，编译器读取副本里的普通源码依赖。以下两项使用本地输入。
+
+```toml
+[dependencies.geometry]
+kind = "git"
+path = "../geometry-checkout"
+commit = "填写完整的本地 Git 提交 ID"
+version = "1.2.0"
+
+[dependencies.strings]
+kind = "archive"
+path = "../strings.tar.gz"
+sha256 = "填写 woozyc pack 输出的 64 位十六进制 SHA-256"
+```
+
+Git 输入采用完整的 40 或 64 位十六进制提交 ID，忽略工作树未提交的修改。压缩包须由 `woozyc pack` 生成，脚本比对 SHA-256 后再调用 `woozyc verify`。两种输入都要求包根目录有 `lang.toml`，内部依赖只能通过相对路径指向同一包内的源码。压缩包、Git 下载产生的单个文件和 Git 导出的 tar 各限 64 MiB。解包最多 8192 个条目，文件内容合计最多 64 MiB。副本的 `vendor/sources.json` 记录提交或摘要，以及使用过的下载地址。
+
+默认离线。只有指定 `--fetch` 时，脚本才会访问清单中写明的公开 HTTPS 地址。下例中的保留域名和占位值须换成自己选定的地址和完整摘要。每项依赖的 `url` 和 `path` 只能填写一个。
+
+```toml
+[dependencies.geometry]
+kind = "git"
+url = "https://code.example.invalid/org/geometry.git"
+commit = "填写完整的 Git 提交 ID"
+version = "^1.2.3"
+
+[dependencies.strings]
+kind = "archive"
+url = "https://packages.example.invalid/strings-2.1.0.tar.gz"
+sha256 = "填写发布包的 SHA-256"
+version = ">=2.0.0, <3.0.0"
+```
+
+```sh
+python3 tools/vendor.py --fetch --project /work/app/lang.toml \
+  --out-dir /tmp/app-offline --verify-pack
+```
+
+网络输入要求公开 DNS 主机名、可直连的公网 IPv4 地址、443 端口和简单 ASCII 路径。脚本不使用 SSH、用户登录凭证、代理或 HTTP 重定向，拒绝带用户信息、查询串和片段的地址。远程 Git 要求本机 Git 支持 `http.curloptResolve`，服务端允许按提交 ID 浅取。若发布页需要登录或跳转，先取得对应的本地文件再使用 `path`。脚本没有注册表和选版功能，不解析分支、标签或子模块，也不自动运行下载内容中的测试。
+
+依赖的 `version` 可省略。普通字符串按完整版本精确匹配，范围要求使用三段稳定版本。支持 `=`、`>`、`>=`、`<`、`<=` 及逗号连接的多个条件。`~1.2.3` 接受从 1.2.3 到 1.3.0 之前的版本。`^1.2.3` 的上限为 2.0.0，`^0.2.3` 为 0.3.0，`^0.0.3` 为 0.0.4，均不含上限。范围比较忽略实际版本的构建元数据，预发布版只支持精确匹配。每处直接或传递引用都会检查固定源码中声明的 `package.version`，任一不满足就失败。脚本不会换用另一个来源。
+
+`woozyc pack --project lang.toml --output sample.tar.gz` 只收录项目目录下的文件。若源码依赖位于项目外，先把依赖及其所需的传递依赖放进项目的 `vendor/`，在各自的清单里用相对路径指向它们。例如主项目可以使用下面的声明。
+
+```toml
+[dependencies.demo]
+kind = "source"
+path = "vendor/demo"
+```
+
+若 `vendor/demo/lang.toml` 还引用 `vendor/util/`，在该清单中写 `path = "../util"`。更新依赖后重新运行 `lock` 和 `check`。打包按实际收录的文件检查源码根、依赖目录和原生绑定路径，拒绝绝对路径、越出项目根目录的路径，以及被排除或只靠符号链接才能找到的目录。原生系统库仍须在目标环境安装。`woozyc verify --archive sample.tar.gz` 检查压缩包和文件摘要。要确认程序能在其他机器上使用，还需解压到独立目录并执行项目检查及测试。
 
 ### 3.1 退出码
 
@@ -89,7 +177,18 @@ JSON 顶层包含 schema_version、compiler_version、source_revision、status �
 
 两版 LSP 都从标准输入输出收发消息，按版本接收整份缓冲区文本，以 UTF-16 位置发布诊断，并提供整文件格式化。Woozy 自举版另支持补全、类型悬停、定义跳转和后台项目检查。项目检查按上级目录中最近的 `lang.toml` 加载项目，优先使用已打开文档的未保存文本。编辑器用法见 [编辑器配置](EDITOR.md)。
 
-导入路径补全、引用索引和语义重命名属于后续工作。项目语义检查由自举版 LSP 的后台线程和 `woozyc check --project` 提供。
+自举版 LSP 支持跨文件语义重命名。项目语义检查由自举版 LSP 的后台线程和 `woozyc check --project` 提供。
+
+### 多文件项目 LSP 计时
+
+```sh
+python3 -B tests/tooling/lsp_benchmark.py --compiler "$(command -v woozyc)" \
+  --files 128 --functions-per-file 8 --warmup 1 --samples 5 > lsp.json
+```
+
+脚本在临时目录写入真实项目。上述参数生成 128 个源文件，含主文件、公共函数定义文件和 126 个各含 8 个函数的文件。每轮启动新的语言服务器，初始化后只打开主文件。打开耗时从发送 `didOpen` 到收到该版本的第一批诊断为止，不含进程启动和初始化。接着依次测量补全、定义跳转和重命名请求的往返时间。脚本检查主文件无诊断、补全列表包含公开函数且不含同前缀的私有函数、跳转位置正确，并核对每个文件的重命名范围和新名称。它不把重命名写入磁盘。
+
+此脚本需要 Python 3.11 及以上版本。JSON 记录编译器的 SHA-256、项目规模、每轮的毫秒值、中位数和按排序后第 ⌈0.95 × 样本数⌉ 项计算的 p95。预热轮不参与统计，不清理操作系统文件缓存。比较两版时固定项目规模、运行参数和机器负载。
 
 ## 6 缓存和确定性
 
